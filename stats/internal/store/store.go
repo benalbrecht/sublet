@@ -83,28 +83,56 @@ type Store struct {
 	archiveDir string
 }
 
-// SetArchiveDir configures the root directory containing archived Parquet files
-// (<archiveDir>/<table>/*.parquet). When set, dashboard queries transparently
-// UNION ALL hot DuckDB tables with read_parquet(..., union_by_name = true).
+// SetArchiveDir configures the root directory containing archived UTC-day Parquet files
+// (<archiveDir>/<table>/YYYY-MM-DD.parquet). Queries transparently UNION ALL hot DuckDB
+// tables with only the committed archived_days overlapping [since, until].
 func (s *Store) SetArchiveDir(dir string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.archiveDir = dir
 }
 
-// tableSource returns either the hot table name or a UNION ALL over the hot
-// table and archived Parquet files for tbl. Caller must hold s.mu.RLock.
-func (s *Store) tableSource(tbl string) string {
+// tableSource returns either the hot table name or a UNION ALL over the hot table and
+// only the registered archived_days Parquet files intersecting [since, until].
+// Because archived_days is updated in the same transaction as DELETE from hot,
+// uncommitted Parquet files left by a mid-archive crash are never double-counted,
+// and live 1h/24h queries incur zero Parquet I/O. Caller must hold s.mu.RLock.
+func (s *Store) tableSource(tbl string, since, until time.Time) string {
 	if s.archiveDir == "" {
 		return tbl
 	}
-	pattern := filepath.Join(s.archiveDir, tbl, "*.parquet")
-	matches, err := filepath.Glob(pattern)
-	if err != nil || len(matches) == 0 {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if since.IsZero() || until.IsZero() {
+		rows, err = s.db.Query(`SELECT day FROM archived_days WHERE tbl = ? ORDER BY day`, tbl)
+	} else {
+		sinceDay := since.UTC().Format("2006-01-02")
+		untilDay := until.UTC().Format("2006-01-02")
+		rows, err = s.db.Query(`SELECT day FROM archived_days WHERE tbl = ? AND day >= ? AND day <= ? ORDER BY day`, tbl, sinceDay, untilDay)
+	}
+	if err != nil {
 		return tbl
 	}
-	escaped := strings.ReplaceAll(pattern, "'", "''")
-	return fmt.Sprintf("(SELECT * FROM %s UNION ALL SELECT * FROM read_parquet('%s', union_by_name = true))", tbl, escaped)
+	defer rows.Close()
+
+	var files []string
+	for rows.Next() {
+		var day string
+		if err := rows.Scan(&day); err != nil {
+			continue
+		}
+		p := filepath.Join(s.archiveDir, tbl, day+".parquet")
+		if _, err := os.Stat(p); err == nil {
+			escaped := strings.ReplaceAll(p, "'", "''")
+			files = append(files, "'"+escaped+"'")
+		}
+	}
+	if len(files) == 0 {
+		return tbl
+	}
+	return fmt.Sprintf("(SELECT * FROM %s UNION ALL SELECT * FROM read_parquet([%s], union_by_name = true))", tbl, strings.Join(files, ", "))
 }
 
 // Open opens (or creates) a DuckDB database at dbPath (or ":memory:" for tests)
@@ -220,6 +248,11 @@ func (s *Store) initSchema() error {
 			path VARCHAR PRIMARY KEY,
 			inode UBIGINT NOT NULL,
 			file_offset BIGINT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS archived_days (
+			tbl VARCHAR NOT NULL,
+			day VARCHAR NOT NULL,
+			PRIMARY KEY (tbl, day)
 		)`,
 	}
 	for _, stmt := range stmts {
@@ -365,51 +398,160 @@ func (s *Store) SaveTailOffset(path string, inode uint64, offset int64) error {
 	return err
 }
 
-// ArchiveBefore exports rows older than cutoff into compressed Parquet files under archiveDir
-// and deletes them from the hot DuckDB tables so the active DB stays small.
+var archivableTables = []string{"http_requests", "deploys", "app_events", "cgroup_samples"}
+
+// ArchiveBefore exports closed UTC calendar days strictly before cutoff's UTC day into
+// ZSTD-compressed <archiveDir>/<table>/YYYY-MM-DD.parquet files. If a day file already
+// exists (e.g., late catch-up logs), hot rows are merged with the existing Parquet file
+// before atomically replacing it, and archived_days + hot DELETE commit in one transaction.
 func (s *Store) ArchiveBefore(archiveDir string, cutoff time.Time) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	cutoff = cutoff.UTC()
-	dateLabel := cutoff.Format("2006-01-02T150405Z")
-	tables := []string{"http_requests", "deploys", "app_events", "cgroup_samples"}
+	cutoffUTC := cutoff.UTC()
+	// Archive complete closed UTC days <= cutoff's date? No: strictly before the UTC day
+	// containing cutoff (so cutoff = now - 48h archives all days strictly older than 2 days ago,
+	// or if cutoff is midnight UTC it archives everything < cutoff).
+	cutoffDay := time.Date(cutoffUTC.Year(), cutoffUTC.Month(), cutoffUTC.Day(), 0, 0, 0, 0, time.UTC)
+	if cutoffUTC.After(cutoffDay) {
+		// Include the closed UTC day strictly before cutoffDay (cutoffDay itself is not closed before cutoff).
+		// Note: rows in [0, cutoffDay) are strictly older than cutoffUTC.
+	}
 	archived := 0
 
-	for _, tbl := range tables {
-		var count int
-		if err := s.db.QueryRow(fmt.Sprintf(`SELECT count(*) FROM %s WHERE ts < ?`, tbl), cutoff).Scan(&count); err != nil {
-			return archived, err
+	for _, tbl := range archivableTables {
+		dayRows, err := s.db.Query(
+			fmt.Sprintf(`SELECT DISTINCT strftime(ts, '%%Y-%%m-%%d') FROM %s WHERE ts < ? ORDER BY 1`, tbl),
+			cutoffDay,
+		)
+		if err != nil {
+			return archived, fmt.Errorf("find closed days for %s: %w", tbl, err)
 		}
-		if count == 0 {
+		var days []string
+		for dayRows.Next() {
+			var d string
+			if err := dayRows.Scan(&d); err == nil && d != "" {
+				days = append(days, d)
+			}
+		}
+		_ = dayRows.Close()
+		if len(days) == 0 {
 			continue
 		}
+
 		tblDir := filepath.Join(archiveDir, tbl)
 		if err := os.MkdirAll(tblDir, 0o750); err != nil {
 			return archived, err
 		}
-		outFile := filepath.Join(tblDir, dateLabel+".parquet")
-		tmpFile := outFile + ".tmp"
-		escapedPath := strings.ReplaceAll(tmpFile, "'", "''")
-		copySQL := fmt.Sprintf(
-			`COPY (SELECT * FROM %s WHERE ts < TIMESTAMP '%s') TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD)`,
-			tbl, cutoff.Format("2006-01-02 15:04:05.000000"), escapedPath,
-		)
-		if _, err := s.db.Exec(copySQL); err != nil {
-			_ = os.Remove(tmpFile)
-			return archived, fmt.Errorf("archive %s to parquet: %w", tbl, err)
+
+		for _, dayStr := range days {
+			dayStart, err := time.Parse("2006-01-02", dayStr)
+			if err != nil {
+				continue
+			}
+			dayEnd := dayStart.Add(24 * time.Hour)
+
+			var count int
+			if err := s.db.QueryRow(
+				fmt.Sprintf(`SELECT count(*) FROM %s WHERE ts >= ? AND ts < ?`, tbl),
+				dayStart, dayEnd,
+			).Scan(&count); err != nil {
+				return archived, err
+			}
+			if count == 0 {
+				continue
+			}
+
+			outFile := filepath.Join(tblDir, dayStr+".parquet")
+			tmpFile := outFile + ".tmp"
+			escTmp := strings.ReplaceAll(tmpFile, "'", "''")
+			startLit := dayStart.Format("2006-01-02 15:04:05")
+			endLit := dayEnd.Format("2006-01-02 15:04:05")
+
+			// Check if this day was already committed (late catch-up logs): merge to prevent data loss.
+			var alreadyRegistered int
+			_ = s.db.QueryRow(`SELECT count(*) FROM archived_days WHERE tbl = ? AND day = ?`, tbl, dayStr).Scan(&alreadyRegistered)
+
+			var copySQL string
+			if alreadyRegistered > 0 {
+				if _, statErr := os.Stat(outFile); statErr == nil {
+					escOut := strings.ReplaceAll(outFile, "'", "''")
+					copySQL = fmt.Sprintf(
+						`COPY (SELECT * FROM %s WHERE ts >= TIMESTAMP '%s' AND ts < TIMESTAMP '%s' UNION ALL SELECT * FROM read_parquet('%s', union_by_name = true)) TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD)`,
+						tbl, startLit, endLit, escOut, escTmp,
+					)
+				}
+			}
+			if copySQL == "" {
+				copySQL = fmt.Sprintf(
+					`COPY (SELECT * FROM %s WHERE ts >= TIMESTAMP '%s' AND ts < TIMESTAMP '%s') TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD)`,
+					tbl, startLit, endLit, escTmp,
+				)
+			}
+			if _, err := s.db.Exec(copySQL); err != nil {
+				_ = os.Remove(tmpFile)
+				return archived, fmt.Errorf("archive %s/%s to parquet: %w", tbl, dayStr, err)
+			}
+			if err := os.Rename(tmpFile, outFile); err != nil {
+				_ = os.Remove(tmpFile)
+				return archived, fmt.Errorf("rename archived %s/%s parquet: %w", tbl, dayStr, err)
+			}
+
+			tx, err := s.db.Begin()
+			if err != nil {
+				return archived, fmt.Errorf("begin archive commit tx for %s/%s: %w", tbl, dayStr, err)
+			}
+			if _, err := tx.Exec(`INSERT OR REPLACE INTO archived_days (tbl, day) VALUES (?, ?)`, tbl, dayStr); err != nil {
+				_ = tx.Rollback()
+				return archived, fmt.Errorf("register archived_days %s/%s: %w", tbl, dayStr, err)
+			}
+			if _, err := tx.Exec(fmt.Sprintf(`DELETE FROM %s WHERE ts >= ? AND ts < ?`, tbl), dayStart, dayEnd); err != nil {
+				_ = tx.Rollback()
+				return archived, fmt.Errorf("trim archived %s/%s: %w", tbl, dayStr, err)
+			}
+			if err := tx.Commit(); err != nil {
+				return archived, fmt.Errorf("commit archive tx %s/%s: %w", tbl, dayStr, err)
+			}
+			archived += count
 		}
-		if err := os.Rename(tmpFile, outFile); err != nil {
-			_ = os.Remove(tmpFile)
-			return archived, fmt.Errorf("rename archived %s parquet: %w", tbl, err)
-		}
-		if _, err := s.db.Exec(fmt.Sprintf(`DELETE FROM %s WHERE ts < ?`, tbl), cutoff); err != nil {
-			return archived, fmt.Errorf("trim archived %s: %w", tbl, err)
-		}
-		archived += count
 	}
 	if archived > 0 {
 		_, _ = s.db.Exec(`CHECKPOINT`)
 	}
 	return archived, nil
+}
+
+// PruneArchiveBefore removes archived Parquet files and archived_days records strictly
+// older than cutoff's UTC calendar day.
+func (s *Store) PruneArchiveBefore(archiveDir string, cutoff time.Time) (int, error) {
+	if archiveDir == "" {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cutoffDay := cutoff.UTC().Format("2006-01-02")
+	rows, err := s.db.Query(`SELECT tbl, day FROM archived_days WHERE day < ?`, cutoffDay)
+	if err != nil {
+		return 0, err
+	}
+	type expiredDay struct{ tbl, day string }
+	var expired []expiredDay
+	for rows.Next() {
+		var ed expiredDay
+		if err := rows.Scan(&ed.tbl, &ed.day); err == nil {
+			expired = append(expired, ed)
+		}
+	}
+	_ = rows.Close()
+
+	removed := 0
+	for _, ed := range expired {
+		p := filepath.Join(archiveDir, ed.tbl, ed.day+".parquet")
+		_ = os.Remove(p)
+		if _, err := s.db.Exec(`DELETE FROM archived_days WHERE tbl = ? AND day = ?`, ed.tbl, ed.day); err == nil {
+			removed++
+		}
+	}
+	return removed, nil
 }

@@ -137,7 +137,11 @@ func convertCronDOW(field string) (string, error) {
 			if err1 != nil || err2 != nil || lo < 0 || hi > 7 || lo > hi {
 				return "", fmt.Errorf("invalid weekday range %q", item)
 			}
-			out = append(out, cronWeekdays[lo]+".."+cronWeekdays[hi])
+			if lo == 0 && hi == 7 {
+				out = append(out, "Sun..Sat")
+			} else {
+				out = append(out, cronWeekdays[lo]+".."+cronWeekdays[hi])
+			}
 			continue
 		}
 		n, err := strconv.Atoi(item)

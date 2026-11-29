@@ -2,6 +2,7 @@ package build
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 type fakeBuildRunner struct {
 	cmds    []backend.Cmd
 	outputs map[string]string
+	errs    map[string]error
 	onPush  func(stagePath string)
 }
 
@@ -27,12 +29,15 @@ func (f *fakeBuildRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Resul
 	if len(cmd.Args) > 0 {
 		key += " " + cmd.Args[0]
 	}
-	return backend.Result{Stdout: f.outputs[key]}, nil
+	return backend.Result{Stdout: f.outputs[key]}, f.errs[key]
 }
 
 func TestBuildAndStageAndPull(t *testing.T) {
 	stageRoot := t.TempDir()
 	srcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
 
 	fr := &fakeBuildRunner{
@@ -51,17 +56,18 @@ func TestBuildAndStageAndPull(t *testing.T) {
 		Tag:        "a1b2c3d",
 		SrcDir:     srcDir,
 		Dockerfile: "Dockerfile",
+		Target:     "prod",
 		StageRoot:  stageRoot,
 	})
 	if err != nil {
 		t.Fatalf("BuildAndStage failed: %v", err)
 	}
-	if res.Image != "localhost/sublet-myapp:a1b2c3d" || res.StageName != "myapp-a1b2c3d" {
+	if res.Image != "localhost/sublet-myapp:a1b2c3d" || !strings.HasPrefix(res.StageName, "myapp-a1b2c3d-") {
 		t.Fatalf("unexpected BuildResult: %+v", res)
 	}
 
 	// Verify staged manifest.json was chmodded 0640 for sublet-runtime group read.
-	fi, err := os.Stat(filepath.Join(stageRoot, "myapp-a1b2c3d", "manifest.json"))
+	fi, err := os.Stat(filepath.Join(stageRoot, res.StageName, "manifest.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,12 +75,13 @@ func TestBuildAndStageAndPull(t *testing.T) {
 		t.Fatalf("staged file mode = %o, want 0640", fi.Mode().Perm())
 	}
 
-	// Verify systemd-run build scope + podman push --format oci dir:... commands.
+	// Verify systemd-run build scope + --target + podman push --format oci dir:... commands.
 	if len(fr.cmds) != 2 || fr.cmds[0].Name != "systemd-run" || fr.cmds[1].Name != "podman" {
 		t.Fatalf("unexpected commands: %+v", fr.cmds)
 	}
-	if !strings.Contains(strings.Join(fr.cmds[0].Args, " "), "podman build --layers") {
-		t.Fatalf("build command missing podman build --layers: %v", fr.cmds[0].Args)
+	joinedBuild := strings.Join(fr.cmds[0].Args, " ")
+	if !strings.Contains(joinedBuild, "podman build --layers") || !strings.Contains(joinedBuild, "--target prod") {
+		t.Fatalf("build command missing expected flags: %v", fr.cmds[0].Args)
 	}
 
 	// Pull staged image into runtime and inspect user.
@@ -93,8 +100,41 @@ func TestBuildAndStageAndPull(t *testing.T) {
 	if err := CleanupStage(stageRoot, res.StageName); err != nil {
 		t.Fatalf("CleanupStage failed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(stageRoot, res.StageName)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(stageRoot, res.StageName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("expected staged directory to be removed")
+	}
+	// CleanupStage on missing root is idempotent.
+	if err := CleanupStage(filepath.Join(t.TempDir(), "missing"), res.StageName); err != nil {
+		t.Fatalf("idempotent CleanupStage failed: %v", err)
+	}
+}
+
+func TestBuildPushFailureCleansUpStageAndRejectsBadRefs(t *testing.T) {
+	stageRoot := t.TempDir()
+	srcDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(srcDir, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+	fr := &fakeBuildRunner{errs: map[string]error{"podman push": errors.New("disk full")}}
+
+	builder := &Builder{Backend: b, Runner: fr}
+	if _, err := builder.BuildAndStage(t.Context(), Request{
+		App:       "myapp",
+		Tag:       "v1",
+		SrcDir:    srcDir,
+		StageRoot: stageRoot,
+	}); err == nil {
+		t.Fatal("expected BuildAndStage error when push fails")
+	}
+	entries, _ := os.ReadDir(stageRoot)
+	if len(entries) != 0 {
+		t.Fatalf("expected failed stage dir to be cleaned up, found %v", entries)
+	}
+
+	if _, err := PullStagedImage(t.Context(), b, fr, stageRoot, "myapp-v1", "--flag-injection"); err == nil {
+		t.Fatal("expected PullStagedImage to reject leading-dash image tag")
+	}
+	if _, _, err := InspectImageUser(t.Context(), b, fr, "-bad"); err == nil {
+		t.Fatal("expected InspectImageUser to reject invalid image ref")
 	}
 }
 

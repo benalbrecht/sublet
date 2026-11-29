@@ -157,4 +157,26 @@ func TestEnsureAppLogFileAndValidation(t *testing.T) {
 	if _, err := store.EnsureAppLogFile("../bad", "web-blue.log"); err == nil {
 		t.Error("expected error for bad app name")
 	}
+
+	// Empty log file returns nil lines cleanly (no phantom blank line).
+	emptyLines, err := store.ReadAppLogs("myapp", "web-blue", 10)
+	if err != nil || len(emptyLines) != 0 {
+		t.Fatalf("ReadAppLogs empty = (%v, %v), want empty", emptyLines, err)
+	}
+	if err := os.WriteFile(p, []byte("l1\nl2\nl3\nl4\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	tail, err := store.ReadAppLogs("myapp", "web-blue", 2)
+	if err != nil || len(tail) != 2 || tail[0] != "l3" || tail[1] != "l4" {
+		t.Fatalf("ReadAppLogs tail = (%v, %v), want [l3 l4]", tail, err)
+	}
+
+	// UTF-8 multibyte error message truncation must remain valid UTF-8 for encoding/json/v2.
+	if err := store.RecordDeploy(DeployEvent{
+		App:    "myapp",
+		Result: "error",
+		Error:  strings.Repeat("🚀", 200),
+	}); err != nil {
+		t.Fatalf("RecordDeploy with long multi-byte UTF-8 error failed: %v", err)
+	}
 }

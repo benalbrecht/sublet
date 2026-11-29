@@ -7,21 +7,26 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/benalbrecht/sublet/stats/internal/store"
 )
 
-const maxLogBodyLen = 4096
+const (
+	maxLogBodyLen = 4096
+	maxSaltDays   = 7
+)
 
 // DailyHasher hashes client IPs with a daily-rotating in-memory random salt so raw IP
-// addresses are never persisted to DuckDB while daily unique visitors remain accurate.
+// addresses are never persisted to DuckDB while daily unique visitors remain accurate,
+// even when out-of-order log lines straddle UTC midnight.
 type DailyHasher struct {
-	mu   sync.Mutex
-	day  string
-	salt [16]byte
+	mu    sync.Mutex
+	salts map[string][16]byte
 }
 
 // Hash returns a 16-char hex visitor identifier scoped to the UTC calendar day of ts.
@@ -31,11 +36,24 @@ func (h *DailyHasher) Hash(ip string, ts time.Time) string {
 	}
 	day := ts.UTC().Format("2006-01-02")
 	h.mu.Lock()
-	if h.day != day {
-		h.day = day
-		_, _ = rand.Read(h.salt[:])
+	if h.salts == nil {
+		h.salts = make(map[string][16]byte)
 	}
-	salt := h.salt
+	salt, ok := h.salts[day]
+	if !ok {
+		_, _ = rand.Read(salt[:])
+		h.salts[day] = salt
+		if len(h.salts) > maxSaltDays {
+			days := make([]string, 0, len(h.salts))
+			for d := range h.salts {
+				days = append(days, d)
+			}
+			slices.Sort(days)
+			for _, old := range days[:len(days)-maxSaltDays] {
+				delete(h.salts, old)
+			}
+		}
+	}
 	h.mu.Unlock()
 
 	mac := sha256.New()
@@ -94,10 +112,22 @@ func ParseTraefikAccessLine(line string, hasher *DailyHasher) (store.HTTPRequest
 	}, true
 }
 
-// parseTraefikAppAndSlot extracts ("myapp", "blue") from "app-myapp-blue@file"
-// or ("myapp", "") from "app-myapp@file".
+// parseTraefikAppAndSlot uses RouterName ("app-<app>@file") as the canonical app identity
+// so apps ending in "-blue"/"-green" are never misparsed when no slot suffix is attached.
 func parseTraefikAppAndSlot(serviceName, routerName string) (app, slot string) {
 	svc, _, _ := strings.Cut(serviceName, "@")
+	rtr, _, _ := strings.Cut(routerName, "@")
+
+	if rtrApp, ok := strings.CutPrefix(rtr, "app-"); ok && rtrApp != "" {
+		switch svc {
+		case "app-" + rtrApp + "-blue":
+			return rtrApp, "blue"
+		case "app-" + rtrApp + "-green":
+			return rtrApp, "green"
+		default:
+			return rtrApp, ""
+		}
+	}
 	if rest, ok := strings.CutPrefix(svc, "app-"); ok && rest != "" {
 		if base, ok := strings.CutSuffix(rest, "-blue"); ok && base != "" {
 			return base, "blue"
@@ -105,10 +135,6 @@ func parseTraefikAppAndSlot(serviceName, routerName string) (app, slot string) {
 		if base, ok := strings.CutSuffix(rest, "-green"); ok && base != "" {
 			return base, "green"
 		}
-		return rest, ""
-	}
-	rtr, _, _ := strings.Cut(routerName, "@")
-	if rest, ok := strings.CutPrefix(rtr, "app-"); ok && rest != "" {
 		return rest, ""
 	}
 	return "", ""
@@ -123,10 +149,7 @@ func stripQuery(reqPath string) string {
 	if p == "" {
 		return "/"
 	}
-	if len(p) > 256 {
-		return p[:256]
-	}
-	return p
+	return truncateUTF8(p, 256)
 }
 
 func cleanReferrer(ref string) string {
@@ -227,9 +250,7 @@ func ParseK8sLogLine(app, role, line string) (store.AppEventRow, bool) {
 	if body == "" {
 		return store.AppEventRow{}, false
 	}
-	if len(body) > maxLogBodyLen {
-		body = body[:maxLogBodyLen]
-	}
+	body = truncateUTF8(body, maxLogBodyLen)
 
 	ts := parseTimestamp(tsStr, "")
 	row := store.AppEventRow{
@@ -282,4 +303,15 @@ func parseTimestamp(primary, fallback string) time.Time {
 		}
 	}
 	return time.Now().UTC()
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

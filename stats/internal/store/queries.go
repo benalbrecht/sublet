@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// Filter specifies dashboard query filters controlled by Datastar signals.
+// Filter specifies dashboard query filters controlled by server-side session state.
 type Filter struct {
 	App      string `json:"app"`
 	Window   string `json:"window"` // "1h", "6h", "24h", "7d"
@@ -125,19 +125,21 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 		RecentEvents:  []AppEventRow{},
 	}
 
-	httpSrc := s.tableSource("http_requests")
-	deploysSrc := s.tableSource("deploys")
-	eventsSrc := s.tableSource("app_events")
-	cgroupSrc := s.tableSource("cgroup_samples")
+	// Prune Parquet inputs to the requested [since, now] range (0 Parquet files for live 1h/24h windows).
+	httpSrc := s.tableSource("http_requests", since, now)
+	deploysSrc := s.tableSource("deploys", since, now)
+	allDeploysSrc := s.tableSource("deploys", time.Time{}, time.Time{})
+	eventsSrc := s.tableSource("app_events", since, now)
+	cgroupSrc := s.tableSource("cgroup_samples", since, now)
 
-	// 1. Known apps across all tables.
+	// 1. Known apps across all active sources.
 	appRows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
 		SELECT DISTINCT app FROM (
 			SELECT app FROM %s
 			UNION ALL SELECT app FROM %s
 			UNION ALL SELECT app FROM %s
 			UNION ALL SELECT app FROM %s
-		) WHERE app != '' ORDER BY app`, httpSrc, deploysSrc, eventsSrc, cgroupSrc))
+		) WHERE app != '' ORDER BY app`, httpSrc, allDeploysSrc, eventsSrc, cgroupSrc))
 	if err != nil {
 		return nil, fmt.Errorf("query known apps: %w", err)
 	}
@@ -149,32 +151,41 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	}
 	_ = appRows.Close()
 
-	// Build reusable WHERE clause for http_requests.
-	httpWhere := `ts >= ?`
-	httpArgs := []any{since}
+	// Build reusable WHERE clause for http_requests bounded strictly to [since, now].
+	unfilteredWhere := `ts >= ? AND ts <= ?`
+	unfilteredArgs := []any{since, now}
 	if f.App != "" {
-		httpWhere += ` AND app = ?`
-		httpArgs = append(httpArgs, f.App)
+		unfilteredWhere += ` AND app = ?`
+		unfilteredArgs = append(unfilteredArgs, f.App)
 	}
+
+	httpWhere := unfilteredWhere
+	httpArgs := slices.Clone(unfilteredArgs)
 	if f.HideBots {
 		httpWhere += ` AND ua_class != 'bot'`
 	}
 
-	// 2. Summary KPIs.
-	var total, visitors, err5xx, botReqs int64
+	// 2. Summary KPIs (visitor_hash ignores empty strings; BotPct reflects the unfiltered window).
+	var total, visitors, err5xx int64
 	var p50, p95, p99 float64
 	sumQ := fmt.Sprintf(`
 		SELECT
 			count(*),
-			count(DISTINCT visitor_hash),
+			count(DISTINCT NULLIF(visitor_hash, '')),
 			coalesce(sum(CASE WHEN status >= 500 THEN 1 ELSE 0 END), 0),
-			coalesce(sum(CASE WHEN ua_class = 'bot' THEN 1 ELSE 0 END), 0),
 			coalesce(quantile_cont(duration_ms, 0.50), 0),
 			coalesce(quantile_cont(duration_ms, 0.95), 0),
 			coalesce(quantile_cont(duration_ms, 0.99), 0)
 		FROM %s WHERE %s`, httpSrc, httpWhere)
-	if err := s.db.QueryRowContext(ctx, sumQ, httpArgs...).Scan(&total, &visitors, &err5xx, &botReqs, &p50, &p95, &p99); err != nil {
+	if err := s.db.QueryRowContext(ctx, sumQ, httpArgs...).Scan(&total, &visitors, &err5xx, &p50, &p95, &p99); err != nil {
 		return nil, fmt.Errorf("query summary: %w", err)
+	}
+	var allReqs, botReqs int64
+	botQ := fmt.Sprintf(`
+		SELECT count(*), coalesce(sum(CASE WHEN ua_class = 'bot' THEN 1 ELSE 0 END), 0)
+		FROM %s WHERE %s`, httpSrc, unfilteredWhere)
+	if err := s.db.QueryRowContext(ctx, botQ, unfilteredArgs...).Scan(&allReqs, &botReqs); err != nil {
+		return nil, fmt.Errorf("query bot share: %w", err)
 	}
 	view.Summary = Summary{
 		TotalRequests:  total,
@@ -186,7 +197,9 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	}
 	if total > 0 {
 		view.Summary.ErrorRatePct = float64(err5xx) * 100 / float64(total)
-		view.Summary.BotPct = float64(botReqs) * 100 / float64(total)
+	}
+	if allReqs > 0 {
+		view.Summary.BotPct = float64(botReqs) * 100 / float64(allReqs)
 	}
 
 	// 3. Time-bucketed traffic & latency series (filled to complete grid for smooth SVG rendering).
@@ -226,8 +239,8 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	}
 
 	// 4. Deploy count & chart markers in window.
-	depWhere := `ts >= ?`
-	depArgs := []any{since}
+	depWhere := `ts >= ? AND ts <= ?`
+	depArgs := []any{since, now}
 	if f.App != "" {
 		depWhere += ` AND app = ?`
 		depArgs = append(depArgs, f.App)
@@ -247,7 +260,7 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	_ = dRows.Close()
 	view.Summary.DeployCount = int64(len(view.DeployMarkers))
 
-	// 5. Per-app fleet stats (HTTP + latest cgroup RAM/OOM + latest active slot).
+	// 5. Per-app fleet stats (HTTP + latest cgroup snapshot RAM + windowed OOM kills).
 	appMap := map[string]*AppSummary{}
 	for _, a := range view.KnownApps {
 		if f.App != "" && a != f.App {
@@ -286,32 +299,55 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	}
 	_ = aRows.Close()
 
-	// Latest cgroup RAM + OOM kills per app.
+	// Live RAM gauge: sum memory_bytes ONLY across services seen in each app's most recent
+	// cgroup poll snapshot (within 60s of the app's latest sample) so stopped blue/green slots
+	// never double-count RAM across the query window. OOM kills still report the window max.
 	cgRows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
-		SELECT app,
-			coalesce(sum(latest_mem), 0),
-			coalesce(sum(latest_oom), 0)
-		FROM (
-			SELECT app, service,
-				arg_max(memory_bytes, ts) AS latest_mem,
-				max(oom_kills) AS latest_oom
+		WITH scoped AS (
+			SELECT app, service, ts, memory_bytes, oom_kills
 			FROM %s
-			WHERE ts >= ?
-			GROUP BY app, service
-		) GROUP BY app`, cgroupSrc), since)
-	if err == nil {
-		for cgRows.Next() {
-			var appName string
-			var memBytes, ooms int64
-			if err := cgRows.Scan(&appName, &memBytes, &ooms); err == nil {
-				if as, ok := appMap[appName]; ok {
-					as.MemoryMB = float64(memBytes) / (1024 * 1024)
-					as.OOMKills = ooms
-				}
+			WHERE ts >= ? AND ts <= ?
+		),
+		app_latest AS (
+			SELECT app, max(ts) AS max_ts FROM scoped GROUP BY app
+		),
+		live_ram AS (
+			SELECT s.app, coalesce(sum(s.latest_mem), 0) AS mem_bytes
+			FROM (
+				SELECT sc.app, sc.service, arg_max(sc.memory_bytes, sc.ts) AS latest_mem
+				FROM scoped sc
+				JOIN app_latest al ON sc.app = al.app
+				WHERE sc.ts >= al.max_ts - INTERVAL '60 seconds'
+				GROUP BY sc.app, sc.service
+			) s
+			GROUP BY s.app
+		),
+		win_oom AS (
+			SELECT app, coalesce(sum(svc_oom), 0) AS total_oom
+			FROM (
+				SELECT app, service, max(oom_kills) AS svc_oom
+				FROM scoped
+				GROUP BY app, service
+			)
+			GROUP BY app
+		)
+		SELECT o.app, coalesce(r.mem_bytes, 0), o.total_oom
+		FROM win_oom o
+		LEFT JOIN live_ram r ON o.app = r.app`, cgroupSrc), since, now)
+	if err != nil {
+		return nil, fmt.Errorf("query cgroup stats: %w", err)
+	}
+	for cgRows.Next() {
+		var appName string
+		var memBytes, ooms int64
+		if err := cgRows.Scan(&appName, &memBytes, &ooms); err == nil {
+			if as, ok := appMap[appName]; ok {
+				as.MemoryMB = float64(memBytes) / (1024 * 1024)
+				as.OOMKills = ooms
 			}
 		}
-		_ = cgRows.Close()
 	}
+	_ = cgRows.Close()
 
 	for _, as := range appMap {
 		view.AppStats = append(view.AppStats, *as)
@@ -352,7 +388,7 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	}
 	rdRows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
 		SELECT ts, event, app, image, git_sha, strategy, slot_from, slot_to, result, error_stage, duration_ms, healthcheck_ms, drain_ms
-		FROM %s WHERE %s ORDER BY ts DESC LIMIT 12`, deploysSrc, rdWhere), rdArgs...)
+		FROM %s WHERE %s ORDER BY ts DESC LIMIT 12`, allDeploysSrc, rdWhere), rdArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("query recent deploys: %w", err)
 	}
@@ -369,8 +405,8 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	_ = rdRows.Close()
 
 	// 8. Recent app wide events.
-	evWhere := `ts >= ?`
-	evArgs := []any{since}
+	evWhere := `ts >= ? AND ts <= ?`
+	evArgs := []any{since, now}
 	if f.App != "" {
 		evWhere += ` AND app = ?`
 		evArgs = append(evArgs, f.App)

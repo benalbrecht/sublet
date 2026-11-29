@@ -12,20 +12,97 @@ import (
 	"github.com/benalbrecht/sublet/internal/state"
 )
 
+func TestParseUnitFileAndPrefixDisjointness(t *testing.T) {
+	// Prefix-overlapping apps ("api" vs "api-v2") and hyphenated service names never collide.
+	if !BelongsToApp("app_api_web-blue.container", "api") {
+		t.Fatal("expected app_api_web-blue.container to belong to api")
+	}
+	if BelongsToApp("app_api-v2_web-blue.container", "api") {
+		t.Fatal("api-v2 unit must NEVER match api")
+	}
+	if BelongsToApp("app_api-v2_net.network", "api") {
+		t.Fatal("api-v2 network must NEVER match api")
+	}
+	// Previously colliding pair: app "a" + worker "b-web-blue" vs app "a-worker-b" + web "blue".
+	u1 := WorkerUnitFile("a", "b-web-blue")
+	u2 := WebUnitFile("a-worker-b", state.SlotBlue)
+	if u1 == u2 {
+		t.Fatalf("literal filename collision: %q == %q", u1, u2)
+	}
+	if BelongsToApp(u1, "a-worker-b") || BelongsToApp(u2, "a") {
+		t.Fatalf("cross-app ownership confusion between %q and %q", u1, u2)
+	}
+
+	if svc, isTimer, ok := SystemdUnitFromFile(CronTimerName("api", "nightly")); !ok || !isTimer || svc != "app_api_cron-nightly.timer" {
+		t.Fatalf("SystemdUnitFromFile timer = (%q, %v, %v)", svc, isTimer, ok)
+	}
+	if svc, isTimer, ok := SystemdUnitFromFile(NetworkUnitFile("api")); !ok || isTimer || svc != "app_api_net-network.service" {
+		t.Fatalf("SystemdUnitFromFile network = (%q, %v, %v)", svc, isTimer, ok)
+	}
+	for _, bad := range []string{"", "../evil.container", "app-old-web-blue.container", "app_api_web-yellow.container", "app_api_bogus.container"} {
+		if _, ok := ParseUnitFile(bad); ok {
+			t.Errorf("ParseUnitFile(%q) unexpectedly succeeded", bad)
+		}
+	}
+}
+
 func TestRenderSingleAndMultiContainer(t *testing.T) {
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: "/home/sublet-runtime"})
+
+	// 1. Single-container app uses pasta:--no-map-gw and renders no .network unit.
+	singleManifest, err := manifest.Parse([]byte(`
+app = "solo"
+domains = ["solo.example.com"]
+[env]
+GREETING = "hello world 100%"
+QUOTED = "a\"b\\c"
+[web]
+port = 8080
+command = "/app/server --port 8080"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	singleMeta := &state.Meta{App: "solo", ID: 1, UIDOffset: 1, PortA: 18002, PortB: 18003, ActiveSlot: state.SlotBlue}
+	singleUnits, err := RenderApp(RenderOptions{
+		Manifest: singleManifest,
+		Meta:     singleMeta,
+		Backend:  b,
+		Image:    "localhost/sublet-solo:v1",
+		Slot:     state.SlotBlue,
+		HostPort: 18002,
+	})
+	if err != nil {
+		t.Fatalf("single RenderApp failed: %v", err)
+	}
+	if len(singleUnits) != 1 {
+		t.Fatalf("expected 1 unit for single-container app, got %v", singleUnits)
+	}
+	soloWeb := singleUnits[WebUnitFile("solo", state.SlotBlue)]
+	for _, needle := range []string{
+		"Network=pasta:--no-map-gw",
+		`Environment="GREETING=hello world 100%%"`,
+		`Environment="QUOTED=a\"b\\c"`,
+		"Exec=/app/server --port 8080",
+	} {
+		if !strings.Contains(soloWeb, needle) {
+			t.Errorf("single-container web unit missing %q:\n%s", needle, soloWeb)
+		}
+	}
+
+	// 2. Multi-container app renders network (with explicit NetworkName=), web, addon, worker, cron.
 	meta := &state.Meta{
-		App:           "myapp",
+		App:           "api",
 		ID:            2,
 		UIDOffset:     65537,
 		PortA:         18004,
 		PortB:         18005,
 		ActiveSlot:    state.SlotBlue,
-		ActiveSecrets: map[string]string{"DB_PASS": "myapp_DB_PASS_deadbeef"},
+		ActiveSecrets: map[string]string{"DB_PASS": "api_DB_PASS_deadbeef"},
 	}
 	m, err := manifest.Parse([]byte(`
-app = "myapp"
-domains = ["myapp.example.com"]
+app = "api"
+domains = ["api.example.com"]
 [env]
 NODE_ENV = "production"
 [resources]
@@ -46,17 +123,18 @@ image = "docker.io/library/redis:7-alpine"
 		t.Fatal(err)
 	}
 
-	units, err := RenderApp(RenderOptions{
+	opts := RenderOptions{
 		Manifest:   m,
 		Meta:       meta,
 		Backend:    b,
-		Image:      "localhost/sublet-myapp:abc1234",
+		Image:      "localhost/sublet-api:abc1234",
 		LocalImage: true,
 		Slot:       state.SlotGreen,
 		HostPort:   meta.PortB,
-		VolumeDir:  "/srv/sublet/apps/myapp/volumes",
-		LogDir:     "/srv/sublet/telemetry/apps/myapp",
-	})
+		VolumeDir:  "/srv/sublet/apps/api/volumes",
+		LogDir:     "/srv/sublet/telemetry/apps/api",
+	}
+	units, err := RenderApp(opts)
 	if err != nil {
 		t.Fatalf("RenderApp failed: %v", err)
 	}
@@ -68,33 +146,33 @@ image = "docker.io/library/redis:7-alpine"
 	}
 
 	for _, wantFile := range []string{
-		"app-myapp-net.network",
-		"app-myapp-web-green.container",
-		"app-myapp-addon-redis.container",
-		"app-myapp-worker-default.container",
-		"app-myapp-cron-cleanup.container",
-		"app-myapp-cron-cleanup.timer",
+		"app_api_net.network",
+		"app_api_web-green.container",
+		"app_api_addon-redis.container",
+		"app_api_worker-default.container",
+		"app_api_cron-cleanup.container",
+		"app_api_cron-cleanup.timer",
 	} {
 		if _, ok := units[wantFile]; !ok {
 			t.Fatalf("missing expected unit %q", wantFile)
 		}
 	}
 
-	web := units["app-myapp-web-green.container"]
+	web := units["app_api_web-green.container"]
 	for _, needle := range []string{
-		"Image=localhost/sublet-myapp:abc1234",
+		"Image=localhost/sublet-api:abc1234",
 		"Pull=never",
 		"UIDMap=0:65537:65536",
-		"Network=app-myapp-net.network",
+		"Network=app_api_net.network",
 		"PublishPort=127.0.0.1:18005:3000",
 		"LogDriver=k8s-file",
-		"PodmanArgs=--log-opt=path=/srv/sublet/telemetry/apps/myapp/web-green.log --log-opt=max-size=10mb",
+		"PodmanArgs=--log-opt=path=/srv/sublet/telemetry/apps/api/web-green.log --log-opt=max-size=10mb",
 		"UMask=0027",
 		"NoNewPrivileges=true",
 		"Environment=NODE_ENV=production",
-		"Secret=myapp_DB_PASS_deadbeef,type=env,target=DB_PASS",
-		"Volume=/srv/sublet/apps/myapp/volumes/uploads:/app/uploads",
-		"Wants=app-myapp-addon-redis.service app-myapp-worker-default.service",
+		"Secret=api_DB_PASS_deadbeef,type=env,target=DB_PASS",
+		"Volume=/srv/sublet/apps/api/volumes/uploads:/app/uploads",
+		"Wants=app_api_addon-redis.service app_api_worker-default.service",
 		"MemoryMax=1G",
 		"CPUQuota=200%",
 		"WantedBy=default.target",
@@ -104,30 +182,69 @@ image = "docker.io/library/redis:7-alpine"
 		}
 	}
 
-	netUnit := units["app-myapp-net.network"]
-	if !strings.Contains(netUnit, "Options=isolate=strict") {
-		t.Errorf("network unit missing isolate=strict:\n%s", netUnit)
+	netUnit := units["app_api_net.network"]
+	if !strings.Contains(netUnit, "NetworkName=app_api_net") || !strings.Contains(netUnit, "Options=isolate=strict") {
+		t.Errorf("network unit missing NetworkName or isolate=strict:\n%s", netUnit)
+	}
+	if !strings.Contains(units["app_api_addon-redis.container"], "MemoryMax=1G") {
+		t.Errorf("addon unit missing resource limits:\n%s", units["app_api_addon-redis.container"])
 	}
 
-	// Verify SyncUnits preserves draining blue slot while pruning stale worker.
+	// Verify SyncUnits preserves draining blue slot AND never touches prefix-overlapping "api-v2".
 	unitDir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(unitDir, "app-myapp-web-blue.container"), []byte("old-blue"), 0o644)
-	_ = os.WriteFile(filepath.Join(unitDir, "app-myapp-worker-old.container"), []byte("stale"), 0o644)
-	_ = os.WriteFile(filepath.Join(unitDir, "app-other-web-blue.container"), []byte("untouched"), 0o644)
+	_ = os.WriteFile(filepath.Join(unitDir, "app_api_web-blue.container"), []byte("old-blue"), 0o644)
+	_ = os.WriteFile(filepath.Join(unitDir, "app_api_worker-old.container"), []byte("stale"), 0o644)
+	_ = os.WriteFile(filepath.Join(unitDir, "app_api-v2_web-blue.container"), []byte("sibling"), 0o644)
 
-	removed, err := SyncUnits(unitDir, "myapp", units, map[string]struct{}{
-		"app-myapp-web-blue.container": {},
+	removed, err := SyncUnits(unitDir, "api", units, map[string]struct{}{
+		"app_api_web-blue.container": {},
 	})
 	if err != nil {
 		t.Fatalf("SyncUnits failed: %v", err)
 	}
-	if !slices.Equal(removed, []string{"app-myapp-worker-old.container"}) {
+	if !slices.Equal(removed, []string{"app_api_worker-old.container"}) {
 		t.Fatalf("unexpected removed units: %v", removed)
 	}
-	if _, err := os.Stat(filepath.Join(unitDir, "app-myapp-web-blue.container")); err != nil {
+	if _, err := os.Stat(filepath.Join(unitDir, "app_api_web-blue.container")); err != nil {
 		t.Fatal("preserved blue slot unit should still exist")
 	}
-	if _, err := os.Stat(filepath.Join(unitDir, "app-other-web-blue.container")); err != nil {
-		t.Fatal("other app unit should never be touched")
+	if _, err := os.Stat(filepath.Join(unitDir, "app_api-v2_web-blue.container")); err != nil {
+		t.Fatal("prefix-overlapping sibling app api-v2 unit was deleted!")
+	}
+
+	// Verify ReadUnit, ListAppUnits, and RemoveUnit.
+	if raw, err := ReadUnit(unitDir, "app_api_web-blue.container"); err != nil || string(raw) != "old-blue" {
+		t.Fatalf("ReadUnit = (%q, %v)", raw, err)
+	}
+	if listed, err := ListAppUnits(unitDir, "api-v2"); err != nil || !slices.Equal(listed, []string{"app_api-v2_web-blue.container"}) {
+		t.Fatalf("ListAppUnits(api-v2) = (%v, %v)", listed, err)
+	}
+	if err := RemoveUnit(unitDir, "app_api_web-blue.container"); err != nil {
+		t.Fatalf("RemoveUnit failed: %v", err)
+	}
+	if err := RemoveUnit(unitDir, "app_api_web-blue.container"); err != nil {
+		t.Fatalf("idempotent RemoveUnit failed: %v", err)
+	}
+	if err := RemoveUnit(unitDir, "../escape.container"); err == nil {
+		t.Fatal("expected RemoveUnit to reject invalid filename")
+	}
+}
+
+func TestSystemdWriterRejectsTrailingBackslash(t *testing.T) {
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: "/home/sublet-runtime"})
+	m, err := manifest.Parse([]byte("app = \"ok\"\ndomains = [\"ok.example.com\"]\n[web]\nport = 3000\ncommand = \"run \\\\\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = RenderApp(RenderOptions{
+		Manifest: m,
+		Meta:     &state.Meta{App: "ok", UIDOffset: 1},
+		Backend:  b,
+		Image:    "localhost/sublet-ok:v1",
+		Slot:     state.SlotBlue,
+		HostPort: 18002,
+	})
+	if err == nil || !strings.Contains(err.Error(), "backslash") {
+		t.Fatalf("expected trailing backslash rejection, got %v", err)
 	}
 }

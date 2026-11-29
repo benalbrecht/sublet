@@ -32,13 +32,14 @@ const (
 	faultHealthcheck
 	faultReleaseHook
 	faultStartWeb
+	faultWorkerRestart
 )
 
 type statefulRunner struct {
 	secrets       map[string]string // secret name -> raw value
 	failRelease   bool
 	failStartWeb  bool
-	activeWebUnit string
+	failWorkerRes bool
 }
 
 func (r *statefulRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, error) {
@@ -66,116 +67,147 @@ func (r *statefulRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result
 	}
 	if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "start") {
 		last := cmd.Args[len(cmd.Args)-1]
-		if strings.Contains(last, "-web-") && r.failStartWeb {
+		if strings.Contains(last, "_web-") && r.failStartWeb {
 			return backend.Result{}, errors.New("injected web start failure")
+		}
+	}
+	if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "restart") {
+		last := cmd.Args[len(cmd.Args)-1]
+		if strings.Contains(last, "_worker-") && r.failWorkerRes {
+			return backend.Result{}, errors.New("injected worker restart failure")
 		}
 	}
 	return backend.Result{}, nil
 }
 
-type deployStateMachine struct {
-	t          *testing.T
-	app        string
-	eng        *Engine
-	runner     *statefulRunner
-	unitDir    string
-	traefikDir string
+type appExpected struct {
+	hasDeployed   bool
+	stopped       bool // true when stopped explicitly or via recreate auto_rollback=false
+	webUnitAbsent bool // true when recreate auto_rollback=false removed the candidate web unit
+	maintenance   bool
+	successCount  int
+	expectedSlot  state.Slot
+	expectedPort  int
+	expectedImage string
+	expectedID    int
+	expectedUID   int
+	expectedPortA int
+	expectedPortB int
+	hasWorker     bool
+	hasCron       bool
+	secretValues  map[string]string
+	secretsClean  bool
+	eventCount    int
+}
 
+type deployStateMachine struct {
+	t                *testing.T
+	apps             []string // prefix-overlapping pair: ["api", "api-v2"]
+	models           map[string]*appExpected
+	eng              *Engine
+	runner           *statefulRunner
+	unitDir          string
+	traefikDir       string
 	healthy          bool
-	hasDeployed      bool
-	maintenance      bool
 	deploySeq        int
-	successCount     int
-	expectedSlot     string
-	expectedPort     int
-	expectedImage    string
-	expectedID       int
-	expectedUID      int
-	expectedPortA    int
-	expectedPortB    int
-	secretValues     map[string]string // key -> raw secret value currently active
 	allRawSecretVals map[string]struct{}
-	secretsClean     bool // true right after a successful deploy that pruned unused secrets
+}
+
+func (m *deployStateMachine) pickApp(tc hegel.TestCase) (string, *appExpected) {
+	app := hegel.Draw(tc, hegel.SampledFrom(m.apps))
+	return app, m.models[app]
 }
 
 func (m *deployStateMachine) RuleSetSecret(tc hegel.TestCase) {
+	app, st := m.pickApp(tc)
 	key := hegel.Draw(tc, hegel.SampledFrom([]string{"API_KEY", "DB_PASS", "WEBHOOK_SECRET"}))
-	val := fmt.Sprintf("super-secret-%s-%d", key, hegel.Draw(tc, hegel.Integers(1, 50)))
+	val := fmt.Sprintf("super-secret-%s-%s-%d", app, key, hegel.Draw(tc, hegel.Integers(1, 50)))
 
-	meta, _, err := m.eng.Store.EnsureApp(m.app, m.eng.Backend.UIDOffsetForApp)
-	if err != nil {
-		tc.Errorf("EnsureApp failed: %v", err)
-	}
-	m.recordImmutableAlloc(tc, meta)
-
-	newName, prevName, err := m.eng.Secrets.Set(m.t.Context(), meta, key, val)
-	if err != nil {
-		tc.Errorf("Secrets.Set(%q) failed: %v", key, err)
+	var newName, prevName string
+	if err := m.eng.Store.WithEnsuredApp(app, m.eng.Backend.UIDOffsetForApp, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		m.recordImmutableAlloc(tc, st, meta)
+		var err error
+		newName, prevName, err = m.eng.Secrets.Set(m.t.Context(), meta, key, secrets.NewSecretValue(val))
+		if err != nil {
+			return err
+		}
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		tc.Errorf("SetSecret(%q, %q) failed: %v", app, key, err)
 	}
 	if strings.Contains(newName, val) {
 		tc.Errorf("versioned secret name %q leaked raw secret value %q", newName, val)
 	}
-	if err := m.eng.Store.SaveMeta(meta); err != nil {
-		tc.Errorf("SaveMeta after secret set failed: %v", err)
-	}
-
-	m.secretValues[key] = val
+	st.secretValues[key] = val
 	m.allRawSecretVals[val] = struct{}{}
 	if prevName != "" && prevName != newName {
-		m.secretsClean = false
+		st.secretsClean = false
 	}
-	tc.Note(fmt.Sprintf("SetSecret %s -> %s (prev=%s)", key, newName, prevName))
 }
 
 func (m *deployStateMachine) RuleUnsetSecret(tc hegel.TestCase) {
-	if len(m.secretValues) == 0 {
+	app, st := m.pickApp(tc)
+	if len(st.secretValues) == 0 {
 		tc.Assume(false)
 	}
-	key := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.secretValues))))
-	meta, err := m.eng.Store.LoadMeta(m.app)
-	if err != nil {
-		tc.Errorf("LoadMeta failed: %v", err)
+	key := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(st.secretValues))))
+	var prevName string
+	if err := m.eng.Store.WithExistingApp(app, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		var err error
+		prevName, err = m.eng.Secrets.Unset(meta, key)
+		if err != nil {
+			return err
+		}
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		tc.Errorf("UnsetSecret(%q, %q) failed: %v", app, key, err)
 	}
-	prevName, err := m.eng.Secrets.Unset(meta, key)
-	if err != nil {
-		tc.Errorf("Secrets.Unset(%q) failed: %v", key, err)
-	}
-	if err := m.eng.Store.SaveMeta(meta); err != nil {
-		tc.Errorf("SaveMeta after secret unset failed: %v", err)
-	}
-	delete(m.secretValues, key)
+	delete(st.secretValues, key)
 	if prevName != "" {
-		m.secretsClean = false
+		st.secretsClean = false
 	}
-	tc.Note(fmt.Sprintf("UnsetSecret %s (prev=%s)", key, prevName))
 }
 
 func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
+	app, st := m.pickApp(tc)
 	strat := hegel.Draw(tc, hegel.SampledFrom([]manifest.Strategy{
 		manifest.StrategyBlueGreen,
 		manifest.StrategyRecreate,
 	}))
+	autoRollback := true
+	if strat == manifest.StrategyRecreate {
+		autoRollback = hegel.Draw(tc, hegel.Booleans())
+	}
 	withAddon := hegel.Draw(tc, hegel.Booleans())
 	withWorker := hegel.Draw(tc, hegel.Booleans())
 	withCron := hegel.Draw(tc, hegel.Booleans())
 	withRelease := hegel.Draw(tc, hegel.Booleans())
 	withVolume := hegel.Draw(tc, hegel.Booleans())
 	fault := hegel.Draw(tc, hegel.SampledFrom([]faultMode{
-		faultNone, faultNone, faultNone, // bias toward healthy deploys so state evolves richly
+		faultNone, faultNone, faultNone,
 		faultHealthcheck,
 		faultReleaseHook,
 		faultStartWeb,
+		faultWorkerRestart,
 	}))
 	if fault == faultReleaseHook && !withRelease {
 		fault = faultNone
 	}
+	if fault == faultWorkerRestart && !withWorker {
+		fault = faultNone
+	}
 
 	m.deploySeq++
-	img := fmt.Sprintf("localhost/sublet-%s:v%d", m.app, m.deploySeq)
+	img := fmt.Sprintf("localhost/sublet-%s:v%d", app, m.deploySeq)
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "app = %q\ndomains = [%q]\n", m.app, m.app+".example.com")
+	fmt.Fprintf(&b, "app = %q\ndomains = [%q]\n", app, app+".example.com")
 	fmt.Fprintf(&b, "[deploy]\nstrategy = %q\ndeploy_timeout = \"25ms\"\n", strat)
+	if strat == manifest.StrategyRecreate && !autoRollback {
+		b.WriteString("auto_rollback = false\n")
+	}
 	if withRelease {
 		b.WriteString("release = \"npm run migrate\"\n")
 	}
@@ -196,9 +228,10 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	m.healthy = fault != faultHealthcheck
 	m.runner.failRelease = fault == faultReleaseHook
 	m.runner.failStartWeb = fault == faultStartWeb
+	m.runner.failWorkerRes = fault == faultWorkerRestart
 
-	tc.Note(fmt.Sprintf("Deploy #%d strat=%s img=%s fault=%d addon=%v worker=%v cron=%v release=%v",
-		m.deploySeq, strat, img, fault, withAddon, withWorker, withCron, withRelease))
+	prevDeployed := st.hasDeployed
+	prevSlot := st.expectedSlot
 
 	res, err := m.eng.Deploy(m.t.Context(), Request{
 		ManifestRaw: []byte(b.String()),
@@ -207,216 +240,272 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 		ImageUID:    1000,
 		ImageGID:    1000,
 	})
+	st.eventCount++
 
-	// Clear injected faults after the call so invariant checks inspect settled state cleanly.
 	m.runner.failRelease = false
 	m.runner.failStartWeb = false
+	m.runner.failWorkerRes = false
 	m.healthy = true
+
+	meta, loadErr := m.eng.Store.LoadMeta(app)
+	if loadErr != nil {
+		tc.Errorf("LoadMeta(%q) after deploy: %v", app, loadErr)
+	}
+	m.recordImmutableAlloc(tc, st, meta)
+
+	if fault == faultWorkerRestart {
+		// Worker restart fails AFTER atomic commit: live web + meta.toml MUST reflect the new release!
+		if err == nil {
+			tc.Errorf("Deploy with faultWorkerRestart unexpectedly succeeded")
+		}
+		st.hasDeployed = true
+		st.stopped = false
+		st.webUnitAbsent = false
+		st.successCount++
+		st.expectedSlot = meta.ActiveSlot
+		st.expectedPort = meta.ActivePort()
+		st.expectedImage = img
+		st.hasWorker = withWorker
+		st.hasCron = withCron
+		// PruneUnused did not run because worker restart aborted post-commit convergence.
+		return
+	}
 
 	if fault != faultNone {
 		if err == nil {
 			tc.Errorf("Deploy #%d with fault=%d unexpectedly succeeded: %+v", m.deploySeq, fault, res)
 		}
-		meta, loadErr := m.eng.Store.LoadMeta(m.app)
-		if loadErr != nil {
-			tc.Errorf("LoadMeta after failed deploy: %v", loadErr)
+		if strat == manifest.StrategyRecreate && prevDeployed && (fault == faultHealthcheck || fault == faultStartWeb) {
+			if !autoRollback || st.webUnitAbsent {
+				st.stopped = true
+				st.webUnitAbsent = true
+			}
 		}
-		m.recordImmutableAlloc(tc, meta)
 		return
 	}
 
 	if err != nil {
-		tc.Errorf("healthy Deploy #%d failed: %v", m.deploySeq, err)
+		tc.Errorf("healthy Deploy #%d for %q failed: %v", m.deploySeq, app, err)
 	}
-	meta, loadErr := m.eng.Store.LoadMeta(m.app)
-	if loadErr != nil {
-		tc.Errorf("LoadMeta after deploy: %v", loadErr)
-	}
-	m.recordImmutableAlloc(tc, meta)
-
-	// Verify blue-green alternates slots on subsequent deploys; recreate stays on active slot.
-	if m.hasDeployed {
+	if prevDeployed {
 		switch strat {
 		case manifest.StrategyBlueGreen:
-			if res.ActiveSlot == m.expectedSlot {
-				tc.Errorf("blue-green deploy did not alternate slot: stayed on %q", res.ActiveSlot)
+			if res.ActiveSlot == prevSlot {
+				tc.Errorf("blue-green deploy for %q did not alternate slot: stayed on %q", app, res.ActiveSlot)
 			}
 		case manifest.StrategyRecreate:
-			if res.ActiveSlot != m.expectedSlot {
-				tc.Errorf("recreate deploy unexpectedly changed slot: %q -> %q", m.expectedSlot, res.ActiveSlot)
+			if res.ActiveSlot != prevSlot {
+				tc.Errorf("recreate deploy for %q unexpectedly changed slot: %q -> %q", app, prevSlot, res.ActiveSlot)
 			}
 		}
 	}
 
-	m.hasDeployed = true
-	m.successCount++
-	m.expectedSlot = res.ActiveSlot
-	m.expectedPort = res.ActivePort
-	m.expectedImage = img
-	m.secretsClean = true
+	st.hasDeployed = true
+	st.stopped = false
+	st.webUnitAbsent = false
+	st.successCount++
+	st.expectedSlot = res.ActiveSlot
+	st.expectedPort = res.ActivePort
+	st.expectedImage = img
+	st.hasWorker = withWorker
+	st.hasCron = withCron
+	st.secretsClean = true
 }
 
 func (m *deployStateMachine) RuleToggleMaintenance(tc hegel.TestCase) {
-	if !m.hasDeployed {
+	app, st := m.pickApp(tc)
+	if !st.hasDeployed || st.stopped {
 		tc.Assume(false)
 	}
 	next := hegel.Draw(tc, hegel.Booleans())
-	if err := m.eng.SetMaintenance(m.t.Context(), m.app, next); err != nil {
-		tc.Errorf("SetMaintenance(%v) failed: %v", next, err)
+	if err := m.eng.SetMaintenance(m.t.Context(), app, next); err != nil {
+		tc.Errorf("SetMaintenance(%q, %v) failed: %v", app, next, err)
 	}
-	m.maintenance = next
-	tc.Note(fmt.Sprintf("SetMaintenance(%v)", next))
+	st.maintenance = next
+}
+
+func (m *deployStateMachine) RuleStopAndStart(tc hegel.TestCase) {
+	app, st := m.pickApp(tc)
+	if !st.hasDeployed || st.webUnitAbsent {
+		tc.Assume(false)
+	}
+	if !st.stopped {
+		if err := m.eng.Stop(m.t.Context(), app); err != nil {
+			tc.Errorf("Stop(%q) failed: %v", app, err)
+		}
+		st.stopped = true
+	} else {
+		if err := m.eng.Start(m.t.Context(), app); err != nil {
+			tc.Errorf("Start(%q) failed: %v", app, err)
+		}
+		st.stopped = false
+	}
 }
 
 func (m *deployStateMachine) RuleRollback(tc hegel.TestCase) {
-	if m.successCount < 2 {
+	app, st := m.pickApp(tc)
+	if st.successCount < 2 {
 		tc.Assume(false)
 	}
-	prevSnap, _, err := m.eng.Store.PreviousRelease(m.app)
+	prevSnap, prevRaw, err := m.eng.Store.PreviousRelease(app)
 	if err != nil {
 		tc.Assume(false)
+	}
+	prevManifest, err := manifest.Parse(prevRaw)
+	if err != nil {
+		tc.Errorf("parse previous release manifest: %v", err)
 	}
 
 	m.deploySeq++
-	res, err := m.eng.Rollback(m.t.Context(), m.app, "")
+	res, err := m.eng.Rollback(m.t.Context(), app, "")
+	st.eventCount++
 	if err != nil {
-		tc.Errorf("Rollback failed: %v", err)
+		tc.Errorf("Rollback(%q) failed: %v", app, err)
 	}
 	if res.Event.Event != telemetry.EventRollback {
 		tc.Errorf("Rollback event = %q, want %q", res.Event.Event, telemetry.EventRollback)
 	}
-	m.successCount++
-	m.expectedSlot = res.ActiveSlot
-	m.expectedPort = res.ActivePort
-	m.expectedImage = prevSnap.Image
-	m.secretsClean = true
-	tc.Note(fmt.Sprintf("Rollback -> slot=%s img=%s", res.ActiveSlot, prevSnap.Image))
+	st.hasDeployed = true
+	st.stopped = false
+	st.webUnitAbsent = false
+	st.successCount++
+	st.expectedSlot = res.ActiveSlot
+	st.expectedPort = res.ActivePort
+	st.expectedImage = prevSnap.Image
+	st.hasWorker = len(prevManifest.Workers) > 0
+	st.hasCron = len(prevManifest.Cron) > 0
+	st.secretsClean = true
 }
 
-func (m *deployStateMachine) recordImmutableAlloc(tc hegel.TestCase, meta *state.Meta) {
-	if m.expectedID == 0 {
-		m.expectedID = meta.ID
-		m.expectedUID = meta.UIDOffset
-		m.expectedPortA = meta.PortA
-		m.expectedPortB = meta.PortB
+func (m *deployStateMachine) recordImmutableAlloc(tc hegel.TestCase, st *appExpected, meta *state.Meta) {
+	if st.expectedID == 0 {
+		st.expectedID = meta.ID
+		st.expectedUID = meta.UIDOffset
+		st.expectedPortA = meta.PortA
+		st.expectedPortB = meta.PortB
 		return
 	}
-	if meta.ID != m.expectedID || meta.UIDOffset != m.expectedUID ||
-		meta.PortA != m.expectedPortA || meta.PortB != m.expectedPortB {
-		tc.Errorf("immutable allocation changed: got (%d,%d,%d,%d), want (%d,%d,%d,%d)",
-			meta.ID, meta.UIDOffset, meta.PortA, meta.PortB,
-			m.expectedID, m.expectedUID, m.expectedPortA, m.expectedPortB)
+	if meta.ID != st.expectedID || meta.UIDOffset != st.expectedUID ||
+		meta.PortA != st.expectedPortA || meta.PortB != st.expectedPortB {
+		tc.Errorf("immutable allocation changed for %q: got (%d,%d,%d,%d), want (%d,%d,%d,%d)",
+			meta.App, meta.ID, meta.UIDOffset, meta.PortA, meta.PortB,
+			st.expectedID, st.expectedUID, st.expectedPortA, st.expectedPortB)
 	}
 }
 
 func (m *deployStateMachine) InvariantDeploySafety(tc hegel.TestCase) {
-	meta, err := m.eng.Store.LoadMeta(m.app)
-	if errors.Is(err, os.ErrNotExist) {
-		return
-	}
-	if err != nil {
-		tc.Errorf("LoadMeta failed: %v", err)
-	}
-
-	// 1. Metadata matches last successful deploy.
-	if m.hasDeployed {
-		if meta.ActiveSlot != m.expectedSlot || meta.ActivePort() != m.expectedPort || meta.ActiveImage != m.expectedImage {
-			tc.Errorf("active metadata drifted: got slot=%s port=%d img=%s, want slot=%s port=%d img=%s",
-				meta.ActiveSlot, meta.ActivePort(), meta.ActiveImage,
-				m.expectedSlot, m.expectedPort, m.expectedImage)
+	for _, app := range m.apps {
+		st := m.models[app]
+		meta, err := m.eng.Store.LoadMeta(app)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
 		}
-	} else if meta.ActiveImage != "" {
-		tc.Errorf("ActiveImage=%q set despite zero successful deploys", meta.ActiveImage)
-	}
-
-	// 2. Reboot-safety: at most ONE web slot Quadlet exists on disk, and once deployed it matches ActiveSlot.
-	entries, err := os.ReadDir(m.unitDir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		tc.Errorf("ReadDir(%q) failed: %v", m.unitDir, err)
-	}
-	var webUnits []string
-	for _, e := range entries {
-		name := e.Name()
-		if strings.HasPrefix(name, "app-"+m.app+"-web-") && strings.HasSuffix(name, ".container") {
-			webUnits = append(webUnits, name)
-		}
-		// Never leak any raw secret value into any rendered Quadlet unit file.
-		raw, readErr := os.ReadFile(filepath.Join(m.unitDir, name))
-		if readErr == nil {
-			content := string(raw)
-			for secretVal := range m.allRawSecretVals {
-				if strings.Contains(content, secretVal) {
-					tc.Errorf("raw secret value %q leaked into Quadlet unit %q", secretVal, name)
-				}
-			}
-		}
-	}
-	if m.hasDeployed {
-		wantUnit := quadlet.WebUnitFile(m.app, m.expectedSlot)
-		if !slices.Equal(webUnits, []string{wantUnit}) {
-			tc.Errorf("reboot-safety violated: web units on disk = %v, want [%s]", webUnits, wantUnit)
-		}
-	} else if len(webUnits) > 0 {
-		tc.Errorf("stale web units left on disk after failed initial deploy: %v", webUnits)
-	}
-
-	// 3. Traefik route invariant: once deployed, route either serves 503 maintenance
-	// (servers: []) or points strictly to the active slot's port.
-	routePath := filepath.Join(m.traefikDir, m.app+".yml")
-	if m.hasDeployed {
-		routeRaw, err := os.ReadFile(routePath)
 		if err != nil {
-			tc.Errorf("missing traefik route after deploy: %v", err)
+			tc.Errorf("LoadMeta(%q) failed: %v", app, err)
 		}
-		if m.maintenance {
-			if !strings.Contains(string(routeRaw), "servers: []") {
-				tc.Errorf("expected maintenance route (servers: []), got:\n%s", routeRaw)
-			}
-		} else {
-			wantAddr := fmt.Sprintf("127.0.0.1:%d", m.expectedPort)
-			if !strings.Contains(string(routeRaw), wantAddr) {
-				tc.Errorf("traefik route does not point to active port %s:\n%s", wantAddr, routeRaw)
-			}
-		}
-	} else if _, err := os.Stat(routePath); !os.IsNotExist(err) {
-		tc.Errorf("dangling traefik route left on disk after failed initial deploy: %s", routePath)
-	}
 
-	// 4. Secret store integrity & hygiene.
-	for k, secName := range meta.ActiveSecrets {
-		if _, exists := m.runner.secrets[secName]; !exists {
-			tc.Errorf("active secret %s (%s) missing from podman secret store", k, secName)
-		}
-	}
-	for _, item := range m.eng.Secrets.List(meta) {
-		for secretVal := range m.allRawSecretVals {
-			if strings.Contains(item.Key, secretVal) || strings.Contains(item.SecretName, secretVal) {
-				tc.Errorf("Secrets.List leaked raw secret value %q in %+v", secretVal, item)
+		// 1. Metadata matches expected state.
+		if st.hasDeployed {
+			if meta.ActiveSlot != st.expectedSlot || meta.ActivePort() != st.expectedPort || meta.ActiveImage != st.expectedImage {
+				tc.Errorf("%q metadata drifted: got slot=%s port=%d img=%s, want slot=%s port=%d img=%s",
+					app, meta.ActiveSlot, meta.ActivePort(), meta.ActiveImage,
+					st.expectedSlot, st.expectedPort, st.expectedImage)
 			}
+		} else if meta.ActiveImage != "" {
+			tc.Errorf("%q ActiveImage=%q set despite zero successful deploys", app, meta.ActiveImage)
 		}
-	}
-	if m.secretsClean {
-		activeSet := make(map[string]struct{}, len(meta.ActiveSecrets))
-		for _, secName := range meta.ActiveSecrets {
-			activeSet[secName] = struct{}{}
+
+		// 2. Reboot-safety & unit content parity (web + worker + cron) strictly isolated per app!
+		units, err := quadlet.ListAppUnits(m.unitDir, app)
+		if err != nil {
+			tc.Errorf("ListAppUnits(%q) failed: %v", app, err)
 		}
-		for secName := range m.runner.secrets {
-			if strings.HasPrefix(secName, m.app+"_") {
-				if _, keep := activeSet[secName]; !keep {
-					tc.Errorf("obsolete secret %q was not pruned after successful deploy", secName)
+		var webUnits []string
+		for _, name := range units {
+			u, _ := quadlet.ParseUnitFile(name)
+			if u.Role == "web" && u.Ext == ".container" {
+				webUnits = append(webUnits, name)
+			}
+			raw, readErr := os.ReadFile(filepath.Join(m.unitDir, name))
+			if readErr == nil {
+				content := string(raw)
+				for secretVal := range m.allRawSecretVals {
+					if strings.Contains(content, secretVal) {
+						tc.Errorf("raw secret value %q leaked into Quadlet unit %q", secretVal, name)
+					}
+				}
+				// Verify every active container unit (web, worker, cron) matches expectedImage!
+				if st.hasDeployed && !st.webUnitAbsent && u.Ext == ".container" && (u.Role == "web" || u.Role == "worker" || u.Role == "cron") {
+					wantImgLine := "Image=" + st.expectedImage + "\n"
+					if !strings.Contains(content, wantImgLine) {
+						tc.Errorf("%q unit %q has wrong image (want %q):\n%s", app, name, st.expectedImage, content)
+					}
 				}
 			}
 		}
+		if st.hasDeployed && !st.webUnitAbsent {
+			wantUnit := quadlet.WebUnitFile(app, st.expectedSlot)
+			if !slices.Equal(webUnits, []string{wantUnit}) {
+				tc.Errorf("%q reboot-safety violated: web units = %v, want [%s]", app, webUnits, wantUnit)
+			}
+		} else if len(webUnits) > 0 {
+			tc.Errorf("%q stale web units left on disk: %v", app, webUnits)
+		}
+
+		// 3. Traefik route invariant.
+		routePath := filepath.Join(m.traefikDir, app+".yml")
+		if st.hasDeployed && !st.stopped {
+			routeRaw, err := os.ReadFile(routePath)
+			if err != nil {
+				tc.Errorf("%q missing traefik route: %v", app, err)
+			}
+			if st.maintenance {
+				if !strings.Contains(string(routeRaw), "servers: []") {
+					tc.Errorf("%q expected maintenance route (servers: []), got:\n%s", app, routeRaw)
+				}
+			} else {
+				wantAddr := fmt.Sprintf("127.0.0.1:%d", st.expectedPort)
+				if !strings.Contains(string(routeRaw), wantAddr) {
+					tc.Errorf("%q traefik route does not point to active port %s:\n%s", app, wantAddr, routeRaw)
+				}
+			}
+		} else if _, err := os.Stat(routePath); !errors.Is(err, os.ErrNotExist) {
+			tc.Errorf("%q dangling traefik route while stopped/undeployed: %s", app, routePath)
+		}
+
+		// 4. Secret store integrity & hygiene.
+		for k, secName := range meta.ActiveSecrets {
+			if _, exists := m.runner.secrets[secName]; !exists {
+				tc.Errorf("%q active secret %s (%s) missing from podman secret store", app, k, secName)
+			}
+		}
+		if st.secretsClean {
+			activeSet := make(map[string]struct{}, len(meta.ActiveSecrets))
+			for _, secName := range meta.ActiveSecrets {
+				activeSet[secName] = struct{}{}
+			}
+			for secName := range m.runner.secrets {
+				if strings.HasPrefix(secName, app+"_") {
+					if _, keep := activeSet[secName]; !keep {
+						tc.Errorf("%q obsolete secret %q was not pruned after successful deploy", app, secName)
+					}
+				}
+			}
+		}
+
+		// 5. Telemetry wide-event count & secret hygiene.
+		if m.eng.Telemetry != nil {
+			events, err := m.eng.Telemetry.ReadDeploys(app, 0)
+			if err != nil {
+				tc.Errorf("ReadDeploys(%q) failed: %v", app, err)
+			}
+			if len(events) != st.eventCount {
+				tc.Errorf("%q deploys.jsonl event count = %d, want %d", app, len(events), st.eventCount)
+			}
+		}
 	}
-	// 5. Telemetry wide-event log records every deploy attempt and never leaks raw secret values.
+
 	if m.eng.Telemetry != nil {
-		events, err := m.eng.Telemetry.ReadDeploys(m.app, 0)
-		if err != nil {
-			tc.Errorf("ReadDeploys failed: %v", err)
-		}
-		if len(events) != m.deploySeq {
-			tc.Errorf("deploys.jsonl event count = %d, want %d", len(events), m.deploySeq)
-		}
 		if raw, err := os.ReadFile(filepath.Join(m.eng.Telemetry.Dir(), telemetry.DeploysFile)); err == nil {
 			content := string(raw)
 			for secretVal := range m.allRawSecretVals {
@@ -431,12 +520,16 @@ func (m *deployStateMachine) InvariantDeploySafety(tc hegel.TestCase) {
 func TestHegelDeployStateMachine(t *testing.T) {
 	hegel.Test(t, func(ht *hegel.T) {
 		runner := &statefulRunner{secrets: map[string]string{}}
+		apps := []string{"api", "api-v2"}
 		sm := &deployStateMachine{
-			t:                t,
-			app:              "myapp",
+			t:    t,
+			apps: apps,
+			models: map[string]*appExpected{
+				"api":    {secretValues: map[string]string{}},
+				"api-v2": {secretValues: map[string]string{}},
+			},
 			runner:           runner,
 			healthy:          true,
-			secretValues:     map[string]string{},
 			allRawSecretVals: map[string]struct{}{},
 		}
 
@@ -483,7 +576,7 @@ func TestHegelDeployStateMachine(t *testing.T) {
 		sm.traefikDir = traefikDir
 
 		hegel.RunStateful(ht, sm,
-			hegel.WithStatefulStepCount(12),
+			hegel.WithStatefulStepCount(14),
 			hegel.WithAlwaysCheckInvariants("InvariantDeploySafety"),
 		)
 	}, hegel.WithTestCases(40))

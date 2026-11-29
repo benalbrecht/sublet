@@ -28,14 +28,20 @@ func TestTargetAndShellQuote(t *testing.T) {
 	if err != nil || got != "sublet-runtime@192.0.2.10" {
 		t.Fatalf("Target override user = (%q, %v)", got, err)
 	}
-	for _, bad := range []string{"-oProxyCommand=evil", "host;rm -rf /", "", "a b"} {
+	for _, bad := range []string{"-oProxyCommand=evil", "host;rm -rf /", "", "a b", "a@b@c"} {
 		if _, err := Target("sublet-builder", bad); err == nil {
 			t.Errorf("expected error for unsafe host %q", bad)
 		}
 	}
+	if err := ValidateTarget("a@b@c"); err == nil {
+		t.Error("expected ValidateTarget to reject double @")
+	}
 
 	if q := ShellQuote("a'b c"); q != `'a'\''b c'` {
 		t.Fatalf("ShellQuote = %q", q)
+	}
+	if q := ShellQuote(""); q != "''" {
+		t.Fatalf("ShellQuote empty = %q", q)
 	}
 }
 
@@ -46,6 +52,10 @@ func TestSyncSourceAndRun(t *testing.T) {
 
 	rr := &recordingRunner{}
 	c := &Client{Runner: rr, ControlDir: "/tmp/sublet-test", Port: 2222}
+
+	if _, err := c.SyncSource(t.Context(), "sublet-builder@192.0.2.10", localDir, "src/myapp;rm -rf /"); err == nil {
+		t.Fatal("expected SyncSource to reject shell metacharacters in remoteDir")
+	}
 
 	if _, err := c.SyncSource(t.Context(), "sublet-builder@192.0.2.10", localDir, "src/myapp"); err != nil {
 		t.Fatalf("SyncSource failed: %v", err)
@@ -61,9 +71,10 @@ func TestSyncSourceAndRun(t *testing.T) {
 	}
 	joined := strings.Join(rr.cmds[1].Args, " ")
 	for _, needle := range []string{
+		"-azs",
 		"--exclude .git/",
+		"--filter=:- .gitignore",
 		"--exclude-from " + filepath.Join(localDir, ".dockerignore"),
-		"--exclude-from " + filepath.Join(localDir, ".gitignore"),
 		"ControlPath=/tmp/sublet-test/sublet-ssh-%C",
 		"sublet-builder@192.0.2.10:src/myapp/",
 	} {

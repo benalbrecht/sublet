@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -109,12 +108,21 @@ func (s *Server) handleLine(ctx context.Context, raw []byte) *rpcResponse {
 			Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
 		}
 	}
+	if req.JSONRPC != "2.0" {
+		return &rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &rpcError{Code: -32600, Message: "invalid request: jsonrpc must be \"2.0\""},
+		}
+	}
 
-	// JSON-RPC notifications have no ID and expect no response.
+	// JSON-RPC notifications have no ID and must never receive a response.
 	isNotification := len(req.ID) == 0 || string(req.ID) == "null"
-	switch req.Method {
-	case "notifications/initialized", "notifications/cancelled":
+	if isNotification {
 		return nil
+	}
+
+	switch req.Method {
 	case "initialize":
 		return &rpcResponse{
 			JSONRPC: "2.0",
@@ -148,9 +156,6 @@ func (s *Server) handleLine(ctx context.Context, raw []byte) *rpcResponse {
 		res := s.callTool(ctx, params.Name, params.Arguments)
 		return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: res}
 	default:
-		if isNotification {
-			return nil
-		}
 		return &rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -163,7 +168,7 @@ func (s *Server) tools() []toolSpec {
 	return []toolSpec{
 		{
 			Name:        "sublet_status",
-			Description: "List deployed Sublet apps, active blue/green slots, ports, images, and maintenance status.",
+			Description: "List deployed Sublet apps, active blue/green slots, ports, images, status, and maintenance flags.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 		{
@@ -245,6 +250,22 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs jsontext.Val
 		return toolCallResult{Content: []textContent{{Type: "text", Text: err.Error()}}, IsError: true}
 	}
 
+	if name == "sublet_doctor" {
+		doc := s.Doctor
+		if doc == nil {
+			baseDir := s.BaseDir
+			if baseDir == "" && s.Engine != nil && s.Engine.Store != nil {
+				baseDir = s.Engine.Store.BaseDir()
+			}
+			doc = &doctor.Doctor{BaseDir: baseDir}
+		}
+		return okJSON(doc.Run(ctx))
+	}
+
+	if s.Engine == nil || s.Engine.Store == nil {
+		return errRes(fmt.Errorf("mcp server engine is not configured"))
+	}
+
 	switch name {
 	case "sublet_status":
 		apps, err := s.Engine.Store.ListApps()
@@ -252,24 +273,30 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs jsontext.Val
 			return errRes(err)
 		}
 		type appStatus struct {
-			App         string   `json:"app"`
-			ID          int      `json:"id"`
-			ActiveSlot  string   `json:"active_slot"`
-			ActivePort  int      `json:"active_port"`
-			ActiveImage string   `json:"active_image,omitempty"`
-			Maintenance bool     `json:"maintenance"`
-			SecretKeys  []string `json:"secret_keys"`
+			App         string          `json:"app"`
+			ID          int             `json:"id"`
+			Status      state.AppStatus `json:"status"`
+			ActiveSlot  state.Slot      `json:"active_slot"`
+			ActivePort  int             `json:"active_port"`
+			ActiveImage string          `json:"active_image,omitempty"`
+			Maintenance bool            `json:"maintenance"`
+			SecretKeys  []string        `json:"secret_keys"`
 		}
 		out := make([]appStatus, 0, len(apps))
 		for _, a := range apps {
+			keys := slices.Sorted(maps.Keys(a.ActiveSecrets))
+			if keys == nil {
+				keys = []string{}
+			}
 			out = append(out, appStatus{
 				App:         a.App,
 				ID:          a.ID,
+				Status:      a.EffectiveStatus(),
 				ActiveSlot:  a.ActiveSlot,
 				ActivePort:  a.ActivePort(),
 				ActiveImage: a.ActiveImage,
 				Maintenance: a.Maintenance,
-				SecretKeys:  slices.Sorted(maps.Keys(a.ActiveSecrets)),
+				SecretKeys:  keys,
 			})
 		}
 		return okJSON(out)
@@ -303,46 +330,51 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs jsontext.Val
 			Service string `json:"service"`
 			Lines   int    `json:"lines"`
 		}
+		if len(rawArgs) == 0 {
+			return errRes(fmt.Errorf("app is required"))
+		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return errRes(err)
 		}
 		if err := validate.AppName(args.App); err != nil {
 			return errRes(err)
 		}
-		logName := args.Service
-		if logName == "" {
+		svc := args.Service
+		if svc == "" {
 			meta, err := s.Engine.Store.LoadMeta(args.App)
 			if err != nil {
 				return errRes(err)
 			}
-			logName = "web-" + cmp.Or(meta.ActiveSlot, state.SlotBlue)
-		}
-		if strings.ContainsAny(logName, "/\\\x00") || strings.Contains(logName, "..") {
-			return errRes(fmt.Errorf("invalid service log name %q", logName))
-		}
-		if !strings.HasSuffix(logName, ".log") {
-			logName += ".log"
+			svc = "web-" + string(cmp.Or(meta.ActiveSlot, state.SlotBlue))
 		}
 		lines := min(max(cmp.Or(args.Lines, 100), 1), 500)
-		baseDir := cmp.Or(s.BaseDir, s.Engine.Store.BaseDir())
-		root, err := os.OpenRoot(filepath.Join(baseDir, "telemetry", "apps", args.App))
+
+		tel := s.Engine.Telemetry
+		var closeTel func()
+		if tel == nil {
+			baseDir := cmp.Or(s.BaseDir, s.Engine.Store.BaseDir())
+			opened, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
+			if err != nil {
+				return errRes(err)
+			}
+			tel = opened
+			closeTel = func() { _ = opened.Close() }
+		}
+		if closeTel != nil {
+			defer closeTel()
+		}
+		outLines, err := tel.ReadAppLogs(args.App, svc, lines)
 		if err != nil {
 			return errRes(err)
 		}
-		defer root.Close()
-		raw, err := root.ReadFile(logName)
-		if err != nil {
-			return errRes(err)
-		}
-		all := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
-		if len(all) > lines {
-			all = all[len(all)-lines:]
-		}
-		return toolCallResult{Content: []textContent{{Type: "text", Text: strings.Join(all, "\n")}}}
+		return toolCallResult{Content: []textContent{{Type: "text", Text: strings.Join(outLines, "\n")}}}
 
 	case "sublet_secret_ls":
 		var args struct {
 			App string `json:"app"`
+		}
+		if len(rawArgs) == 0 {
+			return errRes(fmt.Errorf("app is required"))
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return errRes(err)
@@ -356,8 +388,14 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs jsontext.Val
 			UpdatedAt string `json:"updated_at,omitempty"`
 		}
 		out := make([]safeSecret, 0, len(meta.ActiveSecrets))
-		for _, item := range s.Engine.Secrets.List(meta) {
-			out = append(out, safeSecret{Key: item.Key, UpdatedAt: item.UpdatedAt})
+		if s.Engine.Secrets != nil {
+			for _, item := range s.Engine.Secrets.List(meta) {
+				out = append(out, safeSecret{Key: item.Key, UpdatedAt: item.UpdatedAt})
+			}
+		} else {
+			for _, k := range slices.Sorted(maps.Keys(meta.ActiveSecrets)) {
+				out = append(out, safeSecret{Key: k, UpdatedAt: meta.SecretUpdated[k]})
+			}
 		}
 		return okJSON(out)
 
@@ -365,6 +403,9 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs jsontext.Val
 		var args struct {
 			App     string `json:"app"`
 			Release string `json:"release"`
+		}
+		if len(rawArgs) == 0 {
+			return errRes(fmt.Errorf("app is required"))
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return errRes(err)
@@ -378,22 +419,21 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs jsontext.Val
 	case "sublet_maintenance":
 		var args struct {
 			App string `json:"app"`
-			On  bool   `json:"on"`
+			On  *bool  `json:"on"`
+		}
+		if len(rawArgs) == 0 {
+			return errRes(fmt.Errorf("app and on are required"))
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return errRes(err)
 		}
-		if err := s.Engine.SetMaintenance(ctx, args.App, args.On); err != nil {
+		if args.On == nil {
+			return errRes(fmt.Errorf("required boolean field \"on\" is missing"))
+		}
+		if err := s.Engine.SetMaintenance(ctx, args.App, *args.On); err != nil {
 			return errRes(err)
 		}
-		return okJSON(map[string]any{"app": args.App, "maintenance": args.On})
-
-	case "sublet_doctor":
-		doc := s.Doctor
-		if doc == nil {
-			doc = &doctor.Doctor{BaseDir: cmp.Or(s.BaseDir, s.Engine.Store.BaseDir())}
-		}
-		return okJSON(doc.Run(ctx))
+		return okJSON(map[string]any{"app": args.App, "maintenance": *args.On})
 
 	default:
 		return errRes(fmt.Errorf("unknown tool %q", name))

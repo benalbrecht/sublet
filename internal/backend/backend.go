@@ -81,7 +81,7 @@ func (t SystemdTarget) JournalctlCmd(args ...string) Cmd {
 	return Cmd{Name: "journalctl", Args: full, Env: t.Env}
 }
 
-// Backend isolates the four runtime differences between Rootless (v0.1 default)
+// Backend isolates the runtime differences between Rootless (v0.1 default)
 // and Rootful (v0.3 opt-in) modes.
 type Backend interface {
 	Mode() string
@@ -89,5 +89,6 @@ type Backend interface {
 	UIDOffsetForApp(appID int) int
 	ChownVolume(ctx context.Context, hostPath string, appUID, appGID, uidOffset int) error
 	NetworkDirectives(app string, multiContainer bool) []string
+	PodmanNetworkArg(app string, multiContainer bool) string
 	BuildScopeArgs(memLimit, cpuQuota string) []string
 }

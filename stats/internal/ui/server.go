@@ -23,16 +23,9 @@ var datastarJS []byte
 
 const (
 	sessionCookieName = "sublet_stats_sid"
-	tabIdleTTL        = 15 * time.Minute
-	maxTabs           = 1024
+	sessionIdleTTL    = 10 * time.Minute
+	maxTabSessions    = 1024
 )
-
-// tabSignal carries only the per-tab identifier initialized once on page load
-// (via data-signals:tab-id in sessionStorage). All application/filter state
-// lives exclusively on the server.
-type tabSignal struct {
-	TabID string `json:"tabId"`
-}
 
 func filterPostAction(key, val string) string {
 	return fmt.Sprintf("@post('/filter?%s=%s')", url.QueryEscape(key), url.QueryEscape(val))
@@ -45,49 +38,151 @@ func boolBtnClass(active bool) string {
 	return "win-btn"
 }
 
-// tabState holds server-side view state for one (sessionCookie, tabId) pair.
-// POST commands mutate filter state, wake notify, and always return 204 No Content.
-// GET /stream is the sole SSE Fat Morph read pipe; reconnecting with the same
-// (sessionCookie, tabId) supersedes any prior zombie stream immediately.
-type tabState struct {
+type tabSignals struct {
+	TabID string `json:"tabId"`
+}
+
+// tabSession holds all view state for one browser tab keyed by (cookieSID, tabID).
+// Clients carry zero filter state; POST /filter mutates this struct and returns
+// 204 No Content, waking the tab's persistent GET /stream SSE pipe.
+type tabSession struct {
 	mu           sync.Mutex
 	filter       store.Filter
 	notify       chan struct{}
-	cancelStream context.CancelFunc
-	streamSeq    uint64
+	activeCancel context.CancelFunc
 	lastSeen     time.Time
 }
 
-func (t *tabState) getFilter() store.Filter {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.filter
+func (s *tabSession) getFilter() store.Filter {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.filter
 }
 
-func (t *tabState) wake() {
+func (s *tabSession) wake() {
 	select {
-	case t.notify <- struct{}{}:
+	case s.notify <- struct{}{}:
 	default:
+	}
+}
+
+func (s *tabSession) attachStream(cancel context.CancelFunc, now time.Time) {
+	s.mu.Lock()
+	prev := s.activeCancel
+	s.activeCancel = cancel
+	s.lastSeen = now
+	s.mu.Unlock()
+	if prev != nil {
+		prev()
+	}
+}
+
+func (s *tabSession) detachStream(now time.Time) {
+	s.mu.Lock()
+	s.activeCancel = nil
+	s.lastSeen = now
+	s.mu.Unlock()
+}
+
+// sessionPool enforces a single bounded-capacity admission choke point across all tabs.
+type sessionPool struct {
+	mu      sync.Mutex
+	tabs    map[string]*tabSession
+	maxCap  int
+	idleTTL time.Duration
+}
+
+func newSessionPool(maxCap int, ttl time.Duration) *sessionPool {
+	return &sessionPool{
+		tabs:    map[string]*tabSession{},
+		maxCap:  maxCap,
+		idleTTL: ttl,
+	}
+}
+
+func (p *sessionPool) admitLocked(now time.Time) bool {
+	p.pruneIdleLocked(now)
+	if len(p.tabs) < p.maxCap {
+		return true
+	}
+	var oldestKey string
+	var oldestTime time.Time
+	for k, cur := range p.tabs {
+		cur.mu.Lock()
+		idle := cur.activeCancel == nil
+		ts := cur.lastSeen
+		cur.mu.Unlock()
+		if idle && (oldestKey == "" || ts.Before(oldestTime)) {
+			oldestKey = k
+			oldestTime = ts
+		}
+	}
+	if oldestKey != "" {
+		delete(p.tabs, oldestKey)
+		return true
+	}
+	return false
+}
+
+func (p *sessionPool) pruneIdleLocked(now time.Time) {
+	for k, sess := range p.tabs {
+		sess.mu.Lock()
+		expired := sess.activeCancel == nil && now.Sub(sess.lastSeen) > p.idleTTL
+		sess.mu.Unlock()
+		if expired {
+			delete(p.tabs, k)
+		}
+	}
+}
+
+func (p *sessionPool) getOrCreate(key string, initial store.Filter, now time.Time) (*tabSession, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if sess, ok := p.tabs[key]; ok {
+		return sess, true
+	}
+	if !p.admitLocked(now) {
+		return nil, false
+	}
+	sess := &tabSession{
+		filter:   initial,
+		notify:   make(chan struct{}, 1),
+		lastSeen: now,
+	}
+	p.tabs[key] = sess
+	return sess, true
+}
+
+func (p *sessionPool) lookup(key string) (*tabSession, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sess, ok := p.tabs[key]
+	return sess, ok
+}
+
+func (p *sessionPool) notifyAll() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, sess := range p.tabs {
+		sess.wake()
 	}
 }
 
 // Server serves the templ + Datastar Fat Morph CQRS dashboard and JSON stats API.
 type Server struct {
-	store *store.Store
-	now   func() time.Time
-	mux   *http.ServeMux
-
-	mu   sync.Mutex
-	tabs map[string]*tabState
+	store    *store.Store
+	now      func() time.Time
+	mux      *http.ServeMux
+	sessions *sessionPool
 }
 
 // NewServer constructs the UI HTTP server backed by s.
 func NewServer(s *store.Store) *Server {
 	srv := &Server{
-		store: s,
-		now:   time.Now,
-		mux:   http.NewServeMux(),
-		tabs:  map[string]*tabState{},
+		store:    s,
+		now:      time.Now,
+		mux:      http.NewServeMux(),
+		sessions: newSessionPool(maxTabSessions, sessionIdleTTL),
 	}
 	srv.mux.HandleFunc("GET /{$}", srv.handleIndex)
 	srv.mux.HandleFunc("GET /assets/datastar.js", srv.handleDatastarJS)
@@ -106,105 +201,51 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Notify wakes all active SSE streams so they push a fresh Fat Morph frame
 // rendered from each tab's server-side filter state.
 func (s *Server) Notify() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, tab := range s.tabs {
-		tab.wake()
-	}
+	s.sessions.notifyAll()
 }
 
 func (s *Server) ensureSessionCookie(w http.ResponseWriter, r *http.Request) string {
 	if c, err := r.Cookie(sessionCookieName); err == nil && isValidToken(c.Value) {
 		return c.Value
 	}
-	sid := newRandomHex(16)
+	sid := newRandomToken()
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    sid,
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
 	})
 	return sid
 }
 
-func (s *Server) readTabKey(r *http.Request) string {
-	sid := "anon"
-	if c, err := r.Cookie(sessionCookieName); err == nil && isValidToken(c.Value) {
-		sid = c.Value
+func (s *Server) readTabKey(r *http.Request) (string, bool) {
+	c, err := r.Cookie(sessionCookieName)
+	if err != nil || !isValidToken(c.Value) {
+		return "", false
 	}
-	var sig tabSignal
-	_ = datastar.ReadSignals(r, &sig)
-	tabID := "default"
-	if isValidToken(sig.TabID) {
-		tabID = sig.TabID
+	var sigs tabSignals
+	if err := datastar.ReadSignals(r, &sigs); err != nil {
+		return "", false
 	}
-	return sid + ":" + tabID
-}
-
-func (s *Server) getOrCreateTab(key string) *tabState {
-	now := s.now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if tab, ok := s.tabs[key]; ok {
-		return tab
+	if !isValidTabID(sigs.TabID) {
+		return "", false
 	}
-	s.pruneIdleLocked(now)
-	if len(s.tabs) >= maxTabs {
-		var oldestKey string
-		var oldestTime time.Time
-		for k, cur := range s.tabs {
-			cur.mu.Lock()
-			idle := cur.cancelStream == nil
-			ts := cur.lastSeen
-			cur.mu.Unlock()
-			if idle && (oldestKey == "" || ts.Before(oldestTime)) {
-				oldestKey = k
-				oldestTime = ts
-			}
-		}
-		if oldestKey != "" {
-			delete(s.tabs, oldestKey)
-		}
-	}
-	tab := &tabState{
-		filter:   store.Filter{Window: "24h"},
-		notify:   make(chan struct{}, 1),
-		lastSeen: now,
-	}
-	s.tabs[key] = tab
-	return tab
-}
-
-func (s *Server) pruneIdleLocked(now time.Time) {
-	for k, tab := range s.tabs {
-		tab.mu.Lock()
-		expired := tab.cancelStream == nil && now.Sub(tab.lastSeen) > tabIdleTTL
-		tab.mu.Unlock()
-		if expired {
-			delete(s.tabs, k)
-		}
-	}
+	return c.Value + ":" + sigs.TabID, true
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	sid := s.ensureSessionCookie(w, r)
-	tabID := newRandomHex(12)
 	f := filterFromQuery(r)
-	tab := s.getOrCreateTab(sid + ":" + tabID)
-	tab.mu.Lock()
-	tab.filter = f
-	tab.lastSeen = s.now()
-	tab.mu.Unlock()
-
-	view, err := s.store.QueryDashboard(r.Context(), f, s.now())
+	now := s.now()
+	view, err := s.store.QueryDashboard(r.Context(), f, now)
 	if err != nil {
 		slog.Error("query dashboard failed", "err", err)
 		http.Error(w, "failed to query stats", http.StatusInternalServerError)
 		return
 	}
+	_ = s.ensureSessionCookie(w, r)
+	tabID := newRandomToken()
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	if err := Page(tabID, view).Render(r.Context(), w); err != nil {
@@ -218,43 +259,40 @@ func (s *Server) handleDatastarJS(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(datastarJS)
 }
 
-// handleStream is the sole CQRS read/render SSE connection per (cookie, tabId).
-// Uses streaming compression (Brotli/Zstd/Gzip) for tiny Fat Morph diffs over the wire
-// and cancels any superseded stream for the same tab immediately on reconnect/reload.
+// handleStream is the sole read/render SSE connection for a browser tab.
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
-	key := s.readTabKey(r)
-	tab := s.getOrCreateTab(key)
+	key, ok := s.readTabKey(r)
+	if !ok {
+		http.Error(w, "missing or invalid session/tab identity", http.StatusBadRequest)
+		return
+	}
+	sess, admitted := s.sessions.getOrCreate(key, store.Filter{Window: "24h"}, s.now())
+	if !admitted {
+		http.Error(w, "too many active dashboard sessions", http.StatusServiceUnavailable)
+		return
+	}
 
 	streamCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	tab.mu.Lock()
-	if tab.cancelStream != nil {
-		tab.cancelStream()
-	}
-	tab.streamSeq++
-	mySeq := tab.streamSeq
-	tab.cancelStream = cancel
-	tab.lastSeen = s.now()
-	tab.mu.Unlock()
-
+	// Supersede any previous SSE stream for the exact same (cookie, tabId) to avoid zombies on reload.
+	sess.attachStream(cancel, s.now())
 	defer func() {
-		tab.mu.Lock()
-		if tab.streamSeq == mySeq {
-			tab.cancelStream = nil
-			tab.lastSeen = s.now()
+		// Only clear activeCancel if we haven't already been superseded by a newer stream.
+		sess.mu.Lock()
+		if streamCtx.Err() == nil {
+			sess.activeCancel = nil
 		}
-		tab.mu.Unlock()
+		sess.lastSeen = s.now()
+		sess.mu.Unlock()
 	}()
 
-	sse := datastar.NewSSE(w, r.WithContext(streamCtx), datastar.WithCompression())
+	sse := datastar.NewSSE(w, r.WithContext(streamCtx))
 
 	render := func() bool {
-		view, err := s.store.QueryDashboard(streamCtx, tab.getFilter(), s.now())
+		view, err := s.store.QueryDashboard(streamCtx, sess.getFilter(), s.now())
 		if err != nil {
-			if streamCtx.Err() == nil {
-				slog.Error("stream query failed", "err", err)
-			}
+			slog.Error("stream query failed", "err", err)
 			return false
 		}
 		if err := sse.PatchElementTempl(DashboardMain(view)); err != nil {
@@ -274,7 +312,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-streamCtx.Done():
 			return
-		case <-tab.notify:
+		case <-sess.notify:
 			if !render() {
 				return
 			}
@@ -286,28 +324,36 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleFilterCommand mutates server-side filter state for (cookie, tabId),
-// wakes the tab's SSE stream, and ALWAYS returns 204 No Content.
+// handleFilterCommand mutates server-side tab state, wakes the tab's SSE stream,
+// and always returns 204 No Content (Datastar CQRS pattern).
 func (s *Server) handleFilterCommand(w http.ResponseWriter, r *http.Request) {
-	key := s.readTabKey(r)
-	tab := s.getOrCreateTab(key)
+	key, ok := s.readTabKey(r)
+	if !ok {
+		http.Error(w, "missing or invalid session/tab identity", http.StatusBadRequest)
+		return
+	}
+	sess, admitted := s.sessions.getOrCreate(key, store.Filter{Window: "24h"}, s.now())
+	if !admitted {
+		http.Error(w, "too many active dashboard sessions", http.StatusServiceUnavailable)
+		return
+	}
 
 	q := r.URL.Query()
-	tab.mu.Lock()
+	sess.mu.Lock()
 	if q.Has("app") {
-		tab.filter.App = q.Get("app")
+		sess.filter.App = q.Get("app")
 	}
 	if q.Has("window") {
 		win, _, _ := store.NormalizeWindow(q.Get("window"))
-		tab.filter.Window = win
+		sess.filter.Window = win
 	}
 	if q.Get("toggleBots") == "1" {
-		tab.filter.HideBots = !tab.filter.HideBots
+		sess.filter.HideBots = !sess.filter.HideBots
 	}
-	tab.lastSeen = s.now()
-	tab.mu.Unlock()
+	sess.lastSeen = s.now()
+	sess.mu.Unlock()
 
-	tab.wake()
+	sess.wake()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -342,18 +388,32 @@ func filterFromQuery(r *http.Request) store.Filter {
 	}
 }
 
-func newRandomHex(nBytes int) string {
-	b := make([]byte, nBytes)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+func newRandomToken() string {
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
-func isValidToken(s string) bool {
-	if len(s) == 0 || len(s) > 64 {
+func isValidToken(tok string) bool {
+	if len(tok) < 16 || len(tok) > 64 {
 		return false
 	}
-	for i := range len(s) {
-		c := s[i]
+	for i := range len(tok) {
+		c := tok[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidTabID(id string) bool {
+	if len(id) < 4 || len(id) > 64 {
+		return false
+	}
+	for i := range len(id) {
+		c := id[i]
 		ok := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_'
 		if !ok {
 			return false

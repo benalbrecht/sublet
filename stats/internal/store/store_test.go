@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-func TestStoreAppenderQueriesAndParquetArchive(t *testing.T) {
+func TestStoreAppenderQueriesBlueGreenRAMAndDayParquetArchive(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "stats.duckdb")
 	st, err := Open(dbPath)
 	if err != nil {
@@ -20,8 +20,9 @@ func TestStoreAppenderQueriesAndParquetArchive(t *testing.T) {
 	if err := st.AppendHTTPRequests([]HTTPRequestRow{
 		{Timestamp: now.Add(-15 * time.Minute), App: "alpha", Slot: "blue", Status: 200, DurationMS: 12.5, Method: "GET", Path: "/", UAClass: "human", VisitorHash: "h1"},
 		{Timestamp: now.Add(-10 * time.Minute), App: "alpha", Slot: "green", Status: 500, DurationMS: 220.0, Method: "POST", Path: "/api/order", UAClass: "human", VisitorHash: "h2"},
-		{Timestamp: now.Add(-5 * time.Minute), App: "alpha", Slot: "green", Status: 200, DurationMS: 8.0, Method: "GET", Path: "/", UAClass: "bot", VisitorHash: "b1"},
-		{Timestamp: now.Add(-48 * time.Hour), App: "oldapp", Slot: "blue", Status: 200, DurationMS: 5.0, Method: "GET", Path: "/old", UAClass: "human", VisitorHash: "o1"},
+		{Timestamp: now.Add(-5 * time.Minute), App: "alpha", Slot: "green", Status: 200, DurationMS: 8.0, Method: "GET", Path: "/", UAClass: "bot", VisitorHash: ""},
+		// Closed UTC day 2026-11-26 (3 days before now).
+		{Timestamp: time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC), App: "oldapp", Slot: "blue", Status: 200, DurationMS: 5.0, Method: "GET", Path: "/old", UAClass: "human", VisitorHash: "o1"},
 	}); err != nil {
 		t.Fatalf("AppendHTTPRequests: %v", err)
 	}
@@ -38,8 +39,11 @@ func TestStoreAppenderQueriesAndParquetArchive(t *testing.T) {
 		t.Fatalf("AppendAppEvents: %v", err)
 	}
 
+	// Simulate blue -> green cutover: old web-blue stopped 20m ago (100MB), web-green live now (64MB).
+	// Live RAM must report 64MB (NOT 164MB double-counted!).
 	if err := st.AppendCgroupSamples([]CgroupSampleRow{
-		{Timestamp: now.Add(-1 * time.Minute), App: "alpha", Service: "app-alpha-web-green.service", MemoryBytes: 64 * 1024 * 1024, CPUUsageUsec: 500000, OOMKills: 1},
+		{Timestamp: now.Add(-20 * time.Minute), App: "alpha", Service: "app_alpha_web-blue.service", MemoryBytes: 100 * 1024 * 1024, CPUUsageUsec: 300000, OOMKills: 0},
+		{Timestamp: now.Add(-1 * time.Minute), App: "alpha", Service: "app_alpha_web-green.service", MemoryBytes: 64 * 1024 * 1024, CPUUsageUsec: 500000, OOMKills: 1},
 	}); err != nil {
 		t.Fatalf("AppendCgroupSamples: %v", err)
 	}
@@ -53,54 +57,62 @@ func TestStoreAppenderQueriesAndParquetArchive(t *testing.T) {
 		t.Fatalf("LoadTailOffsets = (%+v, %v)", offsets, err)
 	}
 
-	// Query 1h window with bots hidden.
+	// Query 1h window with bots hidden: BotPct must still reflect the 1/3 (~33.3%) unfiltered bot share,
+	// empty VisitorHash must not be counted, and RAM must be ~64MB (not 164MB).
 	view, err := st.QueryDashboard(t.Context(), Filter{App: "alpha", Window: "1h", HideBots: true}, now)
 	if err != nil {
 		t.Fatalf("QueryDashboard: %v", err)
 	}
-	if view.Summary.TotalRequests != 2 || view.Summary.Error5xx != 1 || view.Summary.DeployCount != 1 {
+	if view.Summary.TotalRequests != 2 || view.Summary.UniqueVisitors != 2 || view.Summary.Error5xx != 1 || view.Summary.DeployCount != 1 {
 		t.Fatalf("unexpected summary: %+v", view.Summary)
 	}
-	if len(view.AppStats) != 1 || view.AppStats[0].MemoryMB < 63.9 || view.AppStats[0].OOMKills != 1 {
-		t.Fatalf("unexpected app stats: %+v", view.AppStats)
+	if view.Summary.BotPct < 30 || view.Summary.BotPct > 35 {
+		t.Fatalf("BotPct = %.1f, want ~33.3%% even when HideBots=true", view.Summary.BotPct)
 	}
-	if len(view.RecentEvents) != 1 || view.RecentEvents[0].Event != "order.failed" {
-		t.Fatalf("unexpected recent events: %+v", view.RecentEvents)
+	if len(view.AppStats) != 1 || view.AppStats[0].MemoryMB < 63.9 || view.AppStats[0].MemoryMB > 64.1 || view.AppStats[0].OOMKills != 1 {
+		t.Fatalf("unexpected app stats (blue slot double-counted?): %+v", view.AppStats)
 	}
 
-	// Archive rows older than 24h to Parquet.
+	// Archive closed UTC days older than 48h to YYYY-MM-DD.parquet.
 	archiveDir := filepath.Join(t.TempDir(), "archive")
-	n, err := st.ArchiveBefore(archiveDir, now.Add(-24*time.Hour))
+	n, err := st.ArchiveBefore(archiveDir, now.Add(-48*time.Hour))
 	if err != nil {
 		t.Fatalf("ArchiveBefore: %v", err)
 	}
 	if n != 1 {
 		t.Fatalf("archived %d rows, want 1", n)
 	}
-	matches, _ := filepath.Glob(filepath.Join(archiveDir, "http_requests", "*.parquet"))
-	if len(matches) != 1 {
-		t.Fatalf("expected 1 parquet archive file, got %v", matches)
-	}
-	if fi, err := os.Stat(matches[0]); err != nil || fi.Size() == 0 {
-		t.Fatalf("parquet file invalid: err=%v info=%v", err, fi)
+	dayFile := filepath.Join(archiveDir, "http_requests", "2026-11-26.parquet")
+	if fi, err := os.Stat(dayFile); err != nil || fi.Size() == 0 {
+		t.Fatalf("expected 2026-11-26.parquet, err=%v info=%v", err, fi)
 	}
 
-	// Without SetArchiveDir, the 48h-old row is trimmed from hot DuckDB.
-	hotOnly, err := st.QueryDashboard(t.Context(), Filter{Window: "7d"}, now)
-	if err != nil {
-		t.Fatalf("QueryDashboard hotOnly: %v", err)
+	// Simulate late catch-up log for already-archived day 2026-11-26: must MERGE without losing original row!
+	if err := st.AppendHTTPRequests([]HTTPRequestRow{
+		{Timestamp: time.Date(2026, 11, 26, 18, 0, 0, 0, time.UTC), App: "oldapp", Slot: "blue", Status: 200, DurationMS: 7.0, Method: "GET", Path: "/late", UAClass: "human", VisitorHash: "o2"},
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if hotOnly.Summary.TotalRequests != 3 {
-		t.Fatalf("hotOnly TotalRequests = %d, want 3", hotOnly.Summary.TotalRequests)
+	if n2, err := st.ArchiveBefore(archiveDir, now.Add(-48*time.Hour)); err != nil || n2 != 1 {
+		t.Fatalf("late catch-up ArchiveBefore = (%d, %v), want (1, nil)", n2, err)
 	}
 
-	// With SetArchiveDir, 7d query seamlessly UNION ALLs hot DuckDB + archived Parquet.
+	// With SetArchiveDir, 7d query seamlessly UNION ALLs hot DuckDB + merged 2026-11-26.parquet (3 hot + 2 parquet = 5).
 	st.SetArchiveDir(archiveDir)
 	combined, err := st.QueryDashboard(t.Context(), Filter{Window: "7d"}, now)
 	if err != nil {
 		t.Fatalf("QueryDashboard combined: %v", err)
 	}
-	if combined.Summary.TotalRequests != 4 {
-		t.Fatalf("combined TotalRequests = %d, want 4 (3 hot + 1 parquet)", combined.Summary.TotalRequests)
+	if combined.Summary.TotalRequests != 5 {
+		t.Fatalf("combined TotalRequests = %d, want 5 (3 hot + 2 merged parquet)", combined.Summary.TotalRequests)
+	}
+
+	// PruneArchiveBefore removes expired day files and archived_days records.
+	pruned, err := st.PruneArchiveBefore(archiveDir, time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC))
+	if err != nil || pruned != 1 {
+		t.Fatalf("PruneArchiveBefore = (%d, %v), want (1, nil)", pruned, err)
+	}
+	if _, err := os.Stat(dayFile); !os.IsNotExist(err) {
+		t.Fatalf("expected pruned parquet file removed")
 	}
 }

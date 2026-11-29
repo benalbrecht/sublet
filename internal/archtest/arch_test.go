@@ -1,0 +1,197 @@
+package archtest_test
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/benalbrecht/sublet/internal/quadlet"
+	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/traefik"
+)
+
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	return filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
+}
+
+func walkProdGoFiles(t *testing.T, dir string, fn func(relPath string, fset *token.FileSet, file *ast.File)) {
+	t.Helper()
+	root := repoRoot(t)
+	target := filepath.Join(root, dir)
+	fset := token.NewFileSet()
+	err := filepath.WalkDir(target, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") || strings.HasSuffix(name, "_templ.go") {
+			return nil
+		}
+		f, parseErr := parser.ParseFile(fset, p, nil, 0)
+		if parseErr != nil {
+			t.Fatalf("parse %s: %v", p, parseErr)
+		}
+		rel, _ := filepath.Rel(root, p)
+		fn(rel, fset, f)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", dir, err)
+	}
+}
+
+func TestBackendBoundary(t *testing.T) {
+	forbidden := []string{"pasta:", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "unshare"}
+	for _, pkg := range []string{"internal/deploy", "internal/quadlet"} {
+		walkProdGoFiles(t, pkg, func(rel string, fset *token.FileSet, file *ast.File) {
+			ast.Inspect(file, func(n ast.Node) bool {
+				lit, ok := n.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					return true
+				}
+				val, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					return true
+				}
+				for _, bad := range forbidden {
+					if strings.Contains(val, bad) {
+						pos := fset.Position(lit.Pos())
+						t.Errorf("%s:%d: backend-specific literal %q leaked into %s", rel, pos.Line, bad, pkg)
+					}
+				}
+				return true
+			})
+		})
+	}
+}
+
+func TestOSRootSandboxing(t *testing.T) {
+	rawOSCalls := map[string]bool{
+		"ReadFile":  true,
+		"WriteFile": true,
+		"OpenFile":  true,
+		"Remove":    true,
+		"RemoveAll": true,
+	}
+	for _, pkg := range []string{"internal/state", "internal/traefik", "internal/quadlet", "internal/telemetry"} {
+		walkProdGoFiles(t, pkg, func(rel string, fset *token.FileSet, file *ast.File) {
+			ast.Inspect(file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				id, ok := sel.X.(*ast.Ident)
+				if !ok || id.Name != "os" {
+					return true
+				}
+				if rawOSCalls[sel.Sel.Name] {
+					pos := fset.Position(call.Pos())
+					t.Errorf("%s:%d: raw os.%s call forbidden in %s (use *os.Root or internal/atomicfile)", rel, pos.Line, sel.Sel.Name, pkg)
+				}
+				return true
+			})
+		})
+	}
+}
+
+func TestNoOSExitOutsideMain(t *testing.T) {
+	for _, dir := range []string{"cmd", "internal", "stats/cmd", "stats/internal"} {
+		walkProdGoFiles(t, dir, func(rel string, fset *token.FileSet, file *ast.File) {
+			for _, decl := range file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				if fn.Recv == nil && fn.Name.Name == "main" {
+					continue
+				}
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					sel, ok := call.Fun.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					if id, ok := sel.X.(*ast.Ident); ok && id.Name == "os" && sel.Sel.Name == "Exit" {
+						pos := fset.Position(call.Pos())
+						t.Errorf("%s:%d: os.Exit forbidden outside func main()", rel, pos.Line)
+					}
+					return true
+				})
+			}
+		})
+	}
+}
+
+func TestNoDeprecatedIsNotExistOrUnixNanoTemp(t *testing.T) {
+	for _, dir := range []string{"cmd", "internal", "stats/cmd", "stats/internal"} {
+		walkProdGoFiles(t, dir, func(rel string, fset *token.FileSet, file *ast.File) {
+			ast.Inspect(file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == "os" && sel.Sel.Name == "IsNotExist" {
+					pos := fset.Position(call.Pos())
+					t.Errorf("%s:%d: use errors.Is(err, os.ErrNotExist) instead of os.IsNotExist", rel, pos.Line)
+				}
+				if sel.Sel.Name == "UnixNano" {
+					pos := fset.Position(call.Pos())
+					t.Errorf("%s:%d: UnixNano() forbidden (use internal/atomicfile or crypto/rand for unique names)", rel, pos.Line)
+				}
+				return true
+			})
+		})
+	}
+}
+
+func TestCrossModuleNamingContract(t *testing.T) {
+	// Verify quadlet unit naming grammar matches stats cgroup parser expectations (app_<app>_<role>).
+	unit := quadlet.WebUnitFile("my-web-app", state.SlotBlue)
+	if unit != "app_my-web-app_web-blue.container" {
+		t.Fatalf("unexpected web unit name: %q", unit)
+	}
+	meta, ok := quadlet.ParseUnitFile(unit)
+	if !ok || meta.App != "my-web-app" || meta.Role != "web" || meta.Name != "blue" {
+		t.Fatalf("ParseUnitFile(%q) = %+v, %v", unit, meta, ok)
+	}
+
+	// Verify Traefik YAML router/service names match stats Traefik parser contract.
+	yml, err := traefik.RenderYAML(traefik.RouteConfig{
+		App:          "my-web-app",
+		Domains:      []string{"my-web-app.example.com"},
+		Slot:         state.SlotGreen,
+		UpstreamPort: 18001,
+	})
+	if err != nil {
+		t.Fatalf("RenderYAML: %v", err)
+	}
+	text := string(yml)
+	if !strings.Contains(text, "app-my-web-app:") || !strings.Contains(text, "app-my-web-app-green:") {
+		t.Fatalf("Traefik YAML broke stats router/service contract:\n%s", text)
+	}
+}

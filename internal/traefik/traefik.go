@@ -5,17 +5,18 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"time"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/benalbrecht/sublet/internal/atomicfile"
+	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
 // RouteConfig defines the dynamic Traefik v3 file-provider route for one app.
 type RouteConfig struct {
 	App          string
-	Slot         string // optional "blue" or "green" (appends -<slot> to Traefik service name for access log breakdown)
+	Slot         state.Slot // optional SlotBlue or SlotGreen (appends -<slot> to Traefik service name for access log breakdown)
 	Domains      []string
 	UpstreamPort int
 	EntryPoints  []string // defaults to ["websecure"]
@@ -120,11 +121,17 @@ func RenderYAML(cfg RouteConfig) ([]byte, error) {
 	if len(eps) == 0 {
 		eps = []string{"websecure"}
 	}
+	for _, ep := range eps {
+		if ep == "" || validate.NoControlChars(ep) != nil {
+			return nil, fmt.Errorf("invalid entrypoint %q", ep)
+		}
+	}
+
 	svcName := "app-" + cfg.App
 	switch cfg.Slot {
 	case "":
-	case "blue", "green":
-		svcName = "app-" + cfg.App + "-" + cfg.Slot
+	case state.SlotBlue, state.SlotGreen:
+		svcName = "app-" + cfg.App + "-" + string(cfg.Slot)
 	default:
 		return nil, fmt.Errorf("invalid traefik slot %q", cfg.Slot)
 	}
@@ -186,38 +193,23 @@ func (w *Writer) WriteApp(cfg RouteConfig) error {
 	if err != nil {
 		return err
 	}
-	filename := cfg.App + ".yml"
-	tmp := fmt.Sprintf(".%s.tmp.%d", filename, time.Now().UnixNano())
-	f, err := w.root.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o640)
-	if err != nil {
-		return fmt.Errorf("create temp route %q: %w", tmp, err)
+	return atomicfile.Write(w.root, cfg.App+".yml", data, 0o640)
+}
+
+// ReadRaw reads the current apps.d/<app>.yml bytes via *os.Root (for rollback snapshotting).
+func (w *Writer) ReadRaw(app string) ([]byte, error) {
+	if err := validate.AppName(app); err != nil {
+		return nil, err
 	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = w.root.Remove(tmp)
-		}
-	}()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
+	return w.root.ReadFile(app + ".yml")
+}
+
+// WriteRaw atomically restores previously snapshotted apps.d/<app>.yml bytes.
+func (w *Writer) WriteRaw(app string, data []byte) error {
+	if err := validate.AppName(app); err != nil {
 		return err
 	}
-	if err := f.Chmod(0o640); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := w.root.Rename(tmp, filename); err != nil {
-		return fmt.Errorf("rename route %q: %w", filename, err)
-	}
-	cleanup = false
-	return nil
+	return atomicfile.Write(w.root, app+".yml", data, 0o640)
 }
 
 // RemoveApp removes apps.d/<app>.yml (idempotent).

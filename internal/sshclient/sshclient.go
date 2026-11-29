@@ -15,8 +15,9 @@ import (
 )
 
 var (
-	hostRe = regexp.MustCompile(`^[A-Za-z0-9._:@-]+$`)
-	userRe = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	hostOnlyRe  = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
+	userRe      = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+	remoteDirRe = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
 )
 
 // Client manages multiplexed SSH ControlMaster sessions and rsync uploads.
@@ -36,7 +37,7 @@ func Target(user, host string) (string, error) {
 	if _, after, ok := strings.Cut(host, "@"); ok {
 		host = after
 	}
-	if host == "" || strings.HasPrefix(host, "-") || !hostRe.MatchString(host) {
+	if host == "" || strings.HasPrefix(host, "-") || !hostOnlyRe.MatchString(host) {
 		return "", fmt.Errorf("invalid ssh host %q", host)
 	}
 	return user + "@" + host, nil
@@ -45,7 +46,16 @@ func Target(user, host string) (string, error) {
 // ValidateTarget validates an explicit "user@host" or "host" SSH destination.
 func ValidateTarget(target string) error {
 	target = strings.TrimSpace(target)
-	if target == "" || strings.HasPrefix(target, "-") || !hostRe.MatchString(target) {
+	if target == "" || strings.HasPrefix(target, "-") {
+		return fmt.Errorf("invalid ssh target %q", target)
+	}
+	if u, h, hasAt := strings.Cut(target, "@"); hasAt {
+		if !userRe.MatchString(u) || h == "" || strings.HasPrefix(h, "-") || !hostOnlyRe.MatchString(h) {
+			return fmt.Errorf("invalid ssh target %q", target)
+		}
+		return nil
+	}
+	if !hostOnlyRe.MatchString(target) {
 		return fmt.Errorf("invalid ssh target %q", target)
 	}
 	return nil
@@ -58,9 +68,22 @@ func (c *Client) runner() backend.Runner {
 	return backend.ExecRunner{}
 }
 
+func defaultControlDir() string {
+	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
+		return xdg
+	}
+	if cacheDir, err := os.UserCacheDir(); err == nil {
+		sub := filepath.Join(cacheDir, "sublet", "ssh")
+		if os.MkdirAll(sub, 0o700) == nil {
+			return sub
+		}
+	}
+	return os.TempDir()
+}
+
 // SSHOptions returns the reusable ControlMaster options for ssh and rsync -e.
 func (c *Client) SSHOptions() []string {
-	ctrlDir := cmp.Or(c.ControlDir, os.TempDir())
+	ctrlDir := cmp.Or(c.ControlDir, defaultControlDir())
 	ctrlPath := filepath.Join(ctrlDir, "sublet-ssh-%C")
 	opts := []string{
 		"-o", "ControlMaster=auto",
@@ -99,7 +122,7 @@ func (c *Client) Run(ctx context.Context, target string, stdin io.Reader, remote
 }
 
 // SyncSource uploads localDir to remoteDir on target using rsync over the multiplexed SSH
-// connection, excluding .git/ and respecting .dockerignore and .gitignore when present.
+// connection, excluding .git/ and respecting .gitignore (via rsync's native :- filter) and .dockerignore.
 func (c *Client) SyncSource(ctx context.Context, target, localDir, remoteDir string) (int64, error) {
 	if err := ValidateTarget(target); err != nil {
 		return 0, err
@@ -107,12 +130,12 @@ func (c *Client) SyncSource(ctx context.Context, target, localDir, remoteDir str
 	if localDir == "" || remoteDir == "" {
 		return 0, fmt.Errorf("localDir and remoteDir are required")
 	}
-	if strings.ContainsAny(remoteDir, "\r\n\x00") || strings.Contains(remoteDir, "..") {
+	if !remoteDirRe.MatchString(remoteDir) || strings.HasPrefix(remoteDir, "-") || strings.Contains(remoteDir, "..") {
 		return 0, fmt.Errorf("invalid remoteDir %q", remoteDir)
 	}
 
 	// Ensure remote directory exists before rsync transfers into it.
-	if _, err := c.Run(ctx, target, nil, "mkdir", "-p", remoteDir); err != nil {
+	if _, err := c.Run(ctx, target, nil, "mkdir", "-p", "--", remoteDir); err != nil {
 		return 0, fmt.Errorf("prepare remote src dir %q: %w", remoteDir, err)
 	}
 
@@ -122,18 +145,18 @@ func (c *Client) SyncSource(ctx context.Context, target, localDir, remoteDir str
 	}
 
 	args := []string{
-		"-az", "--delete",
+		"-azs", "--delete",
 		"--exclude", ".git/",
 	}
-	for _, ignoreFile := range []string{".dockerignore", ".gitignore"} {
-		full := filepath.Join(localDir, ignoreFile)
-		if info, err := os.Stat(full); err == nil && !info.IsDir() {
-			args = append(args, "--exclude-from", full)
-		}
+	if info, err := os.Stat(filepath.Join(localDir, ".gitignore")); err == nil && !info.IsDir() {
+		args = append(args, "--filter=:- .gitignore")
+	}
+	if info, err := os.Stat(filepath.Join(localDir, ".dockerignore")); err == nil && !info.IsDir() {
+		args = append(args, "--exclude-from", filepath.Join(localDir, ".dockerignore"))
 	}
 	src := strings.TrimSuffix(localDir, string(filepath.Separator)) + string(filepath.Separator)
 	dst := fmt.Sprintf("%s:%s/", target, strings.TrimSuffix(remoteDir, "/"))
-	args = append(args, "-e", sshCmd, src, dst)
+	args = append(args, "-e", sshCmd, "--", src, dst)
 
 	start := time.Now()
 	if _, err := c.runner().Run(ctx, backend.Cmd{

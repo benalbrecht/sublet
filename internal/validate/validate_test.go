@@ -63,4 +63,16 @@ func TestPathsAndKeys(t *testing.T) {
 			t.Errorf("EnvKey(%q) expected error", bad)
 		}
 	}
+	if err := ServiceName("worker-1_a"); err != nil {
+		t.Fatalf("ServiceName valid failed: %v", err)
+	}
+	if err := ServiceName("../bad"); err == nil {
+		t.Fatal("ServiceName invalid should fail")
+	}
+	if got := TruncateUTF8("hello🚀world", 7); got != "hello" {
+		t.Fatalf("TruncateUTF8 split multi-byte rune: got %q, want %q", got, "hello")
+	}
+	if got := TruncateUTF8("hello🚀world", 9); got != "hello🚀" {
+		t.Fatalf("TruncateUTF8 = %q, want %q", got, "hello🚀")
+	}
 }

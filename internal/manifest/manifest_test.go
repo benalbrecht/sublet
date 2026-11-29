@@ -142,6 +142,34 @@ func TestParseRejectsAdversarialManifests(t *testing.T) {
 			name: "both dockerfile and image",
 			toml: "app = \"ok\"\ndomains = [\"a.example.com\"]\n[build]\ndockerfile = \"Dockerfile\"\nimage = \"alpine:3\"\n[web]\nport = 8080\n",
 		},
+		{
+			name: "conflicting strategies",
+			toml: "app = \"ok\"\ndomains = [\"a.example.com\"]\n[deploy]\nstrategy = \"recreate\"\n[web]\nport = 8080\nstrategy = \"blue-green\"\n",
+		},
+		{
+			name: "invalid deploy strategy masked by web strategy",
+			toml: "app = \"ok\"\ndomains = [\"a.example.com\"]\n[deploy]\nstrategy = \"bogus\"\n[web]\nport = 8080\nstrategy = \"blue-green\"\n",
+		},
+		{
+			name: "auto_rollback false on blue-green",
+			toml: "app = \"ok\"\ndomains = [\"a.example.com\"]\n[deploy]\nstrategy = \"blue-green\"\nauto_rollback = false\n[web]\nport = 8080\n",
+		},
+		{
+			name: "invalid memory limit",
+			toml: "app = \"ok\"\ndomains = [\"a.example.com\"]\n[resources]\nmemory = \"lots\"\n[web]\nport = 8080\n",
+		},
+		{
+			name: "invalid cpu quota",
+			toml: "app = \"ok\"\ndomains = [\"a.example.com\"]\n[resources]\ncpu = \"200\"\n[web]\nport = 8080\n",
+		},
+		{
+			name: "image with spaces",
+			toml: "app = \"ok\"\ndomains = [\"a.example.com\"]\n[build]\nimage = \"alpine:3 --privileged\"\n[web]\nport = 8080\n",
+		},
+		{
+			name: "byte size overflow",
+			toml: "app = \"ok\"\ndomains = [\"a.example.com\"]\n[web]\nport = 8080\n[ingress]\nmax_body_size = \"999999999999GB\"\n",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -149,5 +177,16 @@ func TestParseRejectsAdversarialManifests(t *testing.T) {
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestAutoRollbackDefaultAndOverride(t *testing.T) {
+	mDefault, err := Parse([]byte("app = \"ok\"\ndomains = [\"a.example.com\"]\n[deploy]\nstrategy = \"recreate\"\n[web]\nport = 8080\n"))
+	if err != nil || !mDefault.EffectiveAutoRollback() {
+		t.Fatalf("expected default auto_rollback=true, got (%v, %v)", mDefault, err)
+	}
+	mOff, err := Parse([]byte("app = \"ok\"\ndomains = [\"a.example.com\"]\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\n[web]\nport = 8080\n"))
+	if err != nil || mOff.EffectiveAutoRollback() {
+		t.Fatalf("expected auto_rollback=false, got (%v, %v)", mOff, err)
 	}
 }

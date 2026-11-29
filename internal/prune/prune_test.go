@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -27,7 +26,7 @@ func (f *fakePruneRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Resul
 		case "images":
 			return backend.Result{Stdout: f.imagesStdout}, nil
 		case "rmi":
-			f.removedImages = append(f.removedImages, cmd.Args[1])
+			f.removedImages = append(f.removedImages, cmd.Args[len(cmd.Args)-1])
 		case "image":
 			if len(cmd.Args) >= 2 && cmd.Args[1] == "prune" {
 				f.prunedDangle = true
@@ -54,13 +53,13 @@ func TestPruneBuilderKeepsLatestPerAppAndSweepsStaleStages(t *testing.T) {
 	_ = os.Chtimes(staleDir, oldTime, oldTime)
 
 	fr := &fakePruneRunner{
-		imagesStdout: strings.Join([]string{
-			"localhost/sublet-app1:v1\t1000",
-			"localhost/sublet-app1:v2\t2000",
-			"localhost/sublet-app1:v3\t3000",
-			"localhost/sublet-app2:v1\t1500",
-			"docker.io/library/redis:7-alpine\t500",
-		}, "\n") + "\n",
+		imagesStdout: `[
+			{"Names":["localhost/sublet-app1:v1"],"Created":1000},
+			{"Names":["localhost/sublet-app1:v2"],"Created":2000},
+			{"Names":["localhost/sublet-app1:v3"],"Created":3000},
+			{"Names":["localhost/sublet-app2:v1"],"Created":1500},
+			{"Names":["docker.io/library/redis:7-alpine"],"Created":500}
+		]`,
 	}
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
 
@@ -82,45 +81,48 @@ func TestPruneBuilderKeepsLatestPerAppAndSweepsStaleStages(t *testing.T) {
 	}
 }
 
-func TestPruneRuntimeKeepsRollbackTagsAndPrunesOrphanedSecrets(t *testing.T) {
+func TestPruneRuntimeKeepsRollbackTagsGraceWindowAndPrunesOrphanedSecrets(t *testing.T) {
 	store, err := state.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	meta, _, err := store.EnsureApp("myapp", func(id int) int { return (id-1)*65536 + 1 })
-	if err != nil {
-		t.Fatal(err)
-	}
-	meta.ActiveImage = "localhost/sublet-myapp:v4"
-	meta.ActiveSecrets["API_KEY"] = "myapp_API_KEY_new22222"
-	if err := store.SaveMeta(meta); err != nil {
-		t.Fatal(err)
-	}
-	for _, tag := range []string{"v1", "v2", "v3", "v4"} {
-		_, err := store.SaveRelease("myapp", state.ReleaseSnapshot{
-			Image: "localhost/sublet-myapp:" + tag,
-		}, []byte("app = \"myapp\"\ndomains = [\"myapp.example.com\"]\n[web]\nport = 3000\n"), 5)
-		if err != nil {
-			t.Fatal(err)
+	if err := store.WithEnsuredApp("myapp", func(id int) int { return (id-1)*65536 + 1 }, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		meta.ActiveImage = "localhost/sublet-myapp:v4"
+		meta.ActiveSecrets["API_KEY"] = "myapp_API_KEY_new22222"
+		if err := tx.SaveMeta(meta); err != nil {
+			return err
 		}
+		for _, tag := range []string{"v1", "v2", "v3", "v4"} {
+			if _, err := tx.SaveRelease(state.ReleaseSnapshot{
+				Image: "localhost/sublet-myapp:" + tag,
+			}, []byte("app = \"myapp\"\ndomains = [\"myapp.example.com\"]\n[web]\nport = 3000\n"), 5); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 
+	now := time.Unix(10000, 0)
 	fr := &fakePruneRunner{
-		imagesStdout: strings.Join([]string{
-			"localhost/sublet-myapp:v1\t1000",
-			"localhost/sublet-myapp:v2\t2000",
-			"localhost/sublet-myapp:v3\t3000",
-			"localhost/sublet-myapp:v4\t4000",
-			"localhost/sublet-deleted:v1\t500",
-		}, "\n") + "\n",
+		imagesStdout: `[
+			{"Names":["localhost/sublet-myapp:v1"],"Created":1000},
+			{"Names":["localhost/sublet-myapp:v2"],"Created":2000},
+			{"Names":["localhost/sublet-myapp:v3"],"Created":3000},
+			{"Names":["localhost/sublet-myapp:v4"],"Created":4000},
+			{"Names":["localhost/sublet-myapp:inflight"],"Created":9950},
+			{"Names":["localhost/sublet-deleted:v1"],"Created":500}
+		]`,
 		secretsStdout: "myapp_API_KEY_old11111\nmyapp_API_KEY_new22222\nother_KEY_33333333\n",
 	}
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir()})
 
-	// keepRollbackN=2 -> keeps v4 and v3, removes v2, v1, and deleted app image.
-	rep, err := PruneRuntime(t.Context(), b, fr, store, 2)
+	// keepRollbackN=2 -> keeps v4 and v3, protects inflight (inside 10m grace window), removes v2, v1, and deleted app image.
+	rep, err := pruneRuntimeAt(t.Context(), b, fr, store, 2, now, DefaultImageGraceWindow)
 	if err != nil {
 		t.Fatalf("PruneRuntime failed: %v", err)
 	}
@@ -134,5 +136,11 @@ func TestPruneRuntimeKeepsRollbackTagsAndPrunesOrphanedSecrets(t *testing.T) {
 	}
 	if !slices.Equal(rep.PrunedSecrets, []string{"myapp_API_KEY_old11111"}) {
 		t.Fatalf("PrunedSecrets = %v, want [myapp_API_KEY_old11111]", rep.PrunedSecrets)
+	}
+
+	// Corrupt JSON from podman images must fail loud rather than deleting images blindly.
+	fr.imagesStdout = "not-json"
+	if _, err := PruneRuntime(t.Context(), b, fr, store, 2); err == nil {
+		t.Fatal("expected error on invalid podman images JSON")
 	}
 }

@@ -13,29 +13,76 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
+const BasePort = 18000
+
+// Slot identifies one of an app's two blue/green loopback ports and web Quadlet slots.
+type Slot string
+
 const (
-	BasePort = 18000
-	SlotBlue = "blue"
-	SlotGreen = "green"
+	SlotBlue  Slot = "blue"
+	SlotGreen Slot = "green"
 )
 
-// Meta stores immutable per-app allocations plus active slot and secret versions.
+// Valid reports whether s is a legal blue/green slot.
+func (s Slot) Valid() bool {
+	return s == SlotBlue || s == SlotGreen
+}
+
+// Other returns the alternate blue/green slot.
+func (s Slot) Other() Slot {
+	if s == SlotGreen {
+		return SlotBlue
+	}
+	return SlotGreen
+}
+
+func (s Slot) String() string {
+	return string(s)
+}
+
+// AppStatus captures the explicit operational lifecycle state of an app.
+type AppStatus string
+
+const (
+	StatusUndeployed  AppStatus = "undeployed"
+	StatusRunning     AppStatus = "running"
+	StatusMaintenance AppStatus = "maintenance"
+	StatusStopped     AppStatus = "stopped"
+)
+
+// Meta stores immutable per-app allocations plus active slot, status, and secret versions.
 type Meta struct {
 	App           string            `toml:"app"`
 	ID            int               `toml:"id"`
 	UIDOffset     int               `toml:"uid_offset"`
 	PortA         int               `toml:"port_a"`
 	PortB         int               `toml:"port_b"`
-	ActiveSlot    string            `toml:"active_slot"`
+	ActiveSlot    Slot              `toml:"active_slot"`
 	ActiveImage   string            `toml:"active_image,omitempty"`
+	Status        AppStatus         `toml:"status,omitempty"`
 	ActiveSecrets map[string]string `toml:"active_secrets,omitempty"`
 	SecretUpdated map[string]string `toml:"secret_updated,omitempty"`
 	Maintenance   bool              `toml:"maintenance,omitempty"`
 	CreatedAt     time.Time         `toml:"created_at"`
 	UpdatedAt     time.Time         `toml:"updated_at"`
+}
+
+// EffectiveStatus returns the app's operational status, inferring cleanly for legacy meta.toml files.
+func (m *Meta) EffectiveStatus() AppStatus {
+	if m.Status != "" {
+		return m.Status
+	}
+	if m.ActiveImage == "" {
+		return StatusUndeployed
+	}
+	if m.Maintenance {
+		return StatusMaintenance
+	}
+	return StatusRunning
 }
 
 // ActivePort returns the loopback port assigned to the currently active web slot.
@@ -47,7 +94,7 @@ func (m *Meta) ActivePort() int {
 }
 
 // InactiveSlot returns the alternate blue/green slot name and its port.
-func (m *Meta) InactiveSlot() (string, int) {
+func (m *Meta) InactiveSlot() (Slot, int) {
 	if m.ActiveSlot == SlotGreen {
 		return SlotBlue, m.PortA
 	}
@@ -55,10 +102,26 @@ func (m *Meta) InactiveSlot() (string, int) {
 }
 
 // Store manages all /srv/sublet state strictly through an *os.Root.
+// Mutating operations are exposed only on *AppTx via WithExistingApp / WithEnsuredApp
+// so callers cannot modify app state without holding the per-app exclusive flock.
 type Store struct {
 	baseDir string
 	root    *os.Root
 }
+
+// AppTx is a lock-capability handle representing a held per-app exclusive flock.
+type AppTx struct {
+	store   *Store
+	app     string
+	meta    *Meta
+	created bool
+}
+
+// Meta returns the current in-memory metadata loaded under the per-app lock.
+func (tx *AppTx) Meta() *Meta { return tx.meta }
+
+// Created reports whether WithEnsuredApp allocated this app for the first time.
+func (tx *AppTx) Created() bool { return tx.created }
 
 // Open opens (creating if necessary) the Sublet state directory under an *os.Root.
 func Open(baseDir string) (*Store, error) {
@@ -96,13 +159,11 @@ func (s *Store) BaseDir() string {
 	return s.baseDir
 }
 
-// Lock represents a held flock.
-type Lock struct {
+type flockHandle struct {
 	file *os.File
 }
 
-// Unlock releases the flock and closes the lock file.
-func (l *Lock) Unlock() error {
+func (l *flockHandle) unlock() error {
 	if l == nil || l.file == nil {
 		return nil
 	}
@@ -112,7 +173,7 @@ func (l *Lock) Unlock() error {
 	return errors.Join(uErr, cErr)
 }
 
-func (s *Store) acquireLock(relPath string) (*Lock, error) {
+func (s *Store) acquireLock(relPath string) (*flockHandle, error) {
 	f, err := s.root.OpenFile(relPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open lock %q: %w", relPath, err)
@@ -121,27 +182,56 @@ func (s *Store) acquireLock(relPath string) (*Lock, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("flock %q: %w", relPath, err)
 	}
-	return &Lock{file: f}, nil
+	return &flockHandle{file: f}, nil
 }
 
-// LockApp acquires the per-app exclusive flock (creating apps/<app> if needed).
-func (s *Store) LockApp(app string) (*Lock, error) {
+// WithExistingApp acquires the per-app exclusive flock for an already allocated app
+// (never creating apps/<app> for typos or nonexistent apps) and runs fn with *AppTx.
+func (s *Store) WithExistingApp(app string, fn func(tx *AppTx) error) error {
 	if err := validate.AppName(app); err != nil {
-		return nil, err
+		return err
 	}
-	appDir := filepath.Join("apps", app)
-	if err := s.root.MkdirAll(appDir, 0o750); err != nil {
-		return nil, fmt.Errorf("mkdir %q: %w", appDir, err)
+	metaPath := filepath.Join("apps", app, "meta.toml")
+	if _, err := s.root.Stat(metaPath); err != nil {
+		return err
 	}
-	return s.acquireLock(filepath.Join(appDir, ".lock"))
+	lock, err := s.acquireLock(filepath.Join("apps", app, ".lock"))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.unlock() }()
+
+	meta, err := s.LoadMeta(app)
+	if err != nil {
+		return err
+	}
+	return fn(&AppTx{store: s, app: app, meta: meta})
 }
 
-// EnsureApp atomically loads meta.toml or allocates a new deterministic ID,
-// UID offset, and port pair under the global .alloc.lock.
-func (s *Store) EnsureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool, error) {
+// WithEnsuredApp atomically allocates app (if missing) under .alloc.lock, acquires the
+// per-app exclusive flock, reloads the latest Meta, and runs fn with *AppTx.
+func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func(tx *AppTx) error) error {
 	if err := validate.AppName(app); err != nil {
-		return nil, false, err
+		return err
 	}
+	_, created, err := s.ensureApp(app, uidOffsetFn)
+	if err != nil {
+		return err
+	}
+	lock, err := s.acquireLock(filepath.Join("apps", app, ".lock"))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.unlock() }()
+
+	meta, err := s.LoadMeta(app)
+	if err != nil {
+		return err
+	}
+	return fn(&AppTx{store: s, app: app, meta: meta, created: created})
+}
+
+func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool, error) {
 	if meta, err := s.LoadMeta(app); err == nil {
 		return meta, false, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -152,7 +242,7 @@ func (s *Store) EnsureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool
 	if err != nil {
 		return nil, false, err
 	}
-	defer func() { _ = lock.Unlock() }()
+	defer func() { _ = lock.unlock() }()
 
 	// Re-check under the global lock in case a concurrent deploy allocated it first.
 	if meta, err := s.LoadMeta(app); err == nil {
@@ -173,6 +263,7 @@ func (s *Store) EnsureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool
 		PortA:         BasePort + 2*nextID,
 		PortB:         BasePort + 2*nextID + 1,
 		ActiveSlot:    SlotBlue,
+		Status:        StatusUndeployed,
 		ActiveSecrets: map[string]string{},
 		SecretUpdated: map[string]string{},
 		CreatedAt:     now,
@@ -181,7 +272,7 @@ func (s *Store) EnsureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool
 	if err := s.root.MkdirAll(filepath.Join("apps", app, "volumes"), 0o750); err != nil {
 		return nil, false, fmt.Errorf("create app dirs: %w", err)
 	}
-	if err := s.SaveMeta(meta); err != nil {
+	if err := s.saveMetaUnlocked(meta); err != nil {
 		return nil, false, err
 	}
 	return meta, true, nil
@@ -200,7 +291,7 @@ func (s *Store) nextFreeIDLocked() (int, error) {
 	}
 	used := make(map[int]struct{}, len(entries))
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || validate.AppName(e.Name()) != nil {
 			continue
 		}
 		meta, err := s.LoadMeta(e.Name())
@@ -232,6 +323,9 @@ func (s *Store) LoadMeta(app string) (*Meta, error) {
 	if err := toml.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("decode meta.toml for %q: %w", app, err)
 	}
+	if !m.ActiveSlot.Valid() {
+		m.ActiveSlot = SlotBlue
+	}
 	if m.ActiveSecrets == nil {
 		m.ActiveSecrets = map[string]string{}
 	}
@@ -241,8 +335,7 @@ func (s *Store) LoadMeta(app string) (*Meta, error) {
 	return &m, nil
 }
 
-// SaveMeta atomically writes apps/<app>/meta.toml through *os.Root.
-func (s *Store) SaveMeta(m *Meta) error {
+func (s *Store) saveMetaUnlocked(m *Meta) error {
 	if err := validate.AppName(m.App); err != nil {
 		return err
 	}
@@ -251,36 +344,47 @@ func (s *Store) SaveMeta(m *Meta) error {
 	if err := toml.NewEncoder(&buf).Encode(m); err != nil {
 		return fmt.Errorf("encode meta.toml: %w", err)
 	}
-	return s.WriteFileAtomic(filepath.Join("apps", m.App, "meta.toml"), buf.Bytes(), 0o600)
+	return atomicfile.Write(s.root, filepath.Join("apps", m.App, "meta.toml"), buf.Bytes(), 0o600)
 }
 
-// SaveManifest atomically saves the last deployed sublet.toml for an app.
-func (s *Store) SaveManifest(app string, raw []byte) error {
-	if err := validate.AppName(app); err != nil {
+// SaveMeta atomically writes apps/<app>/meta.toml while holding the per-app flock.
+func (tx *AppTx) SaveMeta(m *Meta) error {
+	if m.App != tx.app {
+		return fmt.Errorf("meta app %q does not match locked app %q", m.App, tx.app)
+	}
+	if err := tx.store.saveMetaUnlocked(m); err != nil {
 		return err
 	}
-	return s.WriteFileAtomic(filepath.Join("apps", app, "sublet.toml"), raw, 0o600)
+	tx.meta = m
+	return nil
 }
 
-// EnsureVolumeDir creates apps/<app>/volumes/<name> inside *os.Root and reports
-// the host path and whether the directory was newly created.
-func (s *Store) EnsureVolumeDir(app, volName string) (hostPath string, created bool, err error) {
-	if err := validate.AppName(app); err != nil {
-		return "", false, err
-	}
+// SaveManifest atomically saves the last deployed sublet.toml under the per-app flock.
+func (tx *AppTx) SaveManifest(raw []byte) error {
+	return atomicfile.Write(tx.store.root, filepath.Join("apps", tx.app, "sublet.toml"), raw, 0o600)
+}
+
+// LoadManifest reads apps/<app>/sublet.toml through *os.Root while holding the lock.
+func (tx *AppTx) LoadManifest() ([]byte, error) {
+	return tx.store.LoadManifest(tx.app)
+}
+
+// EnsureVolumeDir creates apps/<app>/volumes/<name> inside *os.Root under the per-app flock
+// and reports the host path and whether the directory was newly created.
+func (tx *AppTx) EnsureVolumeDir(volName string) (hostPath string, created bool, err error) {
 	if err := validate.VolumeName(volName); err != nil {
 		return "", false, err
 	}
-	rel := filepath.Join("apps", app, "volumes", volName)
-	if _, statErr := s.root.Stat(rel); statErr == nil {
-		return filepath.Join(s.baseDir, rel), false, nil
+	rel := filepath.Join("apps", tx.app, "volumes", volName)
+	if _, statErr := tx.store.root.Stat(rel); statErr == nil {
+		return filepath.Join(tx.store.baseDir, rel), false, nil
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return "", false, statErr
 	}
-	if err := s.root.MkdirAll(rel, 0o700); err != nil {
+	if err := tx.store.root.MkdirAll(rel, 0o700); err != nil {
 		return "", false, fmt.Errorf("create volume dir %q: %w", rel, err)
 	}
-	return filepath.Join(s.baseDir, rel), true, nil
+	return filepath.Join(tx.store.baseDir, rel), true, nil
 }
 
 // VolumeHostPath returns the validated host path for an app's volume.
@@ -294,7 +398,7 @@ func (s *Store) VolumeHostPath(app, volName string) (string, error) {
 	return filepath.Join(s.baseDir, "apps", app, "volumes", volName), nil
 }
 
-// ListApps returns all apps with a meta.toml in sorted order.
+// ListApps returns all apps with a meta.toml in sorted order, skipping non-app directories.
 func (s *Store) ListApps() ([]*Meta, error) {
 	f, err := s.root.Open("apps")
 	if err != nil {
@@ -308,7 +412,7 @@ func (s *Store) ListApps() ([]*Meta, error) {
 	}
 	byName := make(map[string]*Meta, len(entries))
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || validate.AppName(e.Name()) != nil {
 			continue
 		}
 		meta, err := s.LoadMeta(e.Name())
@@ -327,10 +431,25 @@ func (s *Store) ListApps() ([]*Meta, error) {
 	return out, nil
 }
 
-// PurgeApp deletes apps/<app> (including volumes and state) inside *os.Root.
+// PurgeApp deletes apps/<app> (including volumes and state) inside *os.Root under .alloc.lock
+// so purging can never race with a concurrent EnsureApp allocation.
 func (s *Store) PurgeApp(app string) error {
 	if err := validate.AppName(app); err != nil {
 		return err
+	}
+	allocLock, err := s.acquireLock(filepath.Join("apps", ".alloc.lock"))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = allocLock.unlock() }()
+
+	if _, err := s.root.Stat(filepath.Join("apps", app)); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	// Acquire and release the per-app lock (if present) under .alloc.lock so any in-flight
+	// per-app transaction completes before the directory tree is removed.
+	if appLock, err := s.acquireLock(filepath.Join("apps", app, ".lock")); err == nil {
+		_ = appLock.unlock()
 	}
 	if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
 		return fmt.Errorf("purge app %q: %w", app, err)
@@ -338,43 +457,7 @@ func (s *Store) PurgeApp(app string) error {
 	return nil
 }
 
-// WriteFileAtomic writes data to a temp file inside *os.Root, syncs, chmods, and renames it.
+// WriteFileAtomic writes data atomically inside *os.Root via internal/atomicfile.
 func (s *Store) WriteFileAtomic(relPath string, data []byte, mode os.FileMode) error {
-	dir := filepath.Dir(relPath)
-	if dir != "." && dir != "" {
-		if err := s.root.MkdirAll(dir, 0o750); err != nil {
-			return fmt.Errorf("mkdir %q: %w", dir, err)
-		}
-	}
-	tmpPath := fmt.Sprintf("%s.tmp.%d", relPath, time.Now().UnixNano())
-	f, err := s.root.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
-	if err != nil {
-		return fmt.Errorf("create temp %q: %w", tmpPath, err)
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = s.root.Remove(tmpPath)
-		}
-	}()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("write temp %q: %w", tmpPath, err)
-	}
-	if err := f.Chmod(mode); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("chmod temp %q: %w", tmpPath, err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("sync temp %q: %w", tmpPath, err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close temp %q: %w", tmpPath, err)
-	}
-	if err := s.root.Rename(tmpPath, relPath); err != nil {
-		return fmt.Errorf("rename %q -> %q: %w", tmpPath, relPath, err)
-	}
-	cleanup = false
-	return nil
+	return atomicfile.Write(s.root, relPath, data, mode)
 }

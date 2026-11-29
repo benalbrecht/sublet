@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/state"
@@ -18,22 +19,114 @@ import (
 
 const DefaultLogMaxSize = "10mb"
 
+// UnitMeta represents a parsed Sublet Quadlet/systemd unit filename.
+// Because AppName forbids '_', the grammar "app_<app>_<role>..." is strictly injective:
+// one app's units can never match or collide with another app's units.
+type UnitMeta struct {
+	App  string
+	Role string // "net", "web", "addon", "worker", "cron"
+	Name string // slot ("blue"/"green") or service/job name (empty for "net")
+	Ext  string // ".network", ".container", ".timer", ".service"
+}
+
+// ParseUnitFile parses a Sublet unit filename ("app_<app>_<role>...").
+func ParseUnitFile(filename string) (UnitMeta, bool) {
+	if filename == "" || strings.ContainsAny(filename, "/\\\x00") {
+		return UnitMeta{}, false
+	}
+	rest, ok := strings.CutPrefix(filename, "app_")
+	if !ok {
+		return UnitMeta{}, false
+	}
+	app, tail, ok := strings.Cut(rest, "_")
+	if !ok || validate.AppName(app) != nil {
+		return UnitMeta{}, false
+	}
+	var ext string
+	for _, candidate := range []string{".container", ".network", ".timer", ".service"} {
+		if base, cut := strings.CutSuffix(tail, candidate); cut {
+			tail = base
+			ext = candidate
+			break
+		}
+	}
+	if ext == "" {
+		return UnitMeta{}, false
+	}
+
+	switch {
+	case tail == "net" && ext == ".network":
+		return UnitMeta{App: app, Role: "net", Ext: ext}, true
+	case tail == "net-network" && ext == ".service":
+		return UnitMeta{App: app, Role: "net", Ext: ext}, true
+	case strings.HasPrefix(tail, "web-"):
+		slot := state.Slot(strings.TrimPrefix(tail, "web-"))
+		if !slot.Valid() || (ext != ".container" && ext != ".service") {
+			return UnitMeta{}, false
+		}
+		return UnitMeta{App: app, Role: "web", Name: string(slot), Ext: ext}, true
+	case strings.HasPrefix(tail, "addon-"):
+		name := strings.TrimPrefix(tail, "addon-")
+		if validate.ServiceName(name) != nil || (ext != ".container" && ext != ".service") {
+			return UnitMeta{}, false
+		}
+		return UnitMeta{App: app, Role: "addon", Name: name, Ext: ext}, true
+	case strings.HasPrefix(tail, "worker-"):
+		name := strings.TrimPrefix(tail, "worker-")
+		if validate.ServiceName(name) != nil || (ext != ".container" && ext != ".service") {
+			return UnitMeta{}, false
+		}
+		return UnitMeta{App: app, Role: "worker", Name: name, Ext: ext}, true
+	case strings.HasPrefix(tail, "cron-"):
+		name := strings.TrimPrefix(tail, "cron-")
+		if validate.ServiceName(name) != nil || (ext != ".container" && ext != ".timer" && ext != ".service") {
+			return UnitMeta{}, false
+		}
+		return UnitMeta{App: app, Role: "cron", Name: name, Ext: ext}, true
+	default:
+		return UnitMeta{}, false
+	}
+}
+
+// BelongsToApp reports whether filename is a valid Sublet unit belonging strictly to app.
+func BelongsToApp(filename, app string) bool {
+	u, ok := ParseUnitFile(filename)
+	return ok && u.App == app
+}
+
+// SystemdUnitFromFile maps a Quadlet file on disk to the systemd unit name to stop/disable.
+func SystemdUnitFromFile(filename string) (unitName string, isTimer bool, ok bool) {
+	if _, valid := ParseUnitFile(filename); !valid {
+		return "", false, false
+	}
+	switch {
+	case strings.HasSuffix(filename, ".timer"):
+		return filename, true, true
+	case strings.HasSuffix(filename, ".container"):
+		return strings.TrimSuffix(filename, ".container") + ".service", false, true
+	case strings.HasSuffix(filename, ".network"):
+		return strings.TrimSuffix(filename, ".network") + "-network.service", false, true
+	default:
+		return "", false, false
+	}
+}
+
 // RenderOptions supplies all inputs needed to deterministically generate Quadlet units for an app.
 type RenderOptions struct {
 	Manifest   *manifest.Manifest
 	Meta       *state.Meta
 	Backend    backend.Backend
-	Image      string // e.g. "localhost/sublet-myapp:<sha>" or "ghcr.io/..."
-	LocalImage bool   // emits Pull=never when true
-	Slot       string // "blue" or "green"
-	HostPort   int    // 127.0.0.1:<HostPort> -> web.port
-	VolumeDir  string // host directory containing <volName>/ dirs (e.g. /srv/sublet/apps/<app>/volumes)
-	LogDir     string // optional host directory for k8s-file logs (e.g. /srv/sublet/telemetry/apps/<app>)
-	LogMaxSize string // optional max-size for k8s-file logs (defaults to "10mb")
+	Image      string     // e.g. "localhost/sublet-myapp:<sha>" or "ghcr.io/..."
+	LocalImage bool       // emits Pull=never when true
+	Slot       state.Slot // SlotBlue or SlotGreen
+	HostPort   int        // 127.0.0.1:<HostPort> -> web.port
+	VolumeDir  string     // host directory containing <volName>/ dirs (e.g. /srv/sublet/apps/<app>/volumes)
+	LogDir     string     // optional host directory for k8s-file logs (e.g. /srv/sublet/telemetry/apps/<app>)
+	LogMaxSize string     // optional max-size for k8s-file logs (defaults to "10mb")
 }
 
 // LogFiles returns all deterministic k8s-file log filenames rendered for m and slot.
-func LogFiles(m *manifest.Manifest, slot string) []string {
+func LogFiles(m *manifest.Manifest, slot state.Slot) []string {
 	files := []string{fmt.Sprintf("web-%s.log", slot)}
 	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
 		files = append(files, fmt.Sprintf("addon-%s.log", name))
@@ -47,88 +140,251 @@ func LogFiles(m *manifest.Manifest, slot string) []string {
 	return files
 }
 
+// NetworkUnitFile returns the Quadlet filename for a multi-container app's network.
+func NetworkUnitFile(app string) string { return fmt.Sprintf("app_%s_net.network", app) }
+
 // WebUnitFile returns the Quadlet filename for a web slot.
-func WebUnitFile(app, slot string) string {
-	return fmt.Sprintf("app-%s-web-%s.container", app, slot)
+func WebUnitFile(app string, slot state.Slot) string {
+	return fmt.Sprintf("app_%s_web-%s.container", app, slot)
 }
 
 // WebServiceName returns the generated systemd service name for a web slot.
-func WebServiceName(app, slot string) string {
-	return fmt.Sprintf("app-%s-web-%s.service", app, slot)
+func WebServiceName(app string, slot state.Slot) string {
+	return fmt.Sprintf("app_%s_web-%s.service", app, slot)
+}
+
+// AddonUnitFile returns the Quadlet filename for an addon.
+func AddonUnitFile(app, name string) string {
+	return fmt.Sprintf("app_%s_addon-%s.container", app, name)
 }
 
 // AddonServiceName returns the generated systemd service name for an addon.
 func AddonServiceName(app, name string) string {
-	return fmt.Sprintf("app-%s-addon-%s.service", app, name)
+	return fmt.Sprintf("app_%s_addon-%s.service", app, name)
+}
+
+// WorkerUnitFile returns the Quadlet filename for a worker.
+func WorkerUnitFile(app, name string) string {
+	return fmt.Sprintf("app_%s_worker-%s.container", app, name)
 }
 
 // WorkerServiceName returns the generated systemd service name for a worker.
 func WorkerServiceName(app, name string) string {
-	return fmt.Sprintf("app-%s-worker-%s.service", app, name)
+	return fmt.Sprintf("app_%s_worker-%s.service", app, name)
 }
 
-// CronTimerName returns the generated systemd timer name for a cron job.
+// CronUnitFile returns the Quadlet container filename for a cron job.
+func CronUnitFile(app, name string) string {
+	return fmt.Sprintf("app_%s_cron-%s.container", app, name)
+}
+
+// CronTimerName returns the generated systemd timer name/filename for a cron job.
 func CronTimerName(app, name string) string {
-	return fmt.Sprintf("app-%s-cron-%s.timer", app, name)
+	return fmt.Sprintf("app_%s_cron-%s.timer", app, name)
 }
 
-// RenderApp generates all Quadlet unit files (filename -> content) for the target deployment.
-func RenderApp(opts RenderOptions) (map[string]string, error) {
+// RenderCandidate generates only the pre-cutover units (network, addons, candidate web slot)
+// so a failing blue/green candidate never overwrites running workers or cron units on disk.
+func RenderCandidate(opts RenderOptions) (map[string]string, error) {
+	if err := validateRenderOptions(opts); err != nil {
+		return nil, err
+	}
 	m := opts.Manifest
-	if m == nil || opts.Meta == nil || opts.Backend == nil {
-		return nil, fmt.Errorf("quadlet.RenderApp: manifest, meta, and backend are required")
-	}
-	if opts.Slot != state.SlotBlue && opts.Slot != state.SlotGreen {
-		return nil, fmt.Errorf("invalid slot %q", opts.Slot)
-	}
-	if opts.Image == "" {
-		return nil, fmt.Errorf("image is required")
-	}
-
 	units := make(map[string]string)
 	multi := m.IsMultiContainer()
 	if multi {
-		units[fmt.Sprintf("app-%s-net.network", m.App)] = renderNetwork(m.App)
+		units[NetworkUnitFile(m.App)] = renderNetwork(m.App)
 	}
 
 	uidMap := fmt.Sprintf("0:%d:%d", opts.Meta.UIDOffset, backend.UIDSliceSize)
 	netLines := opts.Backend.NetworkDirectives(m.App, multi)
 	addonNames := slices.Sorted(maps.Keys(m.Addons))
 	workerNames := slices.Sorted(maps.Keys(m.Workers))
-	cronNames := slices.Sorted(maps.Keys(m.Cron))
 
 	for _, name := range addonNames {
 		addon := m.Addons[name]
-		units[fmt.Sprintf("app-%s-addon-%s.container", m.App, name)] = renderAddon(m, name, addon, uidMap, netLines, opts.VolumeDir, opts.LogDir, opts.LogMaxSize)
+		u, err := renderAddon(m, name, addon, uidMap, netLines, opts.VolumeDir, opts.LogDir, opts.LogMaxSize)
+		if err != nil {
+			return nil, err
+		}
+		units[AddonUnitFile(m.App, name)] = u
 	}
 
-	units[WebUnitFile(m.App, opts.Slot)] = renderWeb(opts, uidMap, netLines, addonNames, workerNames)
-
-	for _, name := range workerNames {
-		worker := m.Workers[name]
-		units[fmt.Sprintf("app-%s-worker-%s.container", m.App, name)] = renderWorker(opts, name, worker, uidMap, netLines, addonNames)
+	webUnit, err := renderWeb(opts, uidMap, netLines, addonNames, workerNames)
+	if err != nil {
+		return nil, err
 	}
-
-	for _, name := range cronNames {
-		cron := m.Cron[name]
-		units[fmt.Sprintf("app-%s-cron-%s.container", m.App, name)] = renderCronContainer(opts, name, cron, uidMap, netLines, addonNames)
-		units[fmt.Sprintf("app-%s-cron-%s.timer", m.App, name)] = renderCronTimer(m.App, name, cron)
-	}
-
+	units[WebUnitFile(m.App, opts.Slot)] = webUnit
 	return units, nil
 }
 
+// RenderSupporting generates post-cutover units (workers and cron containers/timers).
+func RenderSupporting(opts RenderOptions) (map[string]string, error) {
+	if err := validateRenderOptions(opts); err != nil {
+		return nil, err
+	}
+	m := opts.Manifest
+	units := make(map[string]string)
+	multi := m.IsMultiContainer()
+	uidMap := fmt.Sprintf("0:%d:%d", opts.Meta.UIDOffset, backend.UIDSliceSize)
+	netLines := opts.Backend.NetworkDirectives(m.App, multi)
+	addonNames := slices.Sorted(maps.Keys(m.Addons))
+	workerNames := slices.Sorted(maps.Keys(m.Workers))
+	cronNames := slices.Sorted(maps.Keys(m.Cron))
+
+	for _, name := range workerNames {
+		worker := m.Workers[name]
+		u, err := renderWorker(opts, name, worker, uidMap, netLines, addonNames)
+		if err != nil {
+			return nil, err
+		}
+		units[WorkerUnitFile(m.App, name)] = u
+	}
+	for _, name := range cronNames {
+		cron := m.Cron[name]
+		u, err := renderCronContainer(opts, name, cron, uidMap, netLines, addonNames)
+		if err != nil {
+			return nil, err
+		}
+		units[CronUnitFile(m.App, name)] = u
+		tUnit, err := renderCronTimer(m.App, name, cron)
+		if err != nil {
+			return nil, err
+		}
+		units[CronTimerName(m.App, name)] = tUnit
+	}
+	return units, nil
+}
+
+// RenderApp generates all Quadlet unit files (filename -> content) for the target deployment.
+func RenderApp(opts RenderOptions) (map[string]string, error) {
+	cand, err := RenderCandidate(opts)
+	if err != nil {
+		return nil, err
+	}
+	supp, err := RenderSupporting(opts)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(cand, supp)
+	return cand, nil
+}
+
+func validateRenderOptions(opts RenderOptions) error {
+	if opts.Manifest == nil || opts.Meta == nil || opts.Backend == nil {
+		return fmt.Errorf("quadlet.Render: manifest, meta, and backend are required")
+	}
+	if !opts.Slot.Valid() {
+		return fmt.Errorf("invalid slot %q", opts.Slot)
+	}
+	if opts.Image == "" {
+		return fmt.Errorf("image is required")
+	}
+	if err := validate.NoControlChars(opts.Image); err != nil {
+		return fmt.Errorf("invalid image %q: %w", opts.Image, err)
+	}
+	return nil
+}
+
+// systemdWriter is a sink-typed builder that guarantees every systemd INI value
+// escapes '%' specifiers, rejects control chars and trailing line-continuation '\',
+// and properly quotes Environment= assignments containing spaces or special chars.
+type systemdWriter struct {
+	b   strings.Builder
+	err error
+}
+
+func (w *systemdWriter) section(name string) {
+	if w.err != nil {
+		return
+	}
+	if w.b.Len() > 0 {
+		w.b.WriteByte('\n')
+	}
+	fmt.Fprintf(&w.b, "[%s]\n", name)
+}
+
+func (w *systemdWriter) raw(line string) {
+	if w.err != nil {
+		return
+	}
+	w.b.WriteString(line)
+	w.b.WriteByte('\n')
+}
+
+func (w *systemdWriter) kv(key, val string) {
+	if w.err != nil {
+		return
+	}
+	if err := validate.NoControlChars(val); err != nil {
+		w.err = fmt.Errorf("systemd %s: %w", key, err)
+		return
+	}
+	if strings.HasSuffix(val, `\`) {
+		w.err = fmt.Errorf("systemd %s: trailing backslash disallowed (line continuation)", key)
+		return
+	}
+	fmt.Fprintf(&w.b, "%s=%s\n", key, escapePercent(val))
+}
+
+func (w *systemdWriter) env(key, val string) {
+	if w.err != nil {
+		return
+	}
+	if err := validate.EnvKey(key); err != nil {
+		w.err = fmt.Errorf("systemd Environment key: %w", err)
+		return
+	}
+	if err := validate.NoControlChars(val); err != nil {
+		w.err = fmt.Errorf("systemd Environment %s: %w", key, err)
+		return
+	}
+	escaped := escapePercent(val)
+	if needsSystemdQuote(escaped) {
+		quoted := quoteSystemd(key + "=" + escaped)
+		fmt.Fprintf(&w.b, "Environment=%s\n", quoted)
+		return
+	}
+	fmt.Fprintf(&w.b, "Environment=%s=%s\n", key, escaped)
+}
+
+func (w *systemdWriter) result() (string, error) {
+	if w.err != nil {
+		return "", w.err
+	}
+	return w.b.String(), nil
+}
+
+func escapePercent(s string) string {
+	return strings.ReplaceAll(s, "%", "%%")
+}
+
+func needsSystemdQuote(s string) bool {
+	return strings.ContainsAny(s, " \t\"'\\")
+}
+
+func quoteSystemd(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return `"` + s + `"`
+}
+
 func renderNetwork(app string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "[Unit]\nDescription=Sublet network for %s\n\n", app)
-	b.WriteString("[Network]\nOptions=isolate=strict\n")
-	return b.String()
+	var w systemdWriter
+	w.section("Unit")
+	w.kv("Description", "Sublet network for "+app)
+	w.section("Network")
+	w.kv("NetworkName", "app_"+app+"_net")
+	w.kv("Options", "isolate=strict")
+	out, _ := w.result()
+	return out
 }
 
-func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames, workerNames []string) string {
+func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames, workerNames []string) (string, error) {
 	m := opts.Manifest
-	var b strings.Builder
-	fmt.Fprintf(&b, "[Unit]\nDescription=Sublet web (%s/%s)\n", m.App, opts.Slot)
+	var w systemdWriter
+	w.section("Unit")
+	w.kv("Description", fmt.Sprintf("Sublet web (%s/%s)", m.App, opts.Slot))
 	after := []string{"network-online.target"}
 	var wants []string
 	for _, a := range addonNames {
@@ -136,69 +392,84 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames, workerNa
 		after = append(after, svc)
 		wants = append(wants, svc)
 	}
-	for _, w := range workerNames {
-		wants = append(wants, WorkerServiceName(m.App, w))
+	for _, wk := range workerNames {
+		wants = append(wants, WorkerServiceName(m.App, wk))
 	}
-	fmt.Fprintf(&b, "After=%s\n", strings.Join(after, " "))
+	w.kv("After", strings.Join(after, " "))
 	if len(wants) > 0 {
-		fmt.Fprintf(&b, "Wants=%s\n", strings.Join(wants, " "))
+		w.kv("Wants", strings.Join(wants, " "))
 	}
 
-	b.WriteString("\n[Container]\n")
-	fmt.Fprintf(&b, "Image=%s\n", opts.Image)
+	w.section("Container")
+	w.kv("Image", opts.Image)
 	if opts.LocalImage {
-		b.WriteString("Pull=never\n")
+		w.kv("Pull", "never")
 	}
-	fmt.Fprintf(&b, "UIDMap=%s\nGIDMap=%s\n", uidMap, uidMap)
+	w.kv("UIDMap", uidMap)
+	w.kv("GIDMap", uidMap)
 	for _, nl := range netLines {
-		b.WriteString(nl + "\n")
+		w.raw(nl)
 	}
-	fmt.Fprintf(&b, "PublishPort=127.0.0.1:%d:%d\n", opts.HostPort, m.Web.Port)
-	writeLogOpts(&b, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("web-%s.log", opts.Slot))
-	writeHardeningAndCommon(&b, m.Env, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, opts.VolumeDir)
+	w.kv("PublishPort", fmt.Sprintf("127.0.0.1:%d:%d", opts.HostPort, m.Web.Port))
+	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("web-%s.log", opts.Slot))
+	writeHardeningAndCommon(&w, m.Env, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, opts.VolumeDir)
 	if m.Web.Command != "" {
-		fmt.Fprintf(&b, "Exec=%s\n", m.Web.Command)
+		w.kv("Exec", m.Web.Command)
 	}
 
-	b.WriteString("\n[Service]\nRestart=always\nSuccessExitStatus=143\n")
+	w.section("Service")
+	w.kv("Restart", "always")
+	w.kv("SuccessExitStatus", "143")
 	if opts.LogDir != "" {
-		b.WriteString("UMask=0027\n")
+		w.kv("UMask", "0027")
 	}
-	fmt.Fprintf(&b, "TimeoutStopSec=%d\n", max(1, int(m.DrainTimeoutDuration().Seconds())))
-	writeResources(&b, m.Resources)
+	w.kv("TimeoutStopSec", fmt.Sprintf("%d", max(1, int(m.DrainTimeoutDuration().Seconds()))))
+	writeResources(&w, m.Resources)
 
-	b.WriteString("\n[Install]\nWantedBy=default.target\n")
-	return b.String()
+	w.section("Install")
+	w.kv("WantedBy", "default.target")
+	return w.result()
 }
 
-func renderAddon(m *manifest.Manifest, name string, addon manifest.AddonConfig, uidMap string, netLines []string, volumeDir, logDir, logMaxSize string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "[Unit]\nDescription=Sublet addon (%s/%s)\nAfter=network-online.target\n\n", m.App, name)
-	b.WriteString("[Container]\n")
-	fmt.Fprintf(&b, "Image=%s\n", addon.Image)
-	fmt.Fprintf(&b, "UIDMap=%s\nGIDMap=%s\n", uidMap, uidMap)
+func renderAddon(m *manifest.Manifest, name string, addon manifest.AddonConfig, uidMap string, netLines []string, volumeDir, logDir, logMaxSize string) (string, error) {
+	var w systemdWriter
+	w.section("Unit")
+	w.kv("Description", fmt.Sprintf("Sublet addon (%s/%s)", m.App, name))
+	w.kv("After", "network-online.target")
+
+	w.section("Container")
+	w.kv("Image", addon.Image)
+	w.kv("UIDMap", uidMap)
+	w.kv("GIDMap", uidMap)
 	for _, nl := range netLines {
-		b.WriteString(nl + "\n")
+		w.raw(nl)
 	}
-	fmt.Fprintf(&b, "NetworkAlias=%s\n", name)
-	writeLogOpts(&b, logDir, logMaxSize, fmt.Sprintf("addon-%s.log", name))
-	writeHardeningAndCommon(&b, addon.Env, nil, addon.ParsedVolumes, volumeDir)
+	w.kv("NetworkAlias", name)
+	writeLogOpts(&w, logDir, logMaxSize, fmt.Sprintf("addon-%s.log", name))
+	writeHardeningAndCommon(&w, addon.Env, nil, addon.ParsedVolumes, volumeDir)
 	if addon.Command != "" {
-		fmt.Fprintf(&b, "Exec=%s\n", addon.Command)
+		w.kv("Exec", addon.Command)
 	}
-	b.WriteString("\n[Service]\nRestart=always\nSuccessExitStatus=143\n")
+
+	w.section("Service")
+	w.kv("Restart", "always")
+	w.kv("SuccessExitStatus", "143")
 	if logDir != "" {
-		b.WriteString("UMask=0027\n")
+		w.kv("UMask", "0027")
 	}
-	b.WriteString("\n[Install]\nWantedBy=default.target\n")
-	return b.String()
+	writeResources(&w, m.Resources)
+
+	w.section("Install")
+	w.kv("WantedBy", "default.target")
+	return w.result()
 }
 
-func renderWorker(opts RenderOptions, name string, w manifest.WorkerConfig, uidMap string, netLines, addonNames []string) string {
+func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uidMap string, netLines, addonNames []string) (string, error) {
 	m := opts.Manifest
-	var b strings.Builder
-	fmt.Fprintf(&b, "[Unit]\nDescription=Sublet worker (%s/%s)\n", m.App, name)
-	fmt.Fprintf(&b, "PartOf=%s\n", WebServiceName(m.App, opts.Slot))
+	var w systemdWriter
+	w.section("Unit")
+	w.kv("Description", fmt.Sprintf("Sublet worker (%s/%s)", m.App, name))
+	w.kv("PartOf", WebServiceName(m.App, opts.Slot))
 	after := []string{"network-online.target"}
 	var wants []string
 	for _, a := range addonNames {
@@ -206,36 +477,40 @@ func renderWorker(opts RenderOptions, name string, w manifest.WorkerConfig, uidM
 		after = append(after, svc)
 		wants = append(wants, svc)
 	}
-	fmt.Fprintf(&b, "After=%s\n", strings.Join(after, " "))
+	w.kv("After", strings.Join(after, " "))
 	if len(wants) > 0 {
-		fmt.Fprintf(&b, "Wants=%s\n", strings.Join(wants, " "))
+		w.kv("Wants", strings.Join(wants, " "))
 	}
 
-	b.WriteString("\n[Container]\n")
-	fmt.Fprintf(&b, "Image=%s\n", opts.Image)
+	w.section("Container")
+	w.kv("Image", opts.Image)
 	if opts.LocalImage {
-		b.WriteString("Pull=never\n")
+		w.kv("Pull", "never")
 	}
-	fmt.Fprintf(&b, "UIDMap=%s\nGIDMap=%s\n", uidMap, uidMap)
+	w.kv("UIDMap", uidMap)
+	w.kv("GIDMap", uidMap)
 	for _, nl := range netLines {
-		b.WriteString(nl + "\n")
+		w.raw(nl)
 	}
-	writeLogOpts(&b, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("worker-%s.log", name))
-	writeHardeningAndCommon(&b, m.Env, opts.Meta.ActiveSecrets, w.ParsedVolumes, opts.VolumeDir)
-	fmt.Fprintf(&b, "Exec=%s\n", w.Command)
+	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("worker-%s.log", name))
+	writeHardeningAndCommon(&w, m.Env, opts.Meta.ActiveSecrets, wk.ParsedVolumes, opts.VolumeDir)
+	w.kv("Exec", wk.Command)
 
-	b.WriteString("\n[Service]\nRestart=always\nSuccessExitStatus=143\n")
+	w.section("Service")
+	w.kv("Restart", "always")
+	w.kv("SuccessExitStatus", "143")
 	if opts.LogDir != "" {
-		b.WriteString("UMask=0027\n")
+		w.kv("UMask", "0027")
 	}
-	writeResources(&b, m.Resources)
-	return b.String()
+	writeResources(&w, m.Resources)
+	return w.result()
 }
 
-func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig, uidMap string, netLines, addonNames []string) string {
+func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig, uidMap string, netLines, addonNames []string) (string, error) {
 	m := opts.Manifest
-	var b strings.Builder
-	fmt.Fprintf(&b, "[Unit]\nDescription=Sublet cron (%s/%s)\n", m.App, name)
+	var w systemdWriter
+	w.section("Unit")
+	w.kv("Description", fmt.Sprintf("Sublet cron (%s/%s)", m.App, name))
 	after := []string{"network-online.target"}
 	var wants []string
 	for _, a := range addonNames {
@@ -243,97 +518,117 @@ func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig,
 		after = append(after, svc)
 		wants = append(wants, svc)
 	}
-	fmt.Fprintf(&b, "After=%s\n", strings.Join(after, " "))
+	w.kv("After", strings.Join(after, " "))
 	if len(wants) > 0 {
-		fmt.Fprintf(&b, "Wants=%s\n", strings.Join(wants, " "))
+		w.kv("Wants", strings.Join(wants, " "))
 	}
 
-	b.WriteString("\n[Container]\n")
-	fmt.Fprintf(&b, "Image=%s\n", opts.Image)
+	w.section("Container")
+	w.kv("Image", opts.Image)
 	if opts.LocalImage {
-		b.WriteString("Pull=never\n")
+		w.kv("Pull", "never")
 	}
-	fmt.Fprintf(&b, "UIDMap=%s\nGIDMap=%s\n", uidMap, uidMap)
+	w.kv("UIDMap", uidMap)
+	w.kv("GIDMap", uidMap)
 	for _, nl := range netLines {
-		b.WriteString(nl + "\n")
+		w.raw(nl)
 	}
-	writeLogOpts(&b, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("cron-%s.log", name))
-	writeHardeningAndCommon(&b, m.Env, opts.Meta.ActiveSecrets, c.ParsedVolumes, opts.VolumeDir)
-	fmt.Fprintf(&b, "Exec=%s\n", c.Command)
+	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("cron-%s.log", name))
+	writeHardeningAndCommon(&w, m.Env, opts.Meta.ActiveSecrets, c.ParsedVolumes, opts.VolumeDir)
+	w.kv("Exec", c.Command)
 
-	b.WriteString("\n[Service]\nType=oneshot\n")
+	w.section("Service")
+	w.kv("Type", "oneshot")
 	if opts.LogDir != "" {
-		b.WriteString("UMask=0027\n")
+		w.kv("UMask", "0027")
 	}
-	writeResources(&b, m.Resources)
-	return b.String()
+	writeResources(&w, m.Resources)
+	return w.result()
 }
 
-func writeLogOpts(b *strings.Builder, logDir, logMaxSize, filename string) {
+func writeLogOpts(w *systemdWriter, logDir, logMaxSize, filename string) {
 	if logDir == "" {
 		return
 	}
 	maxSize := cmp.Or(logMaxSize, DefaultLogMaxSize)
-	b.WriteString("LogDriver=k8s-file\n")
-	fmt.Fprintf(b, "PodmanArgs=--log-opt=path=%s --log-opt=max-size=%s\n", filepath.Join(logDir, filename), maxSize)
+	w.kv("LogDriver", "k8s-file")
+	w.kv("PodmanArgs", fmt.Sprintf("--log-opt=path=%s --log-opt=max-size=%s", filepath.Join(logDir, filename), maxSize))
 }
 
-func renderCronTimer(app, name string, c manifest.CronConfig) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "[Unit]\nDescription=Sublet cron timer (%s/%s)\n\n", app, name)
-	fmt.Fprintf(&b, "[Timer]\nOnCalendar=%s\nPersistent=true\nUnit=app-%s-cron-%s.service\n\n", c.OnCalendar, app, name)
-	b.WriteString("[Install]\nWantedBy=timers.target\n")
-	return b.String()
+func renderCronTimer(app, name string, c manifest.CronConfig) (string, error) {
+	var w systemdWriter
+	w.section("Unit")
+	w.kv("Description", fmt.Sprintf("Sublet cron timer (%s/%s)", app, name))
+	w.section("Timer")
+	w.kv("OnCalendar", c.OnCalendar)
+	w.kv("Persistent", "true")
+	w.kv("Unit", fmt.Sprintf("app_%s_cron-%s.service", app, name))
+	w.section("Install")
+	w.kv("WantedBy", "timers.target")
+	return w.result()
 }
 
-func writeHardeningAndCommon(b *strings.Builder, env, secrets map[string]string, vols []manifest.VolumeMount, volumeDir string) {
-	b.WriteString("NoNewPrivileges=true\n")
-	b.WriteString("Tmpfs=/tmp:rw,noexec,nosuid\n")
-	b.WriteString("Tmpfs=/run:rw,noexec,nosuid\n")
+func writeHardeningAndCommon(w *systemdWriter, env, secrets map[string]string, vols []manifest.VolumeMount, volumeDir string) {
+	w.kv("NoNewPrivileges", "true")
+	w.kv("Tmpfs", "/tmp:rw,noexec,nosuid")
+	w.kv("Tmpfs", "/run:rw,noexec,nosuid")
 	for _, k := range slices.Sorted(maps.Keys(env)) {
-		fmt.Fprintf(b, "Environment=%s=%s\n", k, env[k])
+		w.env(k, env[k])
 	}
 	for _, k := range slices.Sorted(maps.Keys(secrets)) {
-		fmt.Fprintf(b, "Secret=%s,type=env,target=%s\n", secrets[k], k)
+		w.kv("Secret", fmt.Sprintf("%s,type=env,target=%s", secrets[k], k))
 	}
 	for _, v := range vols {
-		fmt.Fprintf(b, "Volume=%s:%s\n", filepath.Join(volumeDir, v.Name), v.Target)
+		w.kv("Volume", fmt.Sprintf("%s:%s", filepath.Join(volumeDir, v.Name), v.Target))
 	}
 }
 
-func writeResources(b *strings.Builder, res manifest.ResourceConfig) {
+func writeResources(w *systemdWriter, res manifest.ResourceConfig) {
 	if res.Memory != "" {
-		fmt.Fprintf(b, "MemoryMax=%s\n", res.Memory)
+		w.kv("MemoryMax", res.Memory)
 	}
 	if res.CPU != "" {
-		fmt.Fprintf(b, "CPUQuota=%s\n", res.CPU)
+		w.kv("CPUQuota", res.CPU)
 	}
 }
 
-// SyncUnits writes desired Quadlet unit files into unitDir via *os.Root and deletes
-// any stale app-<app>-* files not in desired and not in preserve.
-func SyncUnits(unitDir, app string, desired map[string]string, preserve map[string]struct{}) ([]string, error) {
+// WriteUnits atomically writes desired Quadlet units for app into unitDir via *os.Root
+// without deleting any other existing units (used for pre-cutover candidate staging).
+func WriteUnits(unitDir, app string, desired map[string]string) error {
 	if err := validate.AppName(app); err != nil {
-		return nil, err
+		return err
 	}
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {
-		return nil, fmt.Errorf("mkdir unit dir %q: %w", unitDir, err)
+		return fmt.Errorf("mkdir unit dir %q: %w", unitDir, err)
+	}
+	root, err := os.OpenRoot(unitDir)
+	if err != nil {
+		return fmt.Errorf("open unit dir %q: %w", unitDir, err)
+	}
+	defer root.Close()
+
+	for _, name := range slices.Sorted(maps.Keys(desired)) {
+		if !BelongsToApp(name, app) {
+			return fmt.Errorf("invalid unit filename %q for app %q", name, app)
+		}
+		if err := atomicfile.Write(root, name, []byte(desired[name]), 0o644); err != nil {
+			return fmt.Errorf("write unit %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// SyncUnits atomically writes desired Quadlet unit files into unitDir via *os.Root and deletes
+// any stale units strictly belonging to app (via BelongsToApp) not in desired and not in preserve.
+func SyncUnits(unitDir, app string, desired map[string]string, preserve map[string]struct{}) ([]string, error) {
+	if err := WriteUnits(unitDir, app, desired); err != nil {
+		return nil, err
 	}
 	root, err := os.OpenRoot(unitDir)
 	if err != nil {
 		return nil, fmt.Errorf("open unit dir %q: %w", unitDir, err)
 	}
 	defer root.Close()
-
-	prefix := "app-" + app + "-"
-	for _, name := range slices.Sorted(maps.Keys(desired)) {
-		if !strings.HasPrefix(name, prefix) || strings.Contains(name, "/") {
-			return nil, fmt.Errorf("invalid unit filename %q for app %q", name, app)
-		}
-		if err := root.WriteFile(name, []byte(desired[name]), 0o644); err != nil {
-			return nil, fmt.Errorf("write unit %q: %w", name, err)
-		}
-	}
 
 	dirFile, err := root.Open(".")
 	if err != nil {
@@ -348,7 +643,7 @@ func SyncUnits(unitDir, app string, desired map[string]string, preserve map[stri
 	var removed []string
 	for _, e := range entries {
 		name := e.Name()
-		if !strings.HasPrefix(name, prefix) {
+		if !BelongsToApp(name, app) {
 			continue
 		}
 		if _, keep := desired[name]; keep {
@@ -366,9 +661,56 @@ func SyncUnits(unitDir, app string, desired map[string]string, preserve map[stri
 	return removed, nil
 }
 
+// ListAppUnits returns all existing Quadlet unit filenames in unitDir belonging strictly to app.
+func ListAppUnits(unitDir, app string) ([]string, error) {
+	if err := validate.AppName(app); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(unitDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("open unit dir %q: %w", unitDir, err)
+	}
+	defer root.Close()
+
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dirFile.Close()
+	entries, err := dirFile.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+
+	var names []string
+	for _, ent := range entries {
+		if BelongsToApp(ent.Name(), app) {
+			names = append(names, ent.Name())
+		}
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
+// ReadUnit reads a single Quadlet unit file inside unitDir via *os.Root.
+func ReadUnit(unitDir, filename string) ([]byte, error) {
+	if _, ok := ParseUnitFile(filename); !ok {
+		return nil, fmt.Errorf("invalid unit filename %q", filename)
+	}
+	root, err := os.OpenRoot(unitDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(filename)
+}
+
 // RemoveUnit deletes a single unit file inside unitDir via *os.Root (idempotent).
 func RemoveUnit(unitDir, filename string) error {
-	if strings.Contains(filename, "/") || filename == "" || filename == "." || filename == ".." {
+	if _, ok := ParseUnitFile(filename); !ok {
 		return fmt.Errorf("invalid unit filename %q", filename)
 	}
 	root, err := os.OpenRoot(unitDir)

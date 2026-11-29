@@ -17,7 +17,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 ReadOnlyPaths=/etc/sublet /srv/sublet/traefik
-ReadWritePaths=/srv/sublet/telemetry/traefik
+ReadWritePaths=/srv/sublet/telemetry/traefik /srv/sublet/traefik/certs
 
 [Install]
 WantedBy=multi-user.target

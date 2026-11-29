@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -14,6 +16,30 @@ import (
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/validate"
 )
+
+// SecretValue wraps a sensitive secret value so fmt, slog, and JSON marshaling
+// automatically redact it instead of accidentally leaking plaintext.
+type SecretValue struct {
+	raw string
+}
+
+// NewSecretValue wraps raw in a redacted SecretValue.
+func NewSecretValue(raw string) SecretValue {
+	return SecretValue{raw: raw}
+}
+
+// Reveal returns the underlying secret value. Call only at the stdin sink or hash site.
+func (s SecretValue) Reveal() string { return s.raw }
+
+// IsEmpty reports whether the underlying secret value is empty.
+func (s SecretValue) IsEmpty() bool { return s.raw == "" }
+
+func (SecretValue) String() string          { return "[REDACTED]" }
+func (SecretValue) GoString() string        { return "[REDACTED]" }
+func (SecretValue) LogValue() slog.Value    { return slog.StringValue("[REDACTED]") }
+func (SecretValue) MarshalJSON() ([]byte, error) {
+	return nil, errors.New("refusing to marshal SecretValue to JSON")
+}
 
 // Metadata describes a stored secret without ever carrying its value.
 type Metadata struct {
@@ -38,32 +64,29 @@ func NewManager(b backend.Backend, r backend.Runner) *Manager {
 
 // VersionedName computes the deterministic content-addressed podman secret name
 // "<app>_<KEY>_<8-char-sha256>" so blue/green cutovers never mutate running containers.
-func VersionedName(app, key, value string) (string, error) {
+func VersionedName(app, key string, value SecretValue) (string, error) {
 	if err := validate.AppName(app); err != nil {
 		return "", err
 	}
 	if err := validate.EnvKey(key); err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256([]byte(value))
+	sum := sha256.Sum256([]byte(value.Reveal()))
 	short := hex.EncodeToString(sum[:4])
 	return fmt.Sprintf("%s_%s_%s", app, key, short), nil
 }
 
 // Set creates the immutable versioned podman secret and updates meta.ActiveSecrets.
 // It returns the previous secret name (if any) so callers can prune it after draining old slots.
-func (m *Manager) Set(ctx context.Context, meta *state.Meta, key, value string) (newName, prevName string, err error) {
+func (m *Manager) Set(ctx context.Context, meta *state.Meta, key string, value SecretValue) (newName, prevName string, err error) {
 	newName, err = VersionedName(meta.App, key, value)
 	if err != nil {
 		return "", "", err
 	}
 	prevName = meta.ActiveSecrets[key]
-	if prevName == newName {
-		return newName, "", nil
-	}
-
 	env := m.backend.Systemd().Env
-	// Create the immutable versioned secret (ignore already-exists if rolling back to a known hash).
+
+	// Always verify the secret exists in Podman (repairs if manually deleted while still in meta.toml).
 	if _, existsErr := m.runner.Run(ctx, backend.Cmd{
 		Name: "podman",
 		Args: []string{"secret", "exists", newName},
@@ -73,10 +96,14 @@ func (m *Manager) Set(ctx context.Context, meta *state.Meta, key, value string) 
 			Name:  "podman",
 			Args:  []string{"secret", "create", newName, "-"},
 			Env:   env,
-			Stdin: strings.NewReader(value),
+			Stdin: strings.NewReader(value.Reveal()),
 		}); err != nil {
-			return "", "", fmt.Errorf("create podman secret %q: %w", newName, err)
+			return "", "", fmt.Errorf("create podman secret %q: %s", newName, sanitizeErr(err, value))
 		}
+	}
+
+	if prevName == newName {
+		return newName, "", nil
 	}
 
 	if meta.ActiveSecrets == nil {
@@ -154,4 +181,12 @@ func (m *Manager) PruneUnused(ctx context.Context, meta *state.Meta) ([]string, 
 		pruned = append(pruned, name)
 	}
 	return pruned, nil
+}
+
+func sanitizeErr(err error, secret SecretValue) string {
+	msg := err.Error()
+	if raw := secret.Reveal(); raw != "" {
+		msg = strings.ReplaceAll(msg, raw, "[REDACTED]")
+	}
+	return msg
 }

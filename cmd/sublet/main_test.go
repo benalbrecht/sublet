@@ -1,0 +1,557 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/build"
+	"github.com/benalbrecht/sublet/internal/deploy"
+	"github.com/benalbrecht/sublet/internal/doctor"
+	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/telemetry"
+)
+
+type fakeRunner struct {
+	cmds    []backend.Cmd
+	handler func(cmd backend.Cmd) (backend.Result, error)
+}
+
+func (f *fakeRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, error) {
+	f.cmds = append(f.cmds, cmd)
+	if f.handler != nil {
+		return f.handler(cmd)
+	}
+	return backend.Result{}, nil
+}
+
+type fakeSSHCall struct {
+	kind      string // "sync" or "run"
+	target    string
+	localDir  string
+	remoteDir string
+	args      []string
+	stdin     string
+}
+
+type fakeSSH struct {
+	calls  []fakeSSHCall
+	onSync func(target, localDir, remoteDir string) (int64, error)
+	onRun  func(target, stdin string, remoteArgs []string) (backend.Result, error)
+}
+
+func (f *fakeSSH) SyncSource(_ context.Context, target, localDir, remoteDir string) (int64, error) {
+	f.calls = append(f.calls, fakeSSHCall{kind: "sync", target: target, localDir: localDir, remoteDir: remoteDir})
+	if f.onSync != nil {
+		return f.onSync(target, localDir, remoteDir)
+	}
+	return 12, nil
+}
+
+func (f *fakeSSH) Run(_ context.Context, target string, stdin io.Reader, remoteArgs ...string) (backend.Result, error) {
+	var in string
+	if stdin != nil {
+		b, _ := io.ReadAll(stdin)
+		in = string(b)
+	}
+	f.calls = append(f.calls, fakeSSHCall{kind: "run", target: target, args: slices.Clone(remoteArgs), stdin: in})
+	if f.onRun != nil {
+		return f.onRun(target, in, remoteArgs)
+	}
+	return backend.Result{}, nil
+}
+
+type okRoundTripper struct{}
+
+func (okRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader("ok")),
+		Header:     make(http.Header),
+		Request:    req,
+	}, nil
+}
+
+func newTestCLI(t *testing.T) (*cli, string, *fakeRunner, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
+	baseDir := t.TempDir()
+	homeDir := t.TempDir()
+	runner := &fakeRunner{}
+	var stdout, stderr bytes.Buffer
+
+	b := backend.NewRootless(backend.RootlessConfig{
+		RuntimeUID: 1001,
+		HomeDir:    homeDir,
+		Runner:     runner,
+	})
+
+	c := &cli{
+		stdin:  strings.NewReader(""),
+		stdout: &stdout,
+		stderr: &stderr,
+		getenv: func(k string) string {
+			if k == "SUBLET_DIR" {
+				return baseDir
+			}
+			return ""
+		},
+		backendFactory: func() (backend.Backend, error) { return b, nil },
+		runner:         runner,
+		passthrough:    func(_ context.Context, _ backend.Cmd) error { return nil },
+		sshFactory:     func(_ int) sshRunner { return &fakeSSH{} },
+		onDomainsChanged: func(_ context.Context, _ string, _ []string) {},
+		doctorRunner: func(_ context.Context, _ string) doctor.Report {
+			return doctor.Report{Checks: []doctor.CheckResult{{Name: "test", Status: doctor.StatusOK, Message: "ok"}}}
+		},
+		gitSHADetector: func(string) string { return "abc1234" },
+		homeDir:        func() (string, error) { return homeDir, nil },
+		httpClient:     &http.Client{Transport: okRoundTripper{}},
+		cutoverDelay:   -1,
+	}
+	return c, baseDir, runner, &stdout, &stderr
+}
+
+func TestDispatchBasicCommands(t *testing.T) {
+	c, _, _, stdout, _ := newTestCLI(t)
+	ctx := context.Background()
+
+	if err := c.run(ctx, nil); err != nil {
+		t.Fatalf("empty args: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Usage:") {
+		t.Fatalf("expected usage, got %q", stdout.String())
+	}
+
+	stdout.Reset()
+	if err := c.run(ctx, []string{"version"}); err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "sublet ") {
+		t.Fatalf("unexpected version output: %q", stdout.String())
+	}
+
+	if err := c.run(ctx, []string{"nope"}); err == nil {
+		t.Fatal("expected error for unknown command")
+	}
+}
+
+func TestSecretLifecycleAndRedaction(t *testing.T) {
+	c, baseDir, runner, stdout, stderr := newTestCLI(t)
+	ctx := context.Background()
+
+	// Simulate `podman secret exists` returning non-zero so `podman secret create` runs.
+	runner.handler = func(cmd backend.Cmd) (backend.Result, error) {
+		if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "secret" && cmd.Args[1] == "exists" {
+			return backend.Result{}, errors.New("not found")
+		}
+		return backend.Result{}, nil
+	}
+
+	// Usage check includes import.
+	if err := c.run(ctx, []string{"secret"}); err == nil || !strings.Contains(err.Error(), "import") {
+		t.Fatalf("expected secret usage mentioning import, got %v", err)
+	}
+
+	const secretVal = "super-sensitive-api-key-999"
+	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "myapp", "API_KEY=" + secretVal}); err != nil {
+		t.Fatalf("secret set: %v", err)
+	}
+	if strings.Contains(stdout.String(), secretVal) || strings.Contains(stderr.String(), secretVal) {
+		t.Fatalf("secret value leaked in output: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	// Invalid pair rejected cleanly before mutating Podman.
+	beforeCount := len(runner.cmds)
+	err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "myapp", "VALID=1", "MALFORMED_TOKEN"})
+	if err == nil {
+		t.Fatal("expected error for malformed secret arg")
+	}
+	if len(runner.cmds) != beforeCount {
+		t.Fatalf("expected no podman calls on validation error, got %d new calls", len(runner.cmds)-beforeCount)
+	}
+
+	// Import via stdin.
+	stdout.Reset()
+	c.stdin = strings.NewReader("# comment\nexport DB_URL=postgres://user:topsecret@host/db\n")
+	if err := c.run(ctx, []string{"secret", "import", "--dir", baseDir, "myapp"}); err != nil {
+		t.Fatalf("secret import: %v", err)
+	}
+	if strings.Contains(stdout.String(), "topsecret") {
+		t.Fatalf("imported secret leaked in stdout: %q", stdout.String())
+	}
+
+	// List shows keys only, never values.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "myapp"}); err != nil {
+		t.Fatalf("secret ls: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "API_KEY") || !strings.Contains(stdout.String(), "DB_URL") {
+		t.Fatalf("secret ls missing keys: %q", stdout.String())
+	}
+	if strings.Contains(stdout.String(), secretVal) || strings.Contains(stdout.String(), "topsecret") {
+		t.Fatalf("secret ls leaked values: %q", stdout.String())
+	}
+
+	// Unset.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"secret", "unset", "--dir", baseDir, "myapp", "API_KEY"}); err != nil {
+		t.Fatalf("secret unset: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Unset API_KEY") {
+		t.Fatalf("unexpected unset output: %q", stdout.String())
+	}
+}
+
+func TestLocalDeployLifecycleStatusLogsHistory(t *testing.T) {
+	c, baseDir, runner, stdout, stderr := newTestCLI(t)
+	ctx := context.Background()
+
+	// Make InspectImageUser return an error on first inspect to verify warning path.
+	inspectWarned := false
+	runner.handler = func(cmd backend.Cmd) (backend.Result, error) {
+		if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "image" && cmd.Args[1] == "inspect" {
+			if !inspectWarned {
+				inspectWarned = true
+				return backend.Result{}, errors.New("image not local yet")
+			}
+			return backend.Result{Stdout: "1000:1000\n"}, nil
+		}
+		return backend.Result{}, nil
+	}
+
+	var domainHooks []string
+	c.onDomainsChanged = func(_ context.Context, app string, domains []string) {
+		domainHooks = append(domainHooks, fmt.Sprintf("%s:%s", app, strings.Join(domains, ",")))
+	}
+
+	manifestDir := t.TempDir()
+	manifestFile := filepath.Join(manifestDir, "sublet.toml")
+	manifestContent := `
+app = "demo"
+domains = ["demo.example.com"]
+
+[web]
+port = 8080
+
+[build]
+image = "ghcr.io/org/demo:v1"
+`
+	if err := os.WriteFile(manifestFile, []byte(manifestContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deploy using [build].image without passing --image flag.
+	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Deployed demo") {
+		t.Fatalf("unexpected deploy output: %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "warning: inspect image user") {
+		t.Fatalf("expected inspect warning in stderr, got %q", stderr.String())
+	}
+
+	// Second deploy with --image to enable rollback.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile, "--image", "ghcr.io/org/demo:v2"}); err != nil {
+		t.Fatalf("deploy v2: %v", err)
+	}
+
+	// Status shows STATUS column.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"status", "--dir", baseDir}); err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "STATUS") || !strings.Contains(stdout.String(), "running") || !strings.Contains(stdout.String(), "demo") {
+		t.Fatalf("unexpected status output:\n%s", stdout.String())
+	}
+
+	// Maintenance on / off / invalid.
+	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "demo", "maybe"}); err == nil {
+		t.Fatal("expected invalid maintenance state error")
+	}
+	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "demo", "on"}); err != nil {
+		t.Fatalf("maintenance on: %v", err)
+	}
+	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "demo", "off"}); err != nil {
+		t.Fatalf("maintenance off: %v", err)
+	}
+
+	// Stop -> status shows stopped -> start.
+	if err := c.run(ctx, []string{"stop", "--dir", baseDir, "demo"}); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	stdout.Reset()
+	if err := c.run(ctx, []string{"status", "--dir", baseDir}); err != nil {
+		t.Fatalf("status after stop: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "stopped") {
+		t.Fatalf("expected stopped status, got:\n%s", stdout.String())
+	}
+	if err := c.run(ctx, []string{"start", "--dir", baseDir, "demo"}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	// Rollback fires domain hook too.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"rollback", "--dir", baseDir, "demo"}); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Rolled back demo") {
+		t.Fatalf("unexpected rollback output: %q", stdout.String())
+	}
+
+	// Logs: empty log file -> no blank line; populated log -> last N lines; negative --lines rejected.
+	tel, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath, err := tel.EnsureAppLogFile("demo", "web-blue.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = tel.Close()
+
+	stdout.Reset()
+	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "--service", "web-blue", "demo"}); err != nil {
+		t.Fatalf("logs empty: %v", err)
+	}
+	if stdout.String() != "" {
+		t.Fatalf("expected empty output for empty log, got %q", stdout.String())
+	}
+	if err := os.WriteFile(logPath, []byte("line1\nline2\nline3\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "--service", "web-blue", "--lines", "2", "demo"}); err != nil {
+		t.Fatalf("logs 2: %v", err)
+	}
+	if stdout.String() != "line2\nline3\n" {
+		t.Fatalf("expected last 2 lines, got %q", stdout.String())
+	}
+	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "--lines", "-1", "demo"}); err == nil {
+		t.Fatal("expected error for negative --lines")
+	}
+
+	// History JSON & table.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"history", "--dir", baseDir, "--json", "demo"}); err != nil {
+		t.Fatalf("history json: %v", err)
+	}
+	var events []telemetry.DeployEvent
+	if err := json.Unmarshal(stdout.Bytes(), &events); err != nil || len(events) < 3 {
+		t.Fatalf("expected >=3 deploy events in JSON, err=%v len=%d", err, len(events))
+	}
+
+	// Exec & Run passthrough + `--` parsing.
+	var passedCmds []backend.Cmd
+	c.passthrough = func(_ context.Context, cmd backend.Cmd) error {
+		passedCmds = append(passedCmds, cmd)
+		return nil
+	}
+	if err := c.run(ctx, []string{"exec", "--dir", baseDir, "demo", "--"}); err == nil {
+		t.Fatal("expected error for exec with empty command after --")
+	}
+	if err := c.run(ctx, []string{"run", "--dir", baseDir, "demo", "--"}); err == nil {
+		t.Fatal("expected error for run with empty command after --")
+	}
+	if err := c.run(ctx, []string{"exec", "--dir", baseDir, "--it", "demo", "web", "--", "sh", "-c", "id"}); err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	if err := c.run(ctx, []string{"run", "--dir", baseDir, "demo", "--", "echo", "hi"}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(passedCmds) != 2 {
+		t.Fatalf("expected 2 passthrough commands, got %d", len(passedCmds))
+	}
+
+	// Remove fires domain hook with nil domains.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"rm", "--dir", baseDir, "--purge-data", "demo"}); err != nil {
+		t.Fatalf("rm: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "data purged") {
+		t.Fatalf("unexpected rm output: %q", stdout.String())
+	}
+	// Expect hooks for deploy v1, deploy v2, rollback, and rm.
+	if len(domainHooks) != 4 || domainHooks[3] != "demo:" {
+		t.Fatalf("unexpected domain hooks: %v", domainHooks)
+	}
+}
+
+func TestRemoteDeployAndBadServerJSON(t *testing.T) {
+	c, _, _, stdout, _ := newTestCLI(t)
+	ctx := context.Background()
+
+	ssh := &fakeSSH{}
+	c.sshFactory = func(int) sshRunner { return ssh }
+
+	manifestDir := t.TempDir()
+	manifestFile := filepath.Join(manifestDir, "sublet.toml")
+	if err := os.WriteFile(manifestFile, []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 8080\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ssh.onRun = func(_ string, _ string, remoteArgs []string) (backend.Result, error) {
+		if len(remoteArgs) >= 2 && remoteArgs[1] == "_build" && !slices.Contains(remoteArgs, "--cleanup") {
+			b, _ := json.Marshal(build.Result{Image: "localhost/sublet/web:abc1234", StageName: "web-abc1234-1234", BuildMS: 55})
+			return backend.Result{Stdout: string(b) + "\n"}, nil
+		}
+		if len(remoteArgs) >= 3 && remoteArgs[1] == "_server" && remoteArgs[2] == "deploy" {
+			b, _ := json.Marshal(deploy.Result{
+				App:        "web",
+				ActiveSlot: state.SlotBlue,
+				ActivePort: 10000,
+				Strategy:   "blue-green",
+			})
+			return backend.Result{Stdout: string(b) + "\n"}, nil
+		}
+		return backend.Result{}, nil
+	}
+
+	if err := c.run(ctx, []string{"deploy", "--host", "prod.example.com", "--file", manifestFile}); err != nil {
+		t.Fatalf("remote deploy: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Deployed web") {
+		t.Fatalf("unexpected remote deploy output: %q", stdout.String())
+	}
+	if len(ssh.calls) < 4 || ssh.calls[0].remoteDir != "src/web" {
+		t.Fatalf("expected POSIX remoteDir src/web and cleanup call, got %+v", ssh.calls)
+	}
+
+	// Non-JSON response from remote _server deploy must fail loudly instead of returning nil.
+	ssh.onRun = func(_ string, _ string, remoteArgs []string) (backend.Result, error) {
+		if len(remoteArgs) >= 2 && remoteArgs[1] == "_build" {
+			b, _ := json.Marshal(build.Result{Image: "localhost/sublet/web:abc1234", StageName: "web-abc1234-9999"})
+			return backend.Result{Stdout: string(b) + "\n"}, nil
+		}
+		return backend.Result{Stdout: "corrupt output"}, nil
+	}
+	if err := c.run(ctx, []string{"deploy", "--host", "prod.example.com", "--file", manifestFile}); err == nil {
+		t.Fatal("expected error when remote _server deploy returns non-JSON")
+	}
+}
+
+func TestRegistryLocalAndRemote(t *testing.T) {
+	c, _, runner, stdout, _ := newTestCLI(t)
+	ctx := context.Background()
+
+	const pw = "ghp_super_secret_token"
+	c.stdin = strings.NewReader(pw + "\n")
+	if err := c.run(ctx, []string{"registry", "login", "--username", "octocat", "ghcr.io"}); err != nil {
+		t.Fatalf("local registry login: %v", err)
+	}
+	if strings.Contains(stdout.String(), pw) {
+		t.Fatalf("password leaked in stdout: %q", stdout.String())
+	}
+	if len(runner.cmds) != 1 || runner.cmds[0].Name != "podman" {
+		t.Fatalf("expected podman login cmd, got %+v", runner.cmds)
+	}
+
+	// Remote login/logout passes --host= and returns errors on logout failure.
+	ssh := &fakeSSH{}
+	c.sshFactory = func(int) sshRunner { return ssh }
+	c.stdin = strings.NewReader(pw + "\n")
+	if err := c.run(ctx, []string{"registry", "login", "--host", "srv.example.com", "--username", "octocat", "ghcr.io"}); err != nil {
+		t.Fatalf("remote registry login: %v", err)
+	}
+	if len(ssh.calls) != 2 || !slices.Contains(ssh.calls[0].args, "--host=") {
+		t.Fatalf("expected --host= in remote registry login calls, got %+v", ssh.calls)
+	}
+
+	ssh.onRun = func(target, _ string, _ []string) (backend.Result, error) {
+		if strings.HasPrefix(target, "sublet-runtime@") {
+			return backend.Result{}, errors.New("logout denied")
+		}
+		return backend.Result{}, nil
+	}
+	if err := c.run(ctx, []string{"registry", "logout", "--host", "srv.example.com", "ghcr.io"}); err == nil {
+		t.Fatal("expected remote registry logout error to be returned")
+	}
+}
+
+func TestInternalBuildPruneServerDoctorAndMCP(t *testing.T) {
+	c, baseDir, runner, stdout, _ := newTestCLI(t)
+	ctx := context.Background()
+
+	// _build validation.
+	if err := c.run(ctx, []string{"_build", "--app", "web", "--tag", "v1"}); err == nil {
+		t.Fatal("expected --src required error")
+	}
+	if err := c.run(ctx, []string{"_build", "--app", "web", "--tag", "v1", "--src", "../../etc"}); err == nil {
+		t.Fatal("expected traversal error for --src")
+	}
+
+	// _prune invalid role & valid builder/runtime roles.
+	if err := c.run(ctx, []string{"_prune", "--role", "bogus"}); err == nil {
+		t.Fatal("expected error for invalid prune role")
+	}
+	runner.handler = func(cmd backend.Cmd) (backend.Result, error) {
+		if cmd.Name == "podman" && len(cmd.Args) >= 1 && cmd.Args[0] == "images" {
+			return backend.Result{Stdout: "[]"}, nil
+		}
+		return backend.Result{}, nil
+	}
+	stdout.Reset()
+	if err := c.run(ctx, []string{"_prune", "--role", "runtime", "--dir", baseDir}); err != nil {
+		t.Fatalf("_prune runtime: %v", err)
+	}
+	if !strings.Contains(stdout.String(), `"role":"runtime"`) {
+		t.Fatalf("unexpected _prune output: %q", stdout.String())
+	}
+
+	// _server usage mentions all subcommands.
+	if err := c.run(ctx, []string{"_server"}); err == nil || !strings.Contains(err.Error(), "rollback") || !strings.Contains(err.Error(), "stop") {
+		t.Fatalf("expected _server usage with rollback/stop, got %v", err)
+	}
+
+	// _server deploy reads manifest from stdin and outputs JSON.
+	stdout.Reset()
+	c.stdin = strings.NewReader("app = \"srvapp\"\ndomains = [\"srv.example.com\"]\n[web]\nport = 8080\n")
+	if err := c.run(ctx, []string{"_server", "deploy", "--dir", baseDir, "--image", "ghcr.io/org/srv:v1"}); err != nil {
+		t.Fatalf("_server deploy: %v", err)
+	}
+	var dres deploy.Result
+	if err := json.Unmarshal(stdout.Bytes(), &dres); err != nil || dres.App != "srvapp" {
+		t.Fatalf("expected deploy JSON result, err=%v out=%q", err, stdout.String())
+	}
+
+	// doctor --json ok & fail.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"doctor", "--dir", baseDir, "--json"}); err != nil {
+		t.Fatalf("doctor ok: %v", err)
+	}
+	if !strings.Contains(stdout.String(), `"status":"ok"`) {
+		t.Fatalf("unexpected doctor json: %q", stdout.String())
+	}
+	c.doctorRunner = func(_ context.Context, _ string) doctor.Report {
+		return doctor.Report{Checks: []doctor.CheckResult{{Name: "podman", Status: doctor.StatusFail, Message: "missing", Hint: "install podman"}}}
+	}
+	stdout.Reset()
+	if err := c.run(ctx, []string{"doctor", "--dir", baseDir}); err == nil {
+		t.Fatal("expected doctor failure error")
+	}
+	if !strings.Contains(stdout.String(), "[FAIL]") || !strings.Contains(stdout.String(), "install podman") {
+		t.Fatalf("unexpected doctor text output: %q", stdout.String())
+	}
+
+	// mcp initialize smoke test.
+	stdout.Reset()
+	c.stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}` + "\n")
+	if err := c.run(ctx, []string{"mcp", "--dir", baseDir}); err != nil {
+		t.Fatalf("mcp: %v", err)
+	}
+	if !strings.Contains(stdout.String(), `"serverInfo"`) {
+		t.Fatalf("unexpected mcp output: %q", stdout.String())
+	}
+}

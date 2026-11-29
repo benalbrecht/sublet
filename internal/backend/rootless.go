@@ -63,6 +63,12 @@ func (r *Rootless) UIDOffsetForApp(appID int) int {
 // ChownVolume maps (uidOffset + appUID) inside podman's rootless user namespace
 // and applies 0700 ownership without needing host root.
 func (r *Rootless) ChownVolume(ctx context.Context, hostPath string, appUID, appGID, uidOffset int) error {
+	if hostPath == "" {
+		return fmt.Errorf("volume host path is required")
+	}
+	if uidOffset < 1 {
+		return fmt.Errorf("uid offset %d must be >= 1", uidOffset)
+	}
 	if appUID < 0 || appUID >= UIDSliceSize || appGID < 0 || appGID >= UIDSliceSize {
 		return fmt.Errorf("container uid:gid %d:%d out of 0..%d range", appUID, appGID, UIDSliceSize-1)
 	}
@@ -73,14 +79,14 @@ func (r *Rootless) ChownVolume(ctx context.Context, hostPath string, appUID, app
 
 	if _, err := r.runner.Run(ctx, Cmd{
 		Name: "podman",
-		Args: []string{"unshare", "chown", owner, hostPath},
+		Args: []string{"unshare", "chown", owner, "--", hostPath},
 		Env:  env,
 	}); err != nil {
 		return fmt.Errorf("chown volume %q to %s: %w", hostPath, owner, err)
 	}
 	if _, err := r.runner.Run(ctx, Cmd{
 		Name: "podman",
-		Args: []string{"unshare", "chmod", "0700", hostPath},
+		Args: []string{"unshare", "chmod", "0700", "--", hostPath},
 		Env:  env,
 	}); err != nil {
 		return fmt.Errorf("chmod volume %q: %w", hostPath, err)
@@ -91,9 +97,17 @@ func (r *Rootless) ChownVolume(ctx context.Context, hostPath string, appUID, app
 // NetworkDirectives returns Quadlet [Container] Network= lines for rootless mode.
 func (r *Rootless) NetworkDirectives(app string, multiContainer bool) []string {
 	if multiContainer {
-		return []string{"Network=app-" + app + "-net.network"}
+		return []string{"Network=app_" + app + "_net.network"}
 	}
 	return []string{"Network=pasta:--no-map-gw"}
+}
+
+// PodmanNetworkArg returns the `--network` value for one-off `podman run` invocations.
+func (r *Rootless) PodmanNetworkArg(app string, multiContainer bool) string {
+	if multiContainer {
+		return "app_" + app + "_net"
+	}
+	return "pasta:--no-map-gw"
 }
 
 // BuildScopeArgs returns the systemd-run --user --scope prefix and podman build

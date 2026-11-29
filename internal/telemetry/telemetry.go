@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -54,28 +55,23 @@ type DeployEvent struct {
 // Store manages bounded append-only telemetry handoff files under /srv/sublet/telemetry
 // strictly through an *os.Root.
 type Store struct {
-	dir  string
-	root *os.Root
+	dir     string
+	root    *os.Root
+	writeMu sync.Mutex
 }
 
 // Open opens (creating if necessary) the telemetry root directory.
+// deploys.jsonl is opened lazily on write so read-only callers (e.g. `sublet history`)
+// never fail with EACCES when they lack write permission.
 func Open(telemetryDir string) (*Store, error) {
-	if err := os.MkdirAll(telemetryDir, 0o755); err != nil {
-		return nil, fmt.Errorf("mkdir telemetry dir %q: %w", telemetryDir, err)
+	if _, err := os.Stat(telemetryDir); errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(telemetryDir, 0o755); mkErr != nil {
+			return nil, fmt.Errorf("mkdir telemetry dir %q: %w", telemetryDir, mkErr)
+		}
 	}
 	root, err := os.OpenRoot(telemetryDir)
 	if err != nil {
 		return nil, fmt.Errorf("open telemetry root %q: %w", telemetryDir, err)
-	}
-	// Pre-create deploys.jsonl so concurrent RecordDeploy callers never race on initial creation inside os.Root.
-	f, err := root.OpenFile(DeploysFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
-	if err != nil {
-		_ = root.Close()
-		return nil, fmt.Errorf("init %s: %w", DeploysFile, err)
-	}
-	if err := f.Close(); err != nil {
-		_ = root.Close()
-		return nil, fmt.Errorf("close %s: %w", DeploysFile, err)
 	}
 	return &Store{dir: telemetryDir, root: root}, nil
 }
@@ -130,6 +126,53 @@ func (s *Store) EnsureAppLogFile(app, filename string) (string, error) {
 	return filepath.Join(s.dir, relFile), nil
 }
 
+// ReadAppLogs reads up to maxLines trailing lines from apps/<app>/<service>.log via *os.Root.
+// Shared by both `sublet logs` and the MCP `sublet_logs` tool.
+func (s *Store) ReadAppLogs(app, service string, maxLines int) ([]string, error) {
+	if err := validate.AppName(app); err != nil {
+		return nil, err
+	}
+	logName := service
+	if !strings.HasSuffix(logName, ".log") {
+		logName += ".log"
+	}
+	if err := validateLogFilename(logName); err != nil {
+		return nil, err
+	}
+	if maxLines <= 0 {
+		maxLines = 100
+	}
+	f, err := s.root.Open(filepath.Join("apps", app, logName))
+	if err != nil {
+		return nil, fmt.Errorf("read %s for %q: %w", logName, app, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	// Ring buffer keeps memory bounded to O(maxLines) rather than loading the entire 10MB file.
+	ring := make([]string, maxLines)
+	count := 0
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
+	for sc.Scan() {
+		ring[count%maxLines] = sc.Text()
+		count++
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("scan %s for %q: %w", logName, app, err)
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	if count <= maxLines {
+		return ring[:count], nil
+	}
+	start := count % maxLines
+	out := make([]string, 0, maxLines)
+	out = append(out, ring[start:]...)
+	out = append(out, ring[:start]...)
+	return out, nil
+}
+
 func validateLogFilename(name string) error {
 	if name == "" || strings.ContainsAny(name, "/\\\x00") || strings.Contains(name, "..") || !strings.HasSuffix(name, ".log") {
 		return fmt.Errorf("invalid log filename %q", name)
@@ -157,6 +200,11 @@ func (s *Store) RecordDeploy(ev DeployEvent) error {
 	}
 	line = append(line, '\n')
 
+	// Serialize in-process opens so concurrent RecordDeploy calls never race on
+	// os.Root O_CREATE initial file creation (while keeping Open() read-only safe).
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	f, err := s.root.OpenFile(DeploysFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", DeploysFile, err)
@@ -167,6 +215,9 @@ func (s *Store) RecordDeploy(ev DeployEvent) error {
 		return fmt.Errorf("flock %s: %w", DeploysFile, err)
 	}
 	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+
+	// Ensure group-readable mode for sublet-stats even under strict umasks (e.g. 0077).
+	_ = f.Chmod(0o640)
 
 	if _, err := f.Write(line); err != nil {
 		return fmt.Errorf("append %s: %w", DeploysFile, err)
@@ -227,7 +278,7 @@ func sanitizeError(msg string) string {
 	msg = strings.ReplaceAll(msg, "\n", " ")
 	msg = strings.TrimSpace(msg)
 	if len(msg) > maxErrorLength {
-		return msg[:maxErrorLength] + "..."
+		return validate.TruncateUTF8(msg, maxErrorLength) + "..."
 	}
 	return msg
 }

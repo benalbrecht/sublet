@@ -217,6 +217,83 @@ func TestDashboardCQRSCookieTabIDAnd204Commands(t *testing.T) {
 	<-doneB
 }
 
+func TestHealthzSessionPoolCapAndChartHelpers(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	srv := NewServer(st)
+	now := time.Date(2026, 11, 29, 18, 0, 0, 0, time.UTC)
+	srv.now = func() time.Time { return now }
+	srv.sessions = newSessionPool(2, 5*time.Minute)
+
+	// /healthz returns 200 ok.
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok"`) {
+		t.Fatalf("GET /healthz = (%d, %q)", rec.Code, rec.Body.String())
+	}
+
+	// Missing cookie/tabId returns 400 on /stream and /filter.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/stream", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing cookie on /stream = %d, want 400", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/filter?window=1h", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing cookie on /filter = %d, want 400", rec.Code)
+	}
+
+	// Enforce maxTabSessions cap when all sessions have active streams.
+	s1, ok1 := srv.sessions.getOrCreate("s1:t1", store.Filter{Window: "24h"}, now)
+	s2, ok2 := srv.sessions.getOrCreate("s2:t2", store.Filter{Window: "24h"}, now)
+	if !ok1 || !ok2 {
+		t.Fatal("expected initial 2 sessions admitted")
+	}
+	s1.attachStream(func() {}, now)
+	s2.attachStream(func() {}, now)
+	if _, ok3 := srv.sessions.getOrCreate("s3:t3", store.Filter{Window: "24h"}, now); ok3 {
+		t.Fatal("expected pool to reject when full of active streams")
+	}
+	s1.detachStream(now)
+	if _, ok4 := srv.sessions.getOrCreate("s3:t3", store.Filter{Window: "24h"}, now.Add(10*time.Minute)); !ok4 {
+		t.Fatal("expected expired idle session to be pruned and new session admitted")
+	}
+
+	// Chart helpers: failed "error" deploy marker renders red (#ef4444), and <5 buckets never duplicate XLabels.
+	markers := buildMarkers([]store.DeployMarker{
+		{Timestamp: now.Add(-10 * time.Minute), App: "api", GitSHA: "123456789", SlotFrom: "blue", SlotTo: "green", Result: "error"},
+		{Timestamp: now.Add(-5 * time.Minute), App: "api", Result: "warn"},
+	}, now.Add(-time.Hour), now)
+	if len(markers) != 2 || markers[0].Color != "#ef4444" || markers[1].Color != "#f59e0b" {
+		t.Fatalf("unexpected deploy marker colors: %+v", markers)
+	}
+	labels := buildXLabels([]store.TimeBucket{
+		{Timestamp: now.Add(-20 * time.Minute)},
+		{Timestamp: now.Add(-10 * time.Minute)},
+		{Timestamp: now},
+	}, "1h")
+	if len(labels) != 3 {
+		t.Fatalf("expected 3 non-duplicate XLabels for 3 buckets, got %d: %+v", len(labels), labels)
+	}
+	if got := niceCeil(15, 4); got != 20 {
+		t.Fatalf("niceCeil(15, 4) = %v, want 20", got)
+	}
+	if fmtCompactInt(1_500_000) != "1.5M" || fmtCompactInt(2_500) != "2.5k" {
+		t.Fatalf("unexpected fmtCompactInt")
+	}
+	if fmtMB(0) != "—" || fmtMB(2048) != "2.00 GB" || slotTransition("", "blue") != "blue" || slotTransition("", "") != "—" {
+		t.Fatalf("unexpected chart format helpers")
+	}
+	if resultClass("error") != "badge badge-err" || levelClass("warn") != "badge badge-warn" {
+		t.Fatalf("unexpected badge class helpers")
+	}
+}
+
 type pipeResponseWriter struct {
 	h    http.Header
 	pw   *io.PipeWriter

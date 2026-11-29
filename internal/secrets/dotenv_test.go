@@ -9,26 +9,30 @@ func TestParseDotEnv(t *testing.T) {
 	input := `
 # comment line
 API_KEY=plain-value
-export DB_URL="postgres://user:pass@db:5432/app?sslmode=disable"
+export	DB_URL="postgres://user:pass@db:5432/app?sslmode=disable"
 JWT_SECRET='quoted=with=equals'
 EMPTY_VAL=
+API_KEY=override-value
 `
 	entries, err := ParseDotEnv(strings.NewReader(input))
 	if err != nil {
 		t.Fatalf("ParseDotEnv failed: %v", err)
 	}
 	if len(entries) != 4 {
-		t.Fatalf("got %d entries, want 4", len(entries))
+		t.Fatalf("got %d entries, want 4 (duplicate collapsed)", len(entries))
 	}
-	want := []Entry{
-		{Key: "API_KEY", Value: "plain-value"},
-		{Key: "DB_URL", Value: "postgres://user:pass@db:5432/app?sslmode=disable"},
-		{Key: "JWT_SECRET", Value: "quoted=with=equals"},
-		{Key: "EMPTY_VAL", Value: ""},
+	want := []struct {
+		key string
+		val string
+	}{
+		{"API_KEY", "override-value"},
+		{"DB_URL", "postgres://user:pass@db:5432/app?sslmode=disable"},
+		{"JWT_SECRET", "quoted=with=equals"},
+		{"EMPTY_VAL", ""},
 	}
 	for i := range want {
-		if entries[i] != want[i] {
-			t.Errorf("entries[%d] = %+v, want %+v", i, entries[i], want[i])
+		if entries[i].Key != want[i].key || entries[i].Value.Reveal() != want[i].val {
+			t.Errorf("entries[%d] = (%q, %q), want (%q, %q)", i, entries[i].Key, entries[i].Value.Reveal(), want[i].key, want[i].val)
 		}
 	}
 

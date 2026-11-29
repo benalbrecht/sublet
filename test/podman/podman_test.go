@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/json/v2"
 	"fmt"
 	"io"
 	"net"
@@ -108,10 +109,28 @@ func traefikClient(host string) *http.Client {
 	}
 }
 
+func buildAndStage(t *testing.T, subletBin, app, tag, srcDir string) (image, stageName string) {
+	t.Helper()
+	out := runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", tag, "--src", srcDir)
+	var bres struct {
+		Image     string `json:"image"`
+		StageName string `json:"stage_name"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &bres); err != nil {
+		t.Fatalf("parse _build output: %v (%s)", err, out)
+	}
+	if bres.Image == "" || bres.StageName == "" {
+		t.Fatalf("incomplete _build output: %s", out)
+	}
+	t.Cleanup(func() {
+		runAsBestEffort("sublet-builder", subletBin, "_build", "--cleanup", bres.StageName)
+	})
+	return bres.Image, bres.StageName
+}
+
 func cleanupApp(subletBin, app string, tags ...string) {
 	runAsBestEffort("sublet-runtime", subletBin, "rm", "--purge-data", app)
 	for _, tag := range tags {
-		runAsBestEffort("sublet-builder", subletBin, "_build", "--cleanup", app+"-"+tag)
 		img := fmt.Sprintf("localhost/sublet-%s:%s", app, tag)
 		runAsBestEffort("sublet-runtime", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", img))
 		runAsBestEffort("sublet-builder", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", img))
@@ -155,9 +174,9 @@ healthcheck = "/healthz"
 	}
 
 	// Build & deploy v1 (blue).
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v1", "--src", srcDir)
-	runAs(t, "sublet-runtime", manifestFor("v1"), subletBin, "_server", "deploy", "--stage", app+"-v1", "--image", "localhost/sublet-"+app+":v1", "--git-sha", "v1")
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v1")
+	imgV1, stageV1 := buildAndStage(t, subletBin, app, "v1", srcDir)
+	runAs(t, "sublet-runtime", manifestFor("v1"), subletBin, "_server", "deploy", "--stage", stageV1, "--image", imgV1, "--git-sha", "v1")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV1)
 
 	client := traefikClient(host)
 	// Wait briefly for initial route to register in Traefik.
@@ -206,9 +225,9 @@ healthcheck = "/healthz"
 		}
 	})
 
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v2", "--src", srcDir)
-	runAs(t, "sublet-runtime", manifestFor("v2"), subletBin, "_server", "deploy", "--stage", app+"-v2", "--image", "localhost/sublet-"+app+":v2", "--git-sha", "v2")
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v2")
+	imgV2, stageV2 := buildAndStage(t, subletBin, app, "v2", srcDir)
+	runAs(t, "sublet-runtime", manifestFor("v2"), subletBin, "_server", "deploy", "--stage", stageV2, "--image", imgV2, "--git-sha", "v2")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV2)
 	time.Sleep(150 * time.Millisecond)
 	probing.Store(false)
 	wg.Wait()
@@ -222,10 +241,10 @@ healthcheck = "/healthz"
 
 	// Reboot safety: only web-green Quadlet remains on disk.
 	unitList := runAs(t, "sublet-runtime", "", "ls", "/home/sublet-runtime/.config/containers/systemd")
-	if strings.Contains(unitList, "app-"+app+"-web-blue.container") {
+	if strings.Contains(unitList, "app_"+app+"_web-blue.container") {
 		t.Fatalf("old blue slot unit left behind:\n%s", unitList)
 	}
-	if !strings.Contains(unitList, "app-"+app+"-web-green.container") {
+	if !strings.Contains(unitList, "app_"+app+"_web-green.container") {
 		t.Fatalf("active green slot unit missing:\n%s", unitList)
 	}
 }
@@ -275,14 +294,14 @@ volumes = ["data:/data"]
 `, app, host, ver)
 	}
 
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v1", "--src", srcDir)
-	runAs(t, "sublet-runtime", manifestFor("v1"), subletBin, "_server", "deploy", "--stage", app+"-v1", "--image", "localhost/sublet-"+app+":v1")
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v1")
+	imgV1, stageV1 := buildAndStage(t, subletBin, app, "v1", srcDir)
+	runAs(t, "sublet-runtime", manifestFor("v1"), subletBin, "_server", "deploy", "--stage", stageV1, "--image", imgV1)
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV1)
 
 	// Redeploy v2 and verify non-root UID 1000 reads persisted marker written by v1.
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v2", "--src", srcDir)
-	runAs(t, "sublet-runtime", manifestFor("v2"), subletBin, "_server", "deploy", "--stage", app+"-v2", "--image", "localhost/sublet-"+app+":v2")
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v2")
+	imgV2, stageV2 := buildAndStage(t, subletBin, app, "v2", srcDir)
+	runAs(t, "sublet-runtime", manifestFor("v2"), subletBin, "_server", "deploy", "--stage", stageV2, "--image", imgV2)
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV2)
 
 	client := traefikClient(host)
 	var got string
@@ -341,15 +360,15 @@ healthcheck = "/healthz"
 	}
 
 	runAs(t, "sublet-runtime", "", subletBin, "secret", "set", app, "API_KEY=secret-one")
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v1", "--src", srcDir)
-	runAs(t, "sublet-runtime", manifestRaw, subletBin, "_server", "deploy", "--stage", app+"-v1", "--image", "localhost/sublet-"+app+":v1")
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v1")
+	imgV1, stageV1 := buildAndStage(t, subletBin, app, "v1", srcDir)
+	runAs(t, "sublet-runtime", manifestRaw, subletBin, "_server", "deploy", "--stage", stageV1, "--image", imgV1)
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV1)
 
 	// Rotate secret and deploy v2.
 	runAs(t, "sublet-runtime", "", subletBin, "secret", "set", app, "API_KEY=secret-two")
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v2", "--src", srcDir)
-	runAs(t, "sublet-runtime", manifestRaw, subletBin, "_server", "deploy", "--stage", app+"-v2", "--image", "localhost/sublet-"+app+":v2")
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v2")
+	imgV2, stageV2 := buildAndStage(t, subletBin, app, "v2", srcDir)
+	runAs(t, "sublet-runtime", manifestRaw, subletBin, "_server", "deploy", "--stage", stageV2, "--image", imgV2)
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV2)
 
 	client := traefikClient(host)
 	want := hash8("secret-two")
@@ -408,13 +427,13 @@ func main() {
 		return fmt.Sprintf("app = %q\ndomains = [%q]\n[env]\nAPP_VER = %q\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n", app, host, ver)
 	}
 
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v1", "--src", srcDir)
-	runAs(t, "sublet-runtime", manifestFor("v1"), subletBin, "_server", "deploy", "--stage", app+"-v1", "--image", "localhost/sublet-"+app+":v1", "--git-sha", "v1")
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v1")
+	imgV1, stageV1 := buildAndStage(t, subletBin, app, "v1", srcDir)
+	runAs(t, "sublet-runtime", manifestFor("v1"), subletBin, "_server", "deploy", "--stage", stageV1, "--image", imgV1, "--git-sha", "v1")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV1)
 
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v2", "--src", srcDir)
-	runAs(t, "sublet-runtime", manifestFor("v2"), subletBin, "_server", "deploy", "--stage", app+"-v2", "--image", "localhost/sublet-"+app+":v2", "--git-sha", "v2")
-	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v2")
+	imgV2, stageV2 := buildAndStage(t, subletBin, app, "v2", srcDir)
+	runAs(t, "sublet-runtime", manifestFor("v2"), subletBin, "_server", "deploy", "--stage", stageV2, "--image", imgV2, "--git-sha", "v2")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV2)
 
 	client := traefikClient(host)
 	waitStatusBody := func(wantStatus int, wantBody string) {

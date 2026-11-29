@@ -17,7 +17,7 @@ func RootlessCgroupSlicePath(runtimeUID int) string {
 }
 
 // PollCgroups reads memory.current, memory.events (oom_kill), and cpu.stat (usage_usec)
-// for all Sublet app-*.service units under cgroupSliceDir.
+// for all Sublet app_<app>_*.service units under cgroupSliceDir.
 func PollCgroups(cgroupSliceDir string, now time.Time) []store.CgroupSampleRow {
 	if cgroupSliceDir == "" {
 		return nil
@@ -59,8 +59,10 @@ func PollCgroups(cgroupSliceDir string, now time.Time) []store.CgroupSampleRow {
 	return rows
 }
 
+// extractAppFromUnit parses the injective Sublet Quadlet service grammar
+// "app_<app>_<role>.service" (AppName forbids '_').
 func extractAppFromUnit(unitName string) string {
-	rest, ok := strings.CutPrefix(unitName, "app-")
+	rest, ok := strings.CutPrefix(unitName, "app_")
 	if !ok {
 		return ""
 	}
@@ -68,12 +70,19 @@ func extractAppFromUnit(unitName string) string {
 	if !ok {
 		return ""
 	}
-	for _, marker := range []string{"-web-blue", "-web-green", "-addon-", "-worker-", "-cron-"} {
-		if idx := strings.LastIndex(rest, marker); idx > 0 {
-			return rest[:idx]
-		}
+	app, rolePart, ok := strings.Cut(rest, "_")
+	if !ok || app == "" {
+		return ""
 	}
-	return ""
+	switch {
+	case rolePart == "web-blue", rolePart == "web-green",
+		strings.HasPrefix(rolePart, "addon-"),
+		strings.HasPrefix(rolePart, "worker-"),
+		strings.HasPrefix(rolePart, "cron-"):
+		return app
+	default:
+		return ""
+	}
 }
 
 func readSingleInt64(path string) int64 {
