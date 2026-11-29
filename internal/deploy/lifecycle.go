@@ -1,0 +1,196 @@
+package deploy
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/benalbrecht/sublet/internal/manifest"
+	"github.com/benalbrecht/sublet/internal/quadlet"
+	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/telemetry"
+	"github.com/benalbrecht/sublet/internal/traefik"
+	"github.com/benalbrecht/sublet/internal/validate"
+)
+
+// Rollback restores either a specific release ID or the immediately preceding release snapshot
+// via the app's configured cutover strategy (blue-green or recreate).
+func (e *Engine) Rollback(ctx context.Context, app, releaseID string) (*Result, error) {
+	if err := validate.AppName(app); err != nil {
+		return nil, err
+	}
+	var (
+		snap *state.ReleaseSnapshot
+		raw  []byte
+		err  error
+	)
+	if releaseID != "" {
+		snap, raw, err = e.Store.LoadRelease(app, releaseID)
+	} else {
+		snap, raw, err = e.Store.PreviousRelease(app)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return e.Deploy(ctx, Request{
+		ManifestRaw: raw,
+		Image:       snap.Image,
+		LocalImage:  snap.LocalImage,
+		ImageUID:    snap.ImageUID,
+		ImageGID:    snap.ImageGID,
+		GitSHA:      snap.GitSHA,
+		EventName:   telemetry.EventRollback,
+	})
+}
+
+// SetMaintenance toggles 503 maintenance mode in Traefik without stopping running containers.
+func (e *Engine) SetMaintenance(ctx context.Context, app string, on bool) error {
+	if err := validate.AppName(app); err != nil {
+		return err
+	}
+	lock, err := e.Store.LockApp(app)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Unlock() }()
+
+	meta, err := e.Store.LoadMeta(app)
+	if err != nil {
+		return err
+	}
+	if meta.ActiveImage == "" {
+		return fmt.Errorf("app %q has not been deployed yet", app)
+	}
+	raw, err := e.Store.LoadManifest(app)
+	if err != nil {
+		return fmt.Errorf("load manifest for %q: %w", app, err)
+	}
+	m, err := manifest.Parse(raw)
+	if err != nil {
+		return err
+	}
+
+	var maxBody int64
+	if m.Ingress.MaxBodySize != "" {
+		maxBody, err = manifest.ParseByteSize(m.Ingress.MaxBodySize)
+		if err != nil {
+			return err
+		}
+	}
+
+	meta.Maintenance = on
+	if err := e.Traefik.WriteApp(traefik.RouteConfig{
+		App:          m.App,
+		Slot:         meta.ActiveSlot,
+		Domains:      m.Domains,
+		UpstreamPort: meta.ActivePort(),
+		Retry:        m.EffectiveStrategy() == manifest.StrategyRecreate,
+		MaxBodyBytes: maxBody,
+		Maintenance:  on,
+		TLS:          true,
+	}); err != nil {
+		return fmt.Errorf("update traefik route for maintenance=%v: %w", on, err)
+	}
+	return e.Store.SaveMeta(meta)
+}
+
+// Stop stops an app's running containers/timers and removes its Traefik route without deleting
+// Quadlet units, volumes, or secrets.
+func (e *Engine) Stop(ctx context.Context, app string) error {
+	if err := validate.AppName(app); err != nil {
+		return err
+	}
+	lock, err := e.Store.LockApp(app)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Unlock() }()
+
+	if _, err := e.Store.LoadMeta(app); err != nil {
+		return err
+	}
+	if e.Traefik != nil {
+		if err := e.Traefik.RemoveApp(app); err != nil {
+			return fmt.Errorf("remove traefik route: %w", err)
+		}
+	}
+	return e.stopExistingAppUnits(ctx, e.Backend.Systemd().UnitDir, app)
+}
+
+// Start starts a previously stopped app's addons, active web slot, workers, and cron timers,
+// waits for the web healthcheck, and restores its Traefik route.
+func (e *Engine) Start(ctx context.Context, app string) error {
+	if err := validate.AppName(app); err != nil {
+		return err
+	}
+	lock, err := e.Store.LockApp(app)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Unlock() }()
+
+	meta, err := e.Store.LoadMeta(app)
+	if err != nil {
+		return err
+	}
+	if meta.ActiveImage == "" {
+		return fmt.Errorf("app %q has not been deployed yet", app)
+	}
+	raw, err := e.Store.LoadManifest(app)
+	if err != nil {
+		return fmt.Errorf("load manifest for %q: %w", app, err)
+	}
+	m, err := manifest.Parse(raw)
+	if err != nil {
+		return err
+	}
+
+	sd := e.Backend.Systemd()
+	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
+		if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("start", quadlet.AddonServiceName(m.App, name))); err != nil {
+			return fmt.Errorf("start addon %q: %w", name, err)
+		}
+	}
+
+	webSvc := quadlet.WebServiceName(m.App, meta.ActiveSlot)
+	if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("start", webSvc)); err != nil {
+		return fmt.Errorf("start %s: %w", webSvc, err)
+	}
+	if _, err := e.waitHealthy(ctx, meta.ActivePort(), m.Web.Healthcheck, m.DeployTimeoutDuration()); err != nil {
+		return fmt.Errorf("healthcheck failed starting %s: %w", webSvc, err)
+	}
+
+	var maxBody int64
+	if m.Ingress.MaxBodySize != "" {
+		maxBody, err = manifest.ParseByteSize(m.Ingress.MaxBodySize)
+		if err != nil {
+			return err
+		}
+	}
+	if err := e.Traefik.WriteApp(traefik.RouteConfig{
+		App:          m.App,
+		Slot:         meta.ActiveSlot,
+		Domains:      m.Domains,
+		UpstreamPort: meta.ActivePort(),
+		Retry:        m.EffectiveStrategy() == manifest.StrategyRecreate,
+		MaxBodyBytes: maxBody,
+		Maintenance:  meta.Maintenance,
+		TLS:          true,
+	}); err != nil {
+		return fmt.Errorf("restore traefik route: %w", err)
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(m.Workers)) {
+		if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("restart", quadlet.WorkerServiceName(m.App, name))); err != nil {
+			return fmt.Errorf("start worker %q: %w", name, err)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(m.Cron)) {
+		if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(m.App, name))); err != nil {
+			return fmt.Errorf("enable cron timer %q: %w", name, err)
+		}
+	}
+	return nil
+}

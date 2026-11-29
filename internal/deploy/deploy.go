@@ -31,6 +31,7 @@ type Request struct {
 	ImageGID        int // auto-detected from image Config.User (default 0)
 	DeployID        string
 	GitSHA          string
+	EventName       string // optional override (e.g. telemetry.EventRollback)
 	RsyncMS         int64
 	BuildMS         int64
 	StageTransferMS int64
@@ -64,7 +65,7 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 	started := time.Now()
 	ev := telemetry.DeployEvent{
 		Timestamp:       started.UTC(),
-		Event:           telemetry.EventDeploy,
+		Event:           cmp.Or(req.EventName, telemetry.EventDeploy),
 		DeployID:        req.DeployID,
 		Image:           req.Image,
 		GitSHA:          req.GitSHA,
@@ -224,6 +225,7 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 		UpstreamPort: targetPort,
 		Retry:        strat == manifest.StrategyRecreate,
 		MaxBodyBytes: maxBody,
+		Maintenance:  meta.Maintenance,
 		TLS:          true,
 	}
 
@@ -267,6 +269,15 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 	}
 	if len(req.ManifestRaw) > 0 {
 		if err := e.Store.SaveManifest(m.App, req.ManifestRaw); err != nil {
+			return fail("state", err)
+		}
+		if _, err := e.Store.SaveRelease(m.App, state.ReleaseSnapshot{
+			Image:      req.Image,
+			LocalImage: req.LocalImage,
+			ImageUID:   req.ImageUID,
+			ImageGID:   req.ImageGID,
+			GitSHA:     req.GitSHA,
+		}, req.ManifestRaw, state.DefaultReleaseRetention); err != nil {
 			return fail("state", err)
 		}
 	}
