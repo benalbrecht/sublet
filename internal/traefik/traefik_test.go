@@ -17,6 +17,7 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 
 	err = w.WriteApp(RouteConfig{
 		App:          "myapp",
+		Slot:         "green",
 		Domains:      []string{"myapp.app.example.com", "alt.app.example.com"},
 		UpstreamPort: 18005,
 		Retry:        true,
@@ -42,6 +43,8 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 	s := string(raw)
 	for _, needle := range []string{
 		"Host(`myapp.app.example.com`) || Host(`alt.app.example.com`)",
+		"service: app-myapp-green",
+		"app-myapp-green:",
 		"http://127.0.0.1:18005",
 		"initialInterval: 200ms",
 		"maxRequestBodyBytes: 104857600",

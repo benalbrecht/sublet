@@ -1,6 +1,7 @@
 package quadlet
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -15,6 +16,8 @@ import (
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
+const DefaultLogMaxSize = "10mb"
+
 // RenderOptions supplies all inputs needed to deterministically generate Quadlet units for an app.
 type RenderOptions struct {
 	Manifest   *manifest.Manifest
@@ -25,6 +28,23 @@ type RenderOptions struct {
 	Slot       string // "blue" or "green"
 	HostPort   int    // 127.0.0.1:<HostPort> -> web.port
 	VolumeDir  string // host directory containing <volName>/ dirs (e.g. /srv/sublet/apps/<app>/volumes)
+	LogDir     string // optional host directory for k8s-file logs (e.g. /srv/sublet/telemetry/apps/<app>)
+	LogMaxSize string // optional max-size for k8s-file logs (defaults to "10mb")
+}
+
+// LogFiles returns all deterministic k8s-file log filenames rendered for m and slot.
+func LogFiles(m *manifest.Manifest, slot string) []string {
+	files := []string{fmt.Sprintf("web-%s.log", slot)}
+	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
+		files = append(files, fmt.Sprintf("addon-%s.log", name))
+	}
+	for _, name := range slices.Sorted(maps.Keys(m.Workers)) {
+		files = append(files, fmt.Sprintf("worker-%s.log", name))
+	}
+	for _, name := range slices.Sorted(maps.Keys(m.Cron)) {
+		files = append(files, fmt.Sprintf("cron-%s.log", name))
+	}
+	return files
 }
 
 // WebUnitFile returns the Quadlet filename for a web slot.
@@ -79,7 +99,7 @@ func RenderApp(opts RenderOptions) (map[string]string, error) {
 
 	for _, name := range addonNames {
 		addon := m.Addons[name]
-		units[fmt.Sprintf("app-%s-addon-%s.container", m.App, name)] = renderAddon(m, name, addon, uidMap, netLines, opts.VolumeDir)
+		units[fmt.Sprintf("app-%s-addon-%s.container", m.App, name)] = renderAddon(m, name, addon, uidMap, netLines, opts.VolumeDir, opts.LogDir, opts.LogMaxSize)
 	}
 
 	units[WebUnitFile(m.App, opts.Slot)] = renderWeb(opts, uidMap, netLines, addonNames, workerNames)
@@ -134,12 +154,16 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames, workerNa
 		b.WriteString(nl + "\n")
 	}
 	fmt.Fprintf(&b, "PublishPort=127.0.0.1:%d:%d\n", opts.HostPort, m.Web.Port)
+	writeLogOpts(&b, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("web-%s.log", opts.Slot))
 	writeHardeningAndCommon(&b, m.Env, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, opts.VolumeDir)
 	if m.Web.Command != "" {
 		fmt.Fprintf(&b, "Exec=%s\n", m.Web.Command)
 	}
 
 	b.WriteString("\n[Service]\nRestart=always\n")
+	if opts.LogDir != "" {
+		b.WriteString("UMask=0027\n")
+	}
 	fmt.Fprintf(&b, "TimeoutStopSec=%d\n", max(1, int(m.DrainTimeoutDuration().Seconds())))
 	writeResources(&b, m.Resources)
 
@@ -147,7 +171,7 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames, workerNa
 	return b.String()
 }
 
-func renderAddon(m *manifest.Manifest, name string, addon manifest.AddonConfig, uidMap string, netLines []string, volumeDir string) string {
+func renderAddon(m *manifest.Manifest, name string, addon manifest.AddonConfig, uidMap string, netLines []string, volumeDir, logDir, logMaxSize string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Unit]\nDescription=Sublet addon (%s/%s)\nAfter=network-online.target\n\n", m.App, name)
 	b.WriteString("[Container]\n")
@@ -157,11 +181,16 @@ func renderAddon(m *manifest.Manifest, name string, addon manifest.AddonConfig, 
 		b.WriteString(nl + "\n")
 	}
 	fmt.Fprintf(&b, "NetworkAlias=%s\n", name)
+	writeLogOpts(&b, logDir, logMaxSize, fmt.Sprintf("addon-%s.log", name))
 	writeHardeningAndCommon(&b, addon.Env, nil, addon.ParsedVolumes, volumeDir)
 	if addon.Command != "" {
 		fmt.Fprintf(&b, "Exec=%s\n", addon.Command)
 	}
-	b.WriteString("\n[Service]\nRestart=always\n\n[Install]\nWantedBy=default.target\n")
+	b.WriteString("\n[Service]\nRestart=always\n")
+	if logDir != "" {
+		b.WriteString("UMask=0027\n")
+	}
+	b.WriteString("\n[Install]\nWantedBy=default.target\n")
 	return b.String()
 }
 
@@ -191,10 +220,14 @@ func renderWorker(opts RenderOptions, name string, w manifest.WorkerConfig, uidM
 	for _, nl := range netLines {
 		b.WriteString(nl + "\n")
 	}
+	writeLogOpts(&b, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("worker-%s.log", name))
 	writeHardeningAndCommon(&b, m.Env, opts.Meta.ActiveSecrets, w.ParsedVolumes, opts.VolumeDir)
 	fmt.Fprintf(&b, "Exec=%s\n", w.Command)
 
 	b.WriteString("\n[Service]\nRestart=always\n")
+	if opts.LogDir != "" {
+		b.WriteString("UMask=0027\n")
+	}
 	writeResources(&b, m.Resources)
 	return b.String()
 }
@@ -224,12 +257,25 @@ func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig,
 	for _, nl := range netLines {
 		b.WriteString(nl + "\n")
 	}
+	writeLogOpts(&b, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("cron-%s.log", name))
 	writeHardeningAndCommon(&b, m.Env, opts.Meta.ActiveSecrets, c.ParsedVolumes, opts.VolumeDir)
 	fmt.Fprintf(&b, "Exec=%s\n", c.Command)
 
 	b.WriteString("\n[Service]\nType=oneshot\n")
+	if opts.LogDir != "" {
+		b.WriteString("UMask=0027\n")
+	}
 	writeResources(&b, m.Resources)
 	return b.String()
+}
+
+func writeLogOpts(b *strings.Builder, logDir, logMaxSize, filename string) {
+	if logDir == "" {
+		return
+	}
+	maxSize := cmp.Or(logMaxSize, DefaultLogMaxSize)
+	b.WriteString("LogDriver=k8s-file\n")
+	fmt.Fprintf(b, "PodmanArgs=--log-opt=path=%s --log-opt=max-size=%s\n", filepath.Join(logDir, filename), maxSize)
 }
 
 func renderCronTimer(app, name string, c manifest.CronConfig) string {

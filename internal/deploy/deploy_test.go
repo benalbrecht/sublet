@@ -17,6 +17,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/traefik"
 )
 
@@ -73,10 +74,17 @@ func newTestEngine(t *testing.T, fr *fakeRunner, rt roundTripFunc) (*Engine, str
 	}
 	t.Cleanup(func() { _ = tw.Close() })
 
+	tel, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tel.Close() })
+
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: homeDir, Runner: fr})
 	eng := &Engine{
 		Store:        store,
 		Traefik:      tw,
+		Telemetry:    tel,
 		Backend:      b,
 		Runner:       fr,
 		Secrets:      secrets.NewManager(b, fr),
@@ -170,10 +178,23 @@ volumes = ["uploads:/app/uploads"]
 		t.Fatal("active green slot Quadlet missing")
 	}
 
-	// Traefik points at green port.
+	// Traefik points at green port and slot-scoped service name.
 	routeRaw, err := os.ReadFile(filepath.Join(traefikDir, "myapp.yml"))
-	if err != nil || !strings.Contains(string(routeRaw), "18003") {
-		t.Fatalf("expected traefik route to point at green port 18003, got:\n%s", routeRaw)
+	if err != nil || !strings.Contains(string(routeRaw), "18003") || !strings.Contains(string(routeRaw), "app-myapp-green") {
+		t.Fatalf("expected traefik route to point at green port 18003 / app-myapp-green, got:\n%s", routeRaw)
+	}
+
+	// Telemetry wide events recorded both deploys and pre-created 0640 k8s-file logs.
+	events, err := eng.Telemetry.ReadDeploys("myapp", 10)
+	if err != nil || len(events) != 2 {
+		t.Fatalf("ReadDeploys = (%+v, %v), want 2 events", events, err)
+	}
+	if events[0].SlotFrom != state.SlotBlue || events[0].SlotTo != state.SlotGreen || events[0].SecretsPruned != 1 || events[0].HealthcheckAttempts != 2 {
+		t.Fatalf("unexpected wide event for second deploy: %+v", events[0])
+	}
+	logInfo, err := os.Stat(filepath.Join(eng.Telemetry.Dir(), "apps", "myapp", "web-green.log"))
+	if err != nil || logInfo.Mode().Perm() != 0o640 {
+		t.Fatalf("expected pre-created 0640 web-green.log, got err=%v mode=%v", err, logInfo)
 	}
 
 	// Obsolete secret was pruned while active secret remains.

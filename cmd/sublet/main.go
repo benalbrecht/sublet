@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"encoding/json/v2"
 	"flag"
 	"fmt"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/traefik"
 )
 
@@ -51,6 +53,8 @@ func run(ctx context.Context, args []string) error {
 		return runSecret(ctx, args[1:])
 	case "deploy":
 		return runDeploy(ctx, args[1:])
+	case "history":
+		return runHistory(args[1:])
 	case "doctor":
 		return fmt.Errorf("sublet doctor not yet implemented (see IMPLEMENTATION_PLAN.md v0.1 checklist)")
 	case "logs", "rm", "_server":
@@ -247,17 +251,24 @@ func runDeploy(ctx context.Context, args []string) error {
 	}
 	defer tw.Close()
 
+	tel, err := telemetry.Open(filepath.Join(*baseDir, "telemetry"))
+	if err != nil {
+		return err
+	}
+	defer tel.Close()
+
 	b, err := currentRootlessBackend()
 	if err != nil {
 		return err
 	}
 	runner := backend.ExecRunner{}
 	eng := &deploy.Engine{
-		Store:   store,
-		Traefik: tw,
-		Backend: b,
-		Runner:  runner,
-		Secrets: secrets.NewManager(b, runner),
+		Store:     store,
+		Traefik:   tw,
+		Telemetry: tel,
+		Backend:   b,
+		Runner:    runner,
+		Secrets:   secrets.NewManager(b, runner),
 	}
 	res, err := eng.Deploy(ctx, deploy.Request{
 		ManifestRaw: raw,
@@ -267,7 +278,68 @@ func runDeploy(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Deployed %s (%s -> slot=%s port=%d)\n", res.App, res.Strategy, res.ActiveSlot, res.ActivePort)
+	fmt.Printf("Deployed %s (%s -> slot=%s port=%d, %dms)\n", res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.DurationMS)
+	return nil
+}
+
+func runHistory(args []string) error {
+	fs := flag.NewFlagSet("history", flag.ContinueOnError)
+	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+	limit := fs.Int("limit", 20, "maximum number of deploy events to show")
+	asJSON := fs.Bool("json", false, "emit canonical deploy wide events as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	var app string
+	if fs.NArg() > 0 {
+		app = fs.Arg(0)
+	}
+
+	tel, err := telemetry.Open(filepath.Join(*baseDir, "telemetry"))
+	if err != nil {
+		return err
+	}
+	defer tel.Close()
+
+	events, err := tel.ReadDeploys(app, *limit)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		if events == nil {
+			events = []telemetry.DeployEvent{}
+		}
+		out, err := json.Marshal(events)
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(out))
+		return nil
+	}
+	if len(events) == 0 {
+		fmt.Println("No deploy history.")
+		return nil
+	}
+	fmt.Printf("%-20s %-16s %-8s %-11s %-12s %-8s %s\n", "TIMESTAMP", "APP", "RESULT", "STRATEGY", "SLOTS", "DURATION", "IMAGE/ERROR")
+	for _, ev := range events {
+		slots := ev.SlotTo
+		if ev.SlotFrom != "" && ev.SlotTo != "" {
+			slots = ev.SlotFrom + "->" + ev.SlotTo
+		}
+		detail := cmp.Or(ev.Image, "-")
+		if ev.Result != "ok" {
+			detail = fmt.Sprintf("[%s] %s", cmp.Or(ev.ErrorStage, "error"), ev.Error)
+		}
+		fmt.Printf("%-20s %-16s %-8s %-11s %-12s %-8s %s\n",
+			ev.Timestamp.Format("2006-01-02 15:04:05"),
+			ev.App,
+			ev.Result,
+			cmp.Or(ev.Strategy, "-"),
+			cmp.Or(slots, "-"),
+			fmt.Sprintf("%dms", ev.DurationMS),
+			detail,
+		)
+	}
 	return nil
 }
 
@@ -280,9 +352,10 @@ Usage:
 Commands:
   deploy    Deploy an app from sublet.toml
   status    Show deployed apps, active slots, and ports
+  history   Show canonical deploy wide events (--json for agents)
   secret    Manage versioned podman secrets (set, unset, ls)
   doctor    Verify host prerequisites (pending v0.1)
-  logs      Stream journalctl logs (pending v0.1)
+  logs      Stream container logs (pending v0.1)
   rm        Remove an app (pending v0.1)
   version   Print version`)
 }
