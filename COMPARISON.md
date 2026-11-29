@@ -107,7 +107,7 @@ Sublet is deliberately **not** trying to solve everything. Do **not** pick Suble
 1. **Multi-node scheduling or HA failover** — Sublet is single-host by design (use Uncloud, Kamal 2, Nomad, or k3s).
 2. **Adversarial multi-tenant SaaS hosting** — Shared-kernel user namespaces are strong blast-radius containment for your own / vibecoded apps, not a replacement for KVM microVMs (use Incus `--vm`, Firecracker, or Fly.io).
 3. **100+ apps on one VM** — `systemctl --user daemon-reload` runs `podman-system-generator` over every Quadlet on the host; Sublet targets 1–50 apps per VM.
-4. **Zero-FUSE raw build/filesystem speed in v0.1** — Rootless v0.1 pays `fuse-overlayfs` overhead on heavy builds and file-heavy containers (until v0.3's opt-in rootful kernel-`overlay` idmapped backend lands; persistent databases already bypass FUSE via direct `ext4`/`xfs` bind mounts).
+4. **Zero-FUSE container rootfs reads in v0.1** — Rootless v0.1 uses `fuse-overlayfs` for per-app `--uidmap`-shifted runtime layers, which adds syscall overhead on file-heavy container rootfs reads (e.g., `node_modules`). Persistent databases already bypass FUSE via direct `ext4`/`xfs` bind mounts, and **builds do not require rootful mode** (rootless builds can bypass FUSE via `RUN --mount=type=cache` and an isolated rootless native kernel `overlay` build store + loopback registry). Only zero-FUSE *runtime* multi-slice rootfs depends on v0.3's opt-in rootful idmapped-`overlay` backend.
 5. **A click-ops web UI** — Sublet is strictly SSH/CLI/MCP-first.
 
 ---
