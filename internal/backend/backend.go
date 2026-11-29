@@ -89,5 +89,5 @@ type Backend interface {
 	UIDOffsetForApp(appID int) int
 	ChownVolume(ctx context.Context, hostPath string, appUID, appGID, uidOffset int) error
 	NetworkDirectives(app string, multiContainer bool) []string
-	BuildScopeArgs(memLimit, cpuQuota string, buildOffset int) []string
+	BuildScopeArgs(memLimit, cpuQuota string) []string
 }
