@@ -1,28 +1,38 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json/v2"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/build"
 	"github.com/benalbrecht/sublet/internal/deploy"
+	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/secrets"
+	"github.com/benalbrecht/sublet/internal/sshclient"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/traefik"
+	"github.com/benalbrecht/sublet/internal/validate"
 )
 
 var version = "0.1.0-dev"
+
+const defaultDomainHook = "/etc/sublet/hooks/on_domains_changed"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -55,10 +65,16 @@ func run(ctx context.Context, args []string) error {
 		return runDeploy(ctx, args[1:])
 	case "history":
 		return runHistory(args[1:])
+	case "logs":
+		return runLogs(args[1:])
+	case "rm":
+		return runRemove(ctx, args[1:])
+	case "_build":
+		return runInternalBuild(ctx, args[1:])
+	case "_server":
+		return runInternalServer(ctx, args[1:])
 	case "doctor":
 		return fmt.Errorf("sublet doctor not yet implemented (see IMPLEMENTATION_PLAN.md v0.1 checklist)")
-	case "logs", "rm", "_server":
-		return fmt.Errorf("sublet %s not yet implemented (see IMPLEMENTATION_PLAN.md v0.1 checklist)", args[0])
 	default:
 		printUsage()
 		return fmt.Errorf("unknown command %q", args[0])
@@ -83,6 +99,46 @@ func currentRootlessBackend() (*backend.Rootless, error) {
 		HomeDir:    u.HomeDir,
 		Runner:     backend.ExecRunner{},
 	}), nil
+}
+
+func openEngine(baseDir string) (*deploy.Engine, func(), error) {
+	store, err := state.Open(baseDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	tw, err := traefik.Open(filepath.Join(baseDir, "traefik", "apps.d"))
+	if err != nil {
+		_ = store.Close()
+		return nil, nil, err
+	}
+	tel, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
+	if err != nil {
+		_ = tw.Close()
+		_ = store.Close()
+		return nil, nil, err
+	}
+	b, err := currentRootlessBackend()
+	if err != nil {
+		_ = tel.Close()
+		_ = tw.Close()
+		_ = store.Close()
+		return nil, nil, err
+	}
+	runner := backend.ExecRunner{}
+	eng := &deploy.Engine{
+		Store:     store,
+		Traefik:   tw,
+		Telemetry: tel,
+		Backend:   b,
+		Runner:    runner,
+		Secrets:   secrets.NewManager(b, runner),
+	}
+	cleanup := func() {
+		_ = tel.Close()
+		_ = tw.Close()
+		_ = store.Close()
+	}
+	return eng, cleanup, nil
 }
 
 func runStatus(args []string) error {
@@ -213,22 +269,25 @@ func runSecret(ctx context.Context, args []string) error {
 
 func runDeploy(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("deploy", flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory (local mode)")
+	host := fs.String("host", os.Getenv("SUBLET_HOST"), "remote Sublet server host (enables SSH rsync + _build + _server)")
+	builderUser := fs.String("builder-user", "sublet-builder", "remote SSH user for builds")
+	runtimeUser := fs.String("runtime-user", "sublet-runtime", "remote SSH user for runtime deploys")
+	sshPort := fs.Int("ssh-port", 0, "optional SSH port")
 	manifestPath := fs.String("file", "sublet.toml", "path to sublet.toml")
-	image := fs.String("image", "", "pre-built OCI image tag or digest (server-side build wiring pending in v0.1)")
+	image := fs.String("image", "", "pre-built OCI image tag or digest (skips remote build when set)")
+	tag := fs.String("tag", "", "release image tag / git sha (auto-generated when empty)")
 	localImage := fs.Bool("local", false, "treat image as locally built (emits Pull=never)")
 	if err := fs.Parse(args); err != nil {
 		return err
-	}
-	if *image == "" {
-		return fmt.Errorf("--image is required until server-side SSH rsync + podman build transport is wired (see IMPLEMENTATION_PLAN.md)")
 	}
 
 	absManifest, err := filepath.Abs(*manifestPath)
 	if err != nil {
 		return err
 	}
-	manifestRoot, err := os.OpenRoot(filepath.Dir(absManifest))
+	srcDir := filepath.Dir(absManifest)
+	manifestRoot, err := os.OpenRoot(srcDir)
 	if err != nil {
 		return err
 	}
@@ -238,47 +297,375 @@ func runDeploy(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-
-	store, err := state.Open(*baseDir)
+	m, err := manifest.Parse(raw)
 	if err != nil {
 		return err
 	}
-	defer store.Close()
 
-	tw, err := traefik.Open(filepath.Join(*baseDir, "traefik", "apps.d"))
+	if *host != "" {
+		return runRemoteDeploy(ctx, remoteDeployOptions{
+			Host:        *host,
+			BuilderUser: *builderUser,
+			RuntimeUser: *runtimeUser,
+			SSHPort:     *sshPort,
+			SrcDir:      srcDir,
+			Manifest:    m,
+			ManifestRaw: raw,
+			Image:       *image,
+			Tag:         *tag,
+		})
+	}
+
+	if *image == "" {
+		return fmt.Errorf("either --host (remote build & deploy) or --image (local deploy) is required")
+	}
+
+	eng, cleanup, err := openEngine(*baseDir)
 	if err != nil {
 		return err
 	}
-	defer tw.Close()
+	defer cleanup()
 
-	tel, err := telemetry.Open(filepath.Join(*baseDir, "telemetry"))
+	uid, gid, _ := build.InspectImageUser(ctx, eng.Backend, eng.Runner, *image)
+	res, err := eng.Deploy(ctx, deploy.Request{
+		ManifestRaw: raw,
+		Manifest:    m,
+		Image:       *image,
+		LocalImage:  *localImage,
+		ImageUID:    uid,
+		ImageGID:    gid,
+	})
 	if err != nil {
 		return err
 	}
-	defer tel.Close()
+	runDomainHookIfPresent(ctx, m.App, m.Domains)
+	fmt.Printf("Deployed %s (%s -> slot=%s port=%d, %dms)\n", res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.DurationMS)
+	return nil
+}
+
+type remoteDeployOptions struct {
+	Host        string
+	BuilderUser string
+	RuntimeUser string
+	SSHPort     int
+	SrcDir      string
+	Manifest    *manifest.Manifest
+	ManifestRaw []byte
+	Image       string
+	Tag         string
+}
+
+func runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) error {
+	client := &sshclient.Client{Port: opts.SSHPort}
+	runtimeTarget, err := sshclient.Target(opts.RuntimeUser, opts.Host)
+	if err != nil {
+		return err
+	}
+
+	releaseTag := opts.Tag
+	if releaseTag == "" {
+		releaseTag = detectGitSHA(opts.SrcDir)
+	}
+	if releaseTag == "" {
+		releaseTag = fmt.Sprintf("r%d", time.Now().UTC().Unix())
+	}
+
+	var (
+		rsyncMS   int64
+		buildMS   int64
+		stageName string
+		image     = cmp.Or(opts.Image, opts.Manifest.Build.Image)
+		localImg  bool
+	)
+
+	if image == "" {
+		builderTarget, err := sshclient.Target(opts.BuilderUser, opts.Host)
+		if err != nil {
+			return err
+		}
+		remoteSrc := filepath.Join("src", opts.Manifest.App)
+		rsyncMS, err = client.SyncSource(ctx, builderTarget, opts.SrcDir, remoteSrc)
+		if err != nil {
+			return err
+		}
+
+		buildArgs := []string{
+			"sublet", "_build",
+			"--app", opts.Manifest.App,
+			"--tag", releaseTag,
+			"--src", remoteSrc,
+			"--dockerfile", cmp.Or(opts.Manifest.Build.Dockerfile, "Dockerfile"),
+		}
+		if opts.Manifest.Build.Target != "" {
+			buildArgs = append(buildArgs, "--target", opts.Manifest.Build.Target)
+		}
+		buildOut, err := client.Run(ctx, builderTarget, nil, buildArgs...)
+		if err != nil {
+			return fmt.Errorf("remote _build failed: %w", err)
+		}
+		var bres build.Result
+		if err := json.Unmarshal([]byte(strings.TrimSpace(buildOut.Stdout)), &bres); err != nil {
+			return fmt.Errorf("decode remote _build response: %w (output: %s)", err, buildOut.Stdout)
+		}
+		image = bres.Image
+		stageName = bres.StageName
+		buildMS = bres.BuildMS
+		localImg = true
+
+		defer func() {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, _ = client.Run(cleanCtx, builderTarget, nil, "sublet", "_build", "--cleanup", stageName)
+		}()
+	}
+
+	serverArgs := []string{
+		"sublet", "_server", "deploy",
+		"--image", image,
+		"--git-sha", releaseTag,
+		"--rsync-ms", strconv.FormatInt(rsyncMS, 10),
+		"--build-ms", strconv.FormatInt(buildMS, 10),
+	}
+	if localImg {
+		serverArgs = append(serverArgs, "--local")
+	}
+	if stageName != "" {
+		serverArgs = append(serverArgs, "--stage", stageName)
+	}
+
+	srvOut, err := client.Run(ctx, runtimeTarget, bytes.NewReader(opts.ManifestRaw), serverArgs...)
+	if err != nil {
+		return fmt.Errorf("remote _server deploy failed: %w", err)
+	}
+	var dres deploy.Result
+	if err := json.Unmarshal([]byte(strings.TrimSpace(srvOut.Stdout)), &dres); err != nil {
+		fmt.Print(srvOut.Stdout)
+		return nil
+	}
+	fmt.Printf("Deployed %s (%s -> slot=%s port=%d, total=%dms rsync=%dms build=%dms transfer=%dms)\n",
+		dres.App, dres.Strategy, dres.ActiveSlot, dres.ActivePort,
+		dres.Event.DurationMS, dres.Event.RsyncMS, dres.Event.BuildMS, dres.Event.StageTransferMS)
+	return nil
+}
+
+func runInternalBuild(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("_build", flag.ContinueOnError)
+	app := fs.String("app", "", "app name")
+	tag := fs.String("tag", "", "image tag")
+	srcDir := fs.String("src", "", "source directory relative to builder home or absolute")
+	dockerfile := fs.String("dockerfile", "Dockerfile", "relative Dockerfile path")
+	target := fs.String("target", "", "optional multi-stage build target")
+	stageRoot := fs.String("stage-root", build.DefaultStageRoot, "ephemeral oci-stage directory")
+	cleanupName := fs.String("cleanup", "", "delete a staged directory under stage-root and exit")
+	memLimit := fs.String("memory", "2G", "build scope MemoryMax")
+	cpuQuota := fs.String("cpu", "200%", "build scope CPUQuota")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *cleanupName != "" {
+		return build.CleanupStage(*stageRoot, *cleanupName)
+	}
 
 	b, err := currentRootlessBackend()
 	if err != nil {
 		return err
 	}
-	runner := backend.ExecRunner{}
-	eng := &deploy.Engine{
-		Store:     store,
-		Traefik:   tw,
-		Telemetry: tel,
-		Backend:   b,
-		Runner:    runner,
-		Secrets:   secrets.NewManager(b, runner),
+	absSrc := *srcDir
+	if !filepath.IsAbs(absSrc) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		absSrc = filepath.Join(home, absSrc)
 	}
-	res, err := eng.Deploy(ctx, deploy.Request{
-		ManifestRaw: raw,
-		Image:       *image,
-		LocalImage:  *localImage,
+
+	builder := &build.Builder{Backend: b, Runner: backend.ExecRunner{}}
+	res, err := builder.BuildAndStage(ctx, build.Request{
+		App:        *app,
+		Tag:        *tag,
+		SrcDir:     absSrc,
+		Dockerfile: *dockerfile,
+		Target:     *target,
+		StageRoot:  *stageRoot,
+		MemLimit:   *memLimit,
+		CPUQuota:   *cpuQuota,
 	})
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Deployed %s (%s -> slot=%s port=%d, %dms)\n", res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.DurationMS)
+	out, err := json.Marshal(res)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	return nil
+}
+
+func runInternalServer(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: sublet _server <deploy|rm|status|history> [flags]")
+	}
+	switch args[0] {
+	case "deploy":
+		return runInternalServerDeploy(ctx, args[1:])
+	case "rm":
+		return runRemove(ctx, args[1:])
+	case "status":
+		return runStatus(args[1:])
+	case "history":
+		return runHistory(args[1:])
+	default:
+		return fmt.Errorf("unknown _server subcommand %q", args[0])
+	}
+}
+
+func runInternalServerDeploy(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("_server deploy", flag.ContinueOnError)
+	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+	stageRoot := fs.String("stage-root", build.DefaultStageRoot, "ephemeral oci-stage directory")
+	stageName := fs.String("stage", "", "staged OCI directory name under stage-root")
+	image := fs.String("image", "", "image tag to deploy")
+	localImage := fs.Bool("local", false, "emit Pull=never")
+	gitSHA := fs.String("git-sha", "", "git sha / release tag")
+	rsyncMS := fs.Int64("rsync-ms", 0, "client rsync duration in ms")
+	buildMS := fs.Int64("build-ms", 0, "builder build duration in ms")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	raw, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return fmt.Errorf("read manifest from stdin: %w", err)
+	}
+	m, err := manifest.Parse(raw)
+	if err != nil {
+		return err
+	}
+
+	eng, cleanup, err := openEngine(*baseDir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	var transferMS int64
+	if *stageName != "" {
+		transferMS, err = build.PullStagedImage(ctx, eng.Backend, eng.Runner, *stageRoot, *stageName, *image)
+		if err != nil {
+			return err
+		}
+	}
+
+	uid, gid, _ := build.InspectImageUser(ctx, eng.Backend, eng.Runner, *image)
+	res, err := eng.Deploy(ctx, deploy.Request{
+		ManifestRaw:     raw,
+		Manifest:        m,
+		Image:           *image,
+		LocalImage:      *localImage || *stageName != "",
+		ImageUID:        uid,
+		ImageGID:        gid,
+		GitSHA:          *gitSHA,
+		RsyncMS:         *rsyncMS,
+		BuildMS:         *buildMS,
+		StageTransferMS: transferMS,
+	})
+	if err != nil {
+		return err
+	}
+	runDomainHookIfPresent(ctx, m.App, m.Domains)
+
+	out, err := json.Marshal(res)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	return nil
+}
+
+func runRemove(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("rm", flag.ContinueOnError)
+	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+	purgeData := fs.Bool("purge-data", false, "permanently delete /srv/sublet/apps/<app> including persistent volumes")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: sublet rm [--purge-data] <app>")
+	}
+	app := fs.Arg(0)
+
+	eng, cleanup, err := openEngine(*baseDir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	if err := eng.Remove(ctx, app, *purgeData); err != nil {
+		return err
+	}
+	runDomainHookIfPresent(ctx, app, nil)
+	if *purgeData {
+		fmt.Printf("Removed %s (data purged)\n", app)
+	} else {
+		fmt.Printf("Removed %s (volumes preserved under %s/apps/%s/volumes)\n", app, *baseDir, app)
+	}
+	return nil
+}
+
+func runLogs(args []string) error {
+	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
+	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+	svc := fs.String("service", "", "service log name without .log (defaults to active web slot, e.g. web-blue, worker-default, addon-redis)")
+	lines := fs.Int("lines", 100, "number of trailing log lines to print")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: sublet logs [--service <name>] [--lines N] <app>")
+	}
+	app := fs.Arg(0)
+	if err := validate.AppName(app); err != nil {
+		return err
+	}
+
+	logName := *svc
+	if logName == "" {
+		store, err := state.Open(*baseDir)
+		if err != nil {
+			return err
+		}
+		meta, err := store.LoadMeta(app)
+		_ = store.Close()
+		if err != nil {
+			return err
+		}
+		logName = "web-" + cmp.Or(meta.ActiveSlot, state.SlotBlue)
+	}
+	if strings.ContainsAny(logName, "/\\\x00") || strings.Contains(logName, "..") {
+		return fmt.Errorf("invalid service log name %q", logName)
+	}
+	if !strings.HasSuffix(logName, ".log") {
+		logName += ".log"
+	}
+
+	root, err := os.OpenRoot(filepath.Join(*baseDir, "telemetry", "apps", app))
+	if err != nil {
+		return fmt.Errorf("open logs for %q: %w", app, err)
+	}
+	defer root.Close()
+
+	raw, err := root.ReadFile(logName)
+	if err != nil {
+		return fmt.Errorf("read %s for %q: %w", logName, app, err)
+	}
+	allLines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	if *lines > 0 && len(allLines) > *lines {
+		allLines = allLines[len(allLines)-*lines:]
+	}
+	for _, line := range allLines {
+		fmt.Println(line)
+	}
 	return nil
 }
 
@@ -343,6 +730,32 @@ func runHistory(args []string) error {
 	return nil
 }
 
+func runDomainHookIfPresent(ctx context.Context, app string, domains []string) {
+	hook := cmp.Or(os.Getenv("SUBLET_DOMAINS_HOOK"), defaultDomainHook)
+	fi, err := os.Stat(hook)
+	if err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
+		return
+	}
+	args := append([]string{app}, domains...)
+	cmd := exec.CommandContext(ctx, hook, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "sublet: warning: domain hook %s failed: %v (%s)\n", hook, err, strings.TrimSpace(string(out)))
+	}
+}
+
+func detectGitSHA(dir string) string {
+	cmd := exec.Command("git", "-C", dir, "rev-parse", "--short=7", "HEAD")
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	sha := strings.ToLower(strings.TrimSpace(string(out)))
+	if build.ValidateTag(sha) != nil {
+		return ""
+	}
+	return sha
+}
+
 func printUsage() {
 	fmt.Println(`sublet — rootless-first Podman PaaS engine
 
@@ -350,12 +763,12 @@ Usage:
   sublet <command> [flags]
 
 Commands:
-  deploy    Deploy an app from sublet.toml
+  deploy    Build and deploy an app from sublet.toml (--host for remote SSH deploy)
   status    Show deployed apps, active slots, and ports
   history   Show canonical deploy wide events (--json for agents)
+  logs      Read container k8s-file logs for an app
+  rm        Stop and remove an app (--purge-data to delete volumes)
   secret    Manage versioned podman secrets (set, unset, ls)
   doctor    Verify host prerequisites (pending v0.1)
-  logs      Stream container logs (pending v0.1)
-  rm        Remove an app (pending v0.1)
   version   Print version`)
 }

@@ -40,6 +40,7 @@ type Manifest struct {
 
 type BuildConfig struct {
 	Dockerfile string `toml:"dockerfile"`
+	Target     string `toml:"target"`
 	Image      string `toml:"image"`
 }
 
@@ -151,6 +152,11 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 		m.Build.Dockerfile = cmp.Or(m.Build.Dockerfile, "Dockerfile")
 		if err := validate.RelativePath(m.Build.Dockerfile); err != nil {
 			return fmt.Errorf("build.dockerfile: %w", err)
+		}
+		if m.Build.Target != "" {
+			if err := validate.ServiceName(m.Build.Target); err != nil {
+				return fmt.Errorf("build.target: %w", err)
+			}
 		}
 	}
 

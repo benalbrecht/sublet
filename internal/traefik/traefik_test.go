@@ -45,6 +45,7 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 		"Host(`myapp.app.example.com`) || Host(`alt.app.example.com`)",
 		"service: app-myapp-green",
 		"app-myapp-green:",
+		"tls: {}",
 		"http://127.0.0.1:18005",
 		"initialInterval: 200ms",
 		"maxRequestBodyBytes: 104857600",

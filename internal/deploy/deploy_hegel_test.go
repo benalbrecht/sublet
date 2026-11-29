@@ -431,6 +431,7 @@ func TestHegelDeployStateMachine(t *testing.T) {
 				return httpResp(http.StatusServiceUnavailable), nil
 			})},
 			PollInterval: 2 * time.Millisecond,
+			CutoverDelay: -1,
 		}
 		sm.unitDir = b.Systemd().UnitDir
 		sm.traefikDir = traefikDir
