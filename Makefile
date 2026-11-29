@@ -3,6 +3,7 @@ BIN_DIR ?= bin
 DIST_DIR ?= dist
 VERSION ?= 0.1.0
 TRAEFIK_VERSION ?= 3.8.0
+TRAEFIK_SHA256 ?= 266f4b02a3c9d16880c6d913053c6358df8163e296b6f0899ed4544d0a742bd6
 NFPM ?= $(shell command -v nfpm 2>/dev/null || echo $(HOME)/go/bin/nfpm)
 
 SUBLET_VM ?= debian@192.168.0.102
@@ -20,11 +21,18 @@ build-linux:
 	mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o $(BIN_DIR)/sublet-linux-amd64 ./cmd/sublet
 
-## Download official Traefik v3 linux/amd64 binary and LICENSE.md into bin/ for companion .deb packaging.
+## Download and SHA256-verify official Traefik v3 linux/amd64 binary and LICENSE.md into bin/ for companion .deb packaging.
 $(BIN_DIR)/traefik-linux-amd64 $(BIN_DIR)/traefik-LICENSE.md:
 	mkdir -p $(BIN_DIR)
 	curl -fsSL "https://github.com/traefik/traefik/releases/download/v$(TRAEFIK_VERSION)/traefik_v$(TRAEFIK_VERSION)_linux_amd64.tar.gz" \
-		| tar -xz -C $(BIN_DIR) traefik LICENSE.md
+		-o "$(BIN_DIR)/traefik_v$(TRAEFIK_VERSION)_linux_amd64.tar.gz"
+	@if command -v sha256sum >/dev/null 2>&1; then \
+		echo "$(TRAEFIK_SHA256)  $(BIN_DIR)/traefik_v$(TRAEFIK_VERSION)_linux_amd64.tar.gz" | sha256sum -c -; \
+	else \
+		echo "$(TRAEFIK_SHA256)  $(BIN_DIR)/traefik_v$(TRAEFIK_VERSION)_linux_amd64.tar.gz" | shasum -a 256 -c -; \
+	fi
+	tar -xzf "$(BIN_DIR)/traefik_v$(TRAEFIK_VERSION)_linux_amd64.tar.gz" -C $(BIN_DIR) traefik LICENSE.md
+	rm -f "$(BIN_DIR)/traefik_v$(TRAEFIK_VERSION)_linux_amd64.tar.gz"
 	mv $(BIN_DIR)/traefik $(BIN_DIR)/traefik-linux-amd64
 	mv $(BIN_DIR)/LICENSE.md $(BIN_DIR)/traefik-LICENSE.md
 	chmod 0755 $(BIN_DIR)/traefik-linux-amd64

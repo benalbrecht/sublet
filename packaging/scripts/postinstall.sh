@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 
+if [ "${1:-}" != "configure" ]; then
+  exit 0
+fi
+
 # 1. Create system accounts (sublet-ingress, sublet-stats) and login/lingered accounts (UID >= 1000).
 systemd-sysusers /usr/lib/sysusers.d/sublet.conf
 id -u sublet-builder >/dev/null 2>&1 || useradd -m -s /bin/bash sublet-builder
