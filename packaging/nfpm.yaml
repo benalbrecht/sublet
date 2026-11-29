@@ -1,0 +1,44 @@
+name: sublet
+arch: amd64
+platform: linux
+version: "${VERSION}"
+section: admin
+priority: optional
+maintainer: "Sublet Maintainers"
+description: "SSH-first, rootless-first Podman PaaS engine (Traefik v3 + UID-sliced Quadlets)"
+homepage: "https://github.com/benalbrecht/sublet"
+
+depends:
+  - podman (>= 5.4)
+  - fuse-overlayfs
+  - passt
+  - uidmap
+  - dbus-user-session
+  - nftables
+  - acl
+  - rsync
+  - systemd
+
+recommends:
+  - sublet-traefik
+
+contents:
+  - src: ./bin/sublet-linux-amd64
+    dst: /usr/bin/sublet
+    file_info:
+      mode: 0755
+  - src: ./packaging/sysusers.d/sublet.conf
+    dst: /usr/lib/sysusers.d/sublet.conf
+    file_info:
+      mode: 0644
+  - src: ./packaging/tmpfiles.d/sublet.conf
+    dst: /usr/lib/tmpfiles.d/sublet.conf
+    file_info:
+      mode: 0644
+  - src: ./packaging/systemd/user-delegate.conf
+    dst: /usr/lib/systemd/system/user@.service.d/sublet-delegate.conf
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: ./packaging/scripts/postinstall.sh

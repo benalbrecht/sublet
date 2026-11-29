@@ -1,11 +1,15 @@
 GO ?= go
 BIN_DIR ?= bin
+DIST_DIR ?= dist
+VERSION ?= 0.1.0
+TRAEFIK_VERSION ?= 3.8.0
+NFPM ?= $(shell command -v nfpm 2>/dev/null || echo $(HOME)/go/bin/nfpm)
 
 SUBLET_VM ?= debian@192.168.0.102
 VM_DIR    ?= ~/sublet
 VM_PATH   := /usr/local/go/bin:$$HOME/go/bin:$$PATH
 
-.PHONY: build build-linux vet test test-unit test-podman test-isolation vm-sync vm-test clean
+.PHONY: build build-linux deb deb-traefik debs vet test test-unit test-podman test-isolation vm-sync vm-install-deb vm-test clean
 
 ## Compile all Go packages for the current host.
 build:
@@ -14,7 +18,30 @@ build:
 ## Cross-compile a static linux/amd64 binary for deployment to Debian servers.
 build-linux:
 	mkdir -p $(BIN_DIR)
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="-s -w" -o $(BIN_DIR)/sublet-linux-amd64 ./cmd/sublet
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o $(BIN_DIR)/sublet-linux-amd64 ./cmd/sublet
+
+## Download official Traefik v3 linux/amd64 binary and LICENSE.md into bin/ for companion .deb packaging.
+$(BIN_DIR)/traefik-linux-amd64 $(BIN_DIR)/traefik-LICENSE.md:
+	mkdir -p $(BIN_DIR)
+	curl -fsSL "https://github.com/traefik/traefik/releases/download/v$(TRAEFIK_VERSION)/traefik_v$(TRAEFIK_VERSION)_linux_amd64.tar.gz" \
+		| tar -xz -C $(BIN_DIR) traefik LICENSE.md
+	mv $(BIN_DIR)/traefik $(BIN_DIR)/traefik-linux-amd64
+	mv $(BIN_DIR)/LICENSE.md $(BIN_DIR)/traefik-LICENSE.md
+	chmod 0755 $(BIN_DIR)/traefik-linux-amd64
+	chmod 0644 $(BIN_DIR)/traefik-LICENSE.md
+
+## Build the sublet Debian package (requires nfpm).
+deb: build-linux
+	mkdir -p $(DIST_DIR)
+	VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm.yaml --packager deb --target $(DIST_DIR)/
+
+## Build the sublet-traefik companion Debian package (requires nfpm).
+deb-traefik: $(BIN_DIR)/traefik-linux-amd64 $(BIN_DIR)/traefik-LICENSE.md
+	mkdir -p $(DIST_DIR)
+	TRAEFIK_VERSION=$(TRAEFIK_VERSION) $(NFPM) package --config packaging/nfpm-traefik.yaml --packager deb --target $(DIST_DIR)/
+
+## Build both sublet and sublet-traefik Debian packages.
+debs: deb deb-traefik
 
 ## Run static Go analysis.
 vet:
@@ -39,11 +66,16 @@ test-isolation:
 
 ## Sync local repository to the Debian 13 test VM.
 vm-sync:
-	rsync -az --delete --exclude '.git' --exclude '$(BIN_DIR)/' ./ $(SUBLET_VM):$(VM_DIR)/
+	rsync -az --delete --exclude '.git' --exclude '$(BIN_DIR)/' --exclude '$(DIST_DIR)/' ./ $(SUBLET_VM):$(VM_DIR)/
+
+## Copy and install both .deb packages on the Debian 13 test VM.
+vm-install-deb: debs
+	scp $(DIST_DIR)/sublet_$(VERSION)_amd64.deb $(DIST_DIR)/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb $(SUBLET_VM):/tmp/
+	ssh $(SUBLET_VM) 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/sublet_$(VERSION)_amd64.deb /tmp/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb && rm -f /tmp/sublet_$(VERSION)_amd64.deb /tmp/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb'
 
 ## Run build, vet, and all test tiers on the Debian 13 test VM.
 vm-test: vm-sync
 	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && cd $(VM_DIR) && make build vet test-unit test-podman test-isolation'
 
 clean:
-	rm -rf $(BIN_DIR)
+	rm -rf $(BIN_DIR) $(DIST_DIR)
