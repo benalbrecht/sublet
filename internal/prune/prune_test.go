@@ -1,0 +1,138 @@
+package prune
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/state"
+)
+
+type fakePruneRunner struct {
+	imagesStdout  string
+	secretsStdout string
+	removedImages []string
+	removedSecs   []string
+	prunedDangle  bool
+}
+
+func (f *fakePruneRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, error) {
+	if cmd.Name == "podman" && len(cmd.Args) > 0 {
+		switch cmd.Args[0] {
+		case "images":
+			return backend.Result{Stdout: f.imagesStdout}, nil
+		case "rmi":
+			f.removedImages = append(f.removedImages, cmd.Args[1])
+		case "image":
+			if len(cmd.Args) >= 2 && cmd.Args[1] == "prune" {
+				f.prunedDangle = true
+			}
+		case "secret":
+			if len(cmd.Args) >= 2 && cmd.Args[1] == "ls" {
+				return backend.Result{Stdout: f.secretsStdout}, nil
+			}
+			if len(cmd.Args) >= 3 && cmd.Args[1] == "rm" {
+				f.removedSecs = append(f.removedSecs, cmd.Args[2])
+			}
+		}
+	}
+	return backend.Result{}, nil
+}
+
+func TestPruneBuilderKeepsLatestPerAppAndSweepsStaleStages(t *testing.T) {
+	stageRoot := t.TempDir()
+	staleDir := filepath.Join(stageRoot, "app1-oldsha")
+	freshDir := filepath.Join(stageRoot, "app1-newsha")
+	_ = os.Mkdir(staleDir, 0o750)
+	_ = os.Mkdir(freshDir, 0o750)
+	oldTime := time.Now().Add(-3 * time.Hour)
+	_ = os.Chtimes(staleDir, oldTime, oldTime)
+
+	fr := &fakePruneRunner{
+		imagesStdout: strings.Join([]string{
+			"localhost/sublet-app1:v1\t1000",
+			"localhost/sublet-app1:v2\t2000",
+			"localhost/sublet-app1:v3\t3000",
+			"localhost/sublet-app2:v1\t1500",
+			"docker.io/library/redis:7-alpine\t500",
+		}, "\n") + "\n",
+	}
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+
+	rep, err := PruneBuilder(t.Context(), b, fr, stageRoot, time.Hour)
+	if err != nil {
+		t.Fatalf("PruneBuilder failed: %v", err)
+	}
+	if !slices.Equal(rep.RemovedImages, []string{"localhost/sublet-app1:v1", "localhost/sublet-app1:v2"}) {
+		t.Fatalf("RemovedImages = %v, want v1 & v2 only", rep.RemovedImages)
+	}
+	if !slices.Equal(rep.RemovedStages, []string{"app1-oldsha"}) {
+		t.Fatalf("RemovedStages = %v, want [app1-oldsha]", rep.RemovedStages)
+	}
+	if !fr.prunedDangle {
+		t.Fatal("expected podman image prune -f")
+	}
+	if _, err := os.Stat(freshDir); err != nil {
+		t.Fatal("fresh stage dir should not have been removed")
+	}
+}
+
+func TestPruneRuntimeKeepsRollbackTagsAndPrunesOrphanedSecrets(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	meta, _, err := store.EnsureApp("myapp", func(id int) int { return (id-1)*65536 + 1 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.ActiveImage = "localhost/sublet-myapp:v4"
+	meta.ActiveSecrets["API_KEY"] = "myapp_API_KEY_new22222"
+	if err := store.SaveMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+	for _, tag := range []string{"v1", "v2", "v3", "v4"} {
+		_, err := store.SaveRelease("myapp", state.ReleaseSnapshot{
+			Image: "localhost/sublet-myapp:" + tag,
+		}, []byte("app = \"myapp\"\ndomains = [\"myapp.example.com\"]\n[web]\nport = 3000\n"), 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fr := &fakePruneRunner{
+		imagesStdout: strings.Join([]string{
+			"localhost/sublet-myapp:v1\t1000",
+			"localhost/sublet-myapp:v2\t2000",
+			"localhost/sublet-myapp:v3\t3000",
+			"localhost/sublet-myapp:v4\t4000",
+			"localhost/sublet-deleted:v1\t500",
+		}, "\n") + "\n",
+		secretsStdout: "myapp_API_KEY_old11111\nmyapp_API_KEY_new22222\nother_KEY_33333333\n",
+	}
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir()})
+
+	// keepRollbackN=2 -> keeps v4 and v3, removes v2, v1, and deleted app image.
+	rep, err := PruneRuntime(t.Context(), b, fr, store, 2)
+	if err != nil {
+		t.Fatalf("PruneRuntime failed: %v", err)
+	}
+	wantRemoved := []string{
+		"localhost/sublet-deleted:v1",
+		"localhost/sublet-myapp:v1",
+		"localhost/sublet-myapp:v2",
+	}
+	if !slices.Equal(rep.RemovedImages, wantRemoved) {
+		t.Fatalf("RemovedImages = %v, want %v", rep.RemovedImages, wantRemoved)
+	}
+	if !slices.Equal(rep.PrunedSecrets, []string{"myapp_API_KEY_old11111"}) {
+		t.Fatalf("PrunedSecrets = %v, want [myapp_API_KEY_old11111]", rep.PrunedSecrets)
+	}
+}

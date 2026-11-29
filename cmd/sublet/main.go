@@ -24,6 +24,8 @@ import (
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/mcp"
+	"github.com/benalbrecht/sublet/internal/prune"
+	"github.com/benalbrecht/sublet/internal/registry"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/sshclient"
 	"github.com/benalbrecht/sublet/internal/state"
@@ -63,6 +65,8 @@ func run(ctx context.Context, args []string) error {
 		return runStatus(args[1:])
 	case "secret":
 		return runSecret(ctx, args[1:])
+	case "registry":
+		return runRegistry(ctx, args[1:])
 	case "deploy":
 		return runDeploy(ctx, args[1:])
 	case "rollback":
@@ -87,6 +91,8 @@ func run(ctx context.Context, args []string) error {
 		return runRemove(ctx, args[1:])
 	case "_build":
 		return runInternalBuild(ctx, args[1:])
+	case "_prune":
+		return runInternalPrune(ctx, args[1:])
 	case "_server":
 		return runInternalServer(ctx, args[1:])
 	case "doctor":
@@ -1035,6 +1041,138 @@ func runMCP(ctx context.Context, args []string) error {
 	return srv.ServeStdio(ctx, os.Stdin, os.Stdout)
 }
 
+func runRegistry(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: sublet registry {login|logout} [flags] <registry>")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("registry "+sub, flag.ContinueOnError)
+	host := fs.String("host", os.Getenv("SUBLET_HOST"), "remote Sublet host (configures both sublet-builder and sublet-runtime)")
+	builderUser := fs.String("builder-user", "sublet-builder", "remote SSH user for builds")
+	runtimeUser := fs.String("runtime-user", "sublet-runtime", "remote SSH user for runtime")
+	sshPort := fs.Int("ssh-port", 0, "optional SSH port")
+	username := fs.String("username", "", "registry username (required for login)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: sublet registry %s [--username USER] [--host HOST] <registry>", sub)
+	}
+	reg := fs.Arg(0)
+
+	switch sub {
+	case "login":
+		if *username == "" {
+			return fmt.Errorf("--username is required (pipe password on stdin)")
+		}
+		if err := registry.ValidateRegistry(reg); err != nil {
+			return err
+		}
+		if err := registry.ValidateUsername(*username); err != nil {
+			return err
+		}
+		pwBytes, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return fmt.Errorf("read registry password from stdin: %w", err)
+		}
+		password := strings.TrimRight(string(pwBytes), "\r\n")
+		if password == "" {
+			return fmt.Errorf("registry password must be provided via stdin (e.g. echo \"$TOKEN\" | sublet registry login --username USER %s)", reg)
+		}
+		if *host != "" {
+			client := &sshclient.Client{Port: *sshPort}
+			for _, u := range []string{*builderUser, *runtimeUser} {
+				target, err := sshclient.Target(u, *host)
+				if err != nil {
+					return err
+				}
+				if _, err := client.Run(ctx, target, strings.NewReader(password+"\n"), "sublet", "registry", "login", "--username", *username, reg); err != nil {
+					return fmt.Errorf("remote registry login for %s: %w", u, err)
+				}
+			}
+			fmt.Printf("Logged in to %s on %s (builder + runtime)\n", reg, *host)
+			return nil
+		}
+		b, err := currentRootlessBackend()
+		if err != nil {
+			return err
+		}
+		if err := registry.Login(ctx, b, backend.ExecRunner{}, reg, *username, password); err != nil {
+			return err
+		}
+		fmt.Printf("Logged in to %s as %s\n", reg, *username)
+		return nil
+
+	case "logout":
+		if err := registry.ValidateRegistry(reg); err != nil {
+			return err
+		}
+		if *host != "" {
+			client := &sshclient.Client{Port: *sshPort}
+			for _, u := range []string{*builderUser, *runtimeUser} {
+				target, err := sshclient.Target(u, *host)
+				if err != nil {
+					return err
+				}
+				_, _ = client.Run(ctx, target, nil, "sublet", "registry", "logout", reg)
+			}
+			fmt.Printf("Logged out of %s on %s (builder + runtime)\n", reg, *host)
+			return nil
+		}
+		b, err := currentRootlessBackend()
+		if err != nil {
+			return err
+		}
+		if err := registry.Logout(ctx, b, backend.ExecRunner{}, reg); err != nil {
+			return err
+		}
+		fmt.Printf("Logged out of %s\n", reg)
+		return nil
+	default:
+		return fmt.Errorf("unknown registry subcommand %q (expected login or logout)", sub)
+	}
+}
+
+func runInternalPrune(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("_prune", flag.ContinueOnError)
+	role := fs.String("role", "", "prune role: builder or runtime")
+	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory (runtime role)")
+	stageRoot := fs.String("stage-root", build.DefaultStageRoot, "oci-stage directory (builder role)")
+	keepN := fs.Int("keep", prune.DefaultKeepRollbackTags, "number of rollback image tags to retain per app (runtime role)")
+	maxStageAge := fs.Duration("max-stage-age", prune.DefaultMaxStageAge, "delete orphaned oci-stage dirs older than this (builder role)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	b, err := currentRootlessBackend()
+	if err != nil {
+		return err
+	}
+	var rep *prune.Report
+	switch *role {
+	case "builder":
+		rep, err = prune.PruneBuilder(ctx, b, backend.ExecRunner{}, *stageRoot, *maxStageAge)
+	case "runtime":
+		store, openErr := state.Open(*baseDir)
+		if openErr != nil {
+			return openErr
+		}
+		defer store.Close()
+		rep, err = prune.PruneRuntime(ctx, b, backend.ExecRunner{}, store, *keepN)
+	default:
+		return fmt.Errorf("invalid --role %q: expected builder or runtime", *role)
+	}
+	if err != nil {
+		return err
+	}
+	out, err := json.Marshal(rep)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
+	return nil
+}
+
 func runDoctor(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
@@ -1091,6 +1229,7 @@ Commands:
   logs         Read container k8s-file logs for an app
   rm           Stop and remove an app (--purge-data to delete volumes)
   secret       Manage versioned podman secrets (set, unset, ls, import < .env)
+  registry     Authenticate Podman against private OCI registries (login, logout)
   doctor       Verify host prerequisites (--json for automation)
   mcp          Start the agent-safe stdio MCP server
   version      Print version`)

@@ -52,11 +52,24 @@ EOF
 fi
 chown -R sublet-runtime:sublet-runtime /home/sublet-runtime/.config
 
-# 5. Reload systemd for cgroup v2 delegation and enable linger for rootless systemd --user.
+# 5. Reload systemd for cgroup v2 delegation, enable linger, and enable daily user prune timers.
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
   loginctl enable-linger sublet-builder || true
   loginctl enable-linger sublet-runtime || true
+
+  for spec in "sublet-builder:sublet-prune-builder.timer" "sublet-runtime:sublet-prune-runtime.timer"; do
+    u="${spec%%:*}"
+    timer="${spec#*:}"
+    uid="$(id -u "$u")"
+    wants="/home/${u}/.config/systemd/user/timers.target.wants"
+    install -d -o "$u" -g "$u" -m 0755 "/home/${u}/.config/systemd" "/home/${u}/.config/systemd/user" "$wants"
+    ln -sf "/usr/lib/systemd/user/${timer}" "${wants}/${timer}"
+    chown -h "${u}:${u}" "${wants}/${timer}"
+    if [ -S "/run/user/${uid}/bus" ]; then
+      su -s /bin/sh "$u" -c "XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user start ${timer}" || true
+    fi
+  done
 fi
 
 # 6. Install and load nftables LAN/host egress isolation for sublet-runtime and sublet-builder.
