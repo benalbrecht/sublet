@@ -1,0 +1,93 @@
+package backend
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os/exec"
+)
+
+// Cmd describes an external command invocation executed via Runner.
+type Cmd struct {
+	Name  string
+	Args  []string
+	Env   []string
+	Dir   string
+	Stdin io.Reader
+}
+
+// Result holds captured command output.
+type Result struct {
+	Stdout string
+	Stderr string
+}
+
+// Runner abstracts command execution so Tier 1 tests can verify orchestration
+// without Podman or systemd installed.
+type Runner interface {
+	Run(ctx context.Context, cmd Cmd) (Result, error)
+}
+
+// ExecRunner executes commands against the local OS.
+type ExecRunner struct{}
+
+func (ExecRunner) Run(ctx context.Context, c Cmd) (Result, error) {
+	cmd := exec.CommandContext(ctx, c.Name, c.Args...)
+	if len(c.Env) > 0 {
+		cmd.Env = append(cmd.Environ(), c.Env...)
+	}
+	if c.Dir != "" {
+		cmd.Dir = c.Dir
+	}
+	if c.Stdin != nil {
+		cmd.Stdin = c.Stdin
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	res := Result{Stdout: stdout.String(), Stderr: stderr.String()}
+	if err != nil {
+		return res, fmt.Errorf("%s %v failed: %w (stderr: %s)", c.Name, c.Args, err, res.Stderr)
+	}
+	return res, nil
+}
+
+// SystemdTarget captures mode-specific systemd invocation details.
+type SystemdTarget struct {
+	UserMode bool
+	UnitDir  string
+	Env      []string
+}
+
+// SystemctlCmd constructs a systemctl command for this target.
+func (t SystemdTarget) SystemctlCmd(args ...string) Cmd {
+	full := make([]string, 0, len(args)+1)
+	if t.UserMode {
+		full = append(full, "--user")
+	}
+	full = append(full, args...)
+	return Cmd{Name: "systemctl", Args: full, Env: t.Env}
+}
+
+// JournalctlCmd constructs a journalctl command for this target.
+func (t SystemdTarget) JournalctlCmd(args ...string) Cmd {
+	full := make([]string, 0, len(args)+1)
+	if t.UserMode {
+		full = append(full, "--user")
+	}
+	full = append(full, args...)
+	return Cmd{Name: "journalctl", Args: full, Env: t.Env}
+}
+
+// Backend isolates the four runtime differences between Rootless (v0.1 default)
+// and Rootful (v0.3 opt-in) modes.
+type Backend interface {
+	Mode() string
+	Systemd() SystemdTarget
+	UIDOffsetForApp(appID int) int
+	ChownVolume(ctx context.Context, hostPath string, appUID, appGID, uidOffset int) error
+	NetworkDirectives(app string, multiContainer bool) []string
+	BuildScopeArgs(memLimit, cpuQuota string, buildOffset int) []string
+}

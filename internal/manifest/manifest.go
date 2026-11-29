@@ -1,0 +1,450 @@
+package manifest
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+
+	"github.com/benalbrecht/sublet/internal/validate"
+)
+
+// Strategy selects how traffic transitions during a deploy.
+type Strategy string
+
+const (
+	StrategyBlueGreen Strategy = "blue-green"
+	StrategyRecreate  Strategy = "recreate"
+)
+
+// Manifest represents an application's sublet.toml file.
+type Manifest struct {
+	App       string                  `toml:"app"`
+	Domains   []string                `toml:"domains"`
+	Build     BuildConfig             `toml:"build"`
+	Env       map[string]string       `toml:"env"`
+	Deploy    DeployConfig            `toml:"deploy"`
+	Resources ResourceConfig          `toml:"resources"`
+	Web       WebConfig               `toml:"web"`
+	Workers   map[string]WorkerConfig `toml:"workers"`
+	Cron      map[string]CronConfig   `toml:"cron"`
+	Addons    map[string]AddonConfig  `toml:"addons"`
+	Ingress   IngressConfig           `toml:"ingress"`
+}
+
+type BuildConfig struct {
+	Dockerfile string `toml:"dockerfile"`
+	Image      string `toml:"image"`
+}
+
+type DeployConfig struct {
+	Release       string   `toml:"release"`
+	Strategy      Strategy `toml:"strategy"`
+	DeployTimeout string   `toml:"deploy_timeout"`
+	DrainTimeout  string   `toml:"drain_timeout"`
+}
+
+type ResourceConfig struct {
+	Memory string `toml:"memory"`
+	CPU    string `toml:"cpu"`
+}
+
+type WebConfig struct {
+	Port          int           `toml:"port"`
+	Healthcheck   string        `toml:"healthcheck"`
+	Strategy      Strategy      `toml:"strategy"`
+	Command       string        `toml:"command"`
+	Volumes       []string      `toml:"volumes"`
+	ParsedVolumes []VolumeMount `toml:"-"`
+}
+
+type WorkerConfig struct {
+	Command       string        `toml:"command"`
+	Volumes       []string      `toml:"volumes"`
+	ParsedVolumes []VolumeMount `toml:"-"`
+}
+
+type CronConfig struct {
+	OnCalendar    string        `toml:"on_calendar"`
+	Command       string        `toml:"command"`
+	Volumes       []string      `toml:"volumes"`
+	ParsedVolumes []VolumeMount `toml:"-"`
+}
+
+type AddonConfig struct {
+	Image         string            `toml:"image"`
+	Command       string            `toml:"command"`
+	Env           map[string]string `toml:"env"`
+	Volumes       []string          `toml:"volumes"`
+	ParsedVolumes []VolumeMount     `toml:"-"`
+}
+
+type IngressConfig struct {
+	MaxBodySize string `toml:"max_body_size"`
+}
+
+// VolumeMount is a parsed "<name>:<container_path>[:uid=U,gid=G]" specification.
+type VolumeMount struct {
+	Name   string
+	Target string
+	UID    *int
+	GID    *int
+}
+
+// Load reads and validates a manifest file from a sandboxed *os.Root.
+func Load(root *os.Root, name string) (*Manifest, error) {
+	data, err := root.ReadFile(name)
+	if err != nil {
+		return nil, fmt.Errorf("read manifest %q: %w", name, err)
+	}
+	return Parse(data)
+}
+
+// Parse decodes, normalizes defaults, and strictly validates raw TOML bytes.
+func Parse(data []byte) (*Manifest, error) {
+	var m Manifest
+	md, err := toml.Decode(string(data), &m)
+	if err != nil {
+		return nil, fmt.Errorf("parse sublet.toml: %w", err)
+	}
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		return nil, fmt.Errorf("unknown field(s) in sublet.toml: %v", undecoded)
+	}
+	if err := m.applyDefaultsAndValidate(); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+func (m *Manifest) applyDefaultsAndValidate() error {
+	if err := validate.AppName(m.App); err != nil {
+		return err
+	}
+	if len(m.Domains) == 0 {
+		return fmt.Errorf("domains: at least one domain is required")
+	}
+	seenDomains := make(map[string]struct{}, len(m.Domains))
+	for _, d := range m.Domains {
+		if err := validate.Domain(d); err != nil {
+			return err
+		}
+		if _, dup := seenDomains[d]; dup {
+			return fmt.Errorf("duplicate domain %q", d)
+		}
+		seenDomains[d] = struct{}{}
+	}
+
+	if m.Build.Dockerfile != "" && m.Build.Image != "" {
+		return fmt.Errorf("build: specify either dockerfile or image, not both")
+	}
+	if m.Build.Image != "" {
+		if err := validate.NoControlChars(m.Build.Image); err != nil {
+			return fmt.Errorf("build.image: %w", err)
+		}
+	} else {
+		m.Build.Dockerfile = cmp.Or(m.Build.Dockerfile, "Dockerfile")
+		if err := validate.RelativePath(m.Build.Dockerfile); err != nil {
+			return fmt.Errorf("build.dockerfile: %w", err)
+		}
+	}
+
+	if err := validateEnvMap("env", m.Env); err != nil {
+		return err
+	}
+
+	if m.Deploy.Release != "" {
+		if err := validate.NoControlChars(m.Deploy.Release); err != nil {
+			return fmt.Errorf("deploy.release: %w", err)
+		}
+	}
+	m.Deploy.DeployTimeout = cmp.Or(m.Deploy.DeployTimeout, "30s")
+	if d, err := time.ParseDuration(m.Deploy.DeployTimeout); err != nil || d <= 0 {
+		return fmt.Errorf("deploy.deploy_timeout %q: must be a positive duration", m.Deploy.DeployTimeout)
+	}
+	m.Deploy.DrainTimeout = cmp.Or(m.Deploy.DrainTimeout, "30s")
+	if d, err := time.ParseDuration(m.Deploy.DrainTimeout); err != nil || d <= 0 {
+		return fmt.Errorf("deploy.drain_timeout %q: must be a positive duration", m.Deploy.DrainTimeout)
+	}
+
+	strat := cmp.Or(m.Web.Strategy, m.Deploy.Strategy, StrategyBlueGreen)
+	if strat != StrategyBlueGreen && strat != StrategyRecreate {
+		return fmt.Errorf("invalid deploy strategy %q: must be %q or %q", strat, StrategyBlueGreen, StrategyRecreate)
+	}
+	m.Deploy.Strategy = strat
+	m.Web.Strategy = strat
+
+	if m.Resources.Memory != "" {
+		if err := validate.NoControlChars(m.Resources.Memory); err != nil {
+			return fmt.Errorf("resources.memory: %w", err)
+		}
+	}
+	if m.Resources.CPU != "" {
+		if err := validate.NoControlChars(m.Resources.CPU); err != nil {
+			return fmt.Errorf("resources.cpu: %w", err)
+		}
+	}
+
+	if m.Web.Port < 1 || m.Web.Port > 65535 {
+		return fmt.Errorf("web.port: must be between 1 and 65535, got %d", m.Web.Port)
+	}
+	m.Web.Healthcheck = cmp.Or(m.Web.Healthcheck, "/")
+	if !strings.HasPrefix(m.Web.Healthcheck, "/") {
+		return fmt.Errorf("web.healthcheck %q: must start with '/'", m.Web.Healthcheck)
+	}
+	if err := validate.NoControlChars(m.Web.Healthcheck); err != nil {
+		return fmt.Errorf("web.healthcheck: %w", err)
+	}
+	if m.Web.Command != "" {
+		if err := validate.NoControlChars(m.Web.Command); err != nil {
+			return fmt.Errorf("web.command: %w", err)
+		}
+	}
+	var err error
+	if m.Web.ParsedVolumes, err = parseVolumes(m.Web.Volumes); err != nil {
+		return fmt.Errorf("web.volumes: %w", err)
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(m.Workers)) {
+		if err := validate.ServiceName(name); err != nil {
+			return fmt.Errorf("workers.%s: %w", name, err)
+		}
+		w := m.Workers[name]
+		if strings.TrimSpace(w.Command) == "" {
+			return fmt.Errorf("workers.%s.command: required", name)
+		}
+		if err := validate.NoControlChars(w.Command); err != nil {
+			return fmt.Errorf("workers.%s.command: %w", name, err)
+		}
+		if w.ParsedVolumes, err = parseVolumes(w.Volumes); err != nil {
+			return fmt.Errorf("workers.%s.volumes: %w", name, err)
+		}
+		m.Workers[name] = w
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(m.Cron)) {
+		if err := validate.ServiceName(name); err != nil {
+			return fmt.Errorf("cron.%s: %w", name, err)
+		}
+		c := m.Cron[name]
+		if strings.TrimSpace(c.OnCalendar) == "" {
+			return fmt.Errorf("cron.%s.on_calendar: required", name)
+		}
+		if err := validate.NoControlChars(c.OnCalendar); err != nil {
+			return fmt.Errorf("cron.%s.on_calendar: %w", name, err)
+		}
+		if strings.TrimSpace(c.Command) == "" {
+			return fmt.Errorf("cron.%s.command: required", name)
+		}
+		if err := validate.NoControlChars(c.Command); err != nil {
+			return fmt.Errorf("cron.%s.command: %w", name, err)
+		}
+		if c.ParsedVolumes, err = parseVolumes(c.Volumes); err != nil {
+			return fmt.Errorf("cron.%s.volumes: %w", name, err)
+		}
+		m.Cron[name] = c
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
+		if err := validate.ServiceName(name); err != nil {
+			return fmt.Errorf("addons.%s: %w", name, err)
+		}
+		a := m.Addons[name]
+		if strings.TrimSpace(a.Image) == "" {
+			return fmt.Errorf("addons.%s.image: required", name)
+		}
+		if err := validate.NoControlChars(a.Image); err != nil {
+			return fmt.Errorf("addons.%s.image: %w", name, err)
+		}
+		if a.Command != "" {
+			if err := validate.NoControlChars(a.Command); err != nil {
+				return fmt.Errorf("addons.%s.command: %w", name, err)
+			}
+		}
+		if err := validateEnvMap("addons."+name+".env", a.Env); err != nil {
+			return err
+		}
+		if a.ParsedVolumes, err = parseVolumes(a.Volumes); err != nil {
+			return fmt.Errorf("addons.%s.volumes: %w", name, err)
+		}
+		m.Addons[name] = a
+	}
+
+	if m.Ingress.MaxBodySize != "" {
+		if _, err := ParseByteSize(m.Ingress.MaxBodySize); err != nil {
+			return fmt.Errorf("ingress.max_body_size: %w", err)
+		}
+	}
+
+	return nil
+}
+
+func validateEnvMap(prefix string, env map[string]string) error {
+	for _, k := range slices.Sorted(maps.Keys(env)) {
+		if err := validate.EnvKey(k); err != nil {
+			return fmt.Errorf("%s.%s: %w", prefix, k, err)
+		}
+		if err := validate.NoControlChars(env[k]); err != nil {
+			return fmt.Errorf("%s.%s value: %w", prefix, k, err)
+		}
+	}
+	return nil
+}
+
+// ParseVolume parses "<name>:<target>[:uid=U,gid=G]".
+func ParseVolume(spec string) (VolumeMount, error) {
+	if err := validate.NoControlChars(spec); err != nil {
+		return VolumeMount{}, err
+	}
+	name, rest, ok := strings.Cut(spec, ":")
+	if !ok {
+		return VolumeMount{}, fmt.Errorf("invalid volume %q: expected <name>:<container_path>[:options]", spec)
+	}
+	if err := validate.VolumeName(name); err != nil {
+		return VolumeMount{}, err
+	}
+	target, opts, hasOpts := strings.Cut(rest, ":")
+	if err := validate.ContainerPath(target); err != nil {
+		return VolumeMount{}, err
+	}
+	vm := VolumeMount{Name: name, Target: target}
+	if hasOpts {
+		for kv := range strings.SplitSeq(opts, ",") {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok {
+				return VolumeMount{}, fmt.Errorf("invalid volume option %q in %q", kv, spec)
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 || n > 65535 {
+				return VolumeMount{}, fmt.Errorf("invalid %s=%q in %q: must be 0..65535", k, v, spec)
+			}
+			switch k {
+			case "uid":
+				vm.UID = new(n)
+			case "gid":
+				vm.GID = new(n)
+			default:
+				return VolumeMount{}, fmt.Errorf("unsupported volume option %q in %q", k, spec)
+			}
+		}
+	}
+	return vm, nil
+}
+
+func parseVolumes(specs []string) ([]VolumeMount, error) {
+	out := make([]VolumeMount, 0, len(specs))
+	seenTargets := make(map[string]struct{}, len(specs))
+	for _, s := range specs {
+		vm, err := ParseVolume(s)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seenTargets[vm.Target]; dup {
+			return nil, fmt.Errorf("duplicate volume target %q", vm.Target)
+		}
+		seenTargets[vm.Target] = struct{}{}
+		out = append(out, vm)
+	}
+	return out, nil
+}
+
+// ParseByteSize parses human sizes such as "100MB", "10M", "1GB", or raw bytes.
+func ParseByteSize(s string) (int64, error) {
+	raw := strings.ToUpper(strings.TrimSpace(s))
+	if raw == "" {
+		return 0, fmt.Errorf("empty byte size")
+	}
+	type unit struct {
+		suffix string
+		mult   int64
+	}
+	units := []unit{
+		{"GIB", 1 << 30}, {"GB", 1 << 30}, {"G", 1 << 30},
+		{"MIB", 1 << 20}, {"MB", 1 << 20}, {"M", 1 << 20},
+		{"KIB", 1 << 10}, {"KB", 1 << 10}, {"K", 1 << 10},
+		{"B", 1},
+	}
+	for _, u := range units {
+		if numStr, ok := strings.CutSuffix(raw, u.suffix); ok {
+			n, err := strconv.ParseInt(strings.TrimSpace(numStr), 10, 64)
+			if err != nil || n <= 0 {
+				return 0, fmt.Errorf("invalid byte size %q", s)
+			}
+			return n * u.mult, nil
+		}
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("invalid byte size %q", s)
+	}
+	return n, nil
+}
+
+// IsMultiContainer reports whether the app requires a dedicated Podman network.
+func (m *Manifest) IsMultiContainer() bool {
+	return len(m.Addons) > 0 || len(m.Workers) > 0 || len(m.Cron) > 0 || m.Deploy.Release != ""
+}
+
+// EffectiveStrategy returns the resolved deploy strategy.
+func (m *Manifest) EffectiveStrategy() Strategy {
+	return cmp.Or(m.Web.Strategy, m.Deploy.Strategy, StrategyBlueGreen)
+}
+
+// DeployTimeoutDuration returns the parsed deploy timeout.
+func (m *Manifest) DeployTimeoutDuration() time.Duration {
+	d, err := time.ParseDuration(m.Deploy.DeployTimeout)
+	if err != nil || d <= 0 {
+		return 30 * time.Second
+	}
+	return d
+}
+
+// DrainTimeoutDuration returns the parsed drain timeout.
+func (m *Manifest) DrainTimeoutDuration() time.Duration {
+	d, err := time.ParseDuration(m.Deploy.DrainTimeout)
+	if err != nil || d <= 0 {
+		return 30 * time.Second
+	}
+	return d
+}
+
+// AllUniqueVolumes returns all distinct host volume mounts referenced across web, workers, cron, and addons.
+func (m *Manifest) AllUniqueVolumes() []VolumeMount {
+	byName := make(map[string]VolumeMount)
+	collect := func(vms []VolumeMount) {
+		for _, vm := range vms {
+			prev, exists := byName[vm.Name]
+			if !exists {
+				byName[vm.Name] = vm
+				continue
+			}
+			if prev.UID == nil && vm.UID != nil {
+				prev.UID = vm.UID
+			}
+			if prev.GID == nil && vm.GID != nil {
+				prev.GID = vm.GID
+			}
+			byName[vm.Name] = prev
+		}
+	}
+	collect(m.Web.ParsedVolumes)
+	for _, k := range slices.Sorted(maps.Keys(m.Workers)) {
+		collect(m.Workers[k].ParsedVolumes)
+	}
+	for _, k := range slices.Sorted(maps.Keys(m.Cron)) {
+		collect(m.Cron[k].ParsedVolumes)
+	}
+	for _, k := range slices.Sorted(maps.Keys(m.Addons)) {
+		collect(m.Addons[k].ParsedVolumes)
+	}
+	out := make([]VolumeMount, 0, len(byName))
+	for _, k := range slices.Sorted(maps.Keys(byName)) {
+		out = append(out, byName[k])
+	}
+	return out
+}

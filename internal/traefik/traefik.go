@@ -1,0 +1,222 @@
+package traefik
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/benalbrecht/sublet/internal/validate"
+)
+
+// RouteConfig defines the dynamic Traefik v3 file-provider route for one app.
+type RouteConfig struct {
+	App              string
+	Domains          []string
+	UpstreamPort     int
+	EntryPoints      []string // defaults to ["websecure"]
+	Retry            bool     // attach retry middleware (recommended for recreate strategy)
+	MaxBodyBytes     int64    // attach buffering middleware when > 0
+	Maintenance      bool     // serve 503 Service Unavailable without stopping containers
+	TLS              bool     // enable TLS on router (defaults to true)
+}
+
+// Writer manages atomic 0640 route YAML files under /srv/sublet/traefik/apps.d via *os.Root.
+type Writer struct {
+	dir  string
+	root *os.Root
+}
+
+// Open opens (creating if necessary) the Traefik apps.d directory under an *os.Root.
+func Open(appsDir string) (*Writer, error) {
+	if err := os.MkdirAll(appsDir, 0o750); err != nil {
+		return nil, fmt.Errorf("mkdir traefik apps.d %q: %w", appsDir, err)
+	}
+	root, err := os.OpenRoot(appsDir)
+	if err != nil {
+		return nil, fmt.Errorf("open traefik apps.d %q: %w", appsDir, err)
+	}
+	return &Writer{dir: appsDir, root: root}, nil
+}
+
+// Close closes the underlying *os.Root.
+func (w *Writer) Close() error {
+	if w.root == nil {
+		return nil
+	}
+	return w.root.Close()
+}
+
+type dynamicConfig struct {
+	HTTP httpConfig `yaml:"http"`
+}
+
+type httpConfig struct {
+	Routers     map[string]routerConfig     `yaml:"routers"`
+	Services    map[string]serviceConfig    `yaml:"services"`
+	Middlewares map[string]middlewareConfig `yaml:"middlewares,omitempty"`
+}
+
+type routerConfig struct {
+	Rule        string         `yaml:"rule"`
+	EntryPoints []string       `yaml:"entryPoints"`
+	Service     string         `yaml:"service"`
+	Middlewares []string       `yaml:"middlewares,omitempty"`
+	TLS         map[string]any `yaml:"tls,omitempty"`
+}
+
+type serviceConfig struct {
+	LoadBalancer loadBalancerConfig `yaml:"loadBalancer"`
+}
+
+type loadBalancerConfig struct {
+	Servers []serverConfig `yaml:"servers"`
+}
+
+type serverConfig struct {
+	URL string `yaml:"url"`
+}
+
+type middlewareConfig struct {
+	Retry     *retryMiddleware     `yaml:"retry,omitempty"`
+	Buffering *bufferingMiddleware `yaml:"buffering,omitempty"`
+}
+
+type retryMiddleware struct {
+	Attempts        int    `yaml:"attempts"`
+	InitialInterval string `yaml:"initialInterval"`
+}
+
+type bufferingMiddleware struct {
+	MaxRequestBodyBytes int64 `yaml:"maxRequestBodyBytes"`
+}
+
+// RenderYAML renders the Traefik v3 dynamic configuration YAML for a single app.
+func RenderYAML(cfg RouteConfig) ([]byte, error) {
+	if err := validate.AppName(cfg.App); err != nil {
+		return nil, err
+	}
+	if len(cfg.Domains) == 0 {
+		return nil, fmt.Errorf("traefik route for %q requires at least one domain", cfg.App)
+	}
+	hostClauses := make([]string, 0, len(cfg.Domains))
+	for _, d := range cfg.Domains {
+		if err := validate.Domain(d); err != nil {
+			return nil, err
+		}
+		hostClauses = append(hostClauses, fmt.Sprintf("Host(`%s`)", d))
+	}
+	if !cfg.Maintenance && (cfg.UpstreamPort < 1 || cfg.UpstreamPort > 65535) {
+		return nil, fmt.Errorf("invalid upstream port %d", cfg.UpstreamPort)
+	}
+
+	eps := cfg.EntryPoints
+	if len(eps) == 0 {
+		eps = []string{"websecure"}
+	}
+	svcName := "app-" + cfg.App
+	routerName := "app-" + cfg.App
+
+	middlewares := map[string]middlewareConfig{}
+	var attached []string
+	if cfg.Retry && !cfg.Maintenance {
+		mwName := "app-" + cfg.App + "-retry"
+		middlewares[mwName] = middlewareConfig{
+			Retry: &retryMiddleware{Attempts: 10, InitialInterval: "200ms"},
+		}
+		attached = append(attached, mwName)
+	}
+	if cfg.MaxBodyBytes > 0 {
+		mwName := "app-" + cfg.App + "-body"
+		middlewares[mwName] = middlewareConfig{
+			Buffering: &bufferingMiddleware{MaxRequestBodyBytes: cfg.MaxBodyBytes},
+		}
+		attached = append(attached, mwName)
+	}
+
+	// An empty server list causes Traefik v3 to return 503 Service Unavailable immediately
+	// without stopping running containers.
+	servers := []serverConfig{}
+	if !cfg.Maintenance {
+		servers = append(servers, serverConfig{
+			URL: fmt.Sprintf("http://127.0.0.1:%d", cfg.UpstreamPort),
+		})
+	}
+
+	rc := routerConfig{
+		Rule:        strings.Join(hostClauses, " || "),
+		EntryPoints: eps,
+		Service:     svcName,
+		Middlewares: attached,
+	}
+	if cfg.TLS {
+		rc.TLS = map[string]any{}
+	}
+
+	doc := dynamicConfig{
+		HTTP: httpConfig{
+			Routers: map[string]routerConfig{routerName: rc},
+			Services: map[string]serviceConfig{
+				svcName: {LoadBalancer: loadBalancerConfig{Servers: servers}},
+			},
+		},
+	}
+	if len(middlewares) > 0 {
+		doc.HTTP.Middlewares = middlewares
+	}
+	return yaml.Marshal(doc)
+}
+
+// WriteApp atomically writes apps.d/<app>.yml with mode 0640 (readable by sublet-ingress group).
+func (w *Writer) WriteApp(cfg RouteConfig) error {
+	data, err := RenderYAML(cfg)
+	if err != nil {
+		return err
+	}
+	filename := cfg.App + ".yml"
+	tmp := fmt.Sprintf(".%s.tmp.%d", filename, time.Now().UnixNano())
+	f, err := w.root.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o640)
+	if err != nil {
+		return fmt.Errorf("create temp route %q: %w", tmp, err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = w.root.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(0o640); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := w.root.Rename(tmp, filename); err != nil {
+		return fmt.Errorf("rename route %q: %w", filename, err)
+	}
+	cleanup = false
+	return nil
+}
+
+// RemoveApp removes apps.d/<app>.yml (idempotent).
+func (w *Writer) RemoveApp(app string) error {
+	if err := validate.AppName(app); err != nil {
+		return err
+	}
+	if err := w.root.Remove(app + ".yml"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}

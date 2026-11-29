@@ -1,0 +1,123 @@
+package validate
+
+import (
+	"fmt"
+	"path"
+	"regexp"
+	"strings"
+)
+
+var (
+	appNameRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	serviceNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
+	volumeNameRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+	envKeyRe      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+	domainLabelRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+)
+
+// AppName validates an app identifier used in filenames, Quadlet unit names, and paths.
+func AppName(s string) error {
+	if !appNameRe.MatchString(s) {
+		return fmt.Errorf("invalid app name %q: must match %s", s, appNameRe.String())
+	}
+	return nil
+}
+
+// ServiceName validates a worker, addon, or cron identifier.
+func ServiceName(s string) error {
+	if !serviceNameRe.MatchString(s) {
+		return fmt.Errorf("invalid service name %q: must match %s", s, serviceNameRe.String())
+	}
+	return nil
+}
+
+// VolumeName validates a host-side volume directory name under /srv/sublet/apps/<app>/volumes/.
+func VolumeName(s string) error {
+	if !volumeNameRe.MatchString(s) {
+		return fmt.Errorf("invalid volume name %q: must match %s", s, volumeNameRe.String())
+	}
+	return nil
+}
+
+// EnvKey validates an environment variable or secret key name.
+func EnvKey(s string) error {
+	if !envKeyRe.MatchString(s) {
+		return fmt.Errorf("invalid env/secret key %q: must match %s", s, envKeyRe.String())
+	}
+	return nil
+}
+
+// Domain validates a DNS hostname for Traefik routing (strictly lowercase ASCII labels).
+func Domain(s string) error {
+	if s == "" || len(s) > 253 {
+		return fmt.Errorf("invalid domain %q: length must be 1..253", s)
+	}
+	if err := NoControlChars(s); err != nil {
+		return fmt.Errorf("invalid domain %q: %w", s, err)
+	}
+	lower := strings.ToLower(s)
+	if lower != s {
+		return fmt.Errorf("invalid domain %q: must be lowercase", s)
+	}
+	if !strings.Contains(s, ".") {
+		return fmt.Errorf("invalid domain %q: must contain at least one dot", s)
+	}
+	for label := range strings.SplitSeq(s, ".") {
+		if !domainLabelRe.MatchString(label) {
+			return fmt.Errorf("invalid domain %q: bad label %q", s, label)
+		}
+	}
+	return nil
+}
+
+// ContainerPath validates an absolute mount target inside a container.
+func ContainerPath(s string) error {
+	if s == "" || !strings.HasPrefix(s, "/") {
+		return fmt.Errorf("invalid container path %q: must be absolute", s)
+	}
+	if err := NoControlChars(s); err != nil {
+		return fmt.Errorf("invalid container path %q: %w", s, err)
+	}
+	if strings.Contains(s, ":") {
+		return fmt.Errorf("invalid container path %q: must not contain ':'", s)
+	}
+	for seg := range strings.SplitSeq(s, "/") {
+		if seg == ".." {
+			return fmt.Errorf("invalid container path %q: must not contain '..'", s)
+		}
+	}
+	if path.Clean(s) == "/" {
+		return fmt.Errorf("invalid container path %q: cannot mount over '/'", s)
+	}
+	return nil
+}
+
+// RelativePath validates a safe relative file path inside an app repository (e.g. Dockerfile).
+func RelativePath(s string) error {
+	if s == "" {
+		return fmt.Errorf("invalid relative path: empty")
+	}
+	if err := NoControlChars(s); err != nil {
+		return fmt.Errorf("invalid relative path %q: %w", s, err)
+	}
+	if strings.HasPrefix(s, "/") || strings.Contains(s, `\`) {
+		return fmt.Errorf("invalid relative path %q: must be a relative POSIX path", s)
+	}
+	clean := path.Clean(s)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return fmt.Errorf("invalid relative path %q: escapes repository root", s)
+	}
+	return nil
+}
+
+// NoControlChars rejects NUL bytes, CR/LF newlines, and ASCII control characters
+// to prevent Quadlet INI and Traefik YAML injection.
+func NoControlChars(s string) error {
+	for i := range len(s) {
+		b := s[i]
+		if b < 0x20 || b == 0x7f {
+			return fmt.Errorf("contains disallowed control character 0x%02x", b)
+		}
+	}
+	return nil
+}
