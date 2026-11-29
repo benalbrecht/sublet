@@ -11,8 +11,6 @@ import (
 const (
 	// UIDSliceSize is the number of UIDs/GIDs reserved per app (full 65k namespace).
 	UIDSliceSize = 65536
-	// DefaultBuildUIDOffset is the dedicated intermediate UID slice for isolated builds.
-	DefaultBuildUIDOffset = 5000000
 )
 
 // RootlessConfig configures the v0.1 rootless Podman backend.
@@ -99,21 +97,16 @@ func (r *Rootless) NetworkDirectives(app string, multiContainer bool) []string {
 }
 
 // BuildScopeArgs returns the systemd-run --user --scope prefix and podman build
-// isolation flags for server-side builds.
-func (r *Rootless) BuildScopeArgs(memLimit, cpuQuota string, buildOffset int) []string {
+// flags for the dedicated rootless sublet-builder user (native kernel overlayfs,
+// zero FUSE, and intentionally no custom --uidmap so kernel overlayfs does not
+// copy/chown base layers).
+func (r *Rootless) BuildScopeArgs(memLimit, cpuQuota string) []string {
 	mem := cmp.Or(memLimit, "2G")
 	cpu := cmp.Or(cpuQuota, "200%")
-	offset := buildOffset
-	if offset <= 0 {
-		offset = DefaultBuildUIDOffset
-	}
-	uidMap := fmt.Sprintf("0:%d:%d", offset, UIDSliceSize)
 	return []string{
 		"--user", "--scope",
 		"-p", "MemoryMax=" + mem,
 		"-p", "CPUQuota=" + cpu,
 		"podman", "build", "--layers",
-		"--uidmap", uidMap,
-		"--gidmap", uidMap,
 	}
 }

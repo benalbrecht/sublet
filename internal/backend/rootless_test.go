@@ -64,8 +64,11 @@ func TestRootlessBackend(t *testing.T) {
 		t.Fatalf("unexpected chmod args: %v", rec.cmds[1].Args)
 	}
 
-	buildArgs := b.BuildScopeArgs("", "", 0)
-	if !slices.Contains(buildArgs, "MemoryMax=2G") || !slices.Contains(buildArgs, "0:5000000:65536") {
+	buildArgs := b.BuildScopeArgs("", "")
+	if !slices.Contains(buildArgs, "MemoryMax=2G") || !slices.Contains(buildArgs, "--layers") {
 		t.Fatalf("unexpected build args: %v", buildArgs)
+	}
+	if slices.Contains(buildArgs, "--uidmap") {
+		t.Fatalf("native kernel overlayfs builds must not pass --uidmap: %v", buildArgs)
 	}
 }
