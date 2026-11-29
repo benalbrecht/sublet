@@ -73,6 +73,7 @@ type WorkerConfig struct {
 
 type CronConfig struct {
 	OnCalendar    string        `toml:"on_calendar"`
+	Schedule      string        `toml:"schedule"`
 	Command       string        `toml:"command"`
 	Volumes       []string      `toml:"volumes"`
 	ParsedVolumes []VolumeMount `toml:"-"`
@@ -238,10 +239,23 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 			return fmt.Errorf("cron.%s: %w", name, err)
 		}
 		c := m.Cron[name]
-		if strings.TrimSpace(c.OnCalendar) == "" {
-			return fmt.Errorf("cron.%s.on_calendar: required", name)
+		hasOnCal := strings.TrimSpace(c.OnCalendar) != ""
+		hasSched := strings.TrimSpace(c.Schedule) != ""
+		if hasOnCal && hasSched {
+			return fmt.Errorf("cron.%s: specify either on_calendar or schedule, not both", name)
 		}
-		if err := validate.NoControlChars(c.OnCalendar); err != nil {
+		if !hasOnCal && !hasSched {
+			return fmt.Errorf("cron.%s: either on_calendar or schedule is required", name)
+		}
+		if hasSched {
+			if err := validate.NoControlChars(c.Schedule); err != nil {
+				return fmt.Errorf("cron.%s.schedule: %w", name, err)
+			}
+			c.OnCalendar, err = CronToOnCalendar(c.Schedule)
+			if err != nil {
+				return fmt.Errorf("cron.%s.schedule: %w", name, err)
+			}
+		} else if err := validate.NoControlChars(c.OnCalendar); err != nil {
 			return fmt.Errorf("cron.%s.on_calendar: %w", name, err)
 		}
 		if strings.TrimSpace(c.Command) == "" {
