@@ -65,7 +65,7 @@ test-unit:
 ## Tier 2: Linux rootless Podman, Quadlet & Traefik integration tests (Debian VM).
 test-podman:
 	@test "$$($(GO) env GOOS)" = linux || { echo "test-podman requires Linux" >&2; exit 1; }
-	$(GO) test -count=1 -v -race -tags=podman ./...
+	$(GO) test -count=1 -v -race -tags=podman ./test/podman/...
 
 ## Tier 3: SSRF, UID-slice, LAN egress nftables & crash-recovery tests (Debian VM).
 test-isolation:
