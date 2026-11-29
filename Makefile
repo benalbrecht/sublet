@@ -10,7 +10,7 @@ SUBLET_VM ?= debian@192.168.0.102
 VM_DIR    ?= ~/sublet
 VM_PATH   := /usr/local/go/bin:$$HOME/go/bin:$$PATH
 
-.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet test test-unit test-stats test-podman test-isolation vm-sync vm-install-deb vm-test clean
+.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet test test-unit test-stats test-deb-container test-podman test-isolation vm-sync vm-install-deb vm-test clean
 
 ## Compile all Go packages for the current host.
 build:
@@ -81,6 +81,10 @@ test-unit:
 ## Tier 1 (stats module): DuckDB, tailer, cgroup parser & Datastar UI tests.
 test-stats:
 	cd stats && $(GO) test -race -count=1 ./... && $(GO) vet ./...
+
+## Layer 2 packaging matrix: test real .deb install/upgrade/purge across Debian/Ubuntu containers.
+test-deb-container:
+	./test/packaging/container_matrix.sh
 
 ## Tier 2: Linux rootless Podman, Quadlet & Traefik integration tests (Debian VM).
 test-podman:

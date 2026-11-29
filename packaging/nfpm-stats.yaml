@@ -32,3 +32,5 @@ contents:
 
 scripts:
   postinstall: ./packaging/scripts/stats-postinstall.sh
+  preremove: ./packaging/scripts/stats-prerm.sh
+  postremove: ./packaging/scripts/stats-postrm.sh
