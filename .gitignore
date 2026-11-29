@@ -1,4 +1,5 @@
 /bin/
 /sublet
 *.test
+.hegel/
 .DS_Store

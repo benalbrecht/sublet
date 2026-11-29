@@ -41,16 +41,17 @@ make vm-test
 
 ---
 
-## 3. Tier 1: Pure-Go Unit & Component Tests (`make test-unit`)
+## 3. Tier 1: Pure-Go Unit, Component & Property-Based Tests (`make test-unit`)
 
-Must remain 100% deterministic, race-clean (`-race`), and runnable on macOS without Podman, systemd, or root.
+Must remain 100% deterministic, race-clean (`-race`), and runnable on macOS without Podman, systemd, or root. Property-based and stateful model tests use [`hegel.dev/go/hegel`](https://hegel.dev) (`*_hegel_test.go`, test-only so `cmd/sublet` stays `CGO_ENABLED=0`).
 
-- **`internal/validate`**: Rejects path traversal (`..`, `/`, `\x00`), leading `-`, uppercase/invalid app names, newline/YAML/INI injection in domains, env keys, and volume specs.
+- **`internal/validate`**: Rejects path traversal (`..`, `/`, `\x00`), leading `-`, uppercase/invalid app names, newline/YAML/INI injection in domains, env keys, and volume specs. Includes Hegel property tests (`validate_hegel_test.go`) verifying generated valid identifiers, safety invariants on arbitrary Unicode inputs, and prefix-disjoint app secret namespaces.
 - **`internal/manifest`**: Parses minimal single-container and full multi-container `sublet.toml`, applies defaults (`blue-green`, `30s` timeouts), parses `:uid=U,gid=G` volume overrides, rejects invalid manifests.
 - **`internal/state`**:
   - Exercises `*os.Root` sandboxing against traversal attempts.
   - Concurrency test (`-race`): multiple goroutines concurrently allocating brand-new apps against `.alloc.lock` must receive strictly unique `(id, uid_offset, port_a, port_b)` tuples.
   - Atomic `meta.toml` read/write and release snapshot retention.
+  - Hegel stateful model test (`state_hegel_test.go`) driving multi-app allocation, volume creation, metadata updates, and manifest saves while asserting disjoint IDs, non-overlapping 65k UID slices, disjoint port pairs, and sorted `ListApps()` parity.
 - **`internal/backend`**: Verifies `RootlessBackend` generates `--user` systemd commands with `XDG_RUNTIME_DIR` + `DBUS_SESSION_BUS_ADDRESS`, `podman unshare chown <offset+uid>:<offset+gid>`, `pasta:--no-map-gw` vs `app-<app>-net.network`, and build `systemd-run --user --scope` args.
 - **`internal/secrets`**: Verifies deterministic versioned names (`<app>_<KEY>_<hash>`), ensures `List()` never leaks secret values, and verifies `PruneUnused` only removes unreferenced secret versions.
 - **`internal/quadlet`**: Golden assertions for single-container and multi-container Quadlets (`Pull=never`, `UIDMap=`, `GIDMap=`, `NoNewPrivileges=true`, `Options=isolate=strict`, `Wants=`/`After=` addons, `PartOf=` workers, active-only `[Install]`) plus stale unit pruning that preserves the draining web slot.
@@ -59,6 +60,7 @@ Must remain 100% deterministic, race-clean (`-race`), and runnable on macOS with
   - Healthy blue/green cutover switches Traefik, stops/drains old slot, removes old slot `.container` unit (reboot safety), prunes superseded secret versions, and flips `active_slot`.
   - Failing healthcheck aborts cleanly, stops & removes candidate slot unit, and leaves Traefik and active slot untouched.
   - `recreate` strategy writes retry middleware, bounces single slot, and restores previous release on failure.
+  - Hegel stateful model test (`deploy_hegel_test.go`) driving multi-step secret rotations/unsets, `blue-green` ↔ `recreate` strategy switches, addon/worker/cron/volume/release-hook combinations, and fault injection (healthcheck, release hook, web start failures) while asserting reboot-safe single-slot Quadlets, Traefik port consistency, zero leaked secret values, and post-deploy secret pruning.
 
 ---
 

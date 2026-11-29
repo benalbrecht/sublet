@@ -127,12 +127,18 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (*Result, error) {
 
 	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
 		if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("start", quadlet.AddonServiceName(m.App, name))); err != nil {
+			if firstDeploy || strat == manifest.StrategyBlueGreen {
+				_ = e.cleanupFailedSlot(ctx, sd, m.App, targetSlot)
+			}
 			return nil, fmt.Errorf("start addon %q: %w", name, err)
 		}
 	}
 
 	if m.Deploy.Release != "" {
 		if err := e.runReleaseHook(ctx, m, meta, req.Image, volDir); err != nil {
+			if firstDeploy || strat == manifest.StrategyBlueGreen {
+				_ = e.cleanupFailedSlot(ctx, sd, m.App, targetSlot)
+			}
 			return nil, err
 		}
 	}
@@ -141,6 +147,9 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (*Result, error) {
 	if m.Ingress.MaxBodySize != "" {
 		maxBody, err = manifest.ParseByteSize(m.Ingress.MaxBodySize)
 		if err != nil {
+			if firstDeploy || strat == manifest.StrategyBlueGreen {
+				_ = e.cleanupFailedSlot(ctx, sd, m.App, targetSlot)
+			}
 			return nil, err
 		}
 	}
@@ -160,7 +169,7 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (*Result, error) {
 			return nil, err
 		}
 	case manifest.StrategyRecreate:
-		if err := e.cutoverRecreate(ctx, m, sd, targetSlot, targetPort, routeCfg); err != nil {
+		if err := e.cutoverRecreate(ctx, m, sd, targetSlot, targetPort, firstDeploy, routeCfg); err != nil {
 			return nil, err
 		}
 	default:
@@ -253,20 +262,34 @@ func (e *Engine) cutoverRecreate(
 	sd backend.SystemdTarget,
 	slot string,
 	port int,
+	firstDeploy bool,
 	routeCfg traefik.RouteConfig,
 ) error {
 	// Ensure retry middleware is active before bouncing the single SQLite-safe slot.
 	if err := e.Traefik.WriteApp(routeCfg); err != nil {
+		if firstDeploy {
+			_ = e.cleanupFailedSlot(ctx, sd, m.App, slot)
+		}
 		return fmt.Errorf("write traefik route (retry): %w", err)
 	}
 	svc := quadlet.WebServiceName(m.App, slot)
-	if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("stop", svc)); err != nil {
-		return fmt.Errorf("stop %s: %w", svc, err)
+	if !firstDeploy {
+		if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("stop", svc)); err != nil {
+			return fmt.Errorf("stop %s: %w", svc, err)
+		}
 	}
 	if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("start", svc)); err != nil {
+		if firstDeploy {
+			_ = e.Traefik.RemoveApp(m.App)
+			_ = e.cleanupFailedSlot(ctx, sd, m.App, slot)
+		}
 		return fmt.Errorf("start %s: %w", svc, err)
 	}
 	if err := e.waitHealthy(ctx, port, m.Web.Healthcheck, m.DeployTimeoutDuration()); err != nil {
+		if firstDeploy {
+			_ = e.Traefik.RemoveApp(m.App)
+			_ = e.cleanupFailedSlot(ctx, sd, m.App, slot)
+		}
 		return fmt.Errorf("healthcheck failed after recreate for %s: %w", svc, err)
 	}
 	return nil
