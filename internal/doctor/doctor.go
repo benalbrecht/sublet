@@ -7,9 +7,12 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/BurntSushi/toml"
 
 	"github.com/benalbrecht/sublet/internal/backend"
 )
@@ -63,6 +66,7 @@ type Doctor struct {
 	ReadFile    func(name string) ([]byte, error)
 	Stat        func(name string) (fs.FileInfo, error)
 	ReadDir     func(name string) ([]os.DirEntry, error)
+	HomeDirOf   func(username string) string
 }
 
 func (d *Doctor) initDefaults() {
@@ -83,6 +87,14 @@ func (d *Doctor) initDefaults() {
 	}
 	if d.ReadDir == nil {
 		d.ReadDir = os.ReadDir
+	}
+	if d.HomeDirOf == nil {
+		d.HomeDirOf = func(username string) string {
+			if u, err := user.Lookup(username); err == nil && u.HomeDir != "" {
+				return u.HomeDir
+			}
+			return filepath.Join("/home", username)
+		}
 	}
 }
 
@@ -143,13 +155,15 @@ func (d *Doctor) checkSubIDFile(path, name string) CheckResult {
 		}
 	}
 	ranges := ParseSubIDFile(string(raw))
-	var rtRanges, bldRanges []SubIDRange
+	var rtRanges, bldRanges, otherRanges []SubIDRange
 	for _, r := range ranges {
 		switch r.User {
 		case d.RuntimeUser:
 			rtRanges = append(rtRanges, r)
 		case d.BuilderUser:
 			bldRanges = append(bldRanges, r)
+		default:
+			otherRanges = append(otherRanges, r)
 		}
 	}
 
@@ -170,11 +184,11 @@ func (d *Doctor) checkSubIDFile(path, name string) CheckResult {
 			Hint:    fmt.Sprintf("allocate 65536000 IDs for %s in %s", d.RuntimeUser, path),
 		}
 	}
-	if len(bldRanges) == 0 || bldRanges[0].Count < backend.UIDSliceSize {
+	if len(bldRanges) != 1 || bldRanges[0].Count < backend.UIDSliceSize {
 		return CheckResult{
 			Name:    name,
 			Status:  StatusFail,
-			Message: fmt.Sprintf("%s missing >= 65536 %s range", d.BuilderUser, name),
+			Message: fmt.Sprintf("%s must have exactly 1 %s entry with >= 65536 IDs (found %d)", d.BuilderUser, name, len(bldRanges)),
 			Hint:    fmt.Sprintf("add `%s:200000:65536` in %s", d.BuilderUser, path),
 		}
 	}
@@ -185,6 +199,24 @@ func (d *Doctor) checkSubIDFile(path, name string) CheckResult {
 			Status:  StatusFail,
 			Message: fmt.Sprintf("%s [%d,%d) overlaps %s [%d,%d)", d.BuilderUser, bld.Start, bld.Start+bld.Count, d.RuntimeUser, rt.Start, rt.Start+rt.Count),
 			Hint:    "assign strictly disjoint ranges in " + path,
+		}
+	}
+	for _, other := range otherRanges {
+		if rangesOverlap(rt, other) {
+			return CheckResult{
+				Name:    name,
+				Status:  StatusFail,
+				Message: fmt.Sprintf("%s [%d,%d) overlaps %s [%d,%d)", d.RuntimeUser, rt.Start, rt.Start+rt.Count, other.User, other.Start, other.Start+other.Count),
+				Hint:    "assign strictly disjoint ranges in " + path,
+			}
+		}
+		if rangesOverlap(bld, other) {
+			return CheckResult{
+				Name:    name,
+				Status:  StatusFail,
+				Message: fmt.Sprintf("%s [%d,%d) overlaps %s [%d,%d)", d.BuilderUser, bld.Start, bld.Start+bld.Count, other.User, other.Start, other.Start+other.Count),
+				Hint:    "assign strictly disjoint ranges in " + path,
+			}
 		}
 	}
 	return CheckResult{
@@ -212,8 +244,7 @@ func (d *Doctor) checkCgroupDelegation() CheckResult {
 			if err != nil {
 				continue
 			}
-			s := string(raw)
-			if strings.Contains(s, "Delegate=") && strings.Contains(s, "cpu") && strings.Contains(s, "memory") && strings.Contains(s, "pids") {
+			if hasSystemdDelegation(string(raw)) {
 				return CheckResult{
 					Name:    "cgroup-delegation",
 					Status:  StatusOK,
@@ -228,6 +259,43 @@ func (d *Doctor) checkCgroupDelegation() CheckResult {
 		Message: "missing Delegate=cpu memory pids drop-in for user@.service",
 		Hint:    "install /usr/lib/systemd/system/user@.service.d/sublet-delegate.conf and run systemctl daemon-reload",
 	}
+}
+
+func hasSystemdDelegation(raw string) bool {
+	inService := false
+	for line := range strings.SplitSeq(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			inService = line == "[Service]"
+			continue
+		}
+		if !inService {
+			continue
+		}
+		if val, ok := strings.CutPrefix(line, "Delegate="); ok {
+			fields := strings.Fields(val)
+			hasCPU, hasMem, hasPids := false, false, false
+			for _, f := range fields {
+				switch f {
+				case "yes", "true":
+					return true
+				case "cpu":
+					hasCPU = true
+				case "memory":
+					hasMem = true
+				case "pids":
+					hasPids = true
+				}
+			}
+			if hasCPU && hasMem && hasPids {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (d *Doctor) checkLinger() CheckResult {
@@ -293,8 +361,28 @@ func (d *Doctor) checkDirectories() CheckResult {
 	}
 }
 
+type storageConf struct {
+	Storage struct {
+		Driver  string `toml:"driver"`
+		Options struct {
+			MountProgram string `toml:"mount_program"`
+			Overlay      struct {
+				MountProgram string `toml:"mount_program"`
+			} `toml:"overlay"`
+		} `toml:"options"`
+	} `toml:"storage"`
+}
+
+func parseStorageMountProgram(raw []byte) (string, error) {
+	var cfg storageConf
+	if _, err := toml.Decode(string(raw), &cfg); err != nil {
+		return "", err
+	}
+	return cmp.Or(cfg.Storage.Options.Overlay.MountProgram, cfg.Storage.Options.MountProgram), nil
+}
+
 func (d *Doctor) checkBuilderStorage() CheckResult {
-	p := filepath.Join("/home", d.BuilderUser, ".config", "containers", "storage.conf")
+	p := filepath.Join(d.HomeDirOf(d.BuilderUser), ".config", "containers", "storage.conf")
 	raw, err := d.ReadFile(p)
 	if err != nil {
 		return CheckResult{
@@ -304,8 +392,15 @@ func (d *Doctor) checkBuilderStorage() CheckResult {
 			Hint:    "ensure sublet-builder uses native kernel overlayfs (no fuse-overlayfs)",
 		}
 	}
-	s := string(raw)
-	if strings.Contains(s, "fuse-overlayfs") {
+	mp, err := parseStorageMountProgram(raw)
+	if err != nil {
+		return CheckResult{
+			Name:    "storage-builder",
+			Status:  StatusFail,
+			Message: fmt.Sprintf("invalid TOML in %s: %v", p, err),
+		}
+	}
+	if strings.Contains(mp, "fuse-overlayfs") {
 		return CheckResult{
 			Name:    "storage-builder",
 			Status:  StatusFail,
@@ -321,7 +416,7 @@ func (d *Doctor) checkBuilderStorage() CheckResult {
 }
 
 func (d *Doctor) checkRuntimeStorage() CheckResult {
-	p := filepath.Join("/home", d.RuntimeUser, ".config", "containers", "storage.conf")
+	p := filepath.Join(d.HomeDirOf(d.RuntimeUser), ".config", "containers", "storage.conf")
 	raw, err := d.ReadFile(p)
 	if err != nil {
 		return CheckResult{
@@ -331,7 +426,15 @@ func (d *Doctor) checkRuntimeStorage() CheckResult {
 			Hint:    "ensure sublet-runtime configures mount_program = \"/usr/bin/fuse-overlayfs\"",
 		}
 	}
-	if !strings.Contains(string(raw), "fuse-overlayfs") {
+	mp, err := parseStorageMountProgram(raw)
+	if err != nil {
+		return CheckResult{
+			Name:    "storage-runtime",
+			Status:  StatusFail,
+			Message: fmt.Sprintf("invalid TOML in %s: %v", p, err),
+		}
+	}
+	if !strings.Contains(mp, "fuse-overlayfs") {
 		return CheckResult{
 			Name:    "storage-runtime",
 			Status:  StatusFail,
@@ -346,6 +449,19 @@ func (d *Doctor) checkRuntimeStorage() CheckResult {
 	}
 }
 
+func stripHashComments(raw string) string {
+	var b strings.Builder
+	for line := range strings.SplitSeq(raw, "\n") {
+		code, _, _ := strings.Cut(line, "#")
+		code = strings.TrimSpace(code)
+		if code != "" {
+			b.WriteString(code)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
 func (d *Doctor) checkNFTables(ctx context.Context) CheckResult {
 	const rulesPath = "/etc/nftables.d/sublet-egress.nft"
 	raw, err := d.ReadFile(rulesPath)
@@ -357,7 +473,7 @@ func (d *Doctor) checkNFTables(ctx context.Context) CheckResult {
 			Hint:    "reinstall sublet.deb or load inet sublet_egress nftables policy",
 		}
 	}
-	cfg := string(raw)
+	cfg := stripHashComments(string(raw))
 	if !strings.Contains(cfg, "169.254.0.0/16") || !strings.Contains(cfg, "192.168.0.0/16") {
 		return CheckResult{
 			Name:    "nftables-egress",
@@ -366,18 +482,20 @@ func (d *Doctor) checkNFTables(ctx context.Context) CheckResult {
 		}
 	}
 
-	// Best-effort live check (requires root/CAP_NET_ADMIN; warn softly if unprivileged).
+	// Best-effort live check (requires root/CAP_NET_ADMIN; warn if unprivileged).
 	nftBin := "nft"
 	if _, err := d.LookPath("nft"); err != nil {
 		nftBin = "/usr/sbin/nft"
 	}
 	res, err := d.Runner.Run(ctx, backend.Cmd{Name: nftBin, Args: []string{"list", "table", "inet", "sublet_egress"}})
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "permission") || strings.Contains(strings.ToLower(err.Error()), "operation not permitted") {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "permission") || strings.Contains(lower, "operation not permitted") {
 			return CheckResult{
 				Name:    "nftables-egress",
-				Status:  StatusOK,
+				Status:  StatusWarn,
 				Message: rulesPath + " present (run as root to verify live kernel table)",
+				Hint:    "run `sudo sublet doctor` to verify the live inet sublet_egress table",
 			}
 		}
 		return CheckResult{

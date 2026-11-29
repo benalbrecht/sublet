@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"math"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +15,11 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/benalbrecht/sublet/internal/validate"
+)
+
+var (
+	memoryLimitRe = regexp.MustCompile(`^(?:infinity|[1-9][0-9]*(?:[KMGTPE]i?B?|[KMGTPE]|B)?)$`)
+	cpuQuotaRe    = regexp.MustCompile(`^[1-9][0-9]*(?:\.[0-9]+)?%$`)
 )
 
 // Strategy selects how traffic transitions during a deploy.
@@ -47,6 +54,7 @@ type BuildConfig struct {
 type DeployConfig struct {
 	Release       string   `toml:"release"`
 	Strategy      Strategy `toml:"strategy"`
+	AutoRollback  *bool    `toml:"auto_rollback"`
 	DeployTimeout string   `toml:"deploy_timeout"`
 	DrainTimeout  string   `toml:"drain_timeout"`
 }
@@ -146,8 +154,8 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 		return fmt.Errorf("build: specify either dockerfile or image, not both")
 	}
 	if m.Build.Image != "" {
-		if err := validate.NoControlChars(m.Build.Image); err != nil {
-			return fmt.Errorf("build.image: %w", err)
+		if err := validateImageRef("build.image", m.Build.Image); err != nil {
+			return err
 		}
 	} else {
 		m.Build.Dockerfile = cmp.Or(m.Build.Dockerfile, "Dockerfile")
@@ -179,21 +187,36 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 		return fmt.Errorf("deploy.drain_timeout %q: must be a positive duration", m.Deploy.DrainTimeout)
 	}
 
-	strat := cmp.Or(m.Web.Strategy, m.Deploy.Strategy, StrategyBlueGreen)
-	if strat != StrategyBlueGreen && strat != StrategyRecreate {
-		return fmt.Errorf("invalid deploy strategy %q: must be %q or %q", strat, StrategyBlueGreen, StrategyRecreate)
+	if m.Deploy.Strategy != "" && m.Deploy.Strategy != StrategyBlueGreen && m.Deploy.Strategy != StrategyRecreate {
+		return fmt.Errorf("invalid deploy.strategy %q: must be %q or %q", m.Deploy.Strategy, StrategyBlueGreen, StrategyRecreate)
 	}
+	if m.Web.Strategy != "" && m.Web.Strategy != StrategyBlueGreen && m.Web.Strategy != StrategyRecreate {
+		return fmt.Errorf("invalid web.strategy %q: must be %q or %q", m.Web.Strategy, StrategyBlueGreen, StrategyRecreate)
+	}
+	if m.Deploy.Strategy != "" && m.Web.Strategy != "" && m.Deploy.Strategy != m.Web.Strategy {
+		return fmt.Errorf("conflicting strategies: deploy.strategy=%q and web.strategy=%q", m.Deploy.Strategy, m.Web.Strategy)
+	}
+	strat := cmp.Or(m.Web.Strategy, m.Deploy.Strategy, StrategyBlueGreen)
 	m.Deploy.Strategy = strat
 	m.Web.Strategy = strat
+	if m.Deploy.AutoRollback != nil && !*m.Deploy.AutoRollback && strat == StrategyBlueGreen {
+		return fmt.Errorf("deploy.auto_rollback=false is only applicable to %q strategy (blue-green never stops the live slot before cutover)", StrategyRecreate)
+	}
 
 	if m.Resources.Memory != "" {
 		if err := validate.NoControlChars(m.Resources.Memory); err != nil {
 			return fmt.Errorf("resources.memory: %w", err)
 		}
+		if !memoryLimitRe.MatchString(m.Resources.Memory) {
+			return fmt.Errorf("resources.memory %q: invalid systemd memory limit (e.g. 512M, 1G, 2GiB)", m.Resources.Memory)
+		}
 	}
 	if m.Resources.CPU != "" {
 		if err := validate.NoControlChars(m.Resources.CPU); err != nil {
 			return fmt.Errorf("resources.cpu: %w", err)
+		}
+		if !cpuQuotaRe.MatchString(m.Resources.CPU) {
+			return fmt.Errorf("resources.cpu %q: invalid systemd CPUQuota (e.g. 50%%, 200%%)", m.Resources.CPU)
 		}
 	}
 
@@ -278,8 +301,8 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 		if strings.TrimSpace(a.Image) == "" {
 			return fmt.Errorf("addons.%s.image: required", name)
 		}
-		if err := validate.NoControlChars(a.Image); err != nil {
-			return fmt.Errorf("addons.%s.image: %w", name, err)
+		if err := validateImageRef("addons."+name+".image", a.Image); err != nil {
+			return err
 		}
 		if a.Command != "" {
 			if err := validate.NoControlChars(a.Command); err != nil {
@@ -395,6 +418,9 @@ func ParseByteSize(s string) (int64, error) {
 			if err != nil || n <= 0 {
 				return 0, fmt.Errorf("invalid byte size %q", s)
 			}
+			if n > math.MaxInt64/u.mult {
+				return 0, fmt.Errorf("byte size %q overflows int64", s)
+			}
 			return n * u.mult, nil
 		}
 	}
@@ -405,6 +431,16 @@ func ParseByteSize(s string) (int64, error) {
 	return n, nil
 }
 
+func validateImageRef(field, img string) error {
+	if err := validate.NoControlChars(img); err != nil {
+		return fmt.Errorf("%s: %w", field, err)
+	}
+	if strings.HasPrefix(img, "-") || strings.ContainsAny(img, " \t\\") {
+		return fmt.Errorf("%s %q: invalid image reference", field, img)
+	}
+	return nil
+}
+
 // IsMultiContainer reports whether the app requires a dedicated Podman network.
 func (m *Manifest) IsMultiContainer() bool {
 	return len(m.Addons) > 0 || len(m.Workers) > 0 || len(m.Cron) > 0 || m.Deploy.Release != ""
@@ -413,6 +449,14 @@ func (m *Manifest) IsMultiContainer() bool {
 // EffectiveStrategy returns the resolved deploy strategy.
 func (m *Manifest) EffectiveStrategy() Strategy {
 	return cmp.Or(m.Web.Strategy, m.Deploy.Strategy, StrategyBlueGreen)
+}
+
+// EffectiveAutoRollback reports whether failed recreate deploys automatically restore the previous slot (default true).
+func (m *Manifest) EffectiveAutoRollback() bool {
+	if m.Deploy.AutoRollback == nil {
+		return true
+	}
+	return *m.Deploy.AutoRollback
 }
 
 // DeployTimeoutDuration returns the parsed deploy timeout.

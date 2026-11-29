@@ -17,11 +17,12 @@ type appModel struct {
 	uidOffset int
 	portA     int
 	portB     int
-	slot      string
+	slot      Slot
 	image     string
 	secrets   map[string]string
 	volumes   map[string]bool
 	manifest  string
+	releases  int
 }
 
 type storeStateMachine struct {
@@ -37,26 +38,31 @@ func (m *storeStateMachine) uidOffsetForApp(id int) int {
 
 func (m *storeStateMachine) RuleEnsureApp(tc hegel.TestCase) {
 	name := hegel.Draw(tc, hegel.SampledFrom([]string{"alpha", "beta", "gamma", "delta", "web-1", "api-2"}))
-	meta, created, err := m.store.EnsureApp(name, m.uidOffsetForApp)
-	if err != nil {
-		tc.Errorf("EnsureApp(%q) failed: %v", name, err)
+	var meta *Meta
+	var created bool
+	if err := m.store.WithEnsuredApp(name, m.uidOffsetForApp, func(tx *AppTx) error {
+		meta = tx.Meta()
+		created = tx.Created()
+		return nil
+	}); err != nil {
+		tc.Errorf("WithEnsuredApp(%q) failed: %v", name, err)
 	}
 
 	existing, ok := m.apps[name]
 	if ok {
 		if created {
-			tc.Errorf("EnsureApp(%q) reported created=true for already allocated app", name)
+			tc.Errorf("WithEnsuredApp(%q) reported created=true for already allocated app", name)
 		}
 		if meta.ID != existing.id || meta.UIDOffset != existing.uidOffset ||
 			meta.PortA != existing.portA || meta.PortB != existing.portB {
-			tc.Errorf("EnsureApp(%q) mutated immutable allocation: got %+v, want id=%d uid=%d ports=%d/%d",
+			tc.Errorf("WithEnsuredApp(%q) mutated immutable allocation: got %+v, want id=%d uid=%d ports=%d/%d",
 				name, meta, existing.id, existing.uidOffset, existing.portA, existing.portB)
 		}
 		return
 	}
 
 	if !created {
-		tc.Errorf("EnsureApp(%q) reported created=false for brand-new app", name)
+		tc.Errorf("WithEnsuredApp(%q) reported created=false for brand-new app", name)
 	}
 	m.apps[name] = &appModel{
 		id:        meta.ID,
@@ -77,8 +83,13 @@ func (m *storeStateMachine) RuleEnsureVolume(tc hegel.TestCase) {
 	appName := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.apps))))
 	volName := hegel.Draw(tc, hegel.SampledFrom([]string{"data", "uploads", "cache", "pg_data"}))
 
-	hostPath, created, err := m.store.EnsureVolumeDir(appName, volName)
-	if err != nil {
+	var hostPath string
+	var created bool
+	if err := m.store.WithExistingApp(appName, func(tx *AppTx) error {
+		var err error
+		hostPath, created, err = tx.EnsureVolumeDir(volName)
+		return err
+	}); err != nil {
 		tc.Errorf("EnsureVolumeDir(%q, %q) failed: %v", appName, volName, err)
 	}
 	model := m.apps[appName]
@@ -103,39 +114,34 @@ func (m *storeStateMachine) RuleUpdateMeta(tc hegel.TestCase) {
 		tc.Assume(false)
 	}
 	appName := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.apps))))
-	slot := hegel.Draw(tc, hegel.SampledFrom([]string{SlotBlue, SlotGreen}))
+	slot := hegel.Draw(tc, hegel.SampledFrom([]Slot{SlotBlue, SlotGreen}))
 	ver := hegel.Draw(tc, hegel.Integers(1, 20))
 	secretKey := hegel.Draw(tc, hegel.SampledFrom([]string{"API_KEY", "DB_URL", "JWT_SECRET"}))
 	setSecret := hegel.Draw(tc, hegel.Booleans())
 
-	lock, err := m.store.LockApp(appName)
-	if err != nil {
-		tc.Errorf("LockApp(%q) failed: %v", appName, err)
-	}
-	defer func() { _ = lock.Unlock() }()
-
-	meta, err := m.store.LoadMeta(appName)
-	if err != nil {
-		tc.Errorf("LoadMeta(%q) failed: %v", appName, err)
-	}
-	meta.ActiveSlot = slot
-	meta.ActiveImage = fmt.Sprintf("localhost/sublet-%s:v%d", appName, ver)
-	if setSecret {
-		meta.ActiveSecrets[secretKey] = fmt.Sprintf("%s_%s_%08x", appName, secretKey, ver)
-	} else {
-		delete(meta.ActiveSecrets, secretKey)
-	}
-	if err := m.store.SaveMeta(meta); err != nil {
-		tc.Errorf("SaveMeta(%q) failed: %v", appName, err)
+	var updated *Meta
+	if err := m.store.WithExistingApp(appName, func(tx *AppTx) error {
+		meta := tx.Meta()
+		meta.ActiveSlot = slot
+		meta.ActiveImage = fmt.Sprintf("localhost/sublet-%s:v%d", appName, ver)
+		if setSecret {
+			meta.ActiveSecrets[secretKey] = fmt.Sprintf("%s_%s_%08x", appName, secretKey, ver)
+		} else {
+			delete(meta.ActiveSecrets, secretKey)
+		}
+		updated = meta
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		tc.Errorf("RuleUpdateMeta(%q) failed: %v", appName, err)
 	}
 
 	model := m.apps[appName]
-	model.slot = meta.ActiveSlot
-	model.image = meta.ActiveImage
-	model.secrets = maps.Clone(meta.ActiveSecrets)
+	model.slot = updated.ActiveSlot
+	model.image = updated.ActiveImage
+	model.secrets = maps.Clone(updated.ActiveSecrets)
 }
 
-func (m *storeStateMachine) RuleSaveManifest(tc hegel.TestCase) {
+func (m *storeStateMachine) RuleSaveManifestAndRelease(tc hegel.TestCase) {
 	if len(m.apps) == 0 {
 		tc.Assume(false)
 	}
@@ -143,10 +149,28 @@ func (m *storeStateMachine) RuleSaveManifest(tc hegel.TestCase) {
 	port := hegel.Draw(tc, hegel.Integers(3000, 9000))
 	raw := fmt.Sprintf("app = %q\ndomains = [%q]\n[web]\nport = %d\n", appName, appName+".example.com", port)
 
-	if err := m.store.SaveManifest(appName, []byte(raw)); err != nil {
-		tc.Errorf("SaveManifest(%q) failed: %v", appName, err)
+	if err := m.store.WithExistingApp(appName, func(tx *AppTx) error {
+		if err := tx.SaveManifest([]byte(raw)); err != nil {
+			return err
+		}
+		_, err := tx.SaveRelease(ReleaseSnapshot{Image: fmt.Sprintf("localhost/sublet-%s:p%d", appName, port)}, []byte(raw), DefaultReleaseRetention)
+		return err
+	}); err != nil {
+		tc.Errorf("SaveManifestAndRelease(%q) failed: %v", appName, err)
 	}
 	m.apps[appName].manifest = raw
+	m.apps[appName].releases = min(m.apps[appName].releases+1, DefaultReleaseRetention)
+}
+
+func (m *storeStateMachine) RulePurgeApp(tc hegel.TestCase) {
+	if len(m.apps) == 0 {
+		tc.Assume(false)
+	}
+	appName := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.apps))))
+	if err := m.store.PurgeApp(appName); err != nil {
+		tc.Errorf("PurgeApp(%q) failed: %v", appName, err)
+	}
+	delete(m.apps, appName)
 }
 
 func (m *storeStateMachine) InvariantAllocationsDisjointAndConsistent(tc hegel.TestCase) {
@@ -183,6 +207,10 @@ func (m *storeStateMachine) InvariantAllocationsDisjointAndConsistent(tc hegel.T
 		}
 		if meta.PortA < BasePort+2 || meta.PortA%2 != 0 || meta.PortB != meta.PortA+1 {
 			tc.Errorf("invalid port pair for %q: PortA=%d PortB=%d", meta.App, meta.PortA, meta.PortB)
+		}
+		rels, err := m.store.ListReleases(meta.App)
+		if err != nil || len(rels) != model.releases {
+			tc.Errorf("releases for %q = (%d, %v), want %d", meta.App, len(rels), err, model.releases)
 		}
 
 		if prev, dup := seenIDs[meta.ID]; dup {

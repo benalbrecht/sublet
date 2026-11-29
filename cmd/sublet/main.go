@@ -8,10 +8,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"os/user"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -38,73 +40,127 @@ var version = "0.1.0-dev"
 
 const defaultDomainHook = "/etc/sublet/hooks/on_domains_changed"
 
+type sshRunner interface {
+	SyncSource(ctx context.Context, target, localDir, remoteDir string) (int64, error)
+	Run(ctx context.Context, target string, stdin io.Reader, remoteArgs ...string) (backend.Result, error)
+}
+
+type cli struct {
+	stdin            io.Reader
+	stdout           io.Writer
+	stderr           io.Writer
+	getenv           func(string) string
+	backendFactory   func() (backend.Backend, error)
+	runner           backend.Runner
+	passthrough      func(ctx context.Context, c backend.Cmd) error
+	sshFactory       func(port int) sshRunner
+	onDomainsChanged func(ctx context.Context, app string, domains []string)
+	doctorRunner     func(ctx context.Context, baseDir string) doctor.Report
+	gitSHADetector   func(dir string) string
+	homeDir          func() (string, error)
+	httpClient       *http.Client
+	healthURLFunc    func(port int, healthPath string) string
+	cutoverDelay     time.Duration
+}
+
+func defaultCLI() *cli {
+	c := &cli{
+		stdin:  os.Stdin,
+		stdout: os.Stdout,
+		stderr: os.Stderr,
+		getenv: os.Getenv,
+		backendFactory: func() (backend.Backend, error) {
+			return currentRootlessBackend()
+		},
+		runner: backend.ExecRunner{},
+		sshFactory: func(port int) sshRunner {
+			return &sshclient.Client{Port: port}
+		},
+		doctorRunner: func(ctx context.Context, baseDir string) doctor.Report {
+			doc := &doctor.Doctor{BaseDir: baseDir}
+			return doc.Run(ctx)
+		},
+		gitSHADetector: detectGitSHA,
+		homeDir:        os.UserHomeDir,
+	}
+	c.passthrough = c.runPassthrough
+	c.onDomainsChanged = c.runDomainHookIfPresent
+	return c
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, os.Args[1:]); err != nil {
+	if err := defaultCLI().run(ctx, os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "sublet: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, args []string) error {
+func (c *cli) newFlagSet(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(c.stderr)
+	return fs
+}
+
+func (c *cli) defaultBaseDir() string {
+	return cmp.Or(c.getenv("SUBLET_DIR"), "/srv/sublet")
+}
+
+func (c *cli) run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		printUsage()
+		c.printUsage()
 		return nil
 	}
 
 	switch args[0] {
 	case "version", "--version", "-v":
-		fmt.Printf("sublet %s\n", version)
+		fmt.Fprintf(c.stdout, "sublet %s\n", version)
 		return nil
 	case "help", "-h", "--help":
-		printUsage()
+		c.printUsage()
 		return nil
 	case "status":
-		return runStatus(args[1:])
+		return c.runStatus(args[1:])
 	case "secret":
-		return runSecret(ctx, args[1:])
+		return c.runSecret(ctx, args[1:])
 	case "registry":
-		return runRegistry(ctx, args[1:])
+		return c.runRegistry(ctx, args[1:])
 	case "deploy":
-		return runDeploy(ctx, args[1:])
+		return c.runDeploy(ctx, args[1:])
 	case "rollback":
-		return runRollback(ctx, args[1:])
+		return c.runRollback(ctx, args[1:])
 	case "maintenance":
-		return runMaintenance(ctx, args[1:])
+		return c.runMaintenance(ctx, args[1:])
 	case "stop":
-		return runStop(ctx, args[1:])
+		return c.runStop(ctx, args[1:])
 	case "start":
-		return runStart(ctx, args[1:])
+		return c.runStart(ctx, args[1:])
 	case "exec":
-		return runExec(ctx, args[1:])
+		return c.runExec(ctx, args[1:])
 	case "run":
-		return runOneOff(ctx, args[1:])
+		return c.runOneOff(ctx, args[1:])
 	case "mcp":
-		return runMCP(ctx, args[1:])
+		return c.runMCP(ctx, args[1:])
 	case "history":
-		return runHistory(args[1:])
+		return c.runHistory(args[1:])
 	case "logs":
-		return runLogs(args[1:])
+		return c.runLogs(args[1:])
 	case "rm":
-		return runRemove(ctx, args[1:])
+		return c.runRemove(ctx, args[1:])
 	case "_build":
-		return runInternalBuild(ctx, args[1:])
+		return c.runInternalBuild(ctx, args[1:])
 	case "_prune":
-		return runInternalPrune(ctx, args[1:])
+		return c.runInternalPrune(ctx, args[1:])
 	case "_server":
-		return runInternalServer(ctx, args[1:])
+		return c.runInternalServer(ctx, args[1:])
 	case "doctor":
-		return runDoctor(ctx, args[1:])
+		return c.runDoctor(ctx, args[1:])
 	default:
-		printUsage()
+		c.printUsage()
 		return fmt.Errorf("unknown command %q", args[0])
 	}
-}
-
-func defaultBaseDir() string {
-	return cmp.Or(os.Getenv("SUBLET_DIR"), "/srv/sublet")
 }
 
 func currentRootlessBackend() (*backend.Rootless, error) {
@@ -123,7 +179,7 @@ func currentRootlessBackend() (*backend.Rootless, error) {
 	}), nil
 }
 
-func openEngine(baseDir string) (*deploy.Engine, func(), error) {
+func (c *cli) openEngine(baseDir string) (*deploy.Engine, func(), error) {
 	store, err := state.Open(baseDir)
 	if err != nil {
 		return nil, nil, err
@@ -139,21 +195,24 @@ func openEngine(baseDir string) (*deploy.Engine, func(), error) {
 		_ = store.Close()
 		return nil, nil, err
 	}
-	b, err := currentRootlessBackend()
+	b, err := c.backendFactory()
 	if err != nil {
 		_ = tel.Close()
 		_ = tw.Close()
 		_ = store.Close()
 		return nil, nil, err
 	}
-	runner := backend.ExecRunner{}
 	eng := &deploy.Engine{
-		Store:     store,
-		Traefik:   tw,
-		Telemetry: tel,
-		Backend:   b,
-		Runner:    runner,
-		Secrets:   secrets.NewManager(b, runner),
+		Store:            store,
+		Traefik:          tw,
+		Telemetry:        tel,
+		Backend:          b,
+		Runner:           c.runner,
+		Secrets:          secrets.NewManager(b, c.runner),
+		HTTPClient:       c.httpClient,
+		HealthURLFunc:    c.healthURLFunc,
+		CutoverDelay:     c.cutoverDelay,
+		OnDomainsChanged: c.onDomainsChanged,
 	}
 	cleanup := func() {
 		_ = tel.Close()
@@ -163,9 +222,9 @@ func openEngine(baseDir string) (*deploy.Engine, func(), error) {
 	return eng, cleanup, nil
 }
 
-func runStatus(args []string) error {
-	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+func (c *cli) runStatus(args []string) error {
+	fs := c.newFlagSet("status")
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -180,23 +239,24 @@ func runStatus(args []string) error {
 		return err
 	}
 	if len(apps) == 0 {
-		fmt.Println("No apps deployed.")
+		fmt.Fprintln(c.stdout, "No apps deployed.")
 		return nil
 	}
-	fmt.Printf("%-20s %-6s %-8s %-10s %s\n", "APP", "ID", "SLOT", "PORT", "IMAGE")
+	fmt.Fprintf(c.stdout, "%-20s %-6s %-9s %-8s %-10s %s\n", "APP", "ID", "STATUS", "SLOT", "PORT", "IMAGE")
 	for _, a := range apps {
-		fmt.Printf("%-20s %-6d %-8s %-10d %s\n", a.App, a.ID, a.ActiveSlot, a.ActivePort(), cmp.Or(a.ActiveImage, "-"))
+		fmt.Fprintf(c.stdout, "%-20s %-6d %-9s %-8s %-10d %s\n",
+			a.App, a.ID, a.EffectiveStatus(), a.ActiveSlot, a.ActivePort(), cmp.Or(a.ActiveImage, "-"))
 	}
 	return nil
 }
 
-func runSecret(ctx context.Context, args []string) error {
+func (c *cli) runSecret(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: sublet secret {set|unset|ls} <app> [KEY=VALUE|KEY]")
+		return fmt.Errorf("usage: sublet secret {set|unset|ls|import} <app> [KEY=VALUE|KEY]")
 	}
 	sub := args[0]
-	fs := flag.NewFlagSet("secret "+sub, flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+	fs := c.newFlagSet("secret " + sub)
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -212,11 +272,11 @@ func runSecret(ctx context.Context, args []string) error {
 	}
 	defer store.Close()
 
-	b, err := currentRootlessBackend()
+	b, err := c.backendFactory()
 	if err != nil {
 		return err
 	}
-	mgr := secrets.NewManager(b, backend.ExecRunner{})
+	mgr := secrets.NewManager(b, c.runner)
 
 	switch sub {
 	case "ls":
@@ -226,107 +286,99 @@ func runSecret(ctx context.Context, args []string) error {
 		}
 		items := mgr.List(meta)
 		if len(items) == 0 {
-			fmt.Println("No secrets configured.")
+			fmt.Fprintln(c.stdout, "No secrets configured.")
 			return nil
 		}
-		fmt.Printf("%-24s %s\n", "KEY", "UPDATED")
+		fmt.Fprintf(c.stdout, "%-24s %s\n", "KEY", "UPDATED")
 		for _, it := range items {
-			fmt.Printf("%-24s %s\n", it.Key, cmp.Or(it.UpdatedAt, "-"))
+			fmt.Fprintf(c.stdout, "%-24s %s\n", it.Key, cmp.Or(it.UpdatedAt, "-"))
 		}
 		return nil
+
 	case "set":
 		if len(rest) < 2 {
 			return fmt.Errorf("usage: sublet secret set <app> KEY=VALUE [KEY2=VALUE2...]")
 		}
-		meta, _, err := store.EnsureApp(app, b.UIDOffsetForApp)
-		if err != nil {
-			return err
-		}
-		lock, err := store.LockApp(app)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = lock.Unlock() }()
-
-		meta, err = store.LoadMeta(app)
-		if err != nil {
-			return err
-		}
-		for _, pair := range rest[1:] {
+		entries := make([]secrets.Entry, 0, len(rest)-1)
+		for i, pair := range rest[1:] {
 			k, v, ok := strings.Cut(pair, "=")
 			if !ok {
-				return fmt.Errorf("invalid secret argument %q: expected KEY=VALUE", pair)
+				return fmt.Errorf("invalid secret argument at position %d: expected KEY=VALUE", i+1)
 			}
-			if _, _, err := mgr.Set(ctx, meta, k, v); err != nil {
+			if err := validate.EnvKey(k); err != nil {
 				return err
 			}
-			fmt.Printf("Set %s (run `sublet deploy` to roll containers)\n", k)
+			entries = append(entries, secrets.Entry{Key: k, Value: secrets.NewSecretValue(v)})
 		}
-		return store.SaveMeta(meta)
+		return store.WithEnsuredApp(app, b.UIDOffsetForApp, func(tx *state.AppTx) error {
+			meta := tx.Meta()
+			dirty := false
+			for _, e := range entries {
+				if _, _, err := mgr.Set(ctx, meta, e.Key, e.Value); err != nil {
+					if dirty {
+						_ = tx.SaveMeta(meta)
+					}
+					return err
+				}
+				dirty = true
+				fmt.Fprintf(c.stdout, "Set %s (run `sublet deploy` to roll containers)\n", e.Key)
+			}
+			return tx.SaveMeta(meta)
+		})
+
 	case "unset":
 		if len(rest) < 2 {
 			return fmt.Errorf("usage: sublet secret unset <app> KEY [KEY2...]")
 		}
-		lock, err := store.LockApp(app)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = lock.Unlock() }()
-
-		meta, err := store.LoadMeta(app)
-		if err != nil {
-			return err
-		}
-		for _, k := range rest[1:] {
-			if _, err := mgr.Unset(meta, k); err != nil {
-				return err
+		return store.WithExistingApp(app, func(tx *state.AppTx) error {
+			meta := tx.Meta()
+			for _, k := range rest[1:] {
+				if _, err := mgr.Unset(meta, k); err != nil {
+					return err
+				}
+				fmt.Fprintf(c.stdout, "Unset %s (run `sublet deploy` to roll containers and prune)\n", k)
 			}
-			fmt.Printf("Unset %s (run `sublet deploy` to roll containers and prune)\n", k)
-		}
-		return store.SaveMeta(meta)
+			return tx.SaveMeta(meta)
+		})
+
 	case "import":
-		entries, err := secrets.ParseDotEnv(os.Stdin)
+		entries, err := secrets.ParseDotEnv(c.stdin)
 		if err != nil {
 			return err
 		}
 		if len(entries) == 0 {
-			fmt.Println("No secrets found on stdin.")
+			fmt.Fprintln(c.stdout, "No secrets found on stdin.")
 			return nil
 		}
-		meta, _, err := store.EnsureApp(app, b.UIDOffsetForApp)
-		if err != nil {
-			return err
-		}
-		lock, err := store.LockApp(app)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = lock.Unlock() }()
-
-		meta, err = store.LoadMeta(app)
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			if _, _, err := mgr.Set(ctx, meta, e.Key, e.Value); err != nil {
-				return err
+		if err := store.WithEnsuredApp(app, b.UIDOffsetForApp, func(tx *state.AppTx) error {
+			meta := tx.Meta()
+			dirty := false
+			for _, e := range entries {
+				if _, _, err := mgr.Set(ctx, meta, e.Key, e.Value); err != nil {
+					if dirty {
+						_ = tx.SaveMeta(meta)
+					}
+					return err
+				}
+				dirty = true
+				fmt.Fprintf(c.stdout, "Set %s\n", e.Key)
 			}
-			fmt.Printf("Set %s\n", e.Key)
-		}
-		if err := store.SaveMeta(meta); err != nil {
+			return tx.SaveMeta(meta)
+		}); err != nil {
 			return err
 		}
-		fmt.Printf("Imported %d secret(s) for %s (run `sublet deploy` to roll containers)\n", len(entries), app)
+		fmt.Fprintf(c.stdout, "Imported %d secret(s) for %s (run `sublet deploy` to roll containers)\n", len(entries), app)
 		return nil
+
 	default:
-		return fmt.Errorf("unknown secret subcommand %q", sub)
+		return fmt.Errorf("unknown secret subcommand %q (expected set, unset, ls, or import)", sub)
 	}
 }
 
-func runDeploy(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("deploy", flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory (local mode)")
-	host := fs.String("host", os.Getenv("SUBLET_HOST"), "remote Sublet server host (enables SSH rsync + _build + _server)")
+func (c *cli) runDeploy(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("deploy")
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory (local mode)")
+	host := fs.String("host", c.getenv("SUBLET_HOST"), "remote Sublet server host (enables SSH rsync + _build + _server)")
 	builderUser := fs.String("builder-user", "sublet-builder", "remote SSH user for builds")
 	runtimeUser := fs.String("runtime-user", "sublet-runtime", "remote SSH user for runtime deploys")
 	sshPort := fs.Int("ssh-port", 0, "optional SSH port")
@@ -359,7 +411,7 @@ func runDeploy(ctx context.Context, args []string) error {
 	}
 
 	if *host != "" {
-		return runRemoteDeploy(ctx, remoteDeployOptions{
+		return c.runRemoteDeploy(ctx, remoteDeployOptions{
 			Host:        *host,
 			BuilderUser: *builderUser,
 			RuntimeUser: *runtimeUser,
@@ -372,21 +424,25 @@ func runDeploy(ctx context.Context, args []string) error {
 		})
 	}
 
-	if *image == "" {
-		return fmt.Errorf("either --host (remote build & deploy) or --image (local deploy) is required")
+	img := cmp.Or(*image, m.Build.Image)
+	if img == "" {
+		return fmt.Errorf("either --host (remote build & deploy) or --image / [build].image (local deploy) is required")
 	}
 
-	eng, cleanup, err := openEngine(*baseDir)
+	eng, cleanup, err := c.openEngine(*baseDir)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
 
-	uid, gid, _ := build.InspectImageUser(ctx, eng.Backend, eng.Runner, *image)
+	uid, gid, inspectErr := build.InspectImageUser(ctx, eng.Backend, eng.Runner, img)
+	if inspectErr != nil {
+		fmt.Fprintf(c.stderr, "sublet: warning: inspect image user for %s failed: %v (defaulting to uid=0 gid=0)\n", img, inspectErr)
+	}
 	res, err := eng.Deploy(ctx, deploy.Request{
 		ManifestRaw: raw,
 		Manifest:    m,
-		Image:       *image,
+		Image:       img,
 		LocalImage:  *localImage,
 		ImageUID:    uid,
 		ImageGID:    gid,
@@ -394,8 +450,7 @@ func runDeploy(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	runDomainHookIfPresent(ctx, m.App, m.Domains)
-	fmt.Printf("Deployed %s (%s -> slot=%s port=%d, %dms)\n", res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.DurationMS)
+	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, %dms)\n", res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.DurationMS)
 	return nil
 }
 
@@ -411,8 +466,8 @@ type remoteDeployOptions struct {
 	Tag         string
 }
 
-func runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) error {
-	client := &sshclient.Client{Port: opts.SSHPort}
+func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) error {
+	client := c.sshFactory(opts.SSHPort)
 	runtimeTarget, err := sshclient.Target(opts.RuntimeUser, opts.Host)
 	if err != nil {
 		return err
@@ -420,7 +475,7 @@ func runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) error {
 
 	releaseTag := opts.Tag
 	if releaseTag == "" {
-		releaseTag = detectGitSHA(opts.SrcDir)
+		releaseTag = c.gitSHADetector(opts.SrcDir)
 	}
 	if releaseTag == "" {
 		releaseTag = fmt.Sprintf("r%d", time.Now().UTC().Unix())
@@ -439,7 +494,7 @@ func runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) error {
 		if err != nil {
 			return err
 		}
-		remoteSrc := filepath.Join("src", opts.Manifest.App)
+		remoteSrc := path.Join("src", opts.Manifest.App)
 		rsyncMS, err = client.SyncSource(ctx, builderTarget, opts.SrcDir, remoteSrc)
 		if err != nil {
 			return err
@@ -495,17 +550,16 @@ func runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) error {
 	}
 	var dres deploy.Result
 	if err := json.Unmarshal([]byte(strings.TrimSpace(srvOut.Stdout)), &dres); err != nil {
-		fmt.Print(srvOut.Stdout)
-		return nil
+		return fmt.Errorf("decode remote _server deploy response: %w (output: %s)", err, srvOut.Stdout)
 	}
-	fmt.Printf("Deployed %s (%s -> slot=%s port=%d, total=%dms rsync=%dms build=%dms transfer=%dms)\n",
+	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, total=%dms rsync=%dms build=%dms transfer=%dms)\n",
 		dres.App, dres.Strategy, dres.ActiveSlot, dres.ActivePort,
 		dres.Event.DurationMS, dres.Event.RsyncMS, dres.Event.BuildMS, dres.Event.StageTransferMS)
 	return nil
 }
 
-func runInternalBuild(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("_build", flag.ContinueOnError)
+func (c *cli) runInternalBuild(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("_build")
 	app := fs.String("app", "", "app name")
 	tag := fs.String("tag", "", "image tag")
 	srcDir := fs.String("src", "", "source directory relative to builder home or absolute")
@@ -523,20 +577,28 @@ func runInternalBuild(ctx context.Context, args []string) error {
 		return build.CleanupStage(*stageRoot, *cleanupName)
 	}
 
-	b, err := currentRootlessBackend()
+	if strings.TrimSpace(*srcDir) == "" {
+		return fmt.Errorf("--src is required")
+	}
+
+	b, err := c.backendFactory()
 	if err != nil {
 		return err
 	}
 	absSrc := *srcDir
 	if !filepath.IsAbs(absSrc) {
-		home, err := os.UserHomeDir()
+		clean := filepath.Clean(absSrc)
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("invalid relative --src %q: must stay inside builder home", *srcDir)
+		}
+		home, err := c.homeDir()
 		if err != nil {
 			return err
 		}
-		absSrc = filepath.Join(home, absSrc)
+		absSrc = filepath.Join(home, clean)
 	}
 
-	builder := &build.Builder{Backend: b, Runner: backend.ExecRunner{}}
+	builder := &build.Builder{Backend: b, Runner: c.runner}
 	res, err := builder.BuildAndStage(ctx, build.Request{
 		App:        *app,
 		Tag:        *tag,
@@ -554,39 +616,39 @@ func runInternalBuild(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(string(out))
+	fmt.Fprintln(c.stdout, string(out))
 	return nil
 }
 
-func runInternalServer(ctx context.Context, args []string) error {
+func (c *cli) runInternalServer(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: sublet _server <deploy|rm|status|history> [flags]")
+		return fmt.Errorf("usage: sublet _server <deploy|rollback|maintenance|stop|start|rm|status|history> [flags]")
 	}
 	switch args[0] {
 	case "deploy":
-		return runInternalServerDeploy(ctx, args[1:])
+		return c.runInternalServerDeploy(ctx, args[1:])
 	case "rollback":
-		return runRollback(ctx, args[1:])
+		return c.runRollback(ctx, args[1:])
 	case "maintenance":
-		return runMaintenance(ctx, args[1:])
+		return c.runMaintenance(ctx, args[1:])
 	case "stop":
-		return runStop(ctx, args[1:])
+		return c.runStop(ctx, args[1:])
 	case "start":
-		return runStart(ctx, args[1:])
+		return c.runStart(ctx, args[1:])
 	case "rm":
-		return runRemove(ctx, args[1:])
+		return c.runRemove(ctx, args[1:])
 	case "status":
-		return runStatus(args[1:])
+		return c.runStatus(args[1:])
 	case "history":
-		return runHistory(args[1:])
+		return c.runHistory(args[1:])
 	default:
 		return fmt.Errorf("unknown _server subcommand %q", args[0])
 	}
 }
 
-func runInternalServerDeploy(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("_server deploy", flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+func (c *cli) runInternalServerDeploy(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("_server deploy")
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	stageRoot := fs.String("stage-root", build.DefaultStageRoot, "ephemeral oci-stage directory")
 	stageName := fs.String("stage", "", "staged OCI directory name under stage-root")
 	image := fs.String("image", "", "image tag to deploy")
@@ -598,7 +660,7 @@ func runInternalServerDeploy(ctx context.Context, args []string) error {
 		return err
 	}
 
-	raw, err := io.ReadAll(os.Stdin)
+	raw, err := io.ReadAll(c.stdin)
 	if err != nil {
 		return fmt.Errorf("read manifest from stdin: %w", err)
 	}
@@ -607,7 +669,8 @@ func runInternalServerDeploy(ctx context.Context, args []string) error {
 		return err
 	}
 
-	eng, cleanup, err := openEngine(*baseDir)
+	img := cmp.Or(*image, m.Build.Image)
+	eng, cleanup, err := c.openEngine(*baseDir)
 	if err != nil {
 		return err
 	}
@@ -615,17 +678,20 @@ func runInternalServerDeploy(ctx context.Context, args []string) error {
 
 	var transferMS int64
 	if *stageName != "" {
-		transferMS, err = build.PullStagedImage(ctx, eng.Backend, eng.Runner, *stageRoot, *stageName, *image)
+		transferMS, err = build.PullStagedImage(ctx, eng.Backend, eng.Runner, *stageRoot, *stageName, img)
 		if err != nil {
 			return err
 		}
 	}
 
-	uid, gid, _ := build.InspectImageUser(ctx, eng.Backend, eng.Runner, *image)
+	uid, gid, inspectErr := build.InspectImageUser(ctx, eng.Backend, eng.Runner, img)
+	if inspectErr != nil {
+		fmt.Fprintf(c.stderr, "sublet: warning: inspect image user for %s failed: %v (defaulting to uid=0 gid=0)\n", img, inspectErr)
+	}
 	res, err := eng.Deploy(ctx, deploy.Request{
 		ManifestRaw:     raw,
 		Manifest:        m,
-		Image:           *image,
+		Image:           img,
 		LocalImage:      *localImage || *stageName != "",
 		ImageUID:        uid,
 		ImageGID:        gid,
@@ -637,19 +703,18 @@ func runInternalServerDeploy(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	runDomainHookIfPresent(ctx, m.App, m.Domains)
 
 	out, err := json.Marshal(res)
 	if err != nil {
 		return err
 	}
-	fmt.Println(string(out))
+	fmt.Fprintln(c.stdout, string(out))
 	return nil
 }
 
-func runRemove(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("rm", flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+func (c *cli) runRemove(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("rm")
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	purgeData := fs.Bool("purge-data", false, "permanently delete /srv/sublet/apps/<app> including persistent volumes")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -659,7 +724,7 @@ func runRemove(ctx context.Context, args []string) error {
 	}
 	app := fs.Arg(0)
 
-	eng, cleanup, err := openEngine(*baseDir)
+	eng, cleanup, err := c.openEngine(*baseDir)
 	if err != nil {
 		return err
 	}
@@ -668,18 +733,17 @@ func runRemove(ctx context.Context, args []string) error {
 	if err := eng.Remove(ctx, app, *purgeData); err != nil {
 		return err
 	}
-	runDomainHookIfPresent(ctx, app, nil)
 	if *purgeData {
-		fmt.Printf("Removed %s (data purged)\n", app)
+		fmt.Fprintf(c.stdout, "Removed %s (data purged)\n", app)
 	} else {
-		fmt.Printf("Removed %s (volumes preserved under %s/apps/%s/volumes)\n", app, *baseDir, app)
+		fmt.Fprintf(c.stdout, "Removed %s (volumes preserved under %s/apps/%s/volumes)\n", app, *baseDir, app)
 	}
 	return nil
 }
 
-func runLogs(args []string) error {
-	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+func (c *cli) runLogs(args []string) error {
+	fs := c.newFlagSet("logs")
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	svc := fs.String("service", "", "service log name without .log (defaults to active web slot, e.g. web-blue, worker-default, addon-redis)")
 	lines := fs.Int("lines", 100, "number of trailing log lines to print")
 	if err := fs.Parse(args); err != nil {
@@ -687,6 +751,9 @@ func runLogs(args []string) error {
 	}
 	if fs.NArg() != 1 {
 		return fmt.Errorf("usage: sublet logs [--service <name>] [--lines N] <app>")
+	}
+	if *lines < 0 {
+		return fmt.Errorf("--lines must be >= 0 (got %d)", *lines)
 	}
 	app := fs.Arg(0)
 	if err := validate.AppName(app); err != nil {
@@ -704,38 +771,32 @@ func runLogs(args []string) error {
 		if err != nil {
 			return err
 		}
-		logName = "web-" + cmp.Or(meta.ActiveSlot, state.SlotBlue)
-	}
-	if strings.ContainsAny(logName, "/\\\x00") || strings.Contains(logName, "..") {
-		return fmt.Errorf("invalid service log name %q", logName)
-	}
-	if !strings.HasSuffix(logName, ".log") {
-		logName += ".log"
+		logName = "web-" + string(cmp.Or(meta.ActiveSlot, state.SlotBlue))
 	}
 
-	root, err := os.OpenRoot(filepath.Join(*baseDir, "telemetry", "apps", app))
-	if err != nil {
-		return fmt.Errorf("open logs for %q: %w", app, err)
+	if *lines == 0 {
+		return nil
 	}
-	defer root.Close()
 
-	raw, err := root.ReadFile(logName)
+	tel, err := telemetry.Open(filepath.Join(*baseDir, "telemetry"))
 	if err != nil {
-		return fmt.Errorf("read %s for %q: %w", logName, app, err)
+		return err
 	}
-	allLines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
-	if *lines > 0 && len(allLines) > *lines {
-		allLines = allLines[len(allLines)-*lines:]
+	defer tel.Close()
+
+	logLines, err := tel.ReadAppLogs(app, logName, *lines)
+	if err != nil {
+		return err
 	}
-	for _, line := range allLines {
-		fmt.Println(line)
+	for _, line := range logLines {
+		fmt.Fprintln(c.stdout, line)
 	}
 	return nil
 }
 
-func runHistory(args []string) error {
-	fs := flag.NewFlagSet("history", flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+func (c *cli) runHistory(args []string) error {
+	fs := c.newFlagSet("history")
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	limit := fs.Int("limit", 20, "maximum number of deploy events to show")
 	asJSON := fs.Bool("json", false, "emit canonical deploy wide events as JSON")
 	if err := fs.Parse(args); err != nil {
@@ -764,14 +825,14 @@ func runHistory(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Println(string(out))
+		fmt.Fprintln(c.stdout, string(out))
 		return nil
 	}
 	if len(events) == 0 {
-		fmt.Println("No deploy history.")
+		fmt.Fprintln(c.stdout, "No deploy history.")
 		return nil
 	}
-	fmt.Printf("%-20s %-16s %-8s %-11s %-12s %-8s %s\n", "TIMESTAMP", "APP", "RESULT", "STRATEGY", "SLOTS", "DURATION", "IMAGE/ERROR")
+	fmt.Fprintf(c.stdout, "%-20s %-16s %-8s %-11s %-12s %-8s %s\n", "TIMESTAMP", "APP", "RESULT", "STRATEGY", "SLOTS", "DURATION", "IMAGE/ERROR")
 	for _, ev := range events {
 		slots := ev.SlotTo
 		if ev.SlotFrom != "" && ev.SlotTo != "" {
@@ -781,7 +842,7 @@ func runHistory(args []string) error {
 		if ev.Result != "ok" {
 			detail = fmt.Sprintf("[%s] %s", cmp.Or(ev.ErrorStage, "error"), ev.Error)
 		}
-		fmt.Printf("%-20s %-16s %-8s %-11s %-12s %-8s %s\n",
+		fmt.Fprintf(c.stdout, "%-20s %-16s %-8s %-11s %-12s %-8s %s\n",
 			ev.Timestamp.Format("2006-01-02 15:04:05"),
 			ev.App,
 			ev.Result,
@@ -794,8 +855,8 @@ func runHistory(args []string) error {
 	return nil
 }
 
-func runDomainHookIfPresent(ctx context.Context, app string, domains []string) {
-	hook := cmp.Or(os.Getenv("SUBLET_DOMAINS_HOOK"), defaultDomainHook)
+func (c *cli) runDomainHookIfPresent(ctx context.Context, app string, domains []string) {
+	hook := cmp.Or(c.getenv("SUBLET_DOMAINS_HOOK"), defaultDomainHook)
 	fi, err := os.Stat(hook)
 	if err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
 		return
@@ -803,7 +864,7 @@ func runDomainHookIfPresent(ctx context.Context, app string, domains []string) {
 	args := append([]string{app}, domains...)
 	cmd := exec.CommandContext(ctx, hook, args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		fmt.Fprintf(os.Stderr, "sublet: warning: domain hook %s failed: %v (%s)\n", hook, err, strings.TrimSpace(string(out)))
+		fmt.Fprintf(c.stderr, "sublet: warning: domain hook %s failed: %v (%s)\n", hook, err, strings.TrimSpace(string(out)))
 	}
 }
 
@@ -820,9 +881,9 @@ func detectGitSHA(dir string) string {
 	return sha
 }
 
-func runRollback(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("rollback", flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+func (c *cli) runRollback(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("rollback")
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	releaseID := fs.String("release", "", "specific release ID to restore (defaults to previous release)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -832,7 +893,7 @@ func runRollback(ctx context.Context, args []string) error {
 	}
 	app := fs.Arg(0)
 
-	eng, cleanup, err := openEngine(*baseDir)
+	eng, cleanup, err := c.openEngine(*baseDir)
 	if err != nil {
 		return err
 	}
@@ -842,14 +903,14 @@ func runRollback(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Rolled back %s (%s -> slot=%s port=%d image=%s, %dms)\n",
+	fmt.Fprintf(c.stdout, "Rolled back %s (%s -> slot=%s port=%d image=%s, %dms)\n",
 		res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.Image, res.Event.DurationMS)
 	return nil
 }
 
-func runMaintenance(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("maintenance", flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+func (c *cli) runMaintenance(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("maintenance")
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -867,7 +928,7 @@ func runMaintenance(ctx context.Context, args []string) error {
 		return fmt.Errorf("invalid maintenance state %q: expected on or off", fs.Arg(1))
 	}
 
-	eng, cleanup, err := openEngine(*baseDir)
+	eng, cleanup, err := c.openEngine(*baseDir)
 	if err != nil {
 		return err
 	}
@@ -877,16 +938,16 @@ func runMaintenance(ctx context.Context, args []string) error {
 		return err
 	}
 	if on {
-		fmt.Printf("Maintenance mode ON for %s (Traefik serving 503)\n", app)
+		fmt.Fprintf(c.stdout, "Maintenance mode ON for %s (Traefik serving 503)\n", app)
 	} else {
-		fmt.Printf("Maintenance mode OFF for %s (traffic restored)\n", app)
+		fmt.Fprintf(c.stdout, "Maintenance mode OFF for %s (traffic restored)\n", app)
 	}
 	return nil
 }
 
-func runStop(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+func (c *cli) runStop(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("stop")
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -895,7 +956,7 @@ func runStop(ctx context.Context, args []string) error {
 	}
 	app := fs.Arg(0)
 
-	eng, cleanup, err := openEngine(*baseDir)
+	eng, cleanup, err := c.openEngine(*baseDir)
 	if err != nil {
 		return err
 	}
@@ -904,13 +965,13 @@ func runStop(ctx context.Context, args []string) error {
 	if err := eng.Stop(ctx, app); err != nil {
 		return err
 	}
-	fmt.Printf("Stopped %s\n", app)
+	fmt.Fprintf(c.stdout, "Stopped %s\n", app)
 	return nil
 }
 
-func runStart(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("start", flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+func (c *cli) runStart(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("start")
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -919,7 +980,7 @@ func runStart(ctx context.Context, args []string) error {
 	}
 	app := fs.Arg(0)
 
-	eng, cleanup, err := openEngine(*baseDir)
+	eng, cleanup, err := c.openEngine(*baseDir)
 	if err != nil {
 		return err
 	}
@@ -928,13 +989,13 @@ func runStart(ctx context.Context, args []string) error {
 	if err := eng.Start(ctx, app); err != nil {
 		return err
 	}
-	fmt.Printf("Started %s\n", app)
+	fmt.Fprintf(c.stdout, "Started %s\n", app)
 	return nil
 }
 
-func runExec(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("exec", flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+func (c *cli) runExec(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("exec")
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	interactive := fs.Bool("it", false, "allocate interactive TTY (-it)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -952,7 +1013,7 @@ func runExec(ctx context.Context, args []string) error {
 	if dashIdx >= 0 {
 		before := rest[:dashIdx]
 		cmdArgs = rest[dashIdx+1:]
-		if len(before) < 1 || len(before) > 2 {
+		if len(before) < 1 || len(before) > 2 || len(cmdArgs) == 0 {
 			return fmt.Errorf("usage: sublet exec [--it] <app> [web|worker-<name>|addon-<name>] -- <cmd...>")
 		}
 		app = before[0]
@@ -967,7 +1028,7 @@ func runExec(ctx context.Context, args []string) error {
 		cmdArgs = rest[1:]
 	}
 
-	eng, cleanup, err := openEngine(*baseDir)
+	eng, cleanup, err := c.openEngine(*baseDir)
 	if err != nil {
 		return err
 	}
@@ -977,12 +1038,12 @@ func runExec(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	return runPassthrough(ctx, cmdSpec)
+	return c.passthrough(ctx, cmdSpec)
 }
 
-func runOneOff(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+func (c *cli) runOneOff(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("run")
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	interactive := fs.Bool("it", false, "allocate interactive TTY (-it)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -996,8 +1057,11 @@ func runOneOff(ctx context.Context, args []string) error {
 	if cmdArgs[0] == "--" {
 		cmdArgs = cmdArgs[1:]
 	}
+	if len(cmdArgs) == 0 {
+		return fmt.Errorf("usage: sublet run [--it] <app> -- <cmd...>")
+	}
 
-	eng, cleanup, err := openEngine(*baseDir)
+	eng, cleanup, err := c.openEngine(*baseDir)
 	if err != nil {
 		return err
 	}
@@ -1007,27 +1071,27 @@ func runOneOff(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	return runPassthrough(ctx, cmdSpec)
+	return c.passthrough(ctx, cmdSpec)
 }
 
-func runPassthrough(ctx context.Context, c backend.Cmd) error {
-	cmd := exec.CommandContext(ctx, c.Name, c.Args...)
-	if len(c.Env) > 0 {
-		cmd.Env = append(cmd.Environ(), c.Env...)
+func (c *cli) runPassthrough(ctx context.Context, spec backend.Cmd) error {
+	cmd := exec.CommandContext(ctx, spec.Name, spec.Args...)
+	if len(spec.Env) > 0 {
+		cmd.Env = append(cmd.Environ(), spec.Env...)
 	}
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdin = c.stdin
+	cmd.Stdout = c.stdout
+	cmd.Stderr = c.stderr
 	return cmd.Run()
 }
 
-func runMCP(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+func (c *cli) runMCP(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("mcp")
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	eng, cleanup, err := openEngine(*baseDir)
+	eng, cleanup, err := c.openEngine(*baseDir)
 	if err != nil {
 		return err
 	}
@@ -1038,16 +1102,16 @@ func runMCP(ctx context.Context, args []string) error {
 		BaseDir: *baseDir,
 		Engine:  eng,
 	}
-	return srv.ServeStdio(ctx, os.Stdin, os.Stdout)
+	return srv.ServeStdio(ctx, c.stdin, c.stdout)
 }
 
-func runRegistry(ctx context.Context, args []string) error {
+func (c *cli) runRegistry(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: sublet registry {login|logout} [flags] <registry>")
 	}
 	sub := args[0]
-	fs := flag.NewFlagSet("registry "+sub, flag.ContinueOnError)
-	host := fs.String("host", os.Getenv("SUBLET_HOST"), "remote Sublet host (configures both sublet-builder and sublet-runtime)")
+	fs := c.newFlagSet("registry " + sub)
+	host := fs.String("host", c.getenv("SUBLET_HOST"), "remote Sublet host (configures both sublet-builder and sublet-runtime)")
 	builderUser := fs.String("builder-user", "sublet-builder", "remote SSH user for builds")
 	runtimeUser := fs.String("runtime-user", "sublet-runtime", "remote SSH user for runtime")
 	sshPort := fs.Int("ssh-port", 0, "optional SSH port")
@@ -1058,85 +1122,87 @@ func runRegistry(ctx context.Context, args []string) error {
 	if fs.NArg() != 1 {
 		return fmt.Errorf("usage: sublet registry %s [--username USER] [--host HOST] <registry>", sub)
 	}
-	reg := fs.Arg(0)
+	reg, err := registry.ParseRegistry(fs.Arg(0))
+	if err != nil {
+		return err
+	}
 
 	switch sub {
 	case "login":
 		if *username == "" {
 			return fmt.Errorf("--username is required (pipe password on stdin)")
 		}
-		if err := registry.ValidateRegistry(reg); err != nil {
+		userName, err := registry.ParseUsername(*username)
+		if err != nil {
 			return err
 		}
-		if err := registry.ValidateUsername(*username); err != nil {
-			return err
-		}
-		pwBytes, err := io.ReadAll(os.Stdin)
+		pwBytes, err := io.ReadAll(c.stdin)
 		if err != nil {
 			return fmt.Errorf("read registry password from stdin: %w", err)
 		}
-		password := strings.TrimRight(string(pwBytes), "\r\n")
-		if password == "" {
+		password := secrets.NewSecretValue(strings.TrimRight(string(pwBytes), "\r\n"))
+		if password.IsEmpty() {
 			return fmt.Errorf("registry password must be provided via stdin (e.g. echo \"$TOKEN\" | sublet registry login --username USER %s)", reg)
 		}
 		if *host != "" {
-			client := &sshclient.Client{Port: *sshPort}
+			client := c.sshFactory(*sshPort)
 			for _, u := range []string{*builderUser, *runtimeUser} {
 				target, err := sshclient.Target(u, *host)
 				if err != nil {
 					return err
 				}
-				if _, err := client.Run(ctx, target, strings.NewReader(password+"\n"), "sublet", "registry", "login", "--username", *username, reg); err != nil {
+				if _, err := client.Run(ctx, target, strings.NewReader(password.Reveal()+"\n"),
+					"sublet", "registry", "login", "--host=", "--username", string(userName), string(reg)); err != nil {
 					return fmt.Errorf("remote registry login for %s: %w", u, err)
 				}
 			}
-			fmt.Printf("Logged in to %s on %s (builder + runtime)\n", reg, *host)
+			fmt.Fprintf(c.stdout, "Logged in to %s on %s (builder + runtime)\n", reg, *host)
 			return nil
 		}
-		b, err := currentRootlessBackend()
+		b, err := c.backendFactory()
 		if err != nil {
 			return err
 		}
-		if err := registry.Login(ctx, b, backend.ExecRunner{}, reg, *username, password); err != nil {
+		if err := registry.Login(ctx, b, c.runner, string(reg), string(userName), password); err != nil {
 			return err
 		}
-		fmt.Printf("Logged in to %s as %s\n", reg, *username)
+		fmt.Fprintf(c.stdout, "Logged in to %s as %s\n", reg, userName)
 		return nil
 
 	case "logout":
-		if err := registry.ValidateRegistry(reg); err != nil {
-			return err
-		}
 		if *host != "" {
-			client := &sshclient.Client{Port: *sshPort}
+			client := c.sshFactory(*sshPort)
 			for _, u := range []string{*builderUser, *runtimeUser} {
 				target, err := sshclient.Target(u, *host)
 				if err != nil {
 					return err
 				}
-				_, _ = client.Run(ctx, target, nil, "sublet", "registry", "logout", reg)
+				if _, err := client.Run(ctx, target, nil,
+					"sublet", "registry", "logout", "--host=", string(reg)); err != nil {
+					return fmt.Errorf("remote registry logout for %s: %w", u, err)
+				}
 			}
-			fmt.Printf("Logged out of %s on %s (builder + runtime)\n", reg, *host)
+			fmt.Fprintf(c.stdout, "Logged out of %s on %s (builder + runtime)\n", reg, *host)
 			return nil
 		}
-		b, err := currentRootlessBackend()
+		b, err := c.backendFactory()
 		if err != nil {
 			return err
 		}
-		if err := registry.Logout(ctx, b, backend.ExecRunner{}, reg); err != nil {
+		if err := registry.Logout(ctx, b, c.runner, string(reg)); err != nil {
 			return err
 		}
-		fmt.Printf("Logged out of %s\n", reg)
+		fmt.Fprintf(c.stdout, "Logged out of %s\n", reg)
 		return nil
 	default:
 		return fmt.Errorf("unknown registry subcommand %q (expected login or logout)", sub)
 	}
 }
 
-func runInternalPrune(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("_prune", flag.ContinueOnError)
+func (c *cli) runInternalPrune(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("_prune")
 	role := fs.String("role", "", "prune role: builder or runtime")
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory (runtime role)")
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory (runtime role)")
 	stageRoot := fs.String("stage-root", build.DefaultStageRoot, "oci-stage directory (builder role)")
 	keepN := fs.Int("keep", prune.DefaultKeepRollbackTags, "number of rollback image tags to retain per app (runtime role)")
 	maxStageAge := fs.Duration("max-stage-age", prune.DefaultMaxStageAge, "delete orphaned oci-stage dirs older than this (builder role)")
@@ -1144,21 +1210,21 @@ func runInternalPrune(ctx context.Context, args []string) error {
 		return err
 	}
 
-	b, err := currentRootlessBackend()
+	b, err := c.backendFactory()
 	if err != nil {
 		return err
 	}
 	var rep *prune.Report
 	switch *role {
 	case "builder":
-		rep, err = prune.PruneBuilder(ctx, b, backend.ExecRunner{}, *stageRoot, *maxStageAge)
+		rep, err = prune.PruneBuilder(ctx, b, c.runner, *stageRoot, *maxStageAge)
 	case "runtime":
 		store, openErr := state.Open(*baseDir)
 		if openErr != nil {
 			return openErr
 		}
 		defer store.Close()
-		rep, err = prune.PruneRuntime(ctx, b, backend.ExecRunner{}, store, *keepN)
+		rep, err = prune.PruneRuntime(ctx, b, c.runner, store, *keepN)
 	default:
 		return fmt.Errorf("invalid --role %q: expected builder or runtime", *role)
 	}
@@ -1169,38 +1235,37 @@ func runInternalPrune(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(string(out))
+	fmt.Fprintln(c.stdout, string(out))
 	return nil
 }
 
-func runDoctor(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+func (c *cli) runDoctor(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("doctor")
+	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	asJSON := fs.Bool("json", false, "emit preflight report as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	doc := &doctor.Doctor{BaseDir: *baseDir}
-	rep := doc.Run(ctx)
+	rep := c.doctorRunner(ctx, *baseDir)
 	if *asJSON {
 		out, err := json.Marshal(rep)
 		if err != nil {
 			return err
 		}
-		fmt.Println(string(out))
+		fmt.Fprintln(c.stdout, string(out))
 	} else {
-		for _, c := range rep.Checks {
+		for _, chk := range rep.Checks {
 			tag := "[OK]  "
-			switch c.Status {
+			switch chk.Status {
 			case doctor.StatusWarn:
 				tag = "[WARN]"
 			case doctor.StatusFail:
 				tag = "[FAIL]"
 			}
-			fmt.Printf("%s %-18s %s\n", tag, c.Name, c.Message)
-			if c.Hint != "" && c.Status != doctor.StatusOK {
-				fmt.Printf("       hint: %s\n", c.Hint)
+			fmt.Fprintf(c.stdout, "%s %-18s %s\n", tag, chk.Name, chk.Message)
+			if chk.Hint != "" && chk.Status != doctor.StatusOK {
+				fmt.Fprintf(c.stdout, "       hint: %s\n", chk.Hint)
 			}
 		}
 	}
@@ -1210,8 +1275,8 @@ func runDoctor(ctx context.Context, args []string) error {
 	return nil
 }
 
-func printUsage() {
-	fmt.Println(`sublet — rootless-first Podman PaaS engine
+func (c *cli) printUsage() {
+	fmt.Fprintln(c.stdout, `sublet — rootless-first Podman PaaS engine
 
 Usage:
   sublet <command> [flags]

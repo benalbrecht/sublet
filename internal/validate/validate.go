@@ -5,6 +5,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
@@ -120,4 +121,20 @@ func NoControlChars(s string) error {
 		}
 	}
 	return nil
+}
+
+// TruncateUTF8 truncates s to at most maxBytes without splitting a multi-byte UTF-8 rune.
+func TruncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	// Walk backwards from maxBytes until we land on a valid rune start boundary.
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

@@ -3,6 +3,9 @@ package build
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -39,7 +42,8 @@ func ValidateStageName(name string) error {
 	return nil
 }
 
-// StageName returns the validated staging directory name "<app>-<tag>".
+// StageName returns a validated staging directory name "<app>-<tag>-<8-hex-nonce>"
+// so concurrent builds of the same app and git SHA never collide on /srv/sublet/oci-stage.
 func StageName(app, tag string) (string, error) {
 	if err := validate.AppName(app); err != nil {
 		return "", err
@@ -47,7 +51,9 @@ func StageName(app, tag string) (string, error) {
 	if err := ValidateTag(tag); err != nil {
 		return "", err
 	}
-	name := app + "-" + tag
+	var nonce [4]byte
+	_, _ = rand.Read(nonce[:])
+	name := fmt.Sprintf("%s-%s-%s", app, tag, hex.EncodeToString(nonce[:]))
 	if err := ValidateStageName(name); err != nil {
 		return "", err
 	}
@@ -63,6 +69,14 @@ func ImageTag(app, tag string) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("localhost/sublet-%s:%s", app, tag), nil
+}
+
+// ValidateImageRef checks that an OCI image reference is safe to pass as a CLI argument.
+func ValidateImageRef(ref string) error {
+	if ref == "" || strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, " \t\\") || validate.NoControlChars(ref) != nil {
+		return fmt.Errorf("invalid image reference %q", ref)
+	}
+	return nil
 }
 
 // Request describes a sublet-builder build + uncompressed OCI staging operation.
@@ -95,7 +109,7 @@ type Builder struct {
 }
 
 // BuildAndStage builds the app image inside a cgroup-capped systemd scope and exports
-// it uncompressed to <StageRoot>/<app>-<tag> via Podman's `dir:` transport.
+// it uncompressed to <StageRoot>/<stageName> via Podman's `dir:` transport.
 func (b *Builder) BuildAndStage(ctx context.Context, req Request) (*Result, error) {
 	if b.Backend == nil {
 		return nil, fmt.Errorf("build.Builder: backend is required")
@@ -120,6 +134,17 @@ func (b *Builder) BuildAndStage(ctx context.Context, req Request) (*Result, erro
 	if req.SrcDir == "" {
 		return nil, fmt.Errorf("src directory is required")
 	}
+	// Verify dockerfile is strictly contained inside SrcDir (blocks symlink escape).
+	srcRoot, err := os.OpenRoot(req.SrcDir)
+	if err != nil {
+		return nil, fmt.Errorf("open src dir %q: %w", req.SrcDir, err)
+	}
+	if _, err := srcRoot.Stat(dockerfile); err != nil {
+		_ = srcRoot.Close()
+		return nil, fmt.Errorf("dockerfile %q inside src dir: %w", dockerfile, err)
+	}
+	_ = srcRoot.Close()
+
 	if req.Target != "" {
 		if err := validate.ServiceName(req.Target); err != nil {
 			return nil, fmt.Errorf("invalid build target %q: %w", req.Target, err)
@@ -140,7 +165,7 @@ func (b *Builder) BuildAndStage(ctx context.Context, req Request) (*Result, erro
 	if req.Target != "" {
 		buildArgs = append(buildArgs, "--target", req.Target)
 	}
-	buildArgs = append(buildArgs, req.SrcDir)
+	buildArgs = append(buildArgs, "--", req.SrcDir)
 
 	buildStart := time.Now()
 	if _, err := runner.Run(ctx, backend.Cmd{
@@ -153,7 +178,6 @@ func (b *Builder) BuildAndStage(ctx context.Context, req Request) (*Result, erro
 	buildMS := time.Since(buildStart).Milliseconds()
 
 	// Prepare clean ephemeral staging directory inside *os.Root.
-	_ = root.RemoveAll(stageName)
 	if err := root.Mkdir(stageName, 0o750); err != nil {
 		return nil, fmt.Errorf("mkdir stage %q: %w", stageName, err)
 	}
@@ -194,7 +218,7 @@ func CleanupStage(stageRoot, stageName string) error {
 	stageRoot = cmp.Or(stageRoot, DefaultStageRoot)
 	root, err := os.OpenRoot(stageRoot)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return fmt.Errorf("open oci-stage root %q: %w", stageRoot, err)
@@ -212,8 +236,8 @@ func PullStagedImage(ctx context.Context, b backend.Backend, runner backend.Runn
 	if err := ValidateStageName(stageName); err != nil {
 		return 0, err
 	}
-	if imageTag == "" {
-		return 0, fmt.Errorf("image tag is required")
+	if err := ValidateImageRef(imageTag); err != nil {
+		return 0, err
 	}
 	if runner == nil {
 		runner = backend.ExecRunner{}
@@ -247,7 +271,7 @@ func PullStagedImage(ctx context.Context, b backend.Backend, runner backend.Runn
 
 	if _, err := runner.Run(ctx, backend.Cmd{
 		Name: "podman",
-		Args: []string{"tag", imgID, imageTag},
+		Args: []string{"tag", "--", imgID, imageTag},
 		Env:  env,
 	}); err != nil {
 		return time.Since(start).Milliseconds(), fmt.Errorf("tag image %s as %s: %w", imgID, imageTag, err)
@@ -258,15 +282,15 @@ func PullStagedImage(ctx context.Context, b backend.Backend, runner backend.Runn
 // InspectImageUser inspects an image's Config.User via `podman image inspect` and parses
 // numeric uid/gid pairs for volume ownership (defaulting to 0:0 if unset or non-numeric).
 func InspectImageUser(ctx context.Context, b backend.Backend, runner backend.Runner, image string) (uid, gid int, err error) {
-	if image == "" {
-		return 0, 0, fmt.Errorf("image is required")
+	if err := ValidateImageRef(image); err != nil {
+		return 0, 0, err
 	}
 	if runner == nil {
 		runner = backend.ExecRunner{}
 	}
 	res, err := runner.Run(ctx, backend.Cmd{
 		Name: "podman",
-		Args: []string{"image", "inspect", "--format", "{{.Config.User}}", image},
+		Args: []string{"image", "inspect", "--format", "{{.Config.User}}", "--", image},
 		Env:  b.Systemd().Env,
 	})
 	if err != nil {

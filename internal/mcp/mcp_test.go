@@ -14,6 +14,7 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/deploy"
+	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
@@ -69,13 +70,12 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 		CutoverDelay: -1,
 	}
 
-	meta0, _, err := store.EnsureApp("demo", b.UIDOffsetForApp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	meta0.ActiveSecrets["API_KEY"] = "demo_API_KEY_aabbccdd"
-	meta0.SecretUpdated["API_KEY"] = "2026-11-29T17:00:00Z"
-	if err := store.SaveMeta(meta0); err != nil {
+	if err := store.WithEnsuredApp("demo", b.UIDOffsetForApp, func(tx *state.AppTx) error {
+		m := tx.Meta()
+		m.ActiveSecrets["API_KEY"] = "demo_API_KEY_aabbccdd"
+		m.SecretUpdated["API_KEY"] = "2026-11-29T17:00:00Z"
+		return tx.SaveMeta(m)
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -83,21 +83,42 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 	if _, err := eng.Deploy(t.Context(), deploy.Request{ManifestRaw: rawManifest, Image: "localhost/sublet-demo:v1", LocalImage: true}); err != nil {
 		t.Fatal(err)
 	}
-	logPath := filepath.Join(baseDir, "telemetry", "apps", "demo", "web-blue.log")
+	if _, err := eng.Deploy(t.Context(), deploy.Request{ManifestRaw: rawManifest, Image: "localhost/sublet-demo:v2", LocalImage: true}); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(baseDir, "telemetry", "apps", "demo", "web-green.log")
 	if err := os.WriteFile(logPath, []byte("line1\nline2\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
 
-	srv := &Server{Version: "0.2.0-test", BaseDir: baseDir, Engine: eng}
+	doc := &doctor.Doctor{
+		BaseDir:  baseDir,
+		Runner:   noopRunner{},
+		LookPath: func(string) (string, error) { return "/usr/bin/x", nil },
+		ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist },
+		Stat:     func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+		ReadDir:  func(string) ([]os.DirEntry, error) { return nil, os.ErrNotExist },
+	}
+	srv := &Server{Version: "0.2.0-test", BaseDir: baseDir, Engine: eng, Doctor: doc}
 	reqStream := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sublet_status","arguments":{}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sublet_secret_ls","arguments":{"app":"demo"}}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sublet_logs","arguments":{"app":"demo","lines":1}}}`,
-		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sublet_maintenance","arguments":{"app":"demo","on":true}}}`,
-		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sublet_history","arguments":{"app":"demo","limit":5}}}`,
+		`{"jsonrpc":"2.0","method":"ping"}`, // notification without id -> must produce NO response
+		`{"jsonrpc":"2.0","id":2,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sublet_status","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sublet_secret_ls","arguments":{"app":"demo"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sublet_logs","arguments":{"app":"demo","lines":1}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sublet_maintenance","arguments":{"app":"demo"}}}`, // missing required "on" -> error
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"sublet_maintenance","arguments":{"app":"demo","on":true}}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"sublet_history","arguments":{"app":"demo","limit":5}}}`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"sublet_rollback","arguments":{"app":"demo"}}}`,
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"sublet_doctor","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"sublet_logs","arguments":{"app":"demo","service":"../secret"}}}`,
+		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"unknown_tool"}}`,
+		`{"jsonrpc":"2.0","id":14,"method":"bogus/method"}`,
+		`{"jsonrpc":"1.0","id":15,"method":"ping"}`,
+		`{not-json`,
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
@@ -106,8 +127,8 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 7 {
-		t.Fatalf("got %d responses (want 7; notification should produce no response):\n%s", len(lines), out.String())
+	if len(lines) != 16 {
+		t.Fatalf("got %d responses (want 16; 2 notifications produce no response):\n%s", len(lines), out.String())
 	}
 
 	// Verify initialize response.
@@ -115,22 +136,36 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 		t.Fatalf("unexpected initialize response: %s", lines[0])
 	}
 	// Verify sublet_secret_ls returns key name ONLY (never internal versioned secret name or values).
-	if !strings.Contains(lines[3], "API_KEY") || strings.Contains(lines[3], "aabbccdd") {
-		t.Fatalf("sublet_secret_ls leaked internal hash or missed key: %s", lines[3])
+	if !strings.Contains(lines[4], "API_KEY") || strings.Contains(lines[4], "aabbccdd") {
+		t.Fatalf("sublet_secret_ls leaked internal hash or missed key: %s", lines[4])
 	}
 	// Verify sublet_logs respected lines=1.
 	var logsResp struct {
 		Result toolCallResult `json:"result"`
 	}
-	if err := json.Unmarshal([]byte(lines[4]), &logsResp); err != nil {
+	if err := json.Unmarshal([]byte(lines[5]), &logsResp); err != nil {
 		t.Fatal(err)
 	}
 	if len(logsResp.Result.Content) != 1 || logsResp.Result.Content[0].Text != "line2" {
 		t.Fatalf("unexpected sublet_logs result: %+v", logsResp.Result)
 	}
+	// Missing "on" in sublet_maintenance must return isError=true.
+	if !strings.Contains(lines[6], `"isError":true`) {
+		t.Fatalf("expected isError for missing 'on' in sublet_maintenance: %s", lines[6])
+	}
 	// Verify sublet_maintenance updated meta.
 	metaAfter, _ := store.LoadMeta("demo")
-	if !metaAfter.Maintenance {
-		t.Fatal("expected maintenance=true after sublet_maintenance call")
+	if !metaAfter.Maintenance || metaAfter.ActiveImage != "localhost/sublet-demo:v1" {
+		t.Fatalf("expected maintenance=true and rolled-back v1 image, got %+v", metaAfter)
+	}
+	// Verify error codes for traversal, unknown tool, unknown method, bad jsonrpc, parse error.
+	if !strings.Contains(lines[11], `"isError":true`) {
+		t.Fatalf("expected error on log traversal: %s", lines[11])
+	}
+	if !strings.Contains(lines[12], `"isError":true`) {
+		t.Fatalf("expected error on unknown tool: %s", lines[12])
+	}
+	if !strings.Contains(lines[13], `-32601`) || !strings.Contains(lines[14], `-32600`) || !strings.Contains(lines[15], `-32700`) {
+		t.Fatalf("unexpected json-rpc error responses:\n%s\n%s\n%s", lines[13], lines[14], lines[15])
 	}
 }

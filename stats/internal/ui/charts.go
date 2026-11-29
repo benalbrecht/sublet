@@ -223,7 +223,7 @@ func buildXLabels(buckets []store.TimeBucket, window string) []XLabel {
 	if window == "7d" {
 		format = "Jan 02"
 	}
-	const count = 5
+	count := min(5, n)
 	out := make([]XLabel, 0, count)
 	if n == 1 {
 		out = append(out, XLabel{
@@ -232,7 +232,7 @@ func buildXLabels(buckets []store.TimeBucket, window string) []XLabel {
 		})
 		return out
 	}
-	for i := 0; i < count; i++ {
+	for i := range count {
 		idx := (i * (n - 1)) / (count - 1)
 		x := chartPadL + (float64(idx)/float64(n-1))*chartPlotW
 		out = append(out, XLabel{
@@ -256,7 +256,7 @@ func buildMarkers(markers []store.DeployMarker, winStart, winEnd time.Time) []Ma
 		}
 		x := chartPadL + frac*chartPlotW
 		color := "#10b981" // emerald for ok
-		if m.Result == "failed" {
+		if m.Result == "failed" || m.Result == "error" {
 			color = "#ef4444"
 		} else if m.Result != "ok" && m.Result != "" {
 			color = "#f59e0b"

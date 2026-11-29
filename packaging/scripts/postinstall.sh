@@ -11,14 +11,47 @@ id -u sublet-builder >/dev/null 2>&1 || useradd -m -s /bin/bash sublet-builder
 id -u sublet-runtime >/dev/null 2>&1 || useradd -m -s /bin/bash sublet-runtime
 
 # 2. Ensure non-overlapping contiguous subuid/subgid ranges (builder=65k, runtime=1000x65k).
-for f in /etc/subuid /etc/subgid; do
-  touch "$f"
-  grep -Ev '^(sublet-builder|sublet-runtime):' "$f" > "${f}.sublet.tmp" || true
-  printf 'sublet-builder:200000:65536\n' >> "${f}.sublet.tmp"
-  printf 'sublet-runtime:1000000:65536000\n' >> "${f}.sublet.tmp"
-  mv "${f}.sublet.tmp" "$f"
-  chmod 0644 "$f"
-done
+#    Preserve existing entries on upgrade so existing Podman storage/volumes never shift UIDs.
+touch /etc/subuid /etc/subgid
+chmod 0644 /etc/subuid /etc/subgid
+
+ensure_subid_range() {
+  user_name="$1"
+  min_start="$2"
+  min_count="$3"
+
+  has_uid="$(awk -F: -v u="$user_name" -v c="$min_count" '$1==u && ($3+0)>=c { found=1 } END { print found+0 }' /etc/subuid)"
+  has_gid="$(awk -F: -v u="$user_name" -v c="$min_count" '$1==u && ($3+0)>=c { found=1 } END { print found+0 }' /etc/subgid)"
+  if [ "$has_uid" = "1" ] && [ "$has_gid" = "1" ]; then
+    return 0
+  fi
+
+  start="$(awk -F: -v u="$user_name" -v min_s="$min_start" '
+    $1 != u && NF >= 3 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
+      end = $2 + $3
+      if (end > max_end) max_end = end
+    }
+    END {
+      if (max_end <= min_s) {
+        printf "%.0f\n", min_s
+      } else {
+        rem = max_end % 65536
+        if (rem != 0) max_end = max_end + (65536 - rem)
+        printf "%.0f\n", max_end
+      }
+    }
+  ' /etc/subuid /etc/subgid)"
+
+  for f in /etc/subuid /etc/subgid; do
+    awk -F: -v u="$user_name" '$1 != u' "$f" > "${f}.sublet.tmp"
+    printf '%s:%s:%s\n' "$user_name" "$start" "$min_count" >> "${f}.sublet.tmp"
+    mv "${f}.sublet.tmp" "$f"
+    chmod 0644 "$f"
+  done
+}
+
+ensure_subid_range sublet-builder 200000 65536
+ensure_subid_range sublet-runtime 1000000 65536000
 
 # 3. Create /srv/sublet layout with exact privilege boundaries.
 systemd-tmpfiles --create /usr/lib/tmpfiles.d/sublet.conf
@@ -75,11 +108,20 @@ fi
 # 6. Install and load nftables LAN/host egress isolation for sublet-runtime and sublet-builder.
 builder_uid="$(id -u sublet-builder)"
 runtime_uid="$(id -u sublet-runtime)"
-dns_servers="$(awk '/^nameserver[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ {print $2}' /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null | grep -v '^127\.' | sort -u | paste -sd ', ' - || true)"
+dns4_servers="$(awk '/^nameserver[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ {print $2}' /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null | grep -v '^127\.' | sort -u | paste -sd ', ' - || true)"
+dns6_servers="$(awk '/^nameserver[[:space:]]+[0-9a-fA-F:]+:[0-9a-fA-F:]*/ { sub(/%.*/, "", $2); if ($2 != "::1") print $2 }' /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null | sort -u | paste -sd ', ' - || true)"
 dns_rule=""
-if [ -n "$dns_servers" ]; then
-  dns_rule="    ip daddr { ${dns_servers} } udp dport 53 accept
-    ip daddr { ${dns_servers} } tcp dport 53 accept"
+if [ -n "$dns4_servers" ]; then
+  dns_rule="    ip daddr { ${dns4_servers} } udp dport 53 accept
+    ip daddr { ${dns4_servers} } tcp dport 53 accept"
+fi
+if [ -n "$dns6_servers" ]; then
+  if [ -n "$dns_rule" ]; then
+    dns_rule="${dns_rule}
+"
+  fi
+  dns_rule="${dns_rule}    ip6 daddr { ${dns6_servers} } udp dport 53 accept
+    ip6 daddr { ${dns6_servers} } tcp dport 53 accept"
 fi
 
 mkdir -p /etc/nftables.d

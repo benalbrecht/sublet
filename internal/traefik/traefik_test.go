@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/benalbrecht/sublet/internal/state"
 )
 
 func TestWriteAppAndMaintenance(t *testing.T) {
@@ -17,7 +19,7 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 
 	err = w.WriteApp(RouteConfig{
 		App:          "myapp",
-		Slot:         "green",
+		Slot:         state.SlotGreen,
 		Domains:      []string{"myapp.app.example.com", "alt.app.example.com"},
 		UpstreamPort: 18005,
 		Retry:        true,
@@ -72,7 +74,25 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 	if err := w.RemoveApp("myapp"); err != nil {
 		t.Fatalf("RemoveApp failed: %v", err)
 	}
+	if err := w.RemoveApp("myapp"); err != nil {
+		t.Fatalf("idempotent RemoveApp failed: %v", err)
+	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("expected route file removed")
+	}
+
+	// Reject invalid RouteConfigs.
+	badConfigs := []RouteConfig{
+		{App: "../bad", Domains: []string{"a.example.com"}, UpstreamPort: 8080},
+		{App: "ok", Domains: nil, UpstreamPort: 8080},
+		{App: "ok", Domains: []string{"bad"}, UpstreamPort: 8080},
+		{App: "ok", Domains: []string{"a.example.com"}, UpstreamPort: 0},
+		{App: "ok", Domains: []string{"a.example.com"}, UpstreamPort: 8080, Slot: "yellow"},
+		{App: "ok", Domains: []string{"a.example.com"}, UpstreamPort: 8080, EntryPoints: []string{"bad\nline"}},
+	}
+	for _, cfg := range badConfigs {
+		if _, err := RenderYAML(cfg); err == nil {
+			t.Errorf("expected RenderYAML error for %+v", cfg)
+		}
 	}
 }

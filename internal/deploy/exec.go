@@ -2,9 +2,7 @@ package deploy
 
 import (
 	"fmt"
-	"maps"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/benalbrecht/sublet/internal/backend"
@@ -32,19 +30,19 @@ func (e *Engine) ExecCommand(app, svc string, interactive bool, cmdArgs []string
 	var unitBase string
 	switch {
 	case svc == "" || svc == "web":
-		unitBase = fmt.Sprintf("app-%s-web-%s", app, meta.ActiveSlot)
+		unitBase = fmt.Sprintf("app_%s_web-%s", app, meta.ActiveSlot)
 	case strings.HasPrefix(svc, "worker-"):
 		name := strings.TrimPrefix(svc, "worker-")
 		if err := validate.ServiceName(name); err != nil {
 			return backend.Cmd{}, err
 		}
-		unitBase = fmt.Sprintf("app-%s-worker-%s", app, name)
+		unitBase = fmt.Sprintf("app_%s_worker-%s", app, name)
 	case strings.HasPrefix(svc, "addon-"):
 		name := strings.TrimPrefix(svc, "addon-")
 		if err := validate.ServiceName(name); err != nil {
 			return backend.Cmd{}, err
 		}
-		unitBase = fmt.Sprintf("app-%s-addon-%s", app, name)
+		unitBase = fmt.Sprintf("app_%s_addon-%s", app, name)
 	default:
 		return backend.Cmd{}, fmt.Errorf("invalid service %q: expected web, worker-<name>, or addon-<name>", svc)
 	}
@@ -88,35 +86,8 @@ func (e *Engine) RunCommand(app string, interactive bool, cmdArgs []string) (bac
 		return backend.Cmd{}, err
 	}
 
-	uidMap := fmt.Sprintf("0:%d:%d", meta.UIDOffset, backend.UIDSliceSize)
-	networkArg := "pasta:--no-map-gw"
-	if m.IsMultiContainer() {
-		networkArg = "app-" + m.App + "-net"
-	}
-
-	args := []string{"run", "--rm"}
-	if interactive {
-		args = append(args, "-it")
-	}
-	args = append(args,
-		"--uidmap", uidMap,
-		"--gidmap", uidMap,
-		"--security-opt", "no-new-privileges",
-		"--network", networkArg,
-	)
-	for _, k := range slices.Sorted(maps.Keys(m.Env)) {
-		args = append(args, "-e", k+"="+m.Env[k])
-	}
-	for _, k := range slices.Sorted(maps.Keys(meta.ActiveSecrets)) {
-		args = append(args, "--secret", fmt.Sprintf("%s,type=env,target=%s", meta.ActiveSecrets[k], k))
-	}
 	volDir := filepath.Join(e.Store.BaseDir(), "apps", m.App, "volumes")
-	for _, v := range m.Web.ParsedVolumes {
-		args = append(args, "-v", filepath.Join(volDir, v.Name)+":"+v.Target)
-	}
-	args = append(args, meta.ActiveImage)
-	args = append(args, cmdArgs...)
-
+	args := e.oneOffContainerArgs(m, meta, meta.ActiveImage, volDir, interactive, cmdArgs)
 	return backend.Cmd{
 		Name: "podman",
 		Args: args,
