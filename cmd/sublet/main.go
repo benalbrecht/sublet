@@ -23,6 +23,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/manifest"
+	"github.com/benalbrecht/sublet/internal/mcp"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/sshclient"
 	"github.com/benalbrecht/sublet/internal/state"
@@ -72,6 +73,12 @@ func run(ctx context.Context, args []string) error {
 		return runStop(ctx, args[1:])
 	case "start":
 		return runStart(ctx, args[1:])
+	case "exec":
+		return runExec(ctx, args[1:])
+	case "run":
+		return runOneOff(ctx, args[1:])
+	case "mcp":
+		return runMCP(ctx, args[1:])
 	case "history":
 		return runHistory(args[1:])
 	case "logs":
@@ -919,6 +926,115 @@ func runStart(ctx context.Context, args []string) error {
 	return nil
 }
 
+func runExec(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("exec", flag.ContinueOnError)
+	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+	interactive := fs.Bool("it", false, "allocate interactive TTY (-it)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rest := fs.Args()
+	dashIdx := -1
+	for i, a := range rest {
+		if a == "--" {
+			dashIdx = i
+			break
+		}
+	}
+	var app, svc string
+	var cmdArgs []string
+	if dashIdx >= 0 {
+		before := rest[:dashIdx]
+		cmdArgs = rest[dashIdx+1:]
+		if len(before) < 1 || len(before) > 2 {
+			return fmt.Errorf("usage: sublet exec [--it] <app> [web|worker-<name>|addon-<name>] -- <cmd...>")
+		}
+		app = before[0]
+		if len(before) == 2 {
+			svc = before[1]
+		}
+	} else {
+		if len(rest) < 2 {
+			return fmt.Errorf("usage: sublet exec [--it] <app> [web|worker-<name>|addon-<name>] -- <cmd...>")
+		}
+		app = rest[0]
+		cmdArgs = rest[1:]
+	}
+
+	eng, cleanup, err := openEngine(*baseDir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	cmdSpec, err := eng.ExecCommand(app, svc, *interactive, cmdArgs)
+	if err != nil {
+		return err
+	}
+	return runPassthrough(ctx, cmdSpec)
+}
+
+func runOneOff(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+	interactive := fs.Bool("it", false, "allocate interactive TTY (-it)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rest := fs.Args()
+	if len(rest) < 2 {
+		return fmt.Errorf("usage: sublet run [--it] <app> -- <cmd...>")
+	}
+	app := rest[0]
+	cmdArgs := rest[1:]
+	if cmdArgs[0] == "--" {
+		cmdArgs = cmdArgs[1:]
+	}
+
+	eng, cleanup, err := openEngine(*baseDir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	cmdSpec, err := eng.RunCommand(app, *interactive, cmdArgs)
+	if err != nil {
+		return err
+	}
+	return runPassthrough(ctx, cmdSpec)
+}
+
+func runPassthrough(ctx context.Context, c backend.Cmd) error {
+	cmd := exec.CommandContext(ctx, c.Name, c.Args...)
+	if len(c.Env) > 0 {
+		cmd.Env = append(cmd.Environ(), c.Env...)
+	}
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func runMCP(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	eng, cleanup, err := openEngine(*baseDir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	srv := &mcp.Server{
+		Version: version,
+		BaseDir: *baseDir,
+		Engine:  eng,
+	}
+	return srv.ServeStdio(ctx, os.Stdin, os.Stdout)
+}
+
 func runDoctor(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
@@ -968,11 +1084,14 @@ Commands:
   maintenance  Toggle 503 maintenance mode (<app> on|off) without stopping containers
   stop         Stop an app's containers and remove its ingress route
   start        Start a stopped app and restore its ingress route
+  exec         Execute a command inside a running app container
+  run          Run an isolated one-off command in an app's image/env/volumes
   status       Show deployed apps, active slots, and ports
   history      Show canonical deploy wide events (--json for agents)
   logs         Read container k8s-file logs for an app
   rm           Stop and remove an app (--purge-data to delete volumes)
   secret       Manage versioned podman secrets (set, unset, ls, import < .env)
   doctor       Verify host prerequisites (--json for automation)
+  mcp          Start the agent-safe stdio MCP server
   version      Print version`)
 }

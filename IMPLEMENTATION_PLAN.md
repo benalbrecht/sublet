@@ -196,6 +196,7 @@ internal/
   telemetry/            # Canonical deploy wide-event writer (deploys.jsonl via os.Root) + log pre-creation
   sshclient/            # Client-side SSH ControlMaster + rsync transport
   doctor/               # Host preflight validator (`sublet doctor [--json]`)
+  mcp/                  # Agent-safe stdio JSON-RPC 2.0 MCP server (`sublet mcp`)
 test/
   podman/               # Tier 2 live rootless Podman, Quadlet & Traefik integration suite (-tags=podman)
   isolation/            # Tier 3 SSRF/UID/LAN nftables & privilege-separation suite (-tags=isolation)
@@ -240,13 +241,13 @@ test/
 - [x] `sublet maintenance <app> on|off` (live Traefik `503` maintenance toggle without stopping containers)
 - [x] `sublet stop|start <app>` (stop/start Quadlets & restore ingress cleanly)
 - [x] `sublet secret import <app> < .env` (agent-safe `.env` importer without echoing secret values)
+- [x] `sublet exec <app> [svc] -- <cmd>` and `sublet run <app> -- <cmd>`
+- [x] Optional 5-field cron `schedule` parser alongside native `on_calendar`
+- [x] Built-in agent-safe MCP server (`sublet mcp`: `sublet_status`, `sublet_history`, `sublet_logs`, `sublet_secret_ls`, `sublet_rollback`, `sublet_maintenance`, `sublet_doctor`)
 - [ ] `cmd/sublet-stats`: Dedicated `sublet-stats` platform service (`User=sublet-stats`) with uniform `(path, inode, offset)` file tailer (`access.log`, `k8s-file` app logs, `deploys.jsonl`), rootless cgroup v2 poller (`memory.current`, `memory.events`, `cpu.stat`), micro-batched DuckDB `Appender` (`memory_limit=256MB`, `threads=2`), nightly Parquet rollover, zero-JS HTML dashboard with deploy markers on `stats.paas.<domain>`, JSON/MCP query endpoint, and optional OTLP mirroring to VictoriaMetrics
 - [ ] Managed sidecar/plugin primitive in `internal/quadlet`: opt-in UDS-bridged OTLP (`http://otel:4318`) + private `/metrics` sidecar on `app-<app>-net` with kernel-verified app identity
-- [ ] `sublet exec <app> <svc> -- <cmd>` and `sublet run <app> -- <cmd>`
 - [ ] `sublet registry login`
-- [ ] Optional 5-field cron `schedule` parser alongside native `on_calendar`
 - [ ] Background daily `systemd --user` pruning timers: `sublet-builder` (keep latest tag per app + prune dangling build layers) and `sublet-runtime` (keep last `N=3` rollback tags + prune orphaned secrets)
-- [ ] Built-in agent-safe MCP server (`sublet mcp`: `deploy`, `logs`, `status`, `history`, `stats`, `secret ls`)
 - [ ] Overnight Tier 2/3 Hegel soak suite (`test/soak`, `-tags=podman,soak`, `make vm-soak` with `12h` timeout): Go + Hegel mini-Jepsen (Generator + Nemesis + Checker) reusing the Tier 1 stateful model against live Podman/Quadlets/Traefik/nftables with pre-baked fixture images, background HTTP+WS prober, zero-leak sweeps, and failure snapshot bundles
 
 ### v0.3 — Performance, Dual-Mode & Ops

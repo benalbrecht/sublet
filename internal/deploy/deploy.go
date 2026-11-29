@@ -437,12 +437,16 @@ func (e *Engine) ensureVolumes(ctx context.Context, m *manifest.Manifest, meta *
 
 func (e *Engine) runReleaseHook(ctx context.Context, m *manifest.Manifest, meta *state.Meta, image, volDir string) error {
 	uidMap := fmt.Sprintf("0:%d:%d", meta.UIDOffset, backend.UIDSliceSize)
+	networkArg := "pasta:--no-map-gw"
+	if m.IsMultiContainer() {
+		networkArg = "app-" + m.App + "-net"
+	}
 	args := []string{
 		"run", "--rm",
 		"--uidmap", uidMap,
 		"--gidmap", uidMap,
 		"--security-opt", "no-new-privileges",
-		"--network", "app-" + m.App + "-net",
+		"--network", networkArg,
 	}
 	for _, k := range slices.Sorted(maps.Keys(m.Env)) {
 		args = append(args, "-e", k+"="+m.Env[k])
