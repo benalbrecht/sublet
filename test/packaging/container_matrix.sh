@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Layer 2 packaging test suite: tests real apt-get install, upgrade, remove, purge,
+# and reinstall of built .deb packages across multiple Debian/Ubuntu container images.
+#
+# Environment overrides:
+#   DISTROS="debian:trixie debian:sid ubuntu:26.04"
+#   CONTAINER_ENGINE=docker|podman
+#   DEB_ARCH=amd64
+#   NFPM=/path/to/nfpm
+
+ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+DISTROS="${DISTROS:-debian:trixie debian:sid ubuntu:26.04}"
+DEB_ARCH="${DEB_ARCH:-amd64}"
+NFPM="${NFPM:-$(command -v nfpm 2>/dev/null || echo "${HOME}/go/bin/nfpm")}"
+
+if [[ -n "${CONTAINER_ENGINE:-}" ]]; then
+  ENGINE="$CONTAINER_ENGINE"
+elif command -v docker >/dev/null 2>&1; then
+  ENGINE="docker"
+elif command -v podman >/dev/null 2>&1; then
+  ENGINE="podman"
+else
+  echo "error: neither docker nor podman found in PATH" >&2
+  exit 1
+fi
+
+if [[ ! -x "$NFPM" ]]; then
+  echo "error: nfpm not found at $NFPM" >&2
+  exit 1
+fi
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sublet-deb-matrix.XXXXXX")"
+TEMP_IMAGES=()
+cleanup() {
+  for img in "${TEMP_IMAGES[@]:-}"; do
+    [[ -n "$img" ]] && "$ENGINE" rmi -f "$img" >/dev/null 2>&1 || true
+  done
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
+
+DEBS_DIR="${WORK_DIR}/debs"
+mkdir -p "$DEBS_DIR"
+
+echo "==> Building sublet linux/${DEB_ARCH} v0.1.0 and v0.1.1 .deb packages..."
+(
+  cd "$ROOT_DIR"
+  mkdir -p bin
+  CGO_ENABLED=0 GOOS=linux GOARCH="$DEB_ARCH" go build -trimpath \
+    -ldflags="-s -w -X main.version=0.1.0" \
+    -o "${WORK_DIR}/sublet-v1" ./cmd/sublet
+  CGO_ENABLED=0 GOOS=linux GOARCH="$DEB_ARCH" go build -trimpath \
+    -ldflags="-s -w -X main.version=0.1.1" \
+    -o "${WORK_DIR}/sublet-v2" ./cmd/sublet
+
+  STAGE="${WORK_DIR}/stage"
+  mkdir -p "${STAGE}/bin"
+  ln -s "${ROOT_DIR}/packaging" "${STAGE}/packaging"
+
+  cp "${WORK_DIR}/sublet-v1" "${STAGE}/bin/sublet-linux-${DEB_ARCH}"
+  (cd "$STAGE" && VERSION=0.1.0 "$NFPM" package --config packaging/nfpm.yaml --packager deb --target "$DEBS_DIR")
+
+  cp "${WORK_DIR}/sublet-v2" "${STAGE}/bin/sublet-linux-${DEB_ARCH}"
+  (cd "$STAGE" && VERSION=0.1.1 "$NFPM" package --config packaging/nfpm.yaml --packager deb --target "$DEBS_DIR")
+
+  # Include companion packages automatically when their linux binaries are present in bin/.
+  if [[ -f "${ROOT_DIR}/bin/traefik-linux-${DEB_ARCH}" && -f "${ROOT_DIR}/bin/traefik-LICENSE.md" ]]; then
+    cp "${ROOT_DIR}/bin/traefik-linux-${DEB_ARCH}" "${STAGE}/bin/"
+    cp "${ROOT_DIR}/bin/traefik-LICENSE.md" "${STAGE}/bin/"
+    (cd "$STAGE" && TRAEFIK_VERSION="${TRAEFIK_VERSION:-3.8.0}" "$NFPM" package --config packaging/nfpm-traefik.yaml --packager deb --target "$DEBS_DIR")
+  fi
+  if [[ -f "${ROOT_DIR}/bin/sublet-stats-linux-${DEB_ARCH}" ]]; then
+    cp "${ROOT_DIR}/bin/sublet-stats-linux-${DEB_ARCH}" "${STAGE}/bin/"
+    (cd "$STAGE" && VERSION=0.1.0 "$NFPM" package --config packaging/nfpm-stats.yaml --packager deb --target "$DEBS_DIR")
+  fi
+)
+
+# Shared in-container verification helper script mounted read-only at /debs/verify.sh.
+cat >"${DEBS_DIR}/verify.sh" <<'EOF'
+#!/bin/sh
+set -eu
+
+assert_subids_disjoint() {
+  min_rt="${1:-65536000}"
+  for f in /etc/subuid /etc/subgid; do
+    awk -F: -v min_rt="$min_rt" '
+      NF >= 3 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
+        n++
+        u[n] = $1; s[n] = $2 + 0; c[n] = $3 + 0; e[n] = s[n] + c[n]
+        if ($1 == "sublet-builder") { bn++; bc = c[n] }
+        if ($1 == "sublet-runtime") { rn++; rc = c[n] }
+      }
+      END {
+        if (bn != 1 || bc < 65536) {
+          printf "FAIL %s: sublet-builder entries=%d count=%.0f\n", FILENAME, bn, bc > "/dev/stderr"
+          exit 1
+        }
+        if (rn != 1 || rc < min_rt) {
+          printf "FAIL %s: sublet-runtime entries=%d count=%.0f (want >= %.0f)\n", FILENAME, rn, rc, min_rt > "/dev/stderr"
+          exit 1
+        }
+        for (i = 1; i <= n; i++) {
+          for (j = i + 1; j <= n; j++) {
+            if (u[i] == "sublet-builder" || u[i] == "sublet-runtime" || u[j] == "sublet-builder" || u[j] == "sublet-runtime") {
+              if (s[i] < e[j] && e[i] > s[j]) {
+                printf "FAIL %s: overlap between %s [%.0f,%.0f) and %s [%.0f,%.0f)\n", FILENAME, u[i], s[i], e[i], u[j], s[j], e[j] > "/dev/stderr"
+                exit 1
+              }
+            }
+          }
+        }
+      }
+    ' "$f"
+  done
+}
+
+assert_base_install() {
+  want_ver="${1:-0.1.0}"
+  min_rt="${2:-65536000}"
+
+  for u in sublet-builder sublet-runtime sublet-ingress sublet-stats; do
+    id -u "$u" >/dev/null
+  done
+
+  assert_subids_disjoint "$min_rt"
+
+  # Verify directory layout & permissions created by tmpfiles.d.
+  test -d /srv/sublet/apps
+  test -d /srv/sublet/oci-stage
+  test -d /srv/sublet/traefik/apps.d
+  test -d /srv/sublet/traefik/certs
+  test -d /srv/sublet/telemetry/traefik
+  test -d /srv/sublet/telemetry/apps
+  test -f /srv/sublet/telemetry/deploys.jsonl
+
+  # Verify storage driver invariant: builder=native overlay (no fuse), runtime=fuse-overlayfs.
+  grep -q 'driver = "overlay"' /home/sublet-builder/.config/containers/storage.conf
+  if grep -q 'fuse-overlayfs' /home/sublet-builder/.config/containers/storage.conf; then
+    echo "FAIL: sublet-builder storage.conf must not use fuse-overlayfs" >&2
+    exit 1
+  fi
+  grep -q 'fuse-overlayfs' /home/sublet-runtime/.config/containers/storage.conf
+
+  # Verify nftables ruleset exists, is readable (0644), and passes nft syntax check.
+  test -f /etc/nftables.d/sublet-egress.nft
+  mode="$(stat -c '%a' /etc/nftables.d/sublet-egress.nft)"
+  if [ "$mode" != "644" ]; then
+    echo "FAIL: /etc/nftables.d/sublet-egress.nft mode=${mode}, want 644" >&2
+    exit 1
+  fi
+  nft -c -f /etc/nftables.d/sublet-egress.nft
+
+  # Verify sublet binary runs and reports expected version.
+  got_ver="$(/usr/bin/sublet version)"
+  if [ "$got_ver" != "sublet ${want_ver}" ]; then
+    echo "FAIL: sublet version = '${got_ver}', want 'sublet ${want_ver}'" >&2
+    exit 1
+  fi
+}
+
+apt_install_debs() {
+  rm -f /etc/apt/apt.conf.d/docker-clean
+  if [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null)" ]; then
+    apt-get update -qq >/dev/null
+  fi
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+    -o Dpkg::Options::="--force-confold" "$@" >/dev/null
+}
+
+scenario="$1"
+case "$scenario" in
+  clean-minimal)
+    umask 0077
+    rm -f /etc/nftables.conf /etc/subuid /etc/subgid
+    apt_install_debs /debs/sublet_0.1.0_*.deb
+    assert_base_install 0.1.0 65536000
+    # Also test companion .debs if built.
+    for extra in /debs/sublet-traefik_*.deb /debs/sublet-stats_*.deb; do
+      if [ -f "$extra" ]; then
+        apt_install_debs "$extra"
+      fi
+    done
+    ;;
+
+  crowded-host)
+    printf 'debian:100000:65536\ndocker:5000000:65536\nlxd:2147483648:65536000\n' > /etc/subuid
+    printf 'debian:100000:65536\ndocker:5000000:65536\nlxd:2147483648:65536000\n' > /etc/subgid
+    printf '#!/usr/sbin/nft -f\nflush ruleset\n' > /etc/nftables.conf
+    apt_install_debs /debs/sublet_0.1.0_*.deb
+    assert_base_install 0.1.0 65536000
+    count="$(grep -Fc 'include "/etc/nftables.d/sublet-egress.nft"' /etc/nftables.conf)"
+    if [ "$count" -ne 1 ]; then
+      echo "FAIL: expected 1 nftables include line, got ${count}" >&2
+      exit 1
+    fi
+    ;;
+
+  custom-upgrade)
+    # Pre-create sublet-runtime with a custom 100-app range and live app data.
+    useradd -m -s /bin/bash -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 sublet-runtime
+    printf 'debian:100000:65536\nsublet-runtime:1000000:6553600\nother:8000000:65536\n' > /etc/subuid
+    printf 'debian:100000:65536\nsublet-runtime:1000000:6553600\nother:8000000:65536\n' > /etc/subgid
+    printf '#!/usr/sbin/nft -f\nflush ruleset\n' > /etc/nftables.conf
+    mkdir -p /srv/sublet/apps/keepme/volumes
+    printf 'important-db-data\n' > /srv/sublet/apps/keepme/volumes/db.sqlite
+
+    apt_install_debs /debs/sublet_0.1.0_*.deb
+    assert_base_install 0.1.0 6553600
+
+    # Operator edits conffile and storage.conf before upgrading to v0.1.1.
+    printf '# custom operator logrotate edit\n' >> /etc/logrotate.d/sublet-deploys
+    printf '# custom operator storage edit\n' >> /home/sublet-runtime/.config/containers/storage.conf
+
+    apt_install_debs /debs/sublet_0.1.1_*.deb
+    assert_base_install 0.1.1 6553600
+
+    grep -Fxq 'sublet-runtime:1000000:6553600' /etc/subuid
+    grep -Fxq 'sublet-runtime:1000000:6553600' /etc/subgid
+    grep -Fxq 'important-db-data' /srv/sublet/apps/keepme/volumes/db.sqlite
+    grep -Fq '# custom operator logrotate edit' /etc/logrotate.d/sublet-deploys
+    grep -Fq '# custom operator storage edit' /home/sublet-runtime/.config/containers/storage.conf
+    count="$(grep -Fc 'include "/etc/nftables.d/sublet-egress.nft"' /etc/nftables.conf)"
+    if [ "$count" -ne 1 ]; then
+      echo "FAIL: duplicate nftables include after upgrade (count=${count})" >&2
+      exit 1
+    fi
+    ;;
+
+  remove-purge-reinstall)
+    printf '#!/usr/sbin/nft -f\nflush ruleset\n' > /etc/nftables.conf
+    apt_install_debs /debs/sublet_0.1.0_*.deb
+    mkdir -p /srv/sublet/apps/keepme
+    printf 'keep\n' > /srv/sublet/apps/keepme/marker
+
+    DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq sublet
+    test -f /srv/sublet/apps/keepme/marker
+    grep -q '^sublet-runtime:' /etc/subuid
+
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq sublet
+    if [ -e /etc/nftables.d/sublet-egress.nft ]; then
+      echo "FAIL: /etc/nftables.d/sublet-egress.nft should be removed on purge" >&2
+      exit 1
+    fi
+    if grep -Fq 'include "/etc/nftables.d/sublet-egress.nft"' /etc/nftables.conf; then
+      echo "FAIL: nftables include should be removed on purge" >&2
+      exit 1
+    fi
+    test -f /srv/sublet/apps/keepme/marker
+    grep -q '^sublet-runtime:' /etc/subuid
+
+    # Reinstall after purge must restore rules cleanly.
+    apt_install_debs /debs/sublet_0.1.0_*.deb
+    assert_base_install 0.1.0 65536000
+    ;;
+
+  *)
+    echo "unknown scenario: $scenario" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod 0755 "${DEBS_DIR}/verify.sh"
+
+for distro in $DISTROS; do
+  safe_name="${distro//[:\/]/_}"
+  apt_cache="${WORK_DIR}/apt-cache-${safe_name}"
+  mkdir -p "$apt_cache"
+
+  echo ""
+  echo "================================================================"
+  echo "Testing distro: ${distro} (${DEB_ARCH}) via ${ENGINE}"
+  echo "================================================================"
+
+  # Scenario 1 runs on the raw untouched upstream image to verify full apt dependency resolution.
+  echo "--> [${distro}] scenario: clean-minimal"
+  "$ENGINE" run --rm \
+    --platform "linux/${DEB_ARCH}" \
+    --cap-add=NET_ADMIN \
+    -v "${DEBS_DIR}:/debs:ro" \
+    -v "${apt_cache}:/var/cache/apt/archives" \
+    "$distro" \
+    /debs/verify.sh clean-minimal
+  echo "    [PASS] ${distro} / clean-minimal"
+
+  # Prepare a throwaway per-distro image with only sublet's Depends pre-installed (never sublet itself)
+  # so scenarios 2-4 run in clean containers in ~2s each.
+  deps_img="sublet-deb-deps:${safe_name}-$$"
+  deps_ctr="sublet-deb-deps-build-${safe_name}-$$"
+  "$ENGINE" rm -f "$deps_ctr" >/dev/null 2>&1 || true
+  "$ENGINE" run --name "$deps_ctr" \
+    --platform "linux/${DEB_ARCH}" \
+    -v "${apt_cache}:/var/cache/apt/archives" \
+    "$distro" \
+    sh -eu -c '
+      rm -f /etc/apt/apt.conf.d/docker-clean
+      apt-get update -qq >/dev/null
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+        podman fuse-overlayfs passt uidmap dbus-user-session nftables acl rsync systemd >/dev/null
+    '
+  "$ENGINE" commit "$deps_ctr" "$deps_img" >/dev/null
+  "$ENGINE" rm -f "$deps_ctr" >/dev/null
+  TEMP_IMAGES+=("$deps_img")
+
+  for scenario in crowded-host custom-upgrade remove-purge-reinstall; do
+    echo "--> [${distro}] scenario: ${scenario}"
+    "$ENGINE" run --rm \
+      --platform "linux/${DEB_ARCH}" \
+      --cap-add=NET_ADMIN \
+      -v "${DEBS_DIR}:/debs:ro" \
+      -v "${apt_cache}:/var/cache/apt/archives" \
+      "$deps_img" \
+      /debs/verify.sh "$scenario"
+    echo "    [PASS] ${distro} / ${scenario}"
+  done
+done
+
+echo ""
+echo "All Layer 2 container packaging matrix scenarios PASSED!"

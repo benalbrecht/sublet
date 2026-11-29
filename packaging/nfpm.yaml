@@ -57,8 +57,10 @@ contents:
       mode: 0644
   - src: ./packaging/logrotate-deploys.conf
     dst: /etc/logrotate.d/sublet-deploys
+    type: config|noreplace
     file_info:
       mode: 0644
 
 scripts:
   postinstall: ./packaging/scripts/postinstall.sh
+  postremove: ./packaging/scripts/postrm.sh

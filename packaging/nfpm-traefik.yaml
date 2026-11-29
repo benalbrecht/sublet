@@ -44,3 +44,5 @@ contents:
 
 scripts:
   postinstall: ./packaging/scripts/traefik-postinstall.sh
+  preremove: ./packaging/scripts/traefik-prerm.sh
+  postremove: ./packaging/scripts/traefik-postrm.sh
