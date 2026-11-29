@@ -6,7 +6,7 @@ import (
 	"github.com/benalbrecht/sublet/stats/internal/store"
 )
 
-templ Page(clientID string, view *store.DashboardView) {
+templ Page(tabID string, view *store.DashboardView) {
 	<!DOCTYPE html>
 	<html lang="en">
 		<head>
@@ -287,15 +287,12 @@ templ Page(clientID string, view *store.DashboardView) {
 				}
 			</style>
 		</head>
-		<body
-			data-signals={ initialSignals(clientID, view.Filter) }
-			data-init="@get('/stream')"
-		>
-			<div class="wrap">
+		<body data-signals:tab-id__ifmissing={ fmt.Sprintf("'%s'", tabID) }>
+			<div class="wrap" data-init="@get('/stream')">
 				<header class="topbar">
 					<div class="brand">
 						<h1>sublet-stats</h1>
-						<span class="sub">zero-cookie DuckDB telemetry</span>
+						<span class="sub">DuckDB telemetry · Datastar SSE</span>
 					</div>
 					<div class="live-pill">
 						<span class="live-dot"></span>
@@ -316,7 +313,7 @@ templ DashboardMain(view *store.DashboardView) {
 				<button
 					type="button"
 					class={ windowBtnClass("", view.Filter.App) }
-					data-on:click="$app = ''; @post('/filter')"
+					data-on:click="@post('/filter?app=')"
 				>
 					All
 				</button>
@@ -324,7 +321,7 @@ templ DashboardMain(view *store.DashboardView) {
 					<button
 						type="button"
 						class={ windowBtnClass(app, view.Filter.App) }
-						data-on:click={ fmt.Sprintf("$app = %q; @post('/filter')", app) }
+						data-on:click={ filterPostAction("app", app) }
 					>
 						{ app }
 					</button>
@@ -336,7 +333,7 @@ templ DashboardMain(view *store.DashboardView) {
 					<button
 						type="button"
 						class={ windowBtnClass(w, view.Filter.Window) }
-						data-on:click={ fmt.Sprintf("$window = %q; @post('/filter')", w) }
+						data-on:click={ filterPostAction("window", w) }
 					>
 						{ w }
 					</button>
@@ -344,7 +341,7 @@ templ DashboardMain(view *store.DashboardView) {
 				<button
 					type="button"
 					class={ boolBtnClass(view.Filter.HideBots) }
-					data-on:click="$hideBots = !$hideBots; @post('/filter')"
+					data-on:click="@post('/filter?toggleBots=1')"
 				>
 					if view.Filter.HideBots {
 						Bots hidden
@@ -428,7 +425,7 @@ templ DashboardMain(view *store.DashboardView) {
 										<button
 											type="button"
 											class="link-btn"
-											data-on:click={ fmt.Sprintf("$app = %q; @post('/filter')", a.App) }
+											data-on:click={ filterPostAction("app", a.App) }
 										>
 											{ a.App }
 										</button>
