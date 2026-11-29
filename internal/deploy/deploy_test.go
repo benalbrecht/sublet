@@ -1,0 +1,263 @@
+package deploy
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/manifest"
+	"github.com/benalbrecht/sublet/internal/quadlet"
+	"github.com/benalbrecht/sublet/internal/secrets"
+	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/traefik"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func httpResp(status int) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Body:       io.NopCloser(strings.NewReader("")),
+		Header:     make(http.Header),
+	}
+}
+
+type fakeRunner struct {
+	cmds    []string
+	secrets map[string]struct{}
+}
+
+func (f *fakeRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, error) {
+	f.cmds = append(f.cmds, DescribeCmd(cmd))
+	if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "secret" {
+		switch cmd.Args[1] {
+		case "ls":
+			var out []string
+			for k := range f.secrets {
+				out = append(out, k)
+			}
+			slices.Sort(out)
+			return backend.Result{Stdout: strings.Join(out, "\n") + "\n"}, nil
+		case "rm":
+			delete(f.secrets, cmd.Args[2])
+		}
+	}
+	return backend.Result{}, nil
+}
+
+func newTestEngine(t *testing.T, fr *fakeRunner, rt roundTripFunc) (*Engine, string, string) {
+	t.Helper()
+	baseDir := t.TempDir()
+	homeDir := t.TempDir()
+	traefikDir := filepath.Join(baseDir, "traefik", "apps.d")
+
+	store, err := state.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	tw, err := traefik.Open(traefikDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tw.Close() })
+
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: homeDir, Runner: fr})
+	eng := &Engine{
+		Store:        store,
+		Traefik:      tw,
+		Backend:      b,
+		Runner:       fr,
+		Secrets:      secrets.NewManager(b, fr),
+		HTTPClient:   &http.Client{Transport: rt},
+		PollInterval: 5 * time.Millisecond,
+	}
+	return eng, b.Systemd().UnitDir, traefikDir
+}
+
+func TestBlueGreenCutoverAndRebootSafeCleanup(t *testing.T) {
+	var hits atomic.Int32
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/healthz" && hits.Add(1) >= 2 {
+			return httpResp(http.StatusOK), nil
+		}
+		return httpResp(http.StatusServiceUnavailable), nil
+	})
+
+	fr := &fakeRunner{secrets: map[string]struct{}{
+		"myapp_API_KEY_old11111": {},
+	}}
+	eng, unitDir, traefikDir := newTestEngine(t, fr, rt)
+
+	// Pre-register active v1 secret before initial deploy.
+	meta0, _, err := eng.Store.EnsureApp("myapp", eng.Backend.UIDOffsetForApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta0.ActiveSecrets["API_KEY"] = "myapp_API_KEY_old11111"
+	if err := eng.Store.SaveMeta(meta0); err != nil {
+		t.Fatal(err)
+	}
+
+	rawManifest := []byte(`
+app = "myapp"
+domains = ["myapp.app.example.com"]
+[deploy]
+strategy = "blue-green"
+deploy_timeout = "2s"
+[web]
+port = 3000
+healthcheck = "/healthz"
+volumes = ["uploads:/app/uploads"]
+`)
+
+	// First deploy lands on blue (PortA = 18002) using v1 secret.
+	res1, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: rawManifest,
+		Image:       "localhost/sublet-myapp:v1",
+		LocalImage:  true,
+		ImageUID:    1000,
+		ImageGID:    1000,
+	})
+	if err != nil {
+		t.Fatalf("first deploy failed: %v", err)
+	}
+	if res1.ActiveSlot != state.SlotBlue || res1.ActivePort != 18002 {
+		t.Fatalf("first deploy = %+v, want slot=blue port=18002", res1)
+	}
+
+	// Simulate rotating secret to v2 before second deploy.
+	fr.secrets["myapp_API_KEY_new22222"] = struct{}{}
+	meta, err := eng.Store.LoadMeta("myapp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.ActiveSecrets["API_KEY"] = "myapp_API_KEY_new22222"
+	if err := eng.Store.SaveMeta(meta); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second deploy cuts over to green (PortB = 18003), removes blue unit, and prunes old secret.
+	hits.Store(0)
+	res2, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: rawManifest,
+		Image:       "localhost/sublet-myapp:v2",
+		LocalImage:  true,
+	})
+	if err != nil {
+		t.Fatalf("second deploy failed: %v", err)
+	}
+	if res2.ActiveSlot != state.SlotGreen || res2.ActivePort != 18003 {
+		t.Fatalf("second deploy = %+v, want slot=green port=18003", res2)
+	}
+
+	// Reboot safety: only web-green unit remains on disk.
+	if _, err := os.Stat(filepath.Join(unitDir, quadlet.WebUnitFile("myapp", state.SlotBlue))); !os.IsNotExist(err) {
+		t.Fatal("old blue slot Quadlet should have been removed after drain")
+	}
+	if _, err := os.Stat(filepath.Join(unitDir, quadlet.WebUnitFile("myapp", state.SlotGreen))); err != nil {
+		t.Fatal("active green slot Quadlet missing")
+	}
+
+	// Traefik points at green port.
+	routeRaw, err := os.ReadFile(filepath.Join(traefikDir, "myapp.yml"))
+	if err != nil || !strings.Contains(string(routeRaw), "18003") {
+		t.Fatalf("expected traefik route to point at green port 18003, got:\n%s", routeRaw)
+	}
+
+	// Obsolete secret was pruned while active secret remains.
+	if _, stillThere := fr.secrets["myapp_API_KEY_old11111"]; stillThere {
+		t.Fatal("obsolete secret should have been pruned after drain")
+	}
+	if _, ok := fr.secrets["myapp_API_KEY_new22222"]; !ok {
+		t.Fatal("active secret was unexpectedly pruned")
+	}
+}
+
+func TestBlueGreenHealthcheckFailureLeavesActiveSlotUntouched(t *testing.T) {
+	var healthy atomic.Bool
+	healthy.Store(true)
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		if healthy.Load() {
+			return httpResp(http.StatusOK), nil
+		}
+		return httpResp(http.StatusInternalServerError), nil
+	})
+
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, unitDir, traefikDir := newTestEngine(t, fr, rt)
+
+	rawManifest := []byte(`
+app = "safe"
+domains = ["safe.example.com"]
+[deploy]
+strategy = "blue-green"
+deploy_timeout = "50ms"
+[web]
+port = 3000
+healthcheck = "/health"
+`)
+
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: rawManifest, Image: "localhost/sublet-safe:v1", LocalImage: true}); err != nil {
+		t.Fatalf("initial deploy failed: %v", err)
+	}
+
+	// Break healthcheck for candidate green slot.
+	healthy.Store(false)
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: rawManifest, Image: "localhost/sublet-safe:v2", LocalImage: true}); err == nil {
+		t.Fatal("expected deploy error on failing healthcheck")
+	}
+
+	// Active slot must still be blue, green unit cleaned up, Traefik still on PortA (18002).
+	meta, _ := eng.Store.LoadMeta("safe")
+	if meta.ActiveSlot != state.SlotBlue || meta.ActiveImage != "localhost/sublet-safe:v1" {
+		t.Fatalf("active slot mutated on failed deploy: %+v", meta)
+	}
+	if _, err := os.Stat(filepath.Join(unitDir, quadlet.WebUnitFile("safe", state.SlotGreen))); !os.IsNotExist(err) {
+		t.Fatal("failed green slot unit should be removed")
+	}
+	routeRaw, _ := os.ReadFile(filepath.Join(traefikDir, "safe.yml"))
+	if !strings.Contains(string(routeRaw), "18002") {
+		t.Fatalf("traefik route changed during failed deploy:\n%s", routeRaw)
+	}
+}
+
+func TestRecreateStrategyAttachesRetryMiddleware(t *testing.T) {
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, _, traefikDir := newTestEngine(t, fr, rt)
+
+	rawManifest := []byte(`
+app = "sqliteapp"
+domains = ["sqlite.example.com"]
+[web]
+port = 8080
+strategy = "recreate"
+healthcheck = "/health"
+`)
+	res, err := eng.Deploy(t.Context(), Request{ManifestRaw: rawManifest, Image: "localhost/sublet-sqliteapp:v1", LocalImage: true})
+	if err != nil {
+		t.Fatalf("recreate deploy failed: %v", err)
+	}
+	if res.Strategy != manifest.StrategyRecreate {
+		t.Fatalf("expected recreate strategy, got %q", res.Strategy)
+	}
+	routeRaw, _ := os.ReadFile(filepath.Join(traefikDir, "sqliteapp.yml"))
+	if !strings.Contains(string(routeRaw), "initialInterval: 200ms") {
+		t.Fatalf("expected retry middleware in recreate route:\n%s", routeRaw)
+	}
+}

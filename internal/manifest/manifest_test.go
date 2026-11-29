@@ -1,0 +1,153 @@
+package manifest
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestParseMinimalAndDefaults(t *testing.T) {
+	raw := `
+app = "hello"
+domains = ["hello.app.example.com"]
+
+[web]
+port = 8080
+volumes = ["data:/data:uid=1000,gid=1000"]
+`
+	m, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if m.EffectiveStrategy() != StrategyBlueGreen {
+		t.Fatalf("expected blue-green default, got %q", m.EffectiveStrategy())
+	}
+	if m.Web.Healthcheck != "/" {
+		t.Fatalf("expected default healthcheck '/', got %q", m.Web.Healthcheck)
+	}
+	if m.Build.Dockerfile != "Dockerfile" {
+		t.Fatalf("expected default Dockerfile, got %q", m.Build.Dockerfile)
+	}
+	if m.DeployTimeoutDuration() != 30*time.Second || m.DrainTimeoutDuration() != 30*time.Second {
+		t.Fatalf("unexpected default timeouts: %v / %v", m.DeployTimeoutDuration(), m.DrainTimeoutDuration())
+	}
+	if m.IsMultiContainer() {
+		t.Fatalf("expected single-container app")
+	}
+	if len(m.Web.ParsedVolumes) != 1 {
+		t.Fatalf("expected 1 volume, got %d", len(m.Web.ParsedVolumes))
+	}
+	v := m.Web.ParsedVolumes[0]
+	if v.Name != "data" || v.Target != "/data" || v.UID == nil || *v.UID != 1000 || v.GID == nil || *v.GID != 1000 {
+		t.Fatalf("unexpected volume mount: %+v", v)
+	}
+}
+
+func TestParseMultiContainer(t *testing.T) {
+	raw := `
+app = "myapp"
+domains = ["myapp.app.example.com"]
+
+[env]
+NODE_ENV = "production"
+REDIS_URL = "redis://redis:6379"
+
+[deploy]
+release = "npm run db:migrate"
+strategy = "blue-green"
+deploy_timeout = "45s"
+drain_timeout = "15s"
+
+[resources]
+memory = "1G"
+cpu = "200%"
+
+[web]
+port = 3000
+healthcheck = "/healthz"
+volumes = ["uploads:/app/uploads"]
+
+[workers.default]
+command = "npm run worker"
+volumes = ["uploads:/app/uploads"]
+
+[cron.cleanup]
+on_calendar = "*-*-* 03:00:00"
+command = "npm run cleanup"
+
+[addons.redis]
+image = "docker.io/library/redis:7-alpine"
+volumes = ["redis-data:/data"]
+
+[ingress]
+max_body_size = "100MB"
+`
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "sublet.toml"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	m, err := Load(root, "sublet.toml")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !m.IsMultiContainer() {
+		t.Fatalf("expected multi-container app")
+	}
+	if m.DeployTimeoutDuration() != 45*time.Second {
+		t.Fatalf("unexpected deploy timeout: %v", m.DeployTimeoutDuration())
+	}
+	vols := m.AllUniqueVolumes()
+	if len(vols) != 2 || vols[0].Name != "redis-data" || vols[1].Name != "uploads" {
+		t.Fatalf("unexpected unique volumes: %+v", vols)
+	}
+	sz, err := ParseByteSize(m.Ingress.MaxBodySize)
+	if err != nil || sz != 100*(1<<20) {
+		t.Fatalf("unexpected max_body_size: %d, %v", sz, err)
+	}
+}
+
+func TestParseRejectsAdversarialManifests(t *testing.T) {
+	cases := []struct {
+		name string
+		toml string
+	}{
+		{
+			name: "path traversal app name",
+			toml: "app = \"../etc\"\ndomains = [\"a.example.com\"]\n[web]\nport = 8080\n",
+		},
+		{
+			name: "yaml injection domain",
+			toml: "app = \"ok\"\ndomains = [\"a.example.com\\n  evil: true\"]\n[web]\nport = 8080\n",
+		},
+		{
+			name: "volume traversal",
+			toml: "app = \"ok\"\ndomains = [\"a.example.com\"]\n[web]\nport = 8080\nvolumes = [\"../other:/data\"]\n",
+		},
+		{
+			name: "dockerfile escape",
+			toml: "app = \"ok\"\ndomains = [\"a.example.com\"]\n[build]\ndockerfile = \"../../etc/passwd\"\n[web]\nport = 8080\n",
+		},
+		{
+			name: "unknown top-level key",
+			toml: "app = \"ok\"\ndomains = [\"a.example.com\"]\nbogus = true\n[web]\nport = 8080\n",
+		},
+		{
+			name: "both dockerfile and image",
+			toml: "app = \"ok\"\ndomains = [\"a.example.com\"]\n[build]\ndockerfile = \"Dockerfile\"\nimage = \"alpine:3\"\n[web]\nport = 8080\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.toml)); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}

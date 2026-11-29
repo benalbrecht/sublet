@@ -1,0 +1,4 @@
+/bin/
+/sublet
+*.test
+.DS_Store
