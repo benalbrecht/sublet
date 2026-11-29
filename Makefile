@@ -10,7 +10,7 @@ SUBLET_VM ?= debian@192.0.2.60
 VM_DIR    ?= ~/sublet
 VM_PATH   := /usr/local/go/bin:$$HOME/go/bin:$$PATH
 
-.PHONY: build build-linux deb deb-traefik debs vet test test-unit test-podman test-isolation vm-sync vm-install-deb vm-test clean
+.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet test test-unit test-stats test-podman test-isolation vm-sync vm-install-deb vm-test clean
 
 ## Compile all Go packages for the current host.
 build:
@@ -20,6 +20,17 @@ build:
 build-linux:
 	mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o $(BIN_DIR)/sublet-linux-amd64 ./cmd/sublet
+
+## Compile sublet-stats (CGO DuckDB + templ + Datastar) for the current host.
+build-stats:
+	mkdir -p $(BIN_DIR)
+	cd stats && $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o ../$(BIN_DIR)/sublet-stats ./cmd/sublet-stats
+
+## Compile sublet-stats linux/amd64 binary (must run on linux/amd64 with gcc for CGO libduckdb).
+build-stats-linux:
+	@test "$$($(GO) env GOOS)" = linux -a "$$($(GO) env GOARCH)" = amd64 || { echo "build-stats-linux requires linux/amd64 with gcc for CGO DuckDB" >&2; exit 1; }
+	mkdir -p $(BIN_DIR)
+	cd stats && CGO_ENABLED=1 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o ../$(BIN_DIR)/sublet-stats-linux-amd64 ./cmd/sublet-stats
 
 ## Download and SHA256-verify official Traefik v3 linux/amd64 binary and LICENSE.md into bin/ for companion .deb packaging.
 $(BIN_DIR)/traefik-linux-amd64 $(BIN_DIR)/traefik-LICENSE.md:
@@ -48,6 +59,11 @@ deb-traefik: $(BIN_DIR)/traefik-linux-amd64 $(BIN_DIR)/traefik-LICENSE.md
 	mkdir -p $(DIST_DIR)
 	TRAEFIK_VERSION=$(TRAEFIK_VERSION) $(NFPM) package --config packaging/nfpm-traefik.yaml --packager deb --target $(DIST_DIR)/
 
+## Build the sublet-stats companion Debian package (requires linux/amd64 binary + nfpm).
+deb-stats: build-stats-linux
+	mkdir -p $(DIST_DIR)
+	VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm-stats.yaml --packager deb --target $(DIST_DIR)/
+
 ## Build both sublet and sublet-traefik Debian packages.
 debs: deb deb-traefik
 
@@ -61,6 +77,10 @@ test: test-unit
 ## Tier 1: pure-Go unit & component tests (macOS & Linux, no Podman or root).
 test-unit:
 	$(GO) test -race ./...
+
+## Tier 1 (stats module): DuckDB, tailer, cgroup parser & Datastar UI tests.
+test-stats:
+	cd stats && $(GO) test -race -count=1 ./... && $(GO) vet ./...
 
 ## Tier 2: Linux rootless Podman, Quadlet & Traefik integration tests (Debian VM).
 test-podman:

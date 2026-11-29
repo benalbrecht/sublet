@@ -1,0 +1,665 @@
+package ui
+
+import (
+	"fmt"
+
+	"github.com/benalbrecht/sublet/stats/internal/store"
+)
+
+templ Page(clientID string, view *store.DashboardView) {
+	<!DOCTYPE html>
+	<html lang="en">
+		<head>
+			<meta charset="utf-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1"/>
+			<title>sublet-stats</title>
+			<script type="module" src="/assets/datastar.js"></script>
+			<style>
+				:root {
+					color-scheme: light dark;
+					--bg: #f8fafc;
+					--surface: #ffffff;
+					--surface-alt: #f1f5f9;
+					--border: #e2e8f0;
+					--text: #0f172a;
+					--muted: #64748b;
+					--accent: #2563eb;
+					--accent-soft: rgba(37, 99, 235, 0.14);
+					--ok: #10b981;
+					--ok-soft: rgba(16, 185, 129, 0.15);
+					--warn: #f59e0b;
+					--warn-soft: rgba(245, 158, 11, 0.16);
+					--err: #ef4444;
+					--err-soft: rgba(239, 68, 68, 0.16);
+					--grid: #e2e8f0;
+				}
+				@media (prefers-color-scheme: dark) {
+					:root {
+						--bg: #0b1120;
+						--surface: #111827;
+						--surface-alt: #1e293b;
+						--border: #1f2937;
+						--text: #f1f5f9;
+						--muted: #94a3b8;
+						--accent: #3b82f6;
+						--accent-soft: rgba(59, 130, 246, 0.2);
+						--grid: #1f2937;
+					}
+				}
+				* { box-sizing: border-box; }
+				body {
+					margin: 0;
+					background: var(--bg);
+					color: var(--text);
+					font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+					font-size: 14px;
+					line-height: 1.45;
+				}
+				.wrap {
+					max-width: 1280px;
+					margin: 0 auto;
+					padding: 20px 24px 48px;
+				}
+				header.topbar {
+					display: flex;
+					align-items: center;
+					justify-content: space-between;
+					gap: 12px;
+					margin-bottom: 18px;
+				}
+				.brand {
+					display: flex;
+					align-items: baseline;
+					gap: 10px;
+				}
+				.brand h1 {
+					margin: 0;
+					font-size: 18px;
+					font-weight: 700;
+					letter-spacing: -0.02em;
+				}
+				.brand .sub {
+					color: var(--muted);
+					font-size: 12px;
+				}
+				.live-pill {
+					display: inline-flex;
+					align-items: center;
+					gap: 6px;
+					font-size: 12px;
+					color: var(--muted);
+					background: var(--surface);
+					border: 1px solid var(--border);
+					border-radius: 999px;
+					padding: 4px 10px;
+				}
+				.live-dot {
+					width: 7px;
+					height: 7px;
+					border-radius: 50%;
+					background: var(--ok);
+					display: inline-block;
+				}
+				.controls {
+					display: flex;
+					flex-wrap: wrap;
+					align-items: center;
+					justify-content: space-between;
+					gap: 12px;
+					margin-bottom: 18px;
+					padding: 10px 14px;
+					background: var(--surface);
+					border: 1px solid var(--border);
+					border-radius: 10px;
+				}
+				.pill-group {
+					display: flex;
+					flex-wrap: wrap;
+					align-items: center;
+					gap: 6px;
+				}
+				.pill-label {
+					font-size: 11px;
+					text-transform: uppercase;
+					letter-spacing: 0.05em;
+					color: var(--muted);
+					margin-right: 4px;
+				}
+				button.win-btn {
+					appearance: none;
+					border: 1px solid var(--border);
+					background: transparent;
+					color: var(--text);
+					padding: 4px 10px;
+					border-radius: 6px;
+					font-size: 12px;
+					font-weight: 500;
+					cursor: pointer;
+				}
+				button.win-btn:hover {
+					background: var(--surface-alt);
+				}
+				button.win-btn.active {
+					background: var(--accent);
+					border-color: var(--accent);
+					color: #ffffff;
+				}
+				.kpis {
+					display: grid;
+					grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+					gap: 12px;
+					margin-bottom: 18px;
+				}
+				.card {
+					background: var(--surface);
+					border: 1px solid var(--border);
+					border-radius: 10px;
+					padding: 14px 16px;
+				}
+				.kpi-label {
+					font-size: 11px;
+					text-transform: uppercase;
+					letter-spacing: 0.05em;
+					color: var(--muted);
+				}
+				.kpi-val {
+					margin-top: 6px;
+					font-size: 24px;
+					font-weight: 700;
+					font-variant-numeric: tabular-nums;
+					letter-spacing: -0.02em;
+				}
+				.kpi-sub {
+					margin-top: 4px;
+					font-size: 12px;
+					color: var(--muted);
+					font-variant-numeric: tabular-nums;
+				}
+				.charts-grid {
+					display: grid;
+					grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+					gap: 14px;
+					margin-bottom: 18px;
+				}
+				.card-head {
+					display: flex;
+					align-items: center;
+					justify-content: space-between;
+					margin-bottom: 10px;
+				}
+				.card-title {
+					margin: 0;
+					font-size: 13px;
+					font-weight: 600;
+				}
+				.card-meta {
+					font-size: 12px;
+					color: var(--muted);
+				}
+				svg.chart {
+					width: 100%;
+					height: auto;
+					display: block;
+					overflow: visible;
+				}
+				svg.chart text {
+					fill: var(--muted);
+					font-size: 10px;
+					font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+				}
+				.tables-grid {
+					display: grid;
+					grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+					gap: 14px;
+					margin-bottom: 18px;
+				}
+				table {
+					width: 100%;
+					border-collapse: collapse;
+					font-size: 13px;
+				}
+				th, td {
+					text-align: left;
+					padding: 7px 8px;
+					border-bottom: 1px solid var(--border);
+				}
+				th {
+					font-size: 11px;
+					text-transform: uppercase;
+					letter-spacing: 0.04em;
+					color: var(--muted);
+					font-weight: 600;
+				}
+				tr:last-child td { border-bottom: none; }
+				.num {
+					text-align: right;
+					font-variant-numeric: tabular-nums;
+					font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+					font-size: 12px;
+				}
+				.mono {
+					font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+					font-size: 12px;
+				}
+				.badge {
+					display: inline-block;
+					padding: 1px 7px;
+					border-radius: 999px;
+					font-size: 11px;
+					font-weight: 600;
+				}
+				.badge-ok { background: var(--ok-soft); color: var(--ok); }
+				.badge-warn { background: var(--warn-soft); color: var(--warn); }
+				.badge-err { background: var(--err-soft); color: var(--err); }
+				.badge-info { background: var(--accent-soft); color: var(--accent); }
+				.link-btn {
+					background: none;
+					border: none;
+					padding: 0;
+					color: var(--accent);
+					font: inherit;
+					font-weight: 600;
+					cursor: pointer;
+				}
+				.link-btn:hover { text-decoration: underline; }
+				.empty {
+					color: var(--muted);
+					font-size: 12px;
+					padding: 12px 0;
+					text-align: center;
+				}
+				.err-text { color: var(--err); font-weight: 600; }
+				.muted { color: var(--muted); }
+				.truncate {
+					max-width: 280px;
+					overflow: hidden;
+					text-overflow: ellipsis;
+					white-space: nowrap;
+				}
+				.footer-note {
+					margin-top: 8px;
+					font-size: 11px;
+					color: var(--muted);
+					display: flex;
+					justify-content: space-between;
+					flex-wrap: wrap;
+					gap: 8px;
+				}
+			</style>
+		</head>
+		<body
+			data-signals={ initialSignals(clientID, view.Filter) }
+			data-init="@get('/stream')"
+		>
+			<div class="wrap">
+				<header class="topbar">
+					<div class="brand">
+						<h1>sublet-stats</h1>
+						<span class="sub">zero-cookie DuckDB telemetry</span>
+					</div>
+					<div class="live-pill">
+						<span class="live-dot"></span>
+						<span>Live SSE</span>
+					</div>
+				</header>
+				@DashboardMain(view)
+			</div>
+		</body>
+	</html>
+}
+
+templ DashboardMain(view *store.DashboardView) {
+	<main id="dashboard">
+		<div class="controls">
+			<div class="pill-group">
+				<span class="pill-label">App</span>
+				<button
+					type="button"
+					class={ windowBtnClass("", view.Filter.App) }
+					data-on:click="$app = ''; @post('/filter')"
+				>
+					All
+				</button>
+				for _, app := range view.KnownApps {
+					<button
+						type="button"
+						class={ windowBtnClass(app, view.Filter.App) }
+						data-on:click={ fmt.Sprintf("$app = %q; @post('/filter')", app) }
+					>
+						{ app }
+					</button>
+				}
+			</div>
+			<div class="pill-group">
+				<span class="pill-label">Window</span>
+				for _, w := range []string{"1h", "6h", "24h", "7d"} {
+					<button
+						type="button"
+						class={ windowBtnClass(w, view.Filter.Window) }
+						data-on:click={ fmt.Sprintf("$window = %q; @post('/filter')", w) }
+					>
+						{ w }
+					</button>
+				}
+				<button
+					type="button"
+					class={ boolBtnClass(view.Filter.HideBots) }
+					data-on:click="$hideBots = !$hideBots; @post('/filter')"
+				>
+					if view.Filter.HideBots {
+						Bots hidden
+					} else {
+						Hide bots
+					}
+				</button>
+			</div>
+		</div>
+
+		<section class="kpis">
+			<div class="card">
+				<div class="kpi-label">Requests</div>
+				<div class="kpi-val">{ fmtCompactInt(view.Summary.TotalRequests) }</div>
+				<div class="kpi-sub">{ fmtPct(view.Summary.BotPct) } bots</div>
+			</div>
+			<div class="card">
+				<div class="kpi-label">Unique Visitors</div>
+				<div class="kpi-val">{ fmtCompactInt(view.Summary.UniqueVisitors) }</div>
+				<div class="kpi-sub">daily rotating hash</div>
+			</div>
+			<div class="card">
+				<div class="kpi-label">5xx Errors</div>
+				<div class="kpi-val">{ fmtCompactInt(view.Summary.Error5xx) }</div>
+				<div class="kpi-sub">{ fmtPct(view.Summary.ErrorRatePct) } error rate</div>
+			</div>
+			<div class="card">
+				<div class="kpi-label">Latency p95</div>
+				<div class="kpi-val">{ fmtMS(view.Summary.P95MS) }</div>
+				<div class="kpi-sub">p50 { fmtMS(view.Summary.P50MS) } · p99 { fmtMS(view.Summary.P99MS) }</div>
+			</div>
+			<div class="card">
+				<div class="kpi-label">Deploys</div>
+				<div class="kpi-val">{ fmtCompactInt(view.Summary.DeployCount) }</div>
+				<div class="kpi-sub">in last { view.Filter.Window }</div>
+			</div>
+		</section>
+
+		<section class="charts-grid">
+			<div class="card">
+				<div class="card-head">
+					<h2 class="card-title">Traffic &amp; 5xx Errors</h2>
+					<span class="card-meta">blue = requests · red = 5xx · dashed = deploy</span>
+				</div>
+				@trafficSVG(BuildTrafficChart(view))
+			</div>
+			<div class="card">
+				<div class="card-head">
+					<h2 class="card-title">p95 Latency</h2>
+					<span class="card-meta">ms per bucket · dashed = deploy</span>
+				</div>
+				@latencySVG(BuildLatencyChart(view))
+			</div>
+		</section>
+
+		<section class="tables-grid">
+			<div class="card">
+				<div class="card-head">
+					<h2 class="card-title">Fleet</h2>
+					<span class="card-meta">{ fmt.Sprintf("%d apps", len(view.AppStats)) }</span>
+				</div>
+				if len(view.AppStats) == 0 {
+					<div class="empty">No app telemetry recorded yet.</div>
+				} else {
+					<table>
+						<thead>
+							<tr>
+								<th>App</th>
+								<th>Slot</th>
+								<th class="num">Reqs</th>
+								<th class="num">5xx</th>
+								<th class="num">p95</th>
+								<th class="num">RAM</th>
+								<th class="num">OOM</th>
+							</tr>
+						</thead>
+						<tbody>
+							for _, a := range view.AppStats {
+								<tr>
+									<td>
+										<button
+											type="button"
+											class="link-btn"
+											data-on:click={ fmt.Sprintf("$app = %q; @post('/filter')", a.App) }
+										>
+											{ a.App }
+										</button>
+									</td>
+									<td class="mono muted">
+										if a.ActiveSlot != "" {
+											{ a.ActiveSlot }
+										} else {
+											—
+										}
+									</td>
+									<td class="num">{ fmtCompactInt(a.Requests) }</td>
+									<td class="num">
+										if a.Error5xx > 0 {
+											<span class="err-text">{ fmtCompactInt(a.Error5xx) }</span>
+										} else {
+											0
+										}
+									</td>
+									<td class="num">{ fmtMS(a.P95MS) }</td>
+									<td class="num">{ fmtMB(a.MemoryMB) }</td>
+									<td class="num">
+										if a.OOMKills > 0 {
+											<span class="err-text">{ fmt.Sprintf("%d", a.OOMKills) }</span>
+										} else {
+											0
+										}
+									</td>
+								</tr>
+							}
+						</tbody>
+					</table>
+				}
+			</div>
+
+			<div class="card">
+				<div class="card-head">
+					<h2 class="card-title">Top Paths</h2>
+					<span class="card-meta">query strings stripped</span>
+				</div>
+				if len(view.TopPaths) == 0 {
+					<div class="empty">No HTTP requests in selected window.</div>
+				} else {
+					<table>
+						<thead>
+							<tr>
+								<th>App</th>
+								<th>Path</th>
+								<th class="num">Reqs</th>
+								<th class="num">5xx</th>
+								<th class="num">p95</th>
+							</tr>
+						</thead>
+						<tbody>
+							for _, p := range view.TopPaths {
+								<tr>
+									<td class="mono muted">{ p.App }</td>
+									<td class="mono truncate" title={ p.Path }>{ p.Path }</td>
+									<td class="num">{ fmtCompactInt(p.Requests) }</td>
+									<td class="num">
+										if p.Error5xx > 0 {
+											<span class="err-text">{ fmtCompactInt(p.Error5xx) }</span>
+										} else {
+											0
+										}
+									</td>
+									<td class="num">{ fmtMS(p.P95MS) }</td>
+								</tr>
+							}
+						</tbody>
+					</table>
+				}
+			</div>
+		</section>
+
+		<section class="tables-grid">
+			<div class="card">
+				<div class="card-head">
+					<h2 class="card-title">Recent Deploys</h2>
+					<span class="card-meta">from deploys.jsonl</span>
+				</div>
+				if len(view.RecentDeploys) == 0 {
+					<div class="empty">No deploys recorded yet.</div>
+				} else {
+					<table>
+						<thead>
+							<tr>
+								<th>Time (UTC)</th>
+								<th>App</th>
+								<th>Event</th>
+								<th>Slot</th>
+								<th>Result</th>
+								<th class="num">Duration</th>
+							</tr>
+						</thead>
+						<tbody>
+							for _, d := range view.RecentDeploys {
+								<tr>
+									<td class="mono muted">{ d.Timestamp.UTC().Format("01-02 15:04:05") }</td>
+									<td class="mono">
+										{ d.App }
+										if d.GitSHA != "" {
+											<span class="muted">{ " @" + shortSHA(d.GitSHA) }</span>
+										}
+									</td>
+									<td class="mono muted">{ d.Event }</td>
+									<td class="mono muted">{ slotTransition(d.SlotFrom, d.SlotTo) }</td>
+									<td>
+										<span class={ resultClass(d.Result) }>{ d.Result }</span>
+									</td>
+									<td class="num">{ fmtDurationMS(d.DurationMS) }</td>
+								</tr>
+							}
+						</tbody>
+					</table>
+				}
+			</div>
+
+			<div class="card">
+				<div class="card-head">
+					<h2 class="card-title">Recent App Events</h2>
+					<span class="card-meta">structured JSON wide events</span>
+				</div>
+				if len(view.RecentEvents) == 0 {
+					<div class="empty">No structured app events in selected window.</div>
+				} else {
+					<table>
+						<thead>
+							<tr>
+								<th>Time (UTC)</th>
+								<th>App</th>
+								<th>Level</th>
+								<th>Event / Message</th>
+							</tr>
+						</thead>
+						<tbody>
+							for _, ev := range view.RecentEvents {
+								<tr>
+									<td class="mono muted">{ ev.Timestamp.UTC().Format("15:04:05") }</td>
+									<td class="mono">{ ev.App }<span class="muted">/{ ev.Role }</span></td>
+									<td><span class={ levelClass(ev.Level) }>{ ev.Level }</span></td>
+									<td class="mono truncate" title={ ev.Attrs }>
+										if ev.Event != "" {
+											<strong>{ ev.Event }</strong>
+											if ev.Message != "" {
+												<span> · { ev.Message }</span>
+											}
+										} else {
+											{ ev.Message }
+										}
+									</td>
+								</tr>
+							}
+						</tbody>
+					</table>
+				}
+			</div>
+		</section>
+
+		<div class="footer-note">
+			<span>Updated { view.GeneratedAt.UTC().Format("2006-01-02 15:04:05 UTC") }</span>
+			<span>Window { view.WindowStart.UTC().Format("15:04") }–{ view.WindowEnd.UTC().Format("15:04 UTC") } · JSON API at /api/stats</span>
+		</div>
+	</main>
+}
+
+templ trafficSVG(spec TrafficChartSpec) {
+	<svg class="chart" viewBox="0 0 760 200" role="img" aria-label="Traffic and 5xx errors chart">
+		for _, g := range spec.GridLines {
+			<line x1="48" y1={ g.Y } x2="746" y2={ g.Y } stroke="var(--grid)" stroke-width="1"></line>
+			<text x="42" y={ g.Y } text-anchor="end" dominant-baseline="middle">{ g.Label }</text>
+		}
+		for _, b := range spec.Bars {
+			<rect x={ b.X } y={ b.TotalY } width={ b.W } height={ b.TotalH } fill="var(--accent)" opacity="0.82" rx="1">
+				<title>{ b.Tooltip }</title>
+			</rect>
+			if b.HasErr {
+				<rect x={ b.X } y={ b.ErrY } width={ b.W } height={ b.ErrH } fill="var(--err)" rx="1">
+					<title>{ b.Tooltip }</title>
+				</rect>
+			}
+		}
+		for _, m := range spec.Markers {
+			<g>
+				<line x1={ m.X } y1="18" x2={ m.X } y2="172" stroke={ m.Color } stroke-width="1.5" stroke-dasharray="3 3">
+					<title>{ m.Tooltip }</title>
+				</line>
+				<circle cx={ m.X } cy="18" r="3" fill={ m.Color }>
+					<title>{ m.Tooltip }</title>
+				</circle>
+			</g>
+		}
+		for _, xl := range spec.XLabels {
+			<text x={ xl.X } y="190" text-anchor="middle">{ xl.Label }</text>
+		}
+		if spec.Empty {
+			<text x="397" y="98" text-anchor="middle">No traffic in window</text>
+		}
+	</svg>
+}
+
+templ latencySVG(spec LatencyChartSpec) {
+	<svg class="chart" viewBox="0 0 760 200" role="img" aria-label="p95 latency chart">
+		for _, g := range spec.GridLines {
+			<line x1="48" y1={ g.Y } x2="746" y2={ g.Y } stroke="var(--grid)" stroke-width="1"></line>
+			<text x="42" y={ g.Y } text-anchor="end" dominant-baseline="middle">{ g.Label }</text>
+		}
+		if !spec.Empty {
+			<polygon points={ spec.AreaPts } fill="var(--accent-soft)"></polygon>
+			<polyline points={ spec.LinePts } fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"></polyline>
+			for _, d := range spec.Dots {
+				<circle cx={ d.CX } cy={ d.CY } r="2.5" fill="var(--accent)">
+					<title>{ d.Tooltip }</title>
+				</circle>
+			}
+		}
+		for _, m := range spec.Markers {
+			<g>
+				<line x1={ m.X } y1="18" x2={ m.X } y2="172" stroke={ m.Color } stroke-width="1.5" stroke-dasharray="3 3">
+					<title>{ m.Tooltip }</title>
+				</line>
+				<circle cx={ m.X } cy="18" r="3" fill={ m.Color }>
+					<title>{ m.Tooltip }</title>
+				</circle>
+			</g>
+		}
+		for _, xl := range spec.XLabels {
+			<text x={ xl.X } y="190" text-anchor="middle">{ xl.Label }</text>
+		}
+		if spec.Empty {
+			<text x="397" y="98" text-anchor="middle">No latency samples in window</text>
+		}
+	</svg>
+}

@@ -1,0 +1,45 @@
+[Unit]
+Description=Sublet DuckDB Telemetry & Datastar Dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sublet-stats
+Group=sublet-stats
+UMask=0027
+EnvironmentFile=-/etc/default/sublet-stats
+ExecStart=/usr/bin/sublet-stats $SUBLET_STATS_ARGS
+Restart=always
+RestartSec=2
+
+# Only CAP_DAC_READ_SEARCH is granted so sublet-stats can read conmon's 0600
+# k8s-file logs across rollovers. Every sensitive host directory tree is
+# hidden via fail-closed TemporaryFileSystem mounts so the capability can only
+# ever reach the explicitly bind-mounted telemetry and runtime cgroup subtrees.
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=true
+
+ProtectSystem=strict
+ProtectHome=tmpfs
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+
+TemporaryFileSystem=/srv:ro /etc:ro /var:ro /opt:ro /run:ro /mnt:ro /media:ro /sys/fs/cgroup:ro
+BindReadOnlyPaths=/srv/sublet/telemetry -/etc/ld.so.cache -/etc/localtime -/etc/resolv.conf -/etc/ssl
+BindPaths=/srv/sublet/telemetry/stats
+
+MemoryMax=512M
+CPUQuota=100%
+
+[Install]
+WantedBy=multi-user.target
