@@ -382,3 +382,75 @@ healthcheck = "/healthz"
 		t.Fatalf("expected exactly 1 active secret for %s after rotation+prune, got %v", app, matching)
 	}
 }
+
+func TestRollbackMaintenanceAndStopStartLive(t *testing.T) {
+	subletBin := buildSubletBinary(t)
+	const app = "t2life"
+	const host = "t2life.sublet.test"
+	cleanupApp(subletBin, app, "v1", "v2")
+	t.Cleanup(func() { cleanupApp(subletBin, app, "v1", "v2") })
+
+	srcDir := buildScratchGoFixture(t, `package main
+import (
+	"fmt"
+	"net/http"
+	"os"
+)
+func main() {
+	ver := os.Getenv("APP_VER")
+	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+	http.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, ver) })
+	_ = http.ListenAndServe(":3000", nil)
+}
+`, "FROM scratch\nCOPY app /app\nENTRYPOINT [\"/app\"]\n")
+
+	manifestFor := func(ver string) string {
+		return fmt.Sprintf("app = %q\ndomains = [%q]\n[env]\nAPP_VER = %q\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n", app, host, ver)
+	}
+
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v1", "--src", srcDir)
+	runAs(t, "sublet-runtime", manifestFor("v1"), subletBin, "_server", "deploy", "--stage", app+"-v1", "--image", "localhost/sublet-"+app+":v1", "--git-sha", "v1")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v1")
+
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v2", "--src", srcDir)
+	runAs(t, "sublet-runtime", manifestFor("v2"), subletBin, "_server", "deploy", "--stage", app+"-v2", "--image", "localhost/sublet-"+app+":v2", "--git-sha", "v2")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v2")
+
+	client := traefikClient(host)
+	waitStatusBody := func(wantStatus int, wantBody string) {
+		t.Helper()
+		var lastStatus int
+		var lastBody string
+		for range 25 {
+			resp, err := client.Get("https://" + host + "/")
+			if err == nil {
+				b, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				lastStatus, lastBody = resp.StatusCode, string(b)
+				if lastStatus == wantStatus && (wantBody == "" || lastBody == wantBody) {
+					return
+				}
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for status=%d body=%q (last: status=%d body=%q)", wantStatus, wantBody, lastStatus, lastBody)
+	}
+
+	waitStatusBody(http.StatusOK, "v2")
+
+	// Maintenance ON -> 503; Maintenance OFF -> 200 v2.
+	runAs(t, "sublet-runtime", "", subletBin, "maintenance", app, "on")
+	waitStatusBody(http.StatusServiceUnavailable, "")
+	runAs(t, "sublet-runtime", "", subletBin, "maintenance", app, "off")
+	waitStatusBody(http.StatusOK, "v2")
+
+	// Rollback restores v1 cleanly.
+	runAs(t, "sublet-runtime", "", subletBin, "rollback", app)
+	waitStatusBody(http.StatusOK, "v1")
+
+	// Stop -> 404 (route removed); Start -> 200 v1.
+	runAs(t, "sublet-runtime", "", subletBin, "stop", app)
+	waitStatusBody(http.StatusNotFound, "")
+	runAs(t, "sublet-runtime", "", subletBin, "start", app)
+	waitStatusBody(http.StatusOK, "v1")
+}

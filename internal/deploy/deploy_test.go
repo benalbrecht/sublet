@@ -341,3 +341,62 @@ command = "echo hi"
 		t.Fatal("expected app directory purged when purgeData=true")
 	}
 }
+
+func TestRollbackMaintenanceAndStopStart(t *testing.T) {
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, _, traefikDir := newTestEngine(t, fr, rt)
+
+	mV1 := []byte("app = \"life\"\ndomains = [\"life.example.com\"]\n[env]\nV = \"1\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	mV2 := []byte("app = \"life\"\ndomains = [\"life.example.com\"]\n[env]\nV = \"2\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mV1, Image: "localhost/sublet-life:v1", LocalImage: true}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mV2, Image: "localhost/sublet-life:v2", LocalImage: true}); err != nil {
+		t.Fatalf("deploy v2: %v", err)
+	}
+
+	// Toggle maintenance on -> servers: [] (Traefik 503), then off -> restored.
+	if err := eng.SetMaintenance(t.Context(), "life", true); err != nil {
+		t.Fatalf("SetMaintenance(true): %v", err)
+	}
+	rawRoute, _ := os.ReadFile(filepath.Join(traefikDir, "life.yml"))
+	if !strings.Contains(string(rawRoute), "servers: []") {
+		t.Fatalf("expected maintenance 503 route, got:\n%s", rawRoute)
+	}
+	if err := eng.SetMaintenance(t.Context(), "life", false); err != nil {
+		t.Fatalf("SetMaintenance(false): %v", err)
+	}
+	rawRoute, _ = os.ReadFile(filepath.Join(traefikDir, "life.yml"))
+	if !strings.Contains(string(rawRoute), "127.0.0.1:18003") {
+		t.Fatalf("expected restored green port 18003, got:\n%s", rawRoute)
+	}
+
+	// Rollback restores v1 onto blue slot and emits sublet.rollback event.
+	rb, err := eng.Rollback(t.Context(), "life", "")
+	if err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if rb.ActiveSlot != state.SlotBlue || rb.Event.Event != telemetry.EventRollback || rb.Event.Image != "localhost/sublet-life:v1" {
+		t.Fatalf("unexpected rollback result: %+v", rb)
+	}
+
+	// Stop removes route; Start restores route.
+	if err := eng.Stop(t.Context(), "life"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(traefikDir, "life.yml")); !os.IsNotExist(err) {
+		t.Fatal("expected traefik route removed on Stop")
+	}
+	if err := eng.Start(t.Context(), "life"); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	var readErr error
+	rawRoute, readErr = os.ReadFile(filepath.Join(traefikDir, "life.yml"))
+	if readErr != nil || !strings.Contains(string(rawRoute), "127.0.0.1:18002") {
+		t.Fatalf("expected route restored on Start (port 18002), err=%v:\n%s", readErr, rawRoute)
+	}
+}

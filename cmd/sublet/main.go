@@ -64,6 +64,14 @@ func run(ctx context.Context, args []string) error {
 		return runSecret(ctx, args[1:])
 	case "deploy":
 		return runDeploy(ctx, args[1:])
+	case "rollback":
+		return runRollback(ctx, args[1:])
+	case "maintenance":
+		return runMaintenance(ctx, args[1:])
+	case "stop":
+		return runStop(ctx, args[1:])
+	case "start":
+		return runStart(ctx, args[1:])
 	case "history":
 		return runHistory(args[1:])
 	case "logs":
@@ -263,6 +271,40 @@ func runSecret(ctx context.Context, args []string) error {
 			fmt.Printf("Unset %s (run `sublet deploy` to roll containers and prune)\n", k)
 		}
 		return store.SaveMeta(meta)
+	case "import":
+		entries, err := secrets.ParseDotEnv(os.Stdin)
+		if err != nil {
+			return err
+		}
+		if len(entries) == 0 {
+			fmt.Println("No secrets found on stdin.")
+			return nil
+		}
+		meta, _, err := store.EnsureApp(app, b.UIDOffsetForApp)
+		if err != nil {
+			return err
+		}
+		lock, err := store.LockApp(app)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = lock.Unlock() }()
+
+		meta, err = store.LoadMeta(app)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if _, _, err := mgr.Set(ctx, meta, e.Key, e.Value); err != nil {
+				return err
+			}
+			fmt.Printf("Set %s\n", e.Key)
+		}
+		if err := store.SaveMeta(meta); err != nil {
+			return err
+		}
+		fmt.Printf("Imported %d secret(s) for %s (run `sublet deploy` to roll containers)\n", len(entries), app)
+		return nil
 	default:
 		return fmt.Errorf("unknown secret subcommand %q", sub)
 	}
@@ -510,6 +552,14 @@ func runInternalServer(ctx context.Context, args []string) error {
 	switch args[0] {
 	case "deploy":
 		return runInternalServerDeploy(ctx, args[1:])
+	case "rollback":
+		return runRollback(ctx, args[1:])
+	case "maintenance":
+		return runMaintenance(ctx, args[1:])
+	case "stop":
+		return runStop(ctx, args[1:])
+	case "start":
+		return runStart(ctx, args[1:])
 	case "rm":
 		return runRemove(ctx, args[1:])
 	case "status":
@@ -757,6 +807,118 @@ func detectGitSHA(dir string) string {
 	return sha
 }
 
+func runRollback(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("rollback", flag.ContinueOnError)
+	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+	releaseID := fs.String("release", "", "specific release ID to restore (defaults to previous release)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: sublet rollback [--release ID] <app>")
+	}
+	app := fs.Arg(0)
+
+	eng, cleanup, err := openEngine(*baseDir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	res, err := eng.Rollback(ctx, app, *releaseID)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Rolled back %s (%s -> slot=%s port=%d image=%s, %dms)\n",
+		res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.Image, res.Event.DurationMS)
+	return nil
+}
+
+func runMaintenance(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("maintenance", flag.ContinueOnError)
+	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 2 {
+		return fmt.Errorf("usage: sublet maintenance <app> on|off")
+	}
+	app := fs.Arg(0)
+	var on bool
+	switch fs.Arg(1) {
+	case "on":
+		on = true
+	case "off":
+		on = false
+	default:
+		return fmt.Errorf("invalid maintenance state %q: expected on or off", fs.Arg(1))
+	}
+
+	eng, cleanup, err := openEngine(*baseDir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	if err := eng.SetMaintenance(ctx, app, on); err != nil {
+		return err
+	}
+	if on {
+		fmt.Printf("Maintenance mode ON for %s (Traefik serving 503)\n", app)
+	} else {
+		fmt.Printf("Maintenance mode OFF for %s (traffic restored)\n", app)
+	}
+	return nil
+}
+
+func runStop(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
+	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: sublet stop <app>")
+	}
+	app := fs.Arg(0)
+
+	eng, cleanup, err := openEngine(*baseDir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	if err := eng.Stop(ctx, app); err != nil {
+		return err
+	}
+	fmt.Printf("Stopped %s\n", app)
+	return nil
+}
+
+func runStart(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("start", flag.ContinueOnError)
+	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: sublet start <app>")
+	}
+	app := fs.Arg(0)
+
+	eng, cleanup, err := openEngine(*baseDir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	if err := eng.Start(ctx, app); err != nil {
+		return err
+	}
+	fmt.Printf("Started %s\n", app)
+	return nil
+}
+
 func runDoctor(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
@@ -801,12 +963,16 @@ Usage:
   sublet <command> [flags]
 
 Commands:
-  deploy    Build and deploy an app from sublet.toml (--host for remote SSH deploy)
-  status    Show deployed apps, active slots, and ports
-  history   Show canonical deploy wide events (--json for agents)
-  logs      Read container k8s-file logs for an app
-  rm        Stop and remove an app (--purge-data to delete volumes)
-  secret    Manage versioned podman secrets (set, unset, ls)
-  doctor    Verify host prerequisites (--json for automation)
-  version   Print version`)
+  deploy       Build and deploy an app from sublet.toml (--host for remote SSH deploy)
+  rollback     Roll back an app to the previous (or specified) release snapshot
+  maintenance  Toggle 503 maintenance mode (<app> on|off) without stopping containers
+  stop         Stop an app's containers and remove its ingress route
+  start        Start a stopped app and restore its ingress route
+  status       Show deployed apps, active slots, and ports
+  history      Show canonical deploy wide events (--json for agents)
+  logs         Read container k8s-file logs for an app
+  rm           Stop and remove an app (--purge-data to delete volumes)
+  secret       Manage versioned podman secrets (set, unset, ls, import < .env)
+  doctor       Verify host prerequisites (--json for automation)
+  version      Print version`)
 }

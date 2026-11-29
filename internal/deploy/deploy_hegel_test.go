@@ -83,7 +83,9 @@ type deployStateMachine struct {
 
 	healthy          bool
 	hasDeployed      bool
+	maintenance      bool
 	deploySeq        int
+	successCount     int
 	expectedSlot     string
 	expectedPort     int
 	expectedImage    string
@@ -247,10 +249,48 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	}
 
 	m.hasDeployed = true
+	m.successCount++
 	m.expectedSlot = res.ActiveSlot
 	m.expectedPort = res.ActivePort
 	m.expectedImage = img
 	m.secretsClean = true
+}
+
+func (m *deployStateMachine) RuleToggleMaintenance(tc hegel.TestCase) {
+	if !m.hasDeployed {
+		tc.Assume(false)
+	}
+	next := hegel.Draw(tc, hegel.Booleans())
+	if err := m.eng.SetMaintenance(m.t.Context(), m.app, next); err != nil {
+		tc.Errorf("SetMaintenance(%v) failed: %v", next, err)
+	}
+	m.maintenance = next
+	tc.Note(fmt.Sprintf("SetMaintenance(%v)", next))
+}
+
+func (m *deployStateMachine) RuleRollback(tc hegel.TestCase) {
+	if m.successCount < 2 {
+		tc.Assume(false)
+	}
+	prevSnap, _, err := m.eng.Store.PreviousRelease(m.app)
+	if err != nil {
+		tc.Assume(false)
+	}
+
+	m.deploySeq++
+	res, err := m.eng.Rollback(m.t.Context(), m.app, "")
+	if err != nil {
+		tc.Errorf("Rollback failed: %v", err)
+	}
+	if res.Event.Event != telemetry.EventRollback {
+		tc.Errorf("Rollback event = %q, want %q", res.Event.Event, telemetry.EventRollback)
+	}
+	m.successCount++
+	m.expectedSlot = res.ActiveSlot
+	m.expectedPort = res.ActivePort
+	m.expectedImage = prevSnap.Image
+	m.secretsClean = true
+	tc.Note(fmt.Sprintf("Rollback -> slot=%s img=%s", res.ActiveSlot, prevSnap.Image))
 }
 
 func (m *deployStateMachine) recordImmutableAlloc(tc hegel.TestCase, meta *state.Meta) {
@@ -320,17 +360,23 @@ func (m *deployStateMachine) InvariantDeploySafety(tc hegel.TestCase) {
 		tc.Errorf("stale web units left on disk after failed initial deploy: %v", webUnits)
 	}
 
-	// 3. Traefik route invariant: once deployed, route always points to active slot's port;
-	// before any successful deploy, no dangling route should remain.
+	// 3. Traefik route invariant: once deployed, route either serves 503 maintenance
+	// (servers: []) or points strictly to the active slot's port.
 	routePath := filepath.Join(m.traefikDir, m.app+".yml")
 	if m.hasDeployed {
 		routeRaw, err := os.ReadFile(routePath)
 		if err != nil {
 			tc.Errorf("missing traefik route after deploy: %v", err)
 		}
-		wantAddr := fmt.Sprintf("127.0.0.1:%d", m.expectedPort)
-		if !strings.Contains(string(routeRaw), wantAddr) {
-			tc.Errorf("traefik route does not point to active port %s:\n%s", wantAddr, routeRaw)
+		if m.maintenance {
+			if !strings.Contains(string(routeRaw), "servers: []") {
+				tc.Errorf("expected maintenance route (servers: []), got:\n%s", routeRaw)
+			}
+		} else {
+			wantAddr := fmt.Sprintf("127.0.0.1:%d", m.expectedPort)
+			if !strings.Contains(string(routeRaw), wantAddr) {
+				tc.Errorf("traefik route does not point to active port %s:\n%s", wantAddr, routeRaw)
+			}
 		}
 	} else if _, err := os.Stat(routePath); !os.IsNotExist(err) {
 		tc.Errorf("dangling traefik route left on disk after failed initial deploy: %s", routePath)
