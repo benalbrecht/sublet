@@ -197,6 +197,7 @@ internal/
   sshclient/            # (Remaining v0.1) Client-side SSH ControlMaster + rsync transport
 test/
   isolation/            # (Remaining v0.1) Tier 3 SSRF/UID/LAN nftables integration suite (-tags=isolation)
+  soak/                 # (v0.2) Overnight Tier 2/3 Hegel mini-Jepsen soak suite (-tags=podman,soak)
 ```
 
 ---
@@ -221,6 +222,7 @@ test/
 - [x] `internal/quadlet` — `.network`, `.container` (web/addon/worker/cron), `.timer` rendering, reboot-safe active slot `[Install]`, `*os.Root` stale unit pruning
 - [x] `internal/traefik` — `*os.Root` atomic `apps.d/<app>.yml` writer (`0640`), `retry` middleware, `max_body_size` buffering, maintenance `503` route, route removal
 - [x] `internal/deploy` — blue/green & recreate orchestrator, `deploy.release` runner, `250ms` HTTP healthcheck poller, abort-on-failure & recreate rollback, old-slot unit removal + secret pruning
+- [x] Tier 1 Hegel property & stateful model tests (`hegel.dev/go/hegel` in `internal/validate`, `internal/state`, `internal/deploy`)
 - [x] `cmd/sublet` — CLI skeleton (`deploy`, `status`, `logs`, `rm`, `secret`, `doctor`, `version`, `_server`) wired to local server engine
 
 **Remaining for v0.1 completion:**
@@ -243,6 +245,7 @@ test/
 - [ ] Optional 5-field cron `schedule` parser alongside native `on_calendar`
 - [ ] Background daily `systemd --user` pruning timers: `sublet-builder` (keep latest tag per app + prune dangling build layers) and `sublet-runtime` (keep last `N=3` rollback tags + prune orphaned secrets)
 - [ ] Built-in agent-safe MCP server (`sublet mcp`: `deploy`, `logs`, `status`, `history`, `stats`, `secret ls`)
+- [ ] Overnight Tier 2/3 Hegel soak suite (`test/soak`, `-tags=podman,soak`, `make vm-soak` with `12h` timeout): Go + Hegel mini-Jepsen (Generator + Nemesis + Checker) reusing the Tier 1 stateful model against live Podman/Quadlets/Traefik/nftables with pre-baked fixture images, background HTTP+WS prober, zero-leak sweeps, and failure snapshot bundles
 
 ### v0.3 — Performance, Dual-Mode & Ops
 - [ ] Opt-in `RootfulBackend` (`--mode=rootful`) for zero-FUSE *runtime* container rootfs: system systemd, native `os.Chown(host_offset)`, kernel `overlay` idmapped mounts with deterministic `UIDMap=0:<host_offset>:65536` (NOT `--userns=auto`), rootful `netavark` `isolate=strict`, restricted `ForceCommand`/`sudo` SSH entrypoint
