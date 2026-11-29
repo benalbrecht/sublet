@@ -21,6 +21,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/build"
 	"github.com/benalbrecht/sublet/internal/deploy"
+	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/sshclient"
@@ -74,7 +75,7 @@ func run(ctx context.Context, args []string) error {
 	case "_server":
 		return runInternalServer(ctx, args[1:])
 	case "doctor":
-		return fmt.Errorf("sublet doctor not yet implemented (see IMPLEMENTATION_PLAN.md v0.1 checklist)")
+		return runDoctor(ctx, args[1:])
 	default:
 		printUsage()
 		return fmt.Errorf("unknown command %q", args[0])
@@ -756,6 +757,43 @@ func detectGitSHA(dir string) string {
 	return sha
 }
 
+func runDoctor(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	baseDir := fs.String("dir", defaultBaseDir(), "sublet state directory")
+	asJSON := fs.Bool("json", false, "emit preflight report as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	doc := &doctor.Doctor{BaseDir: *baseDir}
+	rep := doc.Run(ctx)
+	if *asJSON {
+		out, err := json.Marshal(rep)
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(out))
+	} else {
+		for _, c := range rep.Checks {
+			tag := "[OK]  "
+			switch c.Status {
+			case doctor.StatusWarn:
+				tag = "[WARN]"
+			case doctor.StatusFail:
+				tag = "[FAIL]"
+			}
+			fmt.Printf("%s %-18s %s\n", tag, c.Name, c.Message)
+			if c.Hint != "" && c.Status != doctor.StatusOK {
+				fmt.Printf("       hint: %s\n", c.Hint)
+			}
+		}
+	}
+	if !rep.OK() {
+		return fmt.Errorf("host preflight failed")
+	}
+	return nil
+}
+
 func printUsage() {
 	fmt.Println(`sublet — rootless-first Podman PaaS engine
 
@@ -769,6 +807,6 @@ Commands:
   logs      Read container k8s-file logs for an app
   rm        Stop and remove an app (--purge-data to delete volumes)
   secret    Manage versioned podman secrets (set, unset, ls)
-  doctor    Verify host prerequisites (pending v0.1)
+  doctor    Verify host prerequisites (--json for automation)
   version   Print version`)
 }

@@ -1,0 +1,384 @@
+//go:build linux && podman
+
+package podman_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func worldReadableTempDir(t *testing.T, prefix string) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func buildSubletBinary(t *testing.T) string {
+	t.Helper()
+	dir := worldReadableTempDir(t, "sublet-bin-*")
+	bin := filepath.Join(dir, "sublet")
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "../../cmd/sublet")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build sublet binary: %v\n%s", err, out)
+	}
+	if err := os.Chmod(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func runAs(t *testing.T, user string, stdin string, args ...string) string {
+	t.Helper()
+	full := append([]string{"-n", "-u", user, "--"}, args...)
+	cmd := exec.CommandContext(t.Context(), "sudo", full...)
+	cmd.Dir = "/tmp"
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("sudo -u %s %v failed: %v\nstdout: %s\nstderr: %s", user, args, err, stdout.String(), stderr.String())
+	}
+	return stdout.String()
+}
+
+func runAsBestEffort(user string, args ...string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	full := append([]string{"-n", "-u", user, "--"}, args...)
+	cmd := exec.CommandContext(ctx, "sudo", full...)
+	cmd.Dir = "/tmp"
+	_ = cmd.Run()
+}
+
+func buildScratchGoFixture(t *testing.T, mainGo, dockerfile string) string {
+	t.Helper()
+	dir := worldReadableTempDir(t, "sublet-src-*")
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainGo), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", filepath.Join(dir, "app"), filepath.Join(dir, "main.go"))
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile fixture binary: %v\n%s", err, out)
+	}
+	if err := os.Chmod(filepath.Join(dir, "app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(dockerfile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func traefikClient(host string) *http.Client {
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	return &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: host},
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return dialer.DialContext(ctx, network, "127.0.0.1:443")
+			},
+		},
+	}
+}
+
+func cleanupApp(subletBin, app string, tags ...string) {
+	runAsBestEffort("sublet-runtime", subletBin, "rm", "--purge-data", app)
+	for _, tag := range tags {
+		runAsBestEffort("sublet-builder", subletBin, "_build", "--cleanup", app+"-"+tag)
+		img := fmt.Sprintf("localhost/sublet-%s:%s", app, tag)
+		runAsBestEffort("sublet-runtime", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", img))
+		runAsBestEffort("sublet-builder", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", img))
+	}
+	_ = exec.Command("sudo", "-n", "rm", "-rf", filepath.Join("/srv/sublet/telemetry/apps", app)).Run()
+}
+
+func TestHitlessBlueGreenCutoverAndRebootSafety(t *testing.T) {
+	subletBin := buildSubletBinary(t)
+	const app = "t2bg"
+	const host = "t2bg.sublet.test"
+	cleanupApp(subletBin, app, "v1", "v2")
+	t.Cleanup(func() { cleanupApp(subletBin, app, "v1", "v2") })
+
+	srcDir := buildScratchGoFixture(t, `package main
+import (
+	"fmt"
+	"net/http"
+	"os"
+)
+func main() {
+	ver := os.Getenv("APP_VER")
+	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+	http.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, ver) })
+	_ = http.ListenAndServe(":3000", nil)
+}
+`, "FROM scratch\nCOPY app /app\nENTRYPOINT [\"/app\"]\n")
+
+	manifestFor := func(ver string) string {
+		return fmt.Sprintf(`
+app = %q
+domains = [%q]
+[env]
+APP_VER = %q
+[deploy]
+strategy = "blue-green"
+[web]
+port = 3000
+healthcheck = "/healthz"
+`, app, host, ver)
+	}
+
+	// Build & deploy v1 (blue).
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v1", "--src", srcDir)
+	runAs(t, "sublet-runtime", manifestFor("v1"), subletBin, "_server", "deploy", "--stage", app+"-v1", "--image", "localhost/sublet-"+app+":v1", "--git-sha", "v1")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v1")
+
+	client := traefikClient(host)
+	// Wait briefly for initial route to register in Traefik.
+	var body1 string
+	for range 20 {
+		resp, err := client.Get("https://" + host + "/")
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && string(b) == "v1" {
+				body1 = string(b)
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if body1 != "v1" {
+		t.Fatalf("expected v1 through Traefik, got %q", body1)
+	}
+
+	// Sustain continuous HTTPS requests during blue -> green cutover and assert 0 failures.
+	var (
+		probing  atomic.Bool
+		reqTotal atomic.Int64
+		reqFails atomic.Int64
+		seenV2   atomic.Bool
+		wg       sync.WaitGroup
+	)
+	probing.Store(true)
+	wg.Go(func() {
+		for probing.Load() {
+			reqTotal.Add(1)
+			resp, err := client.Get("https://" + host + "/")
+			if err != nil {
+				reqFails.Add(1)
+				continue
+			}
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || (string(b) != "v1" && string(b) != "v2") {
+				reqFails.Add(1)
+			} else if string(b) == "v2" {
+				seenV2.Store(true)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	})
+
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v2", "--src", srcDir)
+	runAs(t, "sublet-runtime", manifestFor("v2"), subletBin, "_server", "deploy", "--stage", app+"-v2", "--image", "localhost/sublet-"+app+":v2", "--git-sha", "v2")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v2")
+	time.Sleep(150 * time.Millisecond)
+	probing.Store(false)
+	wg.Wait()
+
+	if reqFails.Load() > 0 {
+		t.Fatalf("hitless cutover failed: %d/%d requests failed during v1->v2 switch", reqFails.Load(), reqTotal.Load())
+	}
+	if !seenV2.Load() {
+		t.Fatalf("never observed v2 response across %d requests after cutover", reqTotal.Load())
+	}
+
+	// Reboot safety: only web-green Quadlet remains on disk.
+	unitList := runAs(t, "sublet-runtime", "", "ls", "/home/sublet-runtime/.config/containers/systemd")
+	if strings.Contains(unitList, "app-"+app+"-web-blue.container") {
+		t.Fatalf("old blue slot unit left behind:\n%s", unitList)
+	}
+	if !strings.Contains(unitList, "app-"+app+"-web-green.container") {
+		t.Fatalf("active green slot unit missing:\n%s", unitList)
+	}
+}
+
+func TestNonRootVolumeOwnershipAcrossRedeploy(t *testing.T) {
+	subletBin := buildSubletBinary(t)
+	const app = "t2vol"
+	const host = "t2vol.sublet.test"
+	cleanupApp(subletBin, app, "v1", "v2")
+	t.Cleanup(func() { cleanupApp(subletBin, app, "v1", "v2") })
+
+	srcDir := buildScratchGoFixture(t, `package main
+import (
+	"fmt"
+	"net/http"
+	"os"
+)
+func main() {
+	if _, err := os.Stat("/data/marker.txt"); os.IsNotExist(err) {
+		if err := os.WriteFile("/data/marker.txt", []byte("written-by-"+os.Getenv("APP_VER")), 0o600); err != nil {
+			panic(err)
+		}
+	}
+	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+	http.HandleFunc("/marker", func(w http.ResponseWriter, _ *http.Request) {
+		b, err := os.ReadFile("/data/marker.txt")
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		_, _ = w.Write(b)
+	})
+	_ = http.ListenAndServe(":3000", nil)
+}
+`, "FROM scratch\nCOPY app /app\nUSER 1000:1000\nENTRYPOINT [\"/app\"]\n")
+
+	manifestFor := func(ver string) string {
+		return fmt.Sprintf(`
+app = %q
+domains = [%q]
+[env]
+APP_VER = %q
+[web]
+port = 3000
+healthcheck = "/healthz"
+volumes = ["data:/data"]
+`, app, host, ver)
+	}
+
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v1", "--src", srcDir)
+	runAs(t, "sublet-runtime", manifestFor("v1"), subletBin, "_server", "deploy", "--stage", app+"-v1", "--image", "localhost/sublet-"+app+":v1")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v1")
+
+	// Redeploy v2 and verify non-root UID 1000 reads persisted marker written by v1.
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v2", "--src", srcDir)
+	runAs(t, "sublet-runtime", manifestFor("v2"), subletBin, "_server", "deploy", "--stage", app+"-v2", "--image", "localhost/sublet-"+app+":v2")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v2")
+
+	client := traefikClient(host)
+	var got string
+	for range 15 {
+		resp, err := client.Get("https://" + host + "/marker")
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				got = string(b)
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if got != "written-by-v1" {
+		t.Fatalf("persisted volume marker = %q, want %q", got, "written-by-v1")
+	}
+}
+
+func TestBlueGreenSecretRotationAndPruning(t *testing.T) {
+	subletBin := buildSubletBinary(t)
+	const app = "t2sec"
+	const host = "t2sec.sublet.test"
+	cleanupApp(subletBin, app, "v1", "v2")
+	t.Cleanup(func() { cleanupApp(subletBin, app, "v1", "v2") })
+
+	srcDir := buildScratchGoFixture(t, `package main
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"os"
+)
+func main() {
+	sum := sha256.Sum256([]byte(os.Getenv("API_KEY")))
+	digest := hex.EncodeToString(sum[:8])
+	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+	http.HandleFunc("/digest", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, digest) })
+	_ = http.ListenAndServe(":3000", nil)
+}
+`, "FROM scratch\nCOPY app /app\nENTRYPOINT [\"/app\"]\n")
+
+	manifestRaw := fmt.Sprintf(`
+app = %q
+domains = [%q]
+[web]
+port = 3000
+healthcheck = "/healthz"
+`, app, host)
+
+	hash8 := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:8])
+	}
+
+	runAs(t, "sublet-runtime", "", subletBin, "secret", "set", app, "API_KEY=secret-one")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v1", "--src", srcDir)
+	runAs(t, "sublet-runtime", manifestRaw, subletBin, "_server", "deploy", "--stage", app+"-v1", "--image", "localhost/sublet-"+app+":v1")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v1")
+
+	// Rotate secret and deploy v2.
+	runAs(t, "sublet-runtime", "", subletBin, "secret", "set", app, "API_KEY=secret-two")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--app", app, "--tag", "v2", "--src", srcDir)
+	runAs(t, "sublet-runtime", manifestRaw, subletBin, "_server", "deploy", "--stage", app+"-v2", "--image", "localhost/sublet-"+app+":v2")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", app+"-v2")
+
+	client := traefikClient(host)
+	want := hash8("secret-two")
+	var got string
+	for range 15 {
+		resp, err := client.Get("https://" + host + "/digest")
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && string(b) == want {
+				got = string(b)
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if got != want {
+		t.Fatalf("secret digest = %q, want %q", got, want)
+	}
+
+	// Verify old secret version was pruned from podman secret ls.
+	secList := runAs(t, "sublet-runtime", "", "bash", "-c", "export XDG_RUNTIME_DIR=/run/user/$(id -u); podman secret ls --format '{{.Name}}'")
+	var matching []string
+	for line := range strings.SplitSeq(strings.TrimSpace(secList), "\n") {
+		if strings.HasPrefix(line, app+"_") {
+			matching = append(matching, line)
+		}
+	}
+	if len(matching) != 1 {
+		t.Fatalf("expected exactly 1 active secret for %s after rotation+prune, got %v", app, matching)
+	}
+}
