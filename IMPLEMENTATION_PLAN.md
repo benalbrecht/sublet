@@ -154,7 +154,7 @@ telemetry/deploys.jsonl               ──┤
 ```
 
 ### Security & Isolation Boundaries
-- **Dedicated 4th unprivileged user (`sublet-stats`):** Mirrors `sublet-ingress` — holds read-only access strictly to `/srv/sublet/telemetry/` and `/sys/fs/cgroup/user.slice/user-<runtime_uid>.slice/user@<runtime_uid>.service/app.slice/`. Never added to `sublet-runtime` or `sublet-ingress` groups; `/srv/sublet/apps/` (secrets, `meta.toml`, volumes) stays unreachable.
+- **Dedicated 4th unprivileged user (`sublet-stats`):** Mirrors `sublet-ingress` — isolated via systemd mount namespace (`ProtectHome=true`, `ProtectSystem=strict`, `InaccessiblePaths=/srv/sublet/apps /srv/sublet/oci-stage /srv/sublet/traefik/certs`, `ReadOnlyPaths=/srv/sublet/telemetry`, `ReadWritePaths=/srv/sublet/telemetry/stats`) with `CAP_DAC_READ_SEARCH` scoped strictly to its mount namespace so it can read `conmon`'s `0600` `k8s-file` logs across `max-size` rollovers while `/srv/sublet/apps/` (secrets, `meta.toml`, volumes) and `~sublet-runtime` do not exist in its namespace.
 - **Zero `nftables` holes for hosted apps:** Containers stay 100% blocked from RFC1918 LAN. `sublet-stats` (and `sublet-ingress` for Traefik traces) handle any optional outbound OTLP mirroring to external backends (e.g. VictoriaMetrics / Honeycomb / Grafana).
 - **Unforgeable app identity:** Container `stdout`/`stderr` is written from the host side by `conmon` (`LogDriver=k8s-file`, `--log-opt=max-size=10mb`, `UMask=0027` in Quadlet `[Service]`), so `app`, `role`, and `slot` come strictly from the host file path — a compromised container cannot spoof another app's telemetry or evict another app's logs.
 - **PII & secret hygiene:** `sublet-stats` hashes client IPs with a daily rotating salt (never persisting raw IPs), strips query strings from request paths so tokens/OAuth codes are never archived, and deploy wide events never include raw secret values or env dumps.
@@ -221,18 +221,19 @@ test/
 - [x] `internal/secrets` — immutable content-addressed `podman secret` manager (`Set`, `Unset`, `List` without values, `PruneUnused`)
 - [x] `internal/quadlet` — `.network`, `.container` (web/addon/worker/cron), `.timer` rendering, reboot-safe active slot `[Install]`, `*os.Root` stale unit pruning
 - [x] `internal/traefik` — `*os.Root` atomic `apps.d/<app>.yml` writer (`0640`), `retry` middleware, `max_body_size` buffering, maintenance `503` route, route removal
-- [x] `internal/deploy` — blue/green & recreate orchestrator, `deploy.release` runner, `250ms` HTTP healthcheck poller, abort-on-failure & recreate rollback, old-slot unit removal + secret pruning
+- [x] `internal/deploy` — blue/green & recreate orchestrator, `deploy.release` runner, `250ms` HTTP healthcheck poller, abort-on-failure & recreate rollback, old-slot unit removal + secret pruning, phase timings & `deploys.jsonl` emission
+- [x] `internal/telemetry` + telemetry handoff primitives — `LogDriver=k8s-file` (`max-size=10mb`) in `internal/quadlet`, Traefik slot service naming (`app-<app>-<slot>`), canonical deploy wide events (`/srv/sublet/telemetry/deploys.jsonl`), and `sublet history [--json]`
 - [x] Tier 1 Hegel property & stateful model tests (`hegel.dev/go/hegel` in `internal/validate`, `internal/state`, `internal/deploy`)
-- [x] `cmd/sublet` — CLI skeleton (`deploy`, `status`, `logs`, `rm`, `secret`, `doctor`, `version`, `_server`) wired to local server engine
+- [x] Debian packaging (`packaging/nfpm.yaml` + companion `packaging/nfpm-traefik.yaml`, `make debs`, verified install on Debian 13 VM)
+- [x] `cmd/sublet` — CLI (`deploy`, `status`, `history`, `secret`, `version`, plus remaining stubs) wired to local server engine
 
 **Remaining for v0.1 completion:**
 - [ ] `internal/sshclient`: Laptop→Server SSH `ControlMaster` transport + `rsync` to `sublet-builder` (respecting `.gitignore`/`.dockerignore`) + remote `sublet _build` (`sublet-builder`) → ephemeral uncompressed `/srv/sublet/oci-stage/<app>-<sha>` handoff → `sublet _server` (`sublet-runtime`)
 - [ ] `internal/doctor`: Real `sublet doctor` host preflight checks (`subuid` contiguity, `sublet-builder` native kernel `overlayfs`, `sublet-runtime` `fuse-overlayfs` `Supports shifting: true`, cgroup v2 delegation, `linger`, `sublet-ingress` & `oci-stage` group perms, `nftables` egress table, `passt`)
-- [ ] Image `Config.User` inspection helper (`podman image inspect`) + `sublet-builder` native-`overlayfs` build & uncompressed `oci-stage` pull/cleanup wiring (plus verify uncompressed `podman push` transport flag on Debian 13 Podman `5.4.2`)
-- [ ] Telemetry handoff primitives: `LogDriver=k8s-file` (`--log-opt=path=/srv/sublet/telemetry/apps/<app>/<role>-<slot_or_svc>.log`, `--log-opt=max-size=10mb`, `UMask=0027`) in `internal/quadlet`, Traefik slot service naming (`app-<app>-<slot>`), and `internal/telemetry` canonical deploy wide-event writer to `/srv/sublet/telemetry/deploys.jsonl` (`sublet history --json`)
-- [ ] Complete `cmd/sublet` handlers for `status`, `logs`, `history`, `rm [--purge-data]`, `secret {set,unset,ls}`, and `on_domains_changed` hook execution
+- [ ] Image `Config.User` inspection helper (`podman image inspect`) + `sublet-builder` native-`overlayfs` build & uncompressed `oci-stage` pull/cleanup wiring (`podman push --format oci <img:> dir:/srv/sublet/oci-stage/<dir>` verified on Debian 13 Podman `5.4.2`)
+- [ ] Complete `cmd/sublet` handlers for `logs`, `rm [--purge-data]`, `_build`, `_server`, and `on_domains_changed` hook execution
 - [ ] Tier 2 (`-tags=podman`) & Tier 3 (`-tags=isolation`) Linux integration tests on Debian 13 VM (`make vm-test`)
-- [ ] Optional Ansible role (`sublet_runtime`): `sublet-builder` + `sublet-runtime` + `sublet-ingress` users, contiguous `subuid`/`subgid`, native `overlayfs` for builder + `fuse-overlayfs` for runtime, `/srv/sublet/oci-stage` (`2750`) + `/srv/sublet/telemetry` perms, cgroup v2 delegation, sysctl hardening, `nftables` egress policy (`meta skuid { sublet-runtime, sublet-builder }`), Traefik v3 (`User=sublet-ingress`, wildcard internal CA cert, JSON access log + `USR1` `logrotate`), `on_domains_changed` hook for external reverse proxy & DNS
+- [ ] Optional Ansible role (`sublet_runtime`): install `sublet` + `sublet-traefik` `.deb` packages, drop site-specific internal CA wildcard TLS config & `on_domains_changed` hook for external reverse proxy & DNS
 
 ### v0.2 — Production Ergonomics & Built-in Observability
 - [ ] `cmd/sublet-stats`: Dedicated `sublet-stats` platform service (`User=sublet-stats`) with uniform `(path, inode, offset)` file tailer (`access.log`, `k8s-file` app logs, `deploys.jsonl`), rootless cgroup v2 poller (`memory.current`, `memory.events`, `cpu.stat`), micro-batched DuckDB `Appender` (`memory_limit=256MB`, `threads=2`), nightly Parquet rollover, zero-JS HTML dashboard with deploy markers on `stats.paas.<domain>`, JSON/MCP query endpoint, and optional OTLP mirroring to VictoriaMetrics

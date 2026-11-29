@@ -1,0 +1,233 @@
+package telemetry
+
+import (
+	"bufio"
+	"cmp"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/benalbrecht/sublet/internal/validate"
+)
+
+const (
+	DeploysFile    = "deploys.jsonl"
+	EventDeploy    = "sublet.deploy"
+	EventRollback  = "sublet.rollback"
+	EventRemove    = "sublet.rm"
+	maxErrorLength = 512
+)
+
+// DeployEvent is the canonical wide event written to /srv/sublet/telemetry/deploys.jsonl
+// for every deploy, rollback, or removal lifecycle operation.
+type DeployEvent struct {
+	Timestamp           time.Time `json:"ts"`
+	Event               string    `json:"event"`
+	DeployID            string    `json:"deploy_id,omitempty"`
+	App                 string    `json:"app"`
+	Image               string    `json:"image,omitempty"`
+	GitSHA              string    `json:"git_sha,omitempty"`
+	Strategy            string    `json:"strategy,omitempty"`
+	SlotFrom            string    `json:"slot_from,omitempty"`
+	SlotTo              string    `json:"slot_to,omitempty"`
+	Result              string    `json:"result"`
+	ErrorStage          string    `json:"error_stage,omitempty"`
+	Error               string    `json:"error,omitempty"`
+	DurationMS          int64     `json:"duration_ms"`
+	RsyncMS             int64     `json:"rsync_ms,omitzero"`
+	BuildMS             int64     `json:"build_ms,omitzero"`
+	StageTransferMS     int64     `json:"stage_transfer_ms,omitzero"`
+	ReleaseHookMS       int64     `json:"release_hook_ms,omitzero"`
+	DaemonReloadMS      int64     `json:"daemon_reload_ms,omitzero"`
+	HealthcheckMS       int64     `json:"healthcheck_ms,omitzero"`
+	HealthcheckAttempts int       `json:"healthcheck_attempts,omitzero"`
+	DrainMS             int64     `json:"drain_ms,omitzero"`
+	SecretsPruned       int       `json:"secrets_pruned,omitzero"`
+}
+
+// Store manages bounded append-only telemetry handoff files under /srv/sublet/telemetry
+// strictly through an *os.Root.
+type Store struct {
+	dir  string
+	root *os.Root
+}
+
+// Open opens (creating if necessary) the telemetry root directory.
+func Open(telemetryDir string) (*Store, error) {
+	if err := os.MkdirAll(telemetryDir, 0o755); err != nil {
+		return nil, fmt.Errorf("mkdir telemetry dir %q: %w", telemetryDir, err)
+	}
+	root, err := os.OpenRoot(telemetryDir)
+	if err != nil {
+		return nil, fmt.Errorf("open telemetry root %q: %w", telemetryDir, err)
+	}
+	// Pre-create deploys.jsonl so concurrent RecordDeploy callers never race on initial creation inside os.Root.
+	f, err := root.OpenFile(DeploysFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("init %s: %w", DeploysFile, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("close %s: %w", DeploysFile, err)
+	}
+	return &Store{dir: telemetryDir, root: root}, nil
+}
+
+// Close releases the underlying *os.Root handle.
+func (s *Store) Close() error {
+	if s.root == nil {
+		return nil
+	}
+	return s.root.Close()
+}
+
+// Dir returns the absolute host path of the telemetry directory.
+func (s *Store) Dir() string {
+	return s.dir
+}
+
+// AppLogDir returns the host path for an app's k8s-file container logs after validating app.
+func (s *Store) AppLogDir(app string) (string, error) {
+	if err := validate.AppName(app); err != nil {
+		return "", err
+	}
+	return filepath.Join(s.dir, "apps", app), nil
+}
+
+// EnsureAppLogFile creates apps/<app>/<filename> with mode 0640 inside *os.Root so
+// Podman's conmon (which otherwise forces 0600 on newly created k8s-file logs) preserves
+// group-readable permissions for sublet-stats.
+func (s *Store) EnsureAppLogFile(app, filename string) (string, error) {
+	if err := validate.AppName(app); err != nil {
+		return "", err
+	}
+	if err := validateLogFilename(filename); err != nil {
+		return "", err
+	}
+	relDir := filepath.Join("apps", app)
+	if err := s.root.MkdirAll(relDir, 0o750); err != nil {
+		return "", fmt.Errorf("mkdir telemetry app dir %q: %w", relDir, err)
+	}
+	relFile := filepath.Join(relDir, filename)
+	f, err := s.root.OpenFile(relFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		return "", fmt.Errorf("create telemetry log file %q: %w", relFile, err)
+	}
+	if err := f.Chmod(0o640); err != nil {
+		_ = f.Close()
+		return "", fmt.Errorf("chmod telemetry log file %q: %w", relFile, err)
+	}
+	if err := f.Close(); err != nil {
+		return "", fmt.Errorf("close telemetry log file %q: %w", relFile, err)
+	}
+	return filepath.Join(s.dir, relFile), nil
+}
+
+func validateLogFilename(name string) error {
+	if name == "" || strings.ContainsAny(name, "/\\\x00") || strings.Contains(name, "..") || !strings.HasSuffix(name, ".log") {
+		return fmt.Errorf("invalid log filename %q", name)
+	}
+	return nil
+}
+
+// RecordDeploy appends a single canonical JSON line to deploys.jsonl under an exclusive flock.
+func (s *Store) RecordDeploy(ev DeployEvent) error {
+	if err := validate.AppName(ev.App); err != nil {
+		return err
+	}
+	if ev.Timestamp.IsZero() {
+		ev.Timestamp = time.Now().UTC()
+	} else {
+		ev.Timestamp = ev.Timestamp.UTC()
+	}
+	ev.Event = cmp.Or(ev.Event, EventDeploy)
+	ev.Result = cmp.Or(ev.Result, "ok")
+	ev.Error = sanitizeError(ev.Error)
+
+	line, err := json.Marshal(ev)
+	if err != nil {
+		return fmt.Errorf("marshal deploy event: %w", err)
+	}
+	line = append(line, '\n')
+
+	f, err := s.root.OpenFile(DeploysFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", DeploysFile, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("flock %s: %w", DeploysFile, err)
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+
+	if _, err := f.Write(line); err != nil {
+		return fmt.Errorf("append %s: %w", DeploysFile, err)
+	}
+	return f.Sync()
+}
+
+// ReadDeploys returns up to limit deploy events (newest first), optionally filtered by app.
+// If limit <= 0, all matching events are returned.
+func (s *Store) ReadDeploys(app string, limit int) ([]DeployEvent, error) {
+	if app != "" {
+		if err := validate.AppName(app); err != nil {
+			return nil, err
+		}
+	}
+	f, err := s.root.Open(DeploysFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("open %s: %w", DeploysFile, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	var events []DeployEvent
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		raw := strings.TrimSpace(sc.Text())
+		if raw == "" {
+			continue
+		}
+		var ev DeployEvent
+		if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+			continue // skip truncated/corrupt lines gracefully
+		}
+		if app != "" && ev.App != app {
+			continue
+		}
+		events = append(events, ev)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("scan %s: %w", DeploysFile, err)
+	}
+
+	slices.Reverse(events)
+	if limit > 0 && len(events) > limit {
+		events = events[:limit]
+	}
+	return events, nil
+}
+
+func sanitizeError(msg string) string {
+	if msg == "" {
+		return ""
+	}
+	msg = strings.ReplaceAll(msg, "\r", " ")
+	msg = strings.ReplaceAll(msg, "\n", " ")
+	msg = strings.TrimSpace(msg)
+	if len(msg) > maxErrorLength {
+		return msg[:maxErrorLength] + "..."
+	}
+	return msg
+}

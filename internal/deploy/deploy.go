@@ -17,17 +17,23 @@ import (
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/traefik"
 )
 
 // Request specifies an app deployment against an already-built or pulled image.
 type Request struct {
-	ManifestRaw []byte
-	Manifest    *manifest.Manifest
-	Image       string
-	LocalImage  bool
-	ImageUID    int // auto-detected from image Config.User (default 0)
-	ImageGID    int // auto-detected from image Config.User (default 0)
+	ManifestRaw     []byte
+	Manifest        *manifest.Manifest
+	Image           string
+	LocalImage      bool
+	ImageUID        int // auto-detected from image Config.User (default 0)
+	ImageGID        int // auto-detected from image Config.User (default 0)
+	DeployID        string
+	GitSHA          string
+	RsyncMS         int64
+	BuildMS         int64
+	StageTransferMS int64
 }
 
 // Result reports the settled state after a successful deploy.
@@ -36,12 +42,14 @@ type Result struct {
 	ActiveSlot string
 	ActivePort int
 	Strategy   manifest.Strategy
+	Event      telemetry.DeployEvent
 }
 
 // Engine reconciles Quadlets, Traefik routes, secrets, and systemd lifecycle for deploys.
 type Engine struct {
 	Store         *state.Store
 	Traefik       *traefik.Writer
+	Telemetry     *telemetry.Store
 	Backend       backend.Backend
 	Runner        backend.Runner
 	Secrets       *secrets.Manager
@@ -51,50 +59,97 @@ type Engine struct {
 }
 
 // Deploy executes a locked, atomic blue/green or recreate deployment.
-func (e *Engine) Deploy(ctx context.Context, req Request) (*Result, error) {
+func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr error) {
+	started := time.Now()
+	ev := telemetry.DeployEvent{
+		Timestamp:       started.UTC(),
+		Event:           telemetry.EventDeploy,
+		DeployID:        req.DeployID,
+		Image:           req.Image,
+		GitSHA:          req.GitSHA,
+		RsyncMS:         req.RsyncMS,
+		BuildMS:         req.BuildMS,
+		StageTransferMS: req.StageTransferMS,
+		Result:          "ok",
+	}
+	fail := func(stage string, err error) (*Result, error) {
+		ev.Result = "error"
+		ev.ErrorStage = stage
+		ev.Error = err.Error()
+		return nil, err
+	}
+	defer func() {
+		ev.DurationMS = time.Since(started).Milliseconds()
+		if res != nil {
+			res.Event = ev
+		}
+		if e.Telemetry != nil && ev.App != "" {
+			_ = e.Telemetry.RecordDeploy(ev)
+		}
+	}()
+
 	m := req.Manifest
 	if m == nil {
 		var err error
 		m, err = manifest.Parse(req.ManifestRaw)
 		if err != nil {
-			return nil, err
+			return fail("manifest", err)
 		}
 	}
+	ev.App = m.App
 	if req.Image == "" {
-		return nil, fmt.Errorf("deploy %q: image is required", m.App)
+		return fail("validate", fmt.Errorf("deploy %q: image is required", m.App))
 	}
 
 	meta, _, err := e.Store.EnsureApp(m.App, e.Backend.UIDOffsetForApp)
 	if err != nil {
-		return nil, err
+		return fail("state", err)
 	}
 	lock, err := e.Store.LockApp(m.App)
 	if err != nil {
-		return nil, err
+		return fail("lock", err)
 	}
 	defer func() { _ = lock.Unlock() }()
 
 	// Reload meta under the per-app lock to observe latest slot/secrets.
 	meta, err = e.Store.LoadMeta(m.App)
 	if err != nil {
-		return nil, err
+		return fail("state", err)
 	}
 
 	if err := e.ensureVolumes(ctx, m, meta, req.ImageUID, req.ImageGID); err != nil {
-		return nil, err
+		return fail("volumes", err)
 	}
 
 	strat := m.EffectiveStrategy()
+	ev.Strategy = string(strat)
 	firstDeploy := meta.ActiveImage == ""
 	oldSlot := meta.ActiveSlot
 	targetSlot := state.SlotBlue
 	targetPort := meta.PortA
 
+	if !firstDeploy {
+		ev.SlotFrom = oldSlot
+	}
 	if strat == manifest.StrategyBlueGreen && !firstDeploy {
 		targetSlot, targetPort = meta.InactiveSlot()
 	} else if !firstDeploy {
 		targetSlot = meta.ActiveSlot
 		targetPort = meta.ActivePort()
+	}
+	ev.SlotTo = targetSlot
+
+	var logDir string
+	if e.Telemetry != nil {
+		logDir, err = e.Telemetry.AppLogDir(m.App)
+		if err != nil {
+			return fail("telemetry", err)
+		}
+		for _, logFile := range quadlet.LogFiles(m, targetSlot) {
+			if _, err := e.Telemetry.EnsureAppLogFile(m.App, logFile); err != nil {
+				return fail("telemetry", err)
+			}
+		}
 	}
 
 	volDir := filepath.Join(e.Store.BaseDir(), "apps", m.App, "volumes")
@@ -107,9 +162,10 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (*Result, error) {
 		Slot:       targetSlot,
 		HostPort:   targetPort,
 		VolumeDir:  volDir,
+		LogDir:     logDir,
 	})
 	if err != nil {
-		return nil, err
+		return fail("quadlet", err)
 	}
 
 	preserve := map[string]struct{}{}
@@ -119,28 +175,34 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (*Result, error) {
 
 	sd := e.Backend.Systemd()
 	if _, err := quadlet.SyncUnits(sd.UnitDir, m.App, units, preserve); err != nil {
-		return nil, fmt.Errorf("sync quadlets: %w", err)
+		return fail("quadlet", fmt.Errorf("sync quadlets: %w", err))
 	}
+	reloadStart := time.Now()
 	if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("daemon-reload")); err != nil {
-		return nil, fmt.Errorf("systemd daemon-reload: %w", err)
+		ev.DaemonReloadMS = time.Since(reloadStart).Milliseconds()
+		return fail("daemon_reload", fmt.Errorf("systemd daemon-reload: %w", err))
 	}
+	ev.DaemonReloadMS = time.Since(reloadStart).Milliseconds()
 
 	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
 		if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("start", quadlet.AddonServiceName(m.App, name))); err != nil {
 			if firstDeploy || strat == manifest.StrategyBlueGreen {
 				_ = e.cleanupFailedSlot(ctx, sd, m.App, targetSlot)
 			}
-			return nil, fmt.Errorf("start addon %q: %w", name, err)
+			return fail("addons", fmt.Errorf("start addon %q: %w", name, err))
 		}
 	}
 
 	if m.Deploy.Release != "" {
+		relStart := time.Now()
 		if err := e.runReleaseHook(ctx, m, meta, req.Image, volDir); err != nil {
+			ev.ReleaseHookMS = time.Since(relStart).Milliseconds()
 			if firstDeploy || strat == manifest.StrategyBlueGreen {
 				_ = e.cleanupFailedSlot(ctx, sd, m.App, targetSlot)
 			}
-			return nil, err
+			return fail("release_hook", err)
 		}
+		ev.ReleaseHookMS = time.Since(relStart).Milliseconds()
 	}
 
 	var maxBody int64
@@ -150,12 +212,13 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (*Result, error) {
 			if firstDeploy || strat == manifest.StrategyBlueGreen {
 				_ = e.cleanupFailedSlot(ctx, sd, m.App, targetSlot)
 			}
-			return nil, err
+			return fail("manifest", err)
 		}
 	}
 
 	routeCfg := traefik.RouteConfig{
 		App:          m.App,
+		Slot:         targetSlot,
 		Domains:      m.Domains,
 		UpstreamPort: targetPort,
 		Retry:        strat == manifest.StrategyRecreate,
@@ -165,43 +228,45 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (*Result, error) {
 
 	switch strat {
 	case manifest.StrategyBlueGreen:
-		if err := e.cutoverBlueGreen(ctx, m, meta, sd, targetSlot, targetPort, oldSlot, firstDeploy, routeCfg); err != nil {
-			return nil, err
+		if stage, err := e.cutoverBlueGreen(ctx, m, meta, sd, targetSlot, targetPort, oldSlot, firstDeploy, routeCfg, &ev); err != nil {
+			return fail(stage, err)
 		}
 	case manifest.StrategyRecreate:
-		if err := e.cutoverRecreate(ctx, m, sd, targetSlot, targetPort, firstDeploy, routeCfg); err != nil {
-			return nil, err
+		if stage, err := e.cutoverRecreate(ctx, m, sd, targetSlot, targetPort, firstDeploy, routeCfg, &ev); err != nil {
+			return fail(stage, err)
 		}
 	default:
-		return nil, fmt.Errorf("unsupported strategy %q", strat)
+		return fail("validate", fmt.Errorf("unsupported strategy %q", strat))
 	}
 
 	// Restart workers and enable cron timers after web cutover.
 	for _, name := range slices.Sorted(maps.Keys(m.Workers)) {
 		if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("restart", quadlet.WorkerServiceName(m.App, name))); err != nil {
-			return nil, fmt.Errorf("restart worker %q: %w", name, err)
+			return fail("workers", fmt.Errorf("restart worker %q: %w", name, err))
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(m.Cron)) {
 		if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(m.App, name))); err != nil {
-			return nil, fmt.Errorf("enable cron timer %q: %w", name, err)
+			return fail("cron", fmt.Errorf("enable cron timer %q: %w", name, err))
 		}
 	}
 
 	if e.Secrets != nil {
-		if _, err := e.Secrets.PruneUnused(ctx, meta); err != nil {
-			return nil, fmt.Errorf("prune superseded secrets: %w", err)
+		pruned, err := e.Secrets.PruneUnused(ctx, meta)
+		if err != nil {
+			return fail("secrets", fmt.Errorf("prune superseded secrets: %w", err))
 		}
+		ev.SecretsPruned = len(pruned)
 	}
 
 	meta.ActiveSlot = targetSlot
 	meta.ActiveImage = req.Image
 	if err := e.Store.SaveMeta(meta); err != nil {
-		return nil, err
+		return fail("state", err)
 	}
 	if len(req.ManifestRaw) > 0 {
 		if err := e.Store.SaveManifest(m.App, req.ManifestRaw); err != nil {
-			return nil, err
+			return fail("state", err)
 		}
 	}
 
@@ -223,37 +288,47 @@ func (e *Engine) cutoverBlueGreen(
 	oldSlot string,
 	firstDeploy bool,
 	routeCfg traefik.RouteConfig,
-) error {
+	ev *telemetry.DeployEvent,
+) (string, error) {
 	targetSvc := quadlet.WebServiceName(m.App, targetSlot)
 	if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("start", targetSvc)); err != nil {
 		_ = e.cleanupFailedSlot(ctx, sd, m.App, targetSlot)
-		return fmt.Errorf("start %s: %w", targetSvc, err)
+		return "start", fmt.Errorf("start %s: %w", targetSvc, err)
 	}
 
-	if err := e.waitHealthy(ctx, targetPort, m.Web.Healthcheck, m.DeployTimeoutDuration()); err != nil {
+	hcStart := time.Now()
+	attempts, err := e.waitHealthy(ctx, targetPort, m.Web.Healthcheck, m.DeployTimeoutDuration())
+	ev.HealthcheckMS = time.Since(hcStart).Milliseconds()
+	ev.HealthcheckAttempts = attempts
+	if err != nil {
 		_ = e.cleanupFailedSlot(ctx, sd, m.App, targetSlot)
-		return fmt.Errorf("healthcheck failed for %s (previous slot untouched): %w", targetSvc, err)
+		return "healthcheck", fmt.Errorf("healthcheck failed for %s (previous slot untouched): %w", targetSvc, err)
 	}
 
 	if err := e.Traefik.WriteApp(routeCfg); err != nil {
 		_ = e.cleanupFailedSlot(ctx, sd, m.App, targetSlot)
-		return fmt.Errorf("write traefik route: %w", err)
+		return "traefik", fmt.Errorf("write traefik route: %w", err)
 	}
 
 	if !firstDeploy && oldSlot != targetSlot {
+		drainStart := time.Now()
 		oldSvc := quadlet.WebServiceName(m.App, oldSlot)
 		if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("stop", oldSvc)); err != nil {
-			return fmt.Errorf("drain/stop old slot %s: %w", oldSvc, err)
+			ev.DrainMS = time.Since(drainStart).Milliseconds()
+			return "drain", fmt.Errorf("drain/stop old slot %s: %w", oldSvc, err)
 		}
 		// Remove old slot Quadlet so a host reboot never starts both blue and green.
 		if err := quadlet.RemoveUnit(sd.UnitDir, quadlet.WebUnitFile(m.App, oldSlot)); err != nil {
-			return fmt.Errorf("remove old slot unit: %w", err)
+			ev.DrainMS = time.Since(drainStart).Milliseconds()
+			return "drain", fmt.Errorf("remove old slot unit: %w", err)
 		}
 		if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("daemon-reload")); err != nil {
-			return fmt.Errorf("post-drain daemon-reload: %w", err)
+			ev.DrainMS = time.Since(drainStart).Milliseconds()
+			return "drain", fmt.Errorf("post-drain daemon-reload: %w", err)
 		}
+		ev.DrainMS = time.Since(drainStart).Milliseconds()
 	}
-	return nil
+	return "", nil
 }
 
 func (e *Engine) cutoverRecreate(
@@ -264,35 +339,43 @@ func (e *Engine) cutoverRecreate(
 	port int,
 	firstDeploy bool,
 	routeCfg traefik.RouteConfig,
-) error {
+	ev *telemetry.DeployEvent,
+) (string, error) {
 	// Ensure retry middleware is active before bouncing the single SQLite-safe slot.
 	if err := e.Traefik.WriteApp(routeCfg); err != nil {
 		if firstDeploy {
 			_ = e.cleanupFailedSlot(ctx, sd, m.App, slot)
 		}
-		return fmt.Errorf("write traefik route (retry): %w", err)
+		return "traefik", fmt.Errorf("write traefik route (retry): %w", err)
 	}
 	svc := quadlet.WebServiceName(m.App, slot)
 	if !firstDeploy {
+		drainStart := time.Now()
 		if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("stop", svc)); err != nil {
-			return fmt.Errorf("stop %s: %w", svc, err)
+			ev.DrainMS = time.Since(drainStart).Milliseconds()
+			return "drain", fmt.Errorf("stop %s: %w", svc, err)
 		}
+		ev.DrainMS = time.Since(drainStart).Milliseconds()
 	}
 	if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("start", svc)); err != nil {
 		if firstDeploy {
 			_ = e.Traefik.RemoveApp(m.App)
 			_ = e.cleanupFailedSlot(ctx, sd, m.App, slot)
 		}
-		return fmt.Errorf("start %s: %w", svc, err)
+		return "start", fmt.Errorf("start %s: %w", svc, err)
 	}
-	if err := e.waitHealthy(ctx, port, m.Web.Healthcheck, m.DeployTimeoutDuration()); err != nil {
+	hcStart := time.Now()
+	attempts, err := e.waitHealthy(ctx, port, m.Web.Healthcheck, m.DeployTimeoutDuration())
+	ev.HealthcheckMS = time.Since(hcStart).Milliseconds()
+	ev.HealthcheckAttempts = attempts
+	if err != nil {
 		if firstDeploy {
 			_ = e.Traefik.RemoveApp(m.App)
 			_ = e.cleanupFailedSlot(ctx, sd, m.App, slot)
 		}
-		return fmt.Errorf("healthcheck failed after recreate for %s: %w", svc, err)
+		return "healthcheck", fmt.Errorf("healthcheck failed after recreate for %s: %w", svc, err)
 	}
-	return nil
+	return "", nil
 }
 
 func (e *Engine) cleanupFailedSlot(ctx context.Context, sd backend.SystemdTarget, app, slot string) error {
@@ -356,7 +439,7 @@ func (e *Engine) runReleaseHook(ctx context.Context, m *manifest.Manifest, meta 
 	return nil
 }
 
-func (e *Engine) waitHealthy(ctx context.Context, port int, healthPath string, timeout time.Duration) error {
+func (e *Engine) waitHealthy(ctx context.Context, port int, healthPath string, timeout time.Duration) (int, error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("timed out after %s waiting for %s", timeout, healthPath))
 	defer cancel()
 
@@ -374,19 +457,21 @@ func (e *Engine) waitHealthy(ctx context.Context, port int, healthPath string, t
 	targetURL := urlFn(port, healthPath)
 
 	var lastErr error
+	attempts := 0
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 
 	for {
+		attempts++
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if err != nil {
-			return err
+			return attempts, err
 		}
 		resp, err := client.Do(req)
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode >= 200 && resp.StatusCode < 400 {
-				return nil
+				return attempts, nil
 			}
 			lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, targetURL)
 		} else {
@@ -395,7 +480,7 @@ func (e *Engine) waitHealthy(ctx context.Context, port int, healthPath string, t
 
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%w (last probe: %v)", context.Cause(ctx), lastErr)
+			return attempts, fmt.Errorf("%w (last probe: %v)", context.Cause(ctx), lastErr)
 		case <-ticker.C:
 		}
 	}

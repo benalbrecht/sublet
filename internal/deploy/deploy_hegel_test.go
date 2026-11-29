@@ -21,6 +21,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/traefik"
 )
 
@@ -361,6 +362,24 @@ func (m *deployStateMachine) InvariantDeploySafety(tc hegel.TestCase) {
 			}
 		}
 	}
+	// 5. Telemetry wide-event log records every deploy attempt and never leaks raw secret values.
+	if m.eng.Telemetry != nil {
+		events, err := m.eng.Telemetry.ReadDeploys(m.app, 0)
+		if err != nil {
+			tc.Errorf("ReadDeploys failed: %v", err)
+		}
+		if len(events) != m.deploySeq {
+			tc.Errorf("deploys.jsonl event count = %d, want %d", len(events), m.deploySeq)
+		}
+		if raw, err := os.ReadFile(filepath.Join(m.eng.Telemetry.Dir(), telemetry.DeploysFile)); err == nil {
+			content := string(raw)
+			for secretVal := range m.allRawSecretVals {
+				if strings.Contains(content, secretVal) {
+					tc.Errorf("raw secret value %q leaked into deploys.jsonl", secretVal)
+				}
+			}
+		}
+	}
 }
 
 func TestHegelDeployStateMachine(t *testing.T) {
@@ -391,13 +410,20 @@ func TestHegelDeployStateMachine(t *testing.T) {
 		}
 		defer func() { _ = tw.Close() }()
 
+		tel, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
+		if err != nil {
+			ht.Fatalf("telemetry.Open: %v", err)
+		}
+		defer func() { _ = tel.Close() }()
+
 		b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: homeDir, Runner: runner})
 		sm.eng = &Engine{
-			Store:   store,
-			Traefik: tw,
-			Backend: b,
-			Runner:  runner,
-			Secrets: secrets.NewManager(b, runner),
+			Store:     store,
+			Traefik:   tw,
+			Telemetry: tel,
+			Backend:   b,
+			Runner:    runner,
+			Secrets:   secrets.NewManager(b, runner),
 			HTTPClient: &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 				if sm.healthy {
 					return httpResp(http.StatusOK), nil

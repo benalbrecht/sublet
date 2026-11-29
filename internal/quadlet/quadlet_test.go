@@ -55,9 +55,16 @@ image = "docker.io/library/redis:7-alpine"
 		Slot:       state.SlotGreen,
 		HostPort:   meta.PortB,
 		VolumeDir:  "/srv/sublet/apps/myapp/volumes",
+		LogDir:     "/srv/sublet/telemetry/apps/myapp",
 	})
 	if err != nil {
 		t.Fatalf("RenderApp failed: %v", err)
+	}
+
+	if gotFiles := LogFiles(m, state.SlotGreen); !slices.Equal(gotFiles, []string{
+		"web-green.log", "addon-redis.log", "worker-default.log", "cron-cleanup.log",
+	}) {
+		t.Fatalf("unexpected LogFiles: %v", gotFiles)
 	}
 
 	for _, wantFile := range []string{
@@ -80,6 +87,9 @@ image = "docker.io/library/redis:7-alpine"
 		"UIDMap=0:65537:65536",
 		"Network=app-myapp-net.network",
 		"PublishPort=127.0.0.1:18005:3000",
+		"LogDriver=k8s-file",
+		"PodmanArgs=--log-opt=path=/srv/sublet/telemetry/apps/myapp/web-green.log --log-opt=max-size=10mb",
+		"UMask=0027",
 		"NoNewPrivileges=true",
 		"Environment=NODE_ENV=production",
 		"Secret=myapp_DB_PASS_deadbeef,type=env,target=DB_PASS",

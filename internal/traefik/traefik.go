@@ -14,14 +14,15 @@ import (
 
 // RouteConfig defines the dynamic Traefik v3 file-provider route for one app.
 type RouteConfig struct {
-	App              string
-	Domains          []string
-	UpstreamPort     int
-	EntryPoints      []string // defaults to ["websecure"]
-	Retry            bool     // attach retry middleware (recommended for recreate strategy)
-	MaxBodyBytes     int64    // attach buffering middleware when > 0
-	Maintenance      bool     // serve 503 Service Unavailable without stopping containers
-	TLS              bool     // enable TLS on router (defaults to true)
+	App          string
+	Slot         string // optional "blue" or "green" (appends -<slot> to Traefik service name for access log breakdown)
+	Domains      []string
+	UpstreamPort int
+	EntryPoints  []string // defaults to ["websecure"]
+	Retry        bool     // attach retry middleware (recommended for recreate strategy)
+	MaxBodyBytes int64    // attach buffering middleware when > 0
+	Maintenance  bool     // serve 503 Service Unavailable without stopping containers
+	TLS          bool     // enable TLS on router (defaults to true)
 }
 
 // Writer manages atomic 0640 route YAML files under /srv/sublet/traefik/apps.d via *os.Root.
@@ -118,6 +119,13 @@ func RenderYAML(cfg RouteConfig) ([]byte, error) {
 		eps = []string{"websecure"}
 	}
 	svcName := "app-" + cfg.App
+	switch cfg.Slot {
+	case "":
+	case "blue", "green":
+		svcName = "app-" + cfg.App + "-" + cfg.Slot
+	default:
+		return nil, fmt.Errorf("invalid traefik slot %q", cfg.Slot)
+	}
 	routerName := "app-" + cfg.App
 
 	middlewares := map[string]middlewareConfig{}
