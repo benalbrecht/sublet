@@ -55,6 +55,7 @@ type Engine struct {
 	Secrets       *secrets.Manager
 	HTTPClient    *http.Client
 	PollInterval  time.Duration
+	CutoverDelay  time.Duration // wait after writing Traefik YAML before stopping old blue/green slot (default 500ms; negative disables)
 	HealthURLFunc func(port int, healthPath string) string
 }
 
@@ -311,6 +312,19 @@ func (e *Engine) cutoverBlueGreen(
 	}
 
 	if !firstDeploy && oldSlot != targetSlot {
+		settle := e.CutoverDelay
+		if settle == 0 {
+			settle = 500 * time.Millisecond
+		}
+		if settle > 0 {
+			timer := time.NewTimer(settle)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "drain", ctx.Err()
+			case <-timer.C:
+			}
+		}
 		drainStart := time.Now()
 		oldSvc := quadlet.WebServiceName(m.App, oldSlot)
 		if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("stop", oldSvc)); err != nil {
@@ -326,6 +340,7 @@ func (e *Engine) cutoverBlueGreen(
 			ev.DrainMS = time.Since(drainStart).Milliseconds()
 			return "drain", fmt.Errorf("post-drain daemon-reload: %w", err)
 		}
+		_, _ = e.Runner.Run(ctx, sd.SystemctlCmd("reset-failed", oldSvc))
 		ev.DrainMS = time.Since(drainStart).Milliseconds()
 	}
 	return "", nil

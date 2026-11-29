@@ -1,0 +1,321 @@
+package build
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/validate"
+)
+
+const DefaultStageRoot = "/srv/sublet/oci-stage"
+
+var (
+	tagRe       = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	stageNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
+)
+
+// ValidateTag validates a lowercase OCI tag / release identifier.
+func ValidateTag(tag string) error {
+	if !tagRe.MatchString(tag) {
+		return fmt.Errorf("invalid image tag %q: must match %s", tag, tagRe.String())
+	}
+	return nil
+}
+
+// ValidateStageName validates a single-segment ephemeral directory name under /srv/sublet/oci-stage.
+func ValidateStageName(name string) error {
+	if !stageNameRe.MatchString(name) || strings.Contains(name, "..") {
+		return fmt.Errorf("invalid stage directory name %q", name)
+	}
+	return nil
+}
+
+// StageName returns the validated staging directory name "<app>-<tag>".
+func StageName(app, tag string) (string, error) {
+	if err := validate.AppName(app); err != nil {
+		return "", err
+	}
+	if err := ValidateTag(tag); err != nil {
+		return "", err
+	}
+	name := app + "-" + tag
+	if err := ValidateStageName(name); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// ImageTag returns the canonical local OCI image tag "localhost/sublet-<app>:<tag>".
+func ImageTag(app, tag string) (string, error) {
+	if err := validate.AppName(app); err != nil {
+		return "", err
+	}
+	if err := ValidateTag(tag); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("localhost/sublet-%s:%s", app, tag), nil
+}
+
+// Request describes a sublet-builder build + uncompressed OCI staging operation.
+type Request struct {
+	App        string
+	Tag        string
+	SrcDir     string
+	Dockerfile string
+	Target     string
+	StageRoot  string
+	MemLimit   string
+	CPUQuota   string
+}
+
+// Result reports the staged image metadata and phase timings (serialized as JSON by `sublet _build`).
+type Result struct {
+	App         string `json:"app"`
+	Tag         string `json:"tag"`
+	Image       string `json:"image"`
+	StageName   string `json:"stage_name"`
+	BuildMS     int64  `json:"build_ms"`
+	StagePushMS int64  `json:"stage_push_ms"`
+}
+
+// Builder executes native-overlayfs builds as sublet-builder and exports uncompressed
+// OCI staging directories for sublet-runtime to pull.
+type Builder struct {
+	Backend backend.Backend
+	Runner  backend.Runner
+}
+
+// BuildAndStage builds the app image inside a cgroup-capped systemd scope and exports
+// it uncompressed to <StageRoot>/<app>-<tag> via Podman's `dir:` transport.
+func (b *Builder) BuildAndStage(ctx context.Context, req Request) (*Result, error) {
+	if b.Backend == nil {
+		return nil, fmt.Errorf("build.Builder: backend is required")
+	}
+	runner := b.Runner
+	if runner == nil {
+		runner = backend.ExecRunner{}
+	}
+
+	image, err := ImageTag(req.App, req.Tag)
+	if err != nil {
+		return nil, err
+	}
+	stageName, err := StageName(req.App, req.Tag)
+	if err != nil {
+		return nil, err
+	}
+	dockerfile := cmp.Or(req.Dockerfile, "Dockerfile")
+	if err := validate.RelativePath(dockerfile); err != nil {
+		return nil, fmt.Errorf("invalid dockerfile: %w", err)
+	}
+	if req.SrcDir == "" {
+		return nil, fmt.Errorf("src directory is required")
+	}
+	if req.Target != "" {
+		if err := validate.ServiceName(req.Target); err != nil {
+			return nil, fmt.Errorf("invalid build target %q: %w", req.Target, err)
+		}
+	}
+
+	stageRoot := cmp.Or(req.StageRoot, DefaultStageRoot)
+	root, err := os.OpenRoot(stageRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open oci-stage root %q: %w", stageRoot, err)
+	}
+	defer root.Close()
+
+	// Build inside cgroup-capped systemd --user --scope on native kernel overlayfs.
+	env := b.Backend.Systemd().Env
+	buildArgs := append([]string{}, b.Backend.BuildScopeArgs(req.MemLimit, req.CPUQuota)...)
+	buildArgs = append(buildArgs, "-f", filepath.Join(req.SrcDir, dockerfile), "-t", image)
+	if req.Target != "" {
+		buildArgs = append(buildArgs, "--target", req.Target)
+	}
+	buildArgs = append(buildArgs, req.SrcDir)
+
+	buildStart := time.Now()
+	if _, err := runner.Run(ctx, backend.Cmd{
+		Name: "systemd-run",
+		Args: buildArgs,
+		Env:  env,
+	}); err != nil {
+		return nil, fmt.Errorf("podman build %s: %w", image, err)
+	}
+	buildMS := time.Since(buildStart).Milliseconds()
+
+	// Prepare clean ephemeral staging directory inside *os.Root.
+	_ = root.RemoveAll(stageName)
+	if err := root.Mkdir(stageName, 0o750); err != nil {
+		return nil, fmt.Errorf("mkdir stage %q: %w", stageName, err)
+	}
+	stagePath := filepath.Join(stageRoot, stageName)
+
+	pushStart := time.Now()
+	if _, err := runner.Run(ctx, backend.Cmd{
+		Name: "podman",
+		Args: []string{"push", "--format", "oci", image, "dir:" + stagePath},
+		Env:  env,
+	}); err != nil {
+		_ = root.RemoveAll(stageName)
+		return nil, fmt.Errorf("export staged image to %q: %w", stageName, err)
+	}
+
+	// Ensure group-readable permissions so sublet-runtime (group on 2750 oci-stage) can pull cleanly.
+	if err := makeGroupReadable(root, stageName); err != nil {
+		_ = root.RemoveAll(stageName)
+		return nil, fmt.Errorf("chmod staged image %q: %w", stageName, err)
+	}
+	stagePushMS := time.Since(pushStart).Milliseconds()
+
+	return &Result{
+		App:         req.App,
+		Tag:         req.Tag,
+		Image:       image,
+		StageName:   stageName,
+		BuildMS:     buildMS,
+		StagePushMS: stagePushMS,
+	}, nil
+}
+
+// CleanupStage deletes an ephemeral staging directory under stageRoot via *os.Root.
+func CleanupStage(stageRoot, stageName string) error {
+	if err := ValidateStageName(stageName); err != nil {
+		return err
+	}
+	stageRoot = cmp.Or(stageRoot, DefaultStageRoot)
+	root, err := os.OpenRoot(stageRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("open oci-stage root %q: %w", stageRoot, err)
+	}
+	defer root.Close()
+	if err := root.RemoveAll(stageName); err != nil {
+		return fmt.Errorf("remove stage %q: %w", stageName, err)
+	}
+	return nil
+}
+
+// PullStagedImage pulls an ephemeral uncompressed OCI directory from stageRoot into
+// sublet-runtime's storage and tags it as imageTag.
+func PullStagedImage(ctx context.Context, b backend.Backend, runner backend.Runner, stageRoot, stageName, imageTag string) (int64, error) {
+	if err := ValidateStageName(stageName); err != nil {
+		return 0, err
+	}
+	if imageTag == "" {
+		return 0, fmt.Errorf("image tag is required")
+	}
+	if runner == nil {
+		runner = backend.ExecRunner{}
+	}
+	stageRoot = cmp.Or(stageRoot, DefaultStageRoot)
+	root, err := os.OpenRoot(stageRoot)
+	if err != nil {
+		return 0, fmt.Errorf("open oci-stage root %q: %w", stageRoot, err)
+	}
+	defer root.Close()
+	if _, err := root.Stat(stageName); err != nil {
+		return 0, fmt.Errorf("staged image %q not found: %w", stageName, err)
+	}
+
+	env := b.Systemd().Env
+	stagePath := filepath.Join(stageRoot, stageName)
+	start := time.Now()
+	res, err := runner.Run(ctx, backend.Cmd{
+		Name: "podman",
+		Args: []string{"pull", "-q", "dir:" + stagePath},
+		Env:  env,
+	})
+	if err != nil {
+		return time.Since(start).Milliseconds(), fmt.Errorf("pull staged image %q: %w", stageName, err)
+	}
+
+	imgID := lastNonEmptyLine(res.Stdout)
+	if imgID == "" {
+		return time.Since(start).Milliseconds(), fmt.Errorf("podman pull dir:%s returned empty image id", stageName)
+	}
+
+	if _, err := runner.Run(ctx, backend.Cmd{
+		Name: "podman",
+		Args: []string{"tag", imgID, imageTag},
+		Env:  env,
+	}); err != nil {
+		return time.Since(start).Milliseconds(), fmt.Errorf("tag image %s as %s: %w", imgID, imageTag, err)
+	}
+	return time.Since(start).Milliseconds(), nil
+}
+
+// InspectImageUser inspects an image's Config.User via `podman image inspect` and parses
+// numeric uid/gid pairs for volume ownership (defaulting to 0:0 if unset or non-numeric).
+func InspectImageUser(ctx context.Context, b backend.Backend, runner backend.Runner, image string) (uid, gid int, err error) {
+	if image == "" {
+		return 0, 0, fmt.Errorf("image is required")
+	}
+	if runner == nil {
+		runner = backend.ExecRunner{}
+	}
+	res, err := runner.Run(ctx, backend.Cmd{
+		Name: "podman",
+		Args: []string{"image", "inspect", "--format", "{{.Config.User}}", image},
+		Env:  b.Systemd().Env,
+	})
+	if err != nil {
+		return 0, 0, fmt.Errorf("inspect image user for %q: %w", image, err)
+	}
+	uid, gid = ParseImageUser(res.Stdout)
+	return uid, gid, nil
+}
+
+// ParseImageUser parses a Docker/OCI Config.User string ("1000", "1000:2000", "root", "").
+// Non-numeric usernames safely fall back to (0, 0) unless overridden via manifest `:uid=U,gid=G`.
+func ParseImageUser(raw string) (uid, gid int) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "root" || s == "root:root" {
+		return 0, 0
+	}
+	uStr, gStr, hasColon := strings.Cut(s, ":")
+	u, err := strconv.Atoi(strings.TrimSpace(uStr))
+	if err != nil || u < 0 || u >= backend.UIDSliceSize {
+		return 0, 0
+	}
+	if !hasColon || strings.TrimSpace(gStr) == "" {
+		return u, u
+	}
+	g, err := strconv.Atoi(strings.TrimSpace(gStr))
+	if err != nil || g < 0 || g >= backend.UIDSliceSize {
+		return u, u
+	}
+	return u, g
+}
+
+func makeGroupReadable(root *os.Root, stageName string) error {
+	return fs.WalkDir(root.FS(), stageName, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return root.Chmod(p, 0o750)
+		}
+		return root.Chmod(p, 0o640)
+	})
+}
+
+func lastNonEmptyLine(s string) string {
+	var last string
+	for line := range strings.SplitSeq(s, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			last = trimmed
+		}
+	}
+	return last
+}

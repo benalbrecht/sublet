@@ -160,7 +160,7 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames, workerNa
 		fmt.Fprintf(&b, "Exec=%s\n", m.Web.Command)
 	}
 
-	b.WriteString("\n[Service]\nRestart=always\n")
+	b.WriteString("\n[Service]\nRestart=always\nSuccessExitStatus=143\n")
 	if opts.LogDir != "" {
 		b.WriteString("UMask=0027\n")
 	}
@@ -186,7 +186,7 @@ func renderAddon(m *manifest.Manifest, name string, addon manifest.AddonConfig, 
 	if addon.Command != "" {
 		fmt.Fprintf(&b, "Exec=%s\n", addon.Command)
 	}
-	b.WriteString("\n[Service]\nRestart=always\n")
+	b.WriteString("\n[Service]\nRestart=always\nSuccessExitStatus=143\n")
 	if logDir != "" {
 		b.WriteString("UMask=0027\n")
 	}
@@ -224,7 +224,7 @@ func renderWorker(opts RenderOptions, name string, w manifest.WorkerConfig, uidM
 	writeHardeningAndCommon(&b, m.Env, opts.Meta.ActiveSecrets, w.ParsedVolumes, opts.VolumeDir)
 	fmt.Fprintf(&b, "Exec=%s\n", w.Command)
 
-	b.WriteString("\n[Service]\nRestart=always\n")
+	b.WriteString("\n[Service]\nRestart=always\nSuccessExitStatus=143\n")
 	if opts.LogDir != "" {
 		b.WriteString("UMask=0027\n")
 	}

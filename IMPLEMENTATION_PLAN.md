@@ -107,7 +107,6 @@ max_body_size = "100MB"
 
 ```text
 /srv/sublet/
-  .alloc.lock                       # global flock for allocating new app IDs / UID offsets / ports
   traefik/
     traefik.yml                     # static config (internal CA wildcard / Let's Encrypt ACME, file provider)
     apps.d/<app>.yml                # atomic 0640 (sublet-runtime:sublet-ingress) route config
@@ -120,6 +119,7 @@ max_body_size = "100MB"
     deploys.jsonl                   # 0640 (sublet-runtime:sublet-stats), canonical deploy wide events
     stats/                          # owned by sublet-stats (hot .duckdb + closed-day Parquet archive)
   apps/                             # strictly private (0750 sublet-runtime:sublet-runtime)
+    .alloc.lock                     # global flock for allocating new app IDs / UID offsets / ports
     <app>/
       .lock                         # per-app flock serializing deploy/secret/rm
       meta.toml                     # id, uid_offset, port_a, port_b, active_slot, active_secrets
@@ -191,10 +191,11 @@ internal/
   secrets/              # Agent-safe versioned podman secret manager (create, list metadata, prune)
   quadlet/              # .container / .network / .timer renderer & os.Root stale unit pruner
   traefik/              # os.Root atomic apps.d/<app>.yml writer (live, retry, buffering, maintenance)
-  deploy/               # Blue/green & recreate orchestrator, HTTP healthcheck poller, rollback
-  telemetry/            # (Remaining v0.1) Canonical deploy wide-event writer (deploys.jsonl via os.Root)
+  deploy/               # Blue/green & recreate orchestrator, HTTP healthcheck poller, remove, rollback
+  build/                # sublet-builder native-overlayfs build + uncompressed oci-stage handoff + Config.User inspect
+  telemetry/            # Canonical deploy wide-event writer (deploys.jsonl via os.Root) + log pre-creation
+  sshclient/            # Client-side SSH ControlMaster + rsync transport
   doctor/               # (Remaining v0.1) Host preflight validator (`sublet doctor`)
-  sshclient/            # (Remaining v0.1) Client-side SSH ControlMaster + rsync transport
 test/
   isolation/            # (Remaining v0.1) Tier 3 SSRF/UID/LAN nftables integration suite (-tags=isolation)
   soak/                 # (v0.2) Overnight Tier 2/3 Hegel mini-Jepsen soak suite (-tags=podman,soak)
@@ -221,17 +222,15 @@ test/
 - [x] `internal/secrets` — immutable content-addressed `podman secret` manager (`Set`, `Unset`, `List` without values, `PruneUnused`)
 - [x] `internal/quadlet` — `.network`, `.container` (web/addon/worker/cron), `.timer` rendering, reboot-safe active slot `[Install]`, `*os.Root` stale unit pruning
 - [x] `internal/traefik` — `*os.Root` atomic `apps.d/<app>.yml` writer (`0640`), `retry` middleware, `max_body_size` buffering, maintenance `503` route, route removal
-- [x] `internal/deploy` — blue/green & recreate orchestrator, `deploy.release` runner, `250ms` HTTP healthcheck poller, abort-on-failure & recreate rollback, old-slot unit removal + secret pruning, phase timings & `deploys.jsonl` emission
+- [x] `internal/deploy` — blue/green & recreate orchestrator, `deploy.release` runner, `250ms` HTTP healthcheck poller, cutover settle window + `reset-failed`, abort-on-failure cleanup, `Remove [--purge-data]`, phase timings & `deploys.jsonl` emission
+- [x] `internal/build` + `internal/sshclient` — `sublet-builder` native-`overlayfs` `systemd-run` build → uncompressed `dir:` `/srv/sublet/oci-stage` handoff → `sublet-runtime` pull & `Config.User` inspection + SSH `ControlMaster`/`rsync` transport
 - [x] `internal/telemetry` + telemetry handoff primitives — `LogDriver=k8s-file` (`max-size=10mb`) in `internal/quadlet`, Traefik slot service naming (`app-<app>-<slot>`), canonical deploy wide events (`/srv/sublet/telemetry/deploys.jsonl`), and `sublet history [--json]`
 - [x] Tier 1 Hegel property & stateful model tests (`hegel.dev/go/hegel` in `internal/validate`, `internal/state`, `internal/deploy`)
-- [x] Debian packaging (`packaging/nfpm.yaml` + companion `packaging/nfpm-traefik.yaml`, `make debs`, verified install on Debian 13 VM)
-- [x] `cmd/sublet` — CLI (`deploy`, `status`, `history`, `secret`, `version`, plus remaining stubs) wired to local server engine
+- [x] Debian packaging (`packaging/nfpm.yaml` + companion `packaging/nfpm-traefik.yaml`, `make debs`, live end-to-end blue/green deploy verified on Debian 13 VM)
+- [x] `cmd/sublet` — CLI (`deploy [--host]`, `_build`, `_server`, `status`, `history`, `logs`, `rm [--purge-data]`, `secret`, `on_domains_changed` hook, `version`)
 
 **Remaining for v0.1 completion:**
-- [ ] `internal/sshclient`: Laptop→Server SSH `ControlMaster` transport + `rsync` to `sublet-builder` (respecting `.gitignore`/`.dockerignore`) + remote `sublet _build` (`sublet-builder`) → ephemeral uncompressed `/srv/sublet/oci-stage/<app>-<sha>` handoff → `sublet _server` (`sublet-runtime`)
 - [ ] `internal/doctor`: Real `sublet doctor` host preflight checks (`subuid` contiguity, `sublet-builder` native kernel `overlayfs`, `sublet-runtime` `fuse-overlayfs` `Supports shifting: true`, cgroup v2 delegation, `linger`, `sublet-ingress` & `oci-stage` group perms, `nftables` egress table, `passt`)
-- [ ] Image `Config.User` inspection helper (`podman image inspect`) + `sublet-builder` native-`overlayfs` build & uncompressed `oci-stage` pull/cleanup wiring (`podman push --format oci <img:> dir:/srv/sublet/oci-stage/<dir>` verified on Debian 13 Podman `5.4.2`)
-- [ ] Complete `cmd/sublet` handlers for `logs`, `rm [--purge-data]`, `_build`, `_server`, and `on_domains_changed` hook execution
 - [ ] Tier 2 (`-tags=podman`) & Tier 3 (`-tags=isolation`) Linux integration tests on Debian 13 VM (`make vm-test`)
 - [ ] Optional Ansible role (`sublet_runtime`): install `sublet` + `sublet-traefik` `.deb` packages, drop site-specific internal CA wildcard TLS config & `on_domains_changed` hook for external reverse proxy & DNS
 

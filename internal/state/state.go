@@ -69,11 +69,12 @@ func Open(baseDir string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open state root %q: %w", baseDir, err)
 	}
-	// Pre-create .alloc.lock so concurrent callers never race on initial file creation inside os.Root.
-	f, err := root.OpenFile(".alloc.lock", os.O_CREATE|os.O_RDWR, 0o600)
+	// Pre-create apps/.alloc.lock so concurrent callers never race on initial file creation inside os.Root
+	// and /srv/sublet itself can stay root-owned (0755) while apps/ is owned by sublet-runtime.
+	f, err := root.OpenFile(filepath.Join("apps", ".alloc.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		_ = root.Close()
-		return nil, fmt.Errorf("init .alloc.lock: %w", err)
+		return nil, fmt.Errorf("init apps/.alloc.lock: %w", err)
 	}
 	if err := f.Close(); err != nil {
 		_ = root.Close()
@@ -147,7 +148,7 @@ func (s *Store) EnsureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool
 		return nil, false, err
 	}
 
-	lock, err := s.acquireLock(".alloc.lock")
+	lock, err := s.acquireLock(filepath.Join("apps", ".alloc.lock"))
 	if err != nil {
 		return nil, false, err
 	}
@@ -324,6 +325,17 @@ func (s *Store) ListApps() ([]*Meta, error) {
 		out = append(out, byName[name])
 	}
 	return out, nil
+}
+
+// PurgeApp deletes apps/<app> (including volumes and state) inside *os.Root.
+func (s *Store) PurgeApp(app string) error {
+	if err := validate.AppName(app); err != nil {
+		return err
+	}
+	if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
+		return fmt.Errorf("purge app %q: %w", app, err)
+	}
+	return nil
 }
 
 // WriteFileAtomic writes data to a temp file inside *os.Root, syncs, chmods, and renames it.

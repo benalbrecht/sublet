@@ -90,6 +90,7 @@ func newTestEngine(t *testing.T, fr *fakeRunner, rt roundTripFunc) (*Engine, str
 		Secrets:      secrets.NewManager(b, fr),
 		HTTPClient:   &http.Client{Transport: rt},
 		PollInterval: 5 * time.Millisecond,
+		CutoverDelay: -1,
 	}
 	return eng, b.Systemd().UnitDir, traefikDir
 }
@@ -280,5 +281,63 @@ healthcheck = "/health"
 	routeRaw, _ := os.ReadFile(filepath.Join(traefikDir, "sqliteapp.yml"))
 	if !strings.Contains(string(routeRaw), "initialInterval: 200ms") {
 		t.Fatalf("expected retry middleware in recreate route:\n%s", routeRaw)
+	}
+}
+
+func TestRemoveAndPurgeData(t *testing.T) {
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	fr := &fakeRunner{secrets: map[string]struct{}{
+		"rmapp_API_KEY_11112222": {},
+	}}
+	eng, unitDir, traefikDir := newTestEngine(t, fr, rt)
+
+	meta0, _, err := eng.Store.EnsureApp("rmapp", eng.Backend.UIDOffsetForApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta0.ActiveSecrets["API_KEY"] = "rmapp_API_KEY_11112222"
+	if err := eng.Store.SaveMeta(meta0); err != nil {
+		t.Fatal(err)
+	}
+
+	rawManifest := []byte(`
+app = "rmapp"
+domains = ["rmapp.example.com"]
+[web]
+port = 3000
+volumes = ["data:/data"]
+[cron.nightly]
+on_calendar = "daily"
+command = "echo hi"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: rawManifest, Image: "localhost/sublet-rmapp:v1", LocalImage: true}); err != nil {
+		t.Fatalf("deploy failed: %v", err)
+	}
+
+	// Remove without --purge-data keeps volumes/meta while clearing units, route, and secrets.
+	if err := eng.Remove(t.Context(), "rmapp", false); err != nil {
+		t.Fatalf("Remove(purge=false) failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(traefikDir, "rmapp.yml")); !os.IsNotExist(err) {
+		t.Fatal("traefik route should be removed")
+	}
+	if _, err := os.Stat(filepath.Join(unitDir, quadlet.WebUnitFile("rmapp", state.SlotBlue))); !os.IsNotExist(err) {
+		t.Fatal("web unit should be removed")
+	}
+	if len(fr.secrets) != 0 {
+		t.Fatalf("expected all app secrets pruned, got %v", fr.secrets)
+	}
+	if _, err := os.Stat(filepath.Join(eng.Store.BaseDir(), "apps", "rmapp", "volumes", "data")); err != nil {
+		t.Fatal("volume dir should be preserved when purgeData=false")
+	}
+
+	// Remove with --purge-data deletes /srv/sublet/apps/<app> entirely.
+	if err := eng.Remove(t.Context(), "rmapp", true); err != nil {
+		t.Fatalf("Remove(purge=true) failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(eng.Store.BaseDir(), "apps", "rmapp")); !os.IsNotExist(err) {
+		t.Fatal("expected app directory purged when purgeData=true")
 	}
 }

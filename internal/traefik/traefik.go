@@ -62,12 +62,14 @@ type httpConfig struct {
 }
 
 type routerConfig struct {
-	Rule        string         `yaml:"rule"`
-	EntryPoints []string       `yaml:"entryPoints"`
-	Service     string         `yaml:"service"`
-	Middlewares []string       `yaml:"middlewares,omitempty"`
-	TLS         map[string]any `yaml:"tls,omitempty"`
+	Rule        string     `yaml:"rule"`
+	EntryPoints []string   `yaml:"entryPoints"`
+	Service     string     `yaml:"service"`
+	Middlewares []string   `yaml:"middlewares,omitempty"`
+	TLS         *tlsConfig `yaml:"tls,omitempty"`
 }
+
+type tlsConfig struct{}
 
 type serviceConfig struct {
 	LoadBalancer loadBalancerConfig `yaml:"loadBalancer"`
@@ -161,7 +163,7 @@ func RenderYAML(cfg RouteConfig) ([]byte, error) {
 		Middlewares: attached,
 	}
 	if cfg.TLS {
-		rc.TLS = map[string]any{}
+		rc.TLS = &tlsConfig{}
 	}
 
 	doc := dynamicConfig{
