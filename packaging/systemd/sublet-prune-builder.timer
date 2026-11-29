@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily prune of old Sublet builder images and stale oci-stage dirs
+ConditionUser=sublet-builder
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

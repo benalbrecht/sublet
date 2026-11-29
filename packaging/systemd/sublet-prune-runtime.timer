@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily prune of old Sublet runtime images and orphaned podman secrets
+ConditionUser=sublet-runtime
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,7 @@
+[Unit]
+Description=Sublet daily builder image and oci-stage prune
+ConditionUser=sublet-builder
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/sublet _prune --role builder

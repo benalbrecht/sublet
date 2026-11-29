@@ -1,0 +1,7 @@
+[Unit]
+Description=Sublet daily runtime rollback image and orphaned secret prune
+ConditionUser=sublet-runtime
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/sublet _prune --role runtime --keep 3
