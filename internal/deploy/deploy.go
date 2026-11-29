@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/build"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
@@ -580,16 +581,62 @@ func (e *Engine) cleanupFailedSlot(ctx context.Context, sd backend.SystemdTarget
 }
 
 func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, meta *state.Meta, imgUID, imgGID int) error {
+	// Identify volumes used by web/workers/cron vs addon-only volumes so addon volumes
+	// never inherit the web image's UID/GID.
+	appVols := make(map[string]struct{})
+	for _, vm := range m.Web.ParsedVolumes {
+		appVols[vm.Name] = struct{}{}
+	}
+	for _, wk := range m.Workers {
+		for _, vm := range wk.ParsedVolumes {
+			appVols[vm.Name] = struct{}{}
+		}
+	}
+	for _, c := range m.Cron {
+		for _, vm := range c.ParsedVolumes {
+			appVols[vm.Name] = struct{}{}
+		}
+	}
+	addonVolImage := make(map[string]string)
+	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
+		addon := m.Addons[name]
+		for _, vm := range addon.ParsedVolumes {
+			if _, sharedWithApp := appVols[vm.Name]; !sharedWithApp {
+				if _, seen := addonVolImage[vm.Name]; !seen {
+					addonVolImage[vm.Name] = addon.Image
+				}
+			}
+		}
+	}
+
+	type uidgid struct{ uid, gid int }
+	inspectedAddons := make(map[string]uidgid)
+
 	for _, vm := range m.AllUniqueVolumes() {
 		hostPath, created, err := tx.EnsureVolumeDir(vm.Name)
 		if err != nil {
 			return err
 		}
-		if !created {
+		explicitOwner := vm.UID != nil || vm.GID != nil
+		if !created && !explicitOwner {
 			continue
 		}
-		uid := imgUID
-		gid := imgGID
+
+		uid, gid := imgUID, imgGID
+		if addonImg, isAddonOnly := addonVolImage[vm.Name]; isAddonOnly {
+			if vm.UID == nil || vm.GID == nil {
+				cached, ok := inspectedAddons[addonImg]
+				if !ok {
+					if u, g, err := build.InspectImageUser(ctx, e.Backend, e.Runner, addonImg); err == nil {
+						cached = uidgid{uid: u, gid: g}
+					}
+					inspectedAddons[addonImg] = cached
+				}
+				uid, gid = cached.uid, cached.gid
+			} else {
+				uid, gid = 0, 0
+			}
+		}
 		if vm.UID != nil {
 			uid = *vm.UID
 		}

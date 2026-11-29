@@ -82,4 +82,15 @@ func TestSyncSourceAndRun(t *testing.T) {
 			t.Errorf("rsync args missing %q:\n%s", needle, joined)
 		}
 	}
+
+	// .dockerignore containing '!' negation rules must NOT be passed to rsync --exclude-from
+	// (otherwise "*\n!Dockerfile" excludes everything before podman build sees it).
+	_ = os.WriteFile(filepath.Join(localDir, ".dockerignore"), []byte("*\n!Dockerfile\n!cmd/\n"), 0o644)
+	rr.cmds = nil
+	if _, err := c.SyncSource(t.Context(), "sublet-builder@192.0.2.10", localDir, "src/myapp"); err != nil {
+		t.Fatalf("SyncSource with negation .dockerignore failed: %v", err)
+	}
+	if strings.Contains(strings.Join(rr.cmds[1].Args, " "), "--exclude-from") {
+		t.Errorf("rsync must skip --exclude-from when .dockerignore has '!' negation rules: %v", rr.cmds[1].Args)
+	}
 }

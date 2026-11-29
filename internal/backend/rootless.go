@@ -55,8 +55,11 @@ func (r *Rootless) Systemd() SystemdTarget {
 }
 
 // UIDOffsetForApp returns the deterministic intermediate UID offset (1-based)
-// inside the runtime user's subordinate UID pool.
+// inside the runtime user's subordinate UID pool, or 0 for an invalid appID < 1.
 func (r *Rootless) UIDOffsetForApp(appID int) int {
+	if appID < 1 {
+		return 0
+	}
 	return (appID-1)*UIDSliceSize + 1
 }
 

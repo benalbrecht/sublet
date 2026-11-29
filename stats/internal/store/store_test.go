@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -112,7 +113,7 @@ func TestStoreAppenderQueriesBlueGreenRAMAndDayParquetArchive(t *testing.T) {
 	if err != nil || pruned != 1 {
 		t.Fatalf("PruneArchiveBefore = (%d, %v), want (1, nil)", pruned, err)
 	}
-	if _, err := os.Stat(dayFile); !os.IsNotExist(err) {
+	if _, err := os.Stat(dayFile); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected pruned parquet file removed")
 	}
 }

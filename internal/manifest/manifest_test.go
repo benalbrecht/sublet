@@ -190,3 +190,33 @@ func TestAutoRollbackDefaultAndOverride(t *testing.T) {
 		t.Fatalf("expected auto_rollback=false, got (%v, %v)", mOff, err)
 	}
 }
+
+func TestParseMemoryLimitNormalization(t *testing.T) {
+	valid := map[string]string{
+		"512M":     "512M",
+		"512MB":    "512M",
+		"512MiB":   "512M",
+		"2GiB":     "2G",
+		"2GB":      "2G",
+		"1048576":  "1048576",
+		"1024B":    "1024B",
+		"50%":      "50%",
+		"100%":     "100%",
+		"infinity": "infinity",
+	}
+	for in, want := range valid {
+		got, err := ParseMemoryLimit(in)
+		if err != nil || got != want {
+			t.Errorf("ParseMemoryLimit(%q) = (%q, %v), want (%q, nil)", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"", "0%", "101%", "0M", "lots", "512M\nExecStart=/bin/sh"} {
+		if got, err := ParseMemoryLimit(bad); err == nil {
+			t.Errorf("ParseMemoryLimit(%q) unexpectedly succeeded with %q", bad, got)
+		}
+	}
+	m, err := Parse([]byte("app = \"ok\"\ndomains = [\"a.example.com\"]\n[resources]\nmemory = \"2GiB\"\n[web]\nport = 8080\n"))
+	if err != nil || m.Resources.Memory != "2G" {
+		t.Fatalf("expected manifest memory normalized to 2G, got (%+v, %v)", m, err)
+	}
+}

@@ -292,6 +292,39 @@ func TestHealthzSessionPoolCapAndChartHelpers(t *testing.T) {
 	if resultClass("error") != "badge badge-err" || levelClass("warn") != "badge badge-warn" {
 		t.Fatalf("unexpected badge class helpers")
 	}
+
+	// GET /?app=alpha&window=7d&hideBots=1 pre-seeds the tab session so the first SSE frame keeps the query filter.
+	srv2 := NewServer(st)
+	srv2.now = func() time.Time { return now }
+	recQ := httptest.NewRecorder()
+	srv2.ServeHTTP(recQ, httptest.NewRequest(http.MethodGet, "/?app=alpha&window=7d&hideBots=1", nil))
+	if recQ.Code != http.StatusOK {
+		t.Fatalf("GET /?app=alpha&window=7d&hideBots=1 status = %d", recQ.Code)
+	}
+	var qCookie *http.Cookie
+	for _, c := range recQ.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			qCookie = c
+		}
+	}
+	body := recQ.Body.String()
+	_, afterSig, ok := strings.Cut(body, `data-signals:tab-id__ifmissing="&#39;`)
+	if !ok {
+		_, afterSig, ok = strings.Cut(body, `data-signals:tab-id__ifmissing="'`)
+	}
+	if !ok || qCookie == nil {
+		t.Fatalf("failed to extract cookie/tabId from index HTML")
+	}
+	tabID, _, _ := strings.Cut(afterSig, `&`)
+	tabID, _, _ = strings.Cut(tabID, `'`)
+	sess, found := srv2.sessions.lookup(qCookie.Value + ":" + tabID)
+	if !found {
+		t.Fatalf("expected pre-seeded session for query-filtered GET /")
+	}
+	gotFilter := sess.getFilter()
+	if gotFilter.App != "alpha" || gotFilter.Window != "7d" || !gotFilter.HideBots {
+		t.Fatalf("pre-seeded filter = %+v, want {App:alpha Window:7d HideBots:true}", gotFilter)
+	}
 }
 
 type pipeResponseWriter struct {

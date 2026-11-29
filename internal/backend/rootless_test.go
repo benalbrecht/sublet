@@ -59,6 +59,12 @@ func TestRootlessBackend(t *testing.T) {
 		t.Fatalf("unexpected system JournalctlCmd: %+v", c)
 	}
 
+	if got := b.UIDOffsetForApp(0); got != 0 {
+		t.Fatalf("app 0 offset = %d, want 0", got)
+	}
+	if got := b.UIDOffsetForApp(-3); got != 0 {
+		t.Fatalf("app -3 offset = %d, want 0", got)
+	}
 	if got := b.UIDOffsetForApp(1); got != 1 {
 		t.Fatalf("app 1 offset = %d, want 1", got)
 	}

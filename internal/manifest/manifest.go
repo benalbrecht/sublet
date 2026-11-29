@@ -18,7 +18,7 @@ import (
 )
 
 var (
-	memoryLimitRe = regexp.MustCompile(`^(?:infinity|[1-9][0-9]*(?:[KMGTPE]i?B?|[KMGTPE]|B)?)$`)
+	memoryLimitRe = regexp.MustCompile(`^(?:infinity|(100|[1-9][0-9]?)%|([1-9][0-9]*)(?:([KMGTPE])i?B?|B)?)$`)
 	cpuQuotaRe    = regexp.MustCompile(`^[1-9][0-9]*(?:\.[0-9]+)?%$`)
 )
 
@@ -204,12 +204,11 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 	}
 
 	if m.Resources.Memory != "" {
-		if err := validate.NoControlChars(m.Resources.Memory); err != nil {
+		norm, err := ParseMemoryLimit(m.Resources.Memory)
+		if err != nil {
 			return fmt.Errorf("resources.memory: %w", err)
 		}
-		if !memoryLimitRe.MatchString(m.Resources.Memory) {
-			return fmt.Errorf("resources.memory %q: invalid systemd memory limit (e.g. 512M, 1G, 2GiB)", m.Resources.Memory)
-		}
+		m.Resources.Memory = norm
 	}
 	if m.Resources.CPU != "" {
 		if err := validate.NoControlChars(m.Resources.CPU); err != nil {
@@ -429,6 +428,26 @@ func ParseByteSize(s string) (int64, error) {
 		return 0, fmt.Errorf("invalid byte size %q", s)
 	}
 	return n, nil
+}
+
+// ParseMemoryLimit validates and normalizes a memory limit into systemd MemoryMax= syntax
+// (e.g. "512MB"/"512MiB"/"512M" -> "512M", "2GiB" -> "2G", "50%", "infinity").
+func ParseMemoryLimit(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if err := validate.NoControlChars(s); err != nil {
+		return "", err
+	}
+	sub := memoryLimitRe.FindStringSubmatch(s)
+	if sub == nil {
+		return "", fmt.Errorf("%q: invalid systemd memory limit (e.g. 512M, 1G, 50%%, infinity)", raw)
+	}
+	if s == "infinity" || sub[1] != "" {
+		return s, nil
+	}
+	if sub[3] != "" {
+		return sub[2] + sub[3], nil
+	}
+	return s, nil
 }
 
 func validateImageRef(field, img string) error {

@@ -151,8 +151,12 @@ func (c *Client) SyncSource(ctx context.Context, target, localDir, remoteDir str
 	if info, err := os.Stat(filepath.Join(localDir, ".gitignore")); err == nil && !info.IsDir() {
 		args = append(args, "--filter=:- .gitignore")
 	}
-	if info, err := os.Stat(filepath.Join(localDir, ".dockerignore")); err == nil && !info.IsDir() {
-		args = append(args, "--exclude-from", filepath.Join(localDir, ".dockerignore"))
+	// Only apply .dockerignore on the rsync side when it contains no '!' negation rules;
+	// rsync's exclude rules are first-match-wins and would drop negated entries (e.g. "*\n!Dockerfile"),
+	// whereas podman build evaluates full .dockerignore semantics natively on the builder.
+	dockerignorePath := filepath.Join(localDir, ".dockerignore")
+	if info, err := os.Stat(dockerignorePath); err == nil && !info.IsDir() && !fileHasNegationRule(dockerignorePath) {
+		args = append(args, "--exclude-from", dockerignorePath)
 	}
 	src := strings.TrimSuffix(localDir, string(filepath.Separator)) + string(filepath.Separator)
 	dst := fmt.Sprintf("%s:%s/", target, strings.TrimSuffix(remoteDir, "/"))
@@ -166,6 +170,23 @@ func (c *Client) SyncSource(ctx context.Context, target, localDir, remoteDir str
 		return time.Since(start).Milliseconds(), fmt.Errorf("rsync to %s: %w", dst, err)
 	}
 	return time.Since(start).Milliseconds(), nil
+}
+
+func fileHasNegationRule(path string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return true
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "!") {
+			return true
+		}
+	}
+	return false
 }
 
 // ShellQuote wraps s in POSIX single quotes so it is safe to pass through a remote shell.
