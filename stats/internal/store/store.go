@@ -409,14 +409,8 @@ func (s *Store) ArchiveBefore(archiveDir string, cutoff time.Time) (int, error) 
 	defer s.mu.Unlock()
 
 	cutoffUTC := cutoff.UTC()
-	// Archive complete closed UTC days <= cutoff's date? No: strictly before the UTC day
-	// containing cutoff (so cutoff = now - 48h archives all days strictly older than 2 days ago,
-	// or if cutoff is midnight UTC it archives everything < cutoff).
+	// Archive complete closed UTC days strictly before the UTC day containing cutoff.
 	cutoffDay := time.Date(cutoffUTC.Year(), cutoffUTC.Month(), cutoffUTC.Day(), 0, 0, 0, 0, time.UTC)
-	if cutoffUTC.After(cutoffDay) {
-		// Include the closed UTC day strictly before cutoffDay (cutoffDay itself is not closed before cutoff).
-		// Note: rows in [0, cutoffDay) are strictly older than cutoffUTC.
-	}
 	archived := 0
 
 	for _, tbl := range archivableTables {

@@ -35,9 +35,10 @@ func httpResp(status int) *http.Response {
 }
 
 type fakeRunner struct {
-	cmds     []string
-	secrets  map[string]struct{}
-	failWhen func(cmd backend.Cmd) error
+	cmds      []string
+	secrets   map[string]struct{}
+	failWhen  func(cmd backend.Cmd) error
+	respondTo func(cmd backend.Cmd) (backend.Result, bool)
 }
 
 func (f *fakeRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, error) {
@@ -45,6 +46,11 @@ func (f *fakeRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, er
 	if f.failWhen != nil {
 		if err := f.failWhen(cmd); err != nil {
 			return backend.Result{}, err
+		}
+	}
+	if f.respondTo != nil {
+		if res, ok := f.respondTo(cmd); ok {
+			return res, nil
 		}
 	}
 	if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "secret" {
@@ -570,5 +576,80 @@ func TestRollbackMaintenanceAndStopStart(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(eng.Store.BaseDir(), "apps", "typo-app")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("Stop on nonexistent app created orphan directory")
+	}
+}
+
+func TestEnsureVolumesAddonUserAndExplicitRechown(t *testing.T) {
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	fr := &fakeRunner{
+		secrets: map[string]struct{}{},
+		respondTo: func(cmd backend.Cmd) (backend.Result, bool) {
+			if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "image" && cmd.Args[1] == "inspect" {
+				if cmd.Args[len(cmd.Args)-1] == "docker.io/library/redis:7-alpine" {
+					return backend.Result{Stdout: "999:999\n"}, true
+				}
+			}
+			return backend.Result{}, false
+		},
+	}
+	eng, _, _ := newTestEngine(t, fr, rt)
+
+	m1 := []byte(`
+app = "volapp"
+domains = ["volapp.example.com"]
+[web]
+port = 3000
+volumes = ["uploads:/app/uploads"]
+[addons.redis]
+image = "docker.io/library/redis:7-alpine"
+volumes = ["redis-data:/data"]
+`)
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: m1,
+		Image:       "localhost/sublet-volapp:v1",
+		LocalImage:  true,
+		ImageUID:    1000,
+		ImageGID:    1000,
+	}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+	joined := strings.Join(fr.cmds, "\n")
+	// App 1 has uidOffset=1: web volume -> 1001:1001, redis addon volume -> 1000:1000 (999+1), NOT 1001:1001!
+	if !strings.Contains(joined, "unshare chown 1001:1001 -- ") || !strings.Contains(joined, "/volumes/uploads") {
+		t.Fatalf("expected web volume chowned to 1001:1001:\n%s", joined)
+	}
+	if !strings.Contains(joined, "unshare chown 1000:1000 -- ") || !strings.Contains(joined, "/volumes/redis-data") {
+		t.Fatalf("expected addon volume chowned to addon user 1000:1000 (999+1):\n%s", joined)
+	}
+
+	// Redeploy with explicit :uid=2000,gid=2000 on existing uploads volume must re-chown it.
+	fr.cmds = nil
+	m2 := []byte(`
+app = "volapp"
+domains = ["volapp.example.com"]
+[web]
+port = 3000
+volumes = ["uploads:/app/uploads:uid=2000,gid=2000"]
+[addons.redis]
+image = "docker.io/library/redis:7-alpine"
+volumes = ["redis-data:/data"]
+`)
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: m2,
+		Image:       "localhost/sublet-volapp:v2",
+		LocalImage:  true,
+		ImageUID:    1000,
+		ImageGID:    1000,
+	}); err != nil {
+		t.Fatalf("deploy v2: %v", err)
+	}
+	joined2 := strings.Join(fr.cmds, "\n")
+	if !strings.Contains(joined2, "unshare chown 2001:2001 -- ") {
+		t.Fatalf("expected existing volume with explicit :uid/:gid override to be re-chowned to 2001:2001:\n%s", joined2)
+	}
+	if strings.Contains(joined2, "/volumes/redis-data") {
+		t.Fatalf("existing addon volume without explicit :uid/:gid should not be re-chowned:\n%s", joined2)
 	}
 }

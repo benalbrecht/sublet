@@ -243,8 +243,11 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to query stats", http.StatusInternalServerError)
 		return
 	}
-	_ = s.ensureSessionCookie(w, r)
+	sid := s.ensureSessionCookie(w, r)
 	tabID := newRandomToken()
+	if hasExplicitFilterQuery(r) {
+		_, _ = s.sessions.getOrCreate(sid+":"+tabID, f, now)
+	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -375,6 +378,11 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write([]byte(`{"status":"ok"}` + "\n"))
+}
+
+func hasExplicitFilterQuery(r *http.Request) bool {
+	q := r.URL.Query()
+	return q.Has("app") || q.Has("window") || q.Has("hideBots")
 }
 
 func filterFromQuery(r *http.Request) store.Filter {

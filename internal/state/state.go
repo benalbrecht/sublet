@@ -446,10 +446,10 @@ func (s *Store) PurgeApp(app string) error {
 	if _, err := s.root.Stat(filepath.Join("apps", app)); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	// Acquire and release the per-app lock (if present) under .alloc.lock so any in-flight
-	// per-app transaction completes before the directory tree is removed.
+	// Hold the per-app lock (if present) across RemoveAll while under .alloc.lock so any
+	// in-flight per-app transaction completes first and no WithExistingApp can enter mid-delete.
 	if appLock, err := s.acquireLock(filepath.Join("apps", app, ".lock")); err == nil {
-		_ = appLock.unlock()
+		defer func() { _ = appLock.unlock() }()
 	}
 	if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
 		return fmt.Errorf("purge app %q: %w", app, err)
