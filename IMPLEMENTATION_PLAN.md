@@ -189,5 +189,6 @@ test/
 - [ ] Built-in agent-safe MCP server (`sublet mcp`: `deploy`, `logs`, `status`, `secret ls`)
 
 ### v0.3 — Performance, Dual-Mode & Ops
-- [ ] Opt-in `RootfulBackend` (`--mode=rootful`): system systemd, native `os.Chown(host_offset)`, kernel `overlay` idmapped mounts with deterministic `UIDMap=0:<host_offset>:65536` (NOT `--userns=auto`), rootful `netavark` `isolate=strict`, restricted `ForceCommand`/`sudo` SSH entrypoint
+- [ ] Zero-FUSE **rootless** build acceleration: dedicated rootless build store (`--root /srv/sublet/build-storage` or dedicated `sublet-builder` user) using Linux native kernel `overlay` (`userxattr`, zero root, zero FUSE) + loopback OCI registry (`127.0.0.1:5000`) so only changed layers transfer into runtime storage (decoupled from runtime mode)
+- [ ] Opt-in `RootfulBackend` (`--mode=rootful`) for zero-FUSE *runtime* container rootfs: system systemd, native `os.Chown(host_offset)`, kernel `overlay` idmapped mounts with deterministic `UIDMap=0:<host_offset>:65536` (NOT `--userns=auto`), rootful `netavark` `isolate=strict`, restricted `ForceCommand`/`sudo` SSH entrypoint
 - [ ] Per-app disk quotas (XFS project quotas / ZFS datasets) and backup hooks (Litestream / PBS / restic)
