@@ -250,7 +250,7 @@ func checkAllowedDialAddr(ap netip.AddrPort) error {
 		return fmt.Errorf("cloud metadata address %s is disallowed", addr)
 	}
 	if (addr.IsLoopback() || addr.IsUnspecified()) && ap.Port() == traefikAdminAPIPort {
-		return fmt.Errorf("Traefik admin API port %d is disallowed", traefikAdminAPIPort)
+		return fmt.Errorf("traefik admin API port %d is disallowed", traefikAdminAPIPort)
 	}
 	return nil
 }
@@ -281,7 +281,7 @@ func validateTarget(target string) error {
 	}
 	lowerHost := strings.ToLower(host)
 	if lowerHost == "localhost" && port == traefikAdminAPIPort {
-		return fmt.Errorf("invalid target %q: Traefik admin API port %d is disallowed", target, traefikAdminAPIPort)
+		return fmt.Errorf("invalid target %q: traefik admin API port %d is disallowed", target, traefikAdminAPIPort)
 	}
 	if err := validateAlias(lowerHost); err != nil {
 		return fmt.Errorf("invalid target %q: %w", target, err)

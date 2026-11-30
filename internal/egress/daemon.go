@@ -9,12 +9,14 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -154,6 +156,14 @@ type Daemon struct {
 	wg            sync.WaitGroup
 }
 
+func defaultDialerControl(_, address string, _ syscall.RawConn) error {
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return fmt.Errorf("egress dial control: invalid address %q: %w", address, err)
+	}
+	return checkAllowedDialAddr(ap)
+}
+
 func (d *Daemon) initDefaultsLocked() {
 	d.ConfigPath = cmp.Or(d.ConfigPath, DefaultConfigPath)
 	d.SocketDir = cmp.Or(d.SocketDir, DefaultSocketDir)
@@ -162,7 +172,10 @@ func (d *Daemon) initDefaultsLocked() {
 	}
 	d.DialTimeout = cmp.Or(d.DialTimeout, defaultDialTimeout)
 	if d.DialContext == nil {
-		dialer := &net.Dialer{Timeout: d.DialTimeout}
+		dialer := &net.Dialer{
+			Timeout: d.DialTimeout,
+			Control: defaultDialerControl,
+		}
 		d.DialContext = dialer.DialContext
 	}
 	d.SNITimeout = cmp.Or(d.SNITimeout, defaultSNITimeout)
@@ -284,15 +297,7 @@ func (d *Daemon) Shutdown() {
 	d.state = stateStopping
 	listeners := d.listeners
 	d.listeners = make(map[string]*activeListener)
-	toClose := make([]net.Conn, 0, len(d.sessions)*2)
-	for s := range d.sessions {
-		if s.client != nil {
-			toClose = append(toClose, s.client)
-		}
-		if s.upstream != nil {
-			toClose = append(toClose, s.upstream)
-		}
-	}
+	toClose, _ := d.collectSessionConnsLocked(nil)
 	d.mu.Unlock()
 
 	d.notify("STOPPING=1")
@@ -495,27 +500,38 @@ func (d *Daemon) pruneStaleDiskSockets(snap *policySnapshot) {
 	}
 }
 
-func (d *Daemon) revokeDisallowedSessions(snap *policySnapshot) int {
-	d.mu.Lock()
-	var revoked []*activeSession
+// collectSessionConnsLocked snapshots net.Conn handles strictly while holding d.mu so
+// callers never read mutable *activeSession fields (like s.upstream) across a lock boundary.
+func (d *Daemon) collectSessionConnsLocked(match func(*activeSession) bool) (conns []net.Conn, matched int) {
+	conns = make([]net.Conn, 0, len(d.sessions)*2)
 	for s := range d.sessions {
-		// Only revoke sessions that have already completed authorization (s.service != "").
-		// In-flight handshakes will check snap when they read policy.
-		if s.service != "" && !snap.allowsSession(s) {
-			revoked = append(revoked, s)
+		if match != nil && !match(s) {
+			continue
 		}
-	}
-	d.mu.Unlock()
-
-	for _, s := range revoked {
+		matched++
 		if s.client != nil {
-			_ = s.client.Close()
+			conns = append(conns, s.client)
 		}
 		if s.upstream != nil {
-			_ = s.upstream.Close()
+			conns = append(conns, s.upstream)
 		}
 	}
-	return len(revoked)
+	return conns, matched
+}
+
+func (d *Daemon) revokeDisallowedSessions(snap *policySnapshot) int {
+	d.mu.Lock()
+	toClose, revokedCount := d.collectSessionConnsLocked(func(s *activeSession) bool {
+		// Only revoke sessions that have already completed authorization (s.service != "").
+		// In-flight handshakes will check snap when they read policy.
+		return s.service != "" && !snap.allowsSession(s)
+	})
+	d.mu.Unlock()
+
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+	return revokedCount
 }
 
 func (d *Daemon) registerSession(sockDir string, conn net.Conn) (*activeSession, bool, string) {
@@ -687,7 +703,7 @@ func (d *Daemon) handleConn(ctx context.Context, sess *activeSession, conn *net.
 
 	if len(replay) > 0 {
 		_ = upstream.SetWriteDeadline(time.Now().Add(d.DialTimeout))
-		if err := writeAll(upstream, replay); err != nil {
+		if _, err := upstream.Write(replay); err != nil {
 			d.Logger.Warn("egress replay write failed", "app", app, "service", rt.service, "sni", sni, "err", err)
 			return
 		}
@@ -695,17 +711,6 @@ func (d *Daemon) handleConn(ctx context.Context, sess *activeSession, conn *net.
 	}
 
 	spliceConns(conn, upstream)
-}
-
-func writeAll(w io.Writer, data []byte) error {
-	for len(data) > 0 {
-		n, err := w.Write(data)
-		if err != nil {
-			return err
-		}
-		data = data[n:]
-	}
-	return nil
 }
 
 type closeWriter interface {

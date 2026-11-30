@@ -72,6 +72,7 @@ func (s *Store) saveAllocStateLocked(st allocState) error {
 
 // SyncEgressUIDMap acquires .alloc.lock, increments the UIDMap generation, and atomically
 // writes the current app -> uid_offset snapshot to uidmap.json.
+// Lock ordering: callers must NOT hold any per-app flock (apps/.locks/<app>.lock).
 func (s *Store) SyncEgressUIDMap() error {
 	allocLock, err := s.acquireLock(filepath.Join("apps", ".alloc.lock"))
 	if err != nil {
@@ -79,6 +80,25 @@ func (s *Store) SyncEgressUIDMap() error {
 	}
 	defer func() { _ = allocLock.unlock() }()
 	return s.bumpAndWriteUIDMapLocked()
+}
+
+// ensureUIDMapExists backfills uidmap.json (under .alloc.lock, before any per-app lock is held)
+// when an upgraded host has existing apps allocated before Store maintained uidmap.json.
+func (s *Store) ensureUIDMapExists() error {
+	if s.EgressUIDMapDir == "" {
+		if _, err := s.root.Stat(filepath.Join(EgressUIDMapDirName, UIDMapFileName)); err == nil {
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else {
+		if _, err := os.Stat(filepath.Join(s.EgressUIDMapDir, UIDMapFileName)); err == nil {
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return s.SyncEgressUIDMap()
 }
 
 func (s *Store) bumpAndWriteUIDMapLocked() error {

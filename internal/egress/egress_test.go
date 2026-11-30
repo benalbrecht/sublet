@@ -118,12 +118,12 @@ func TestParseConfigRejectsInvalidAndConflicts(t *testing.T) {
 		{
 			name: "traefik admin API target",
 			toml: "[services.tapi]\ntarget='127.0.0.1:18000'\nalias='tapi'\nport=18000\nallow_apps=['app']\n",
-			want: "Traefik admin API",
+			want: "traefik admin API",
 		},
 		{
 			name: "localhost traefik admin API target",
 			toml: "[services.tapi]\ntarget='localhost:18000'\nalias='tapi'\nport=18000\nallow_apps=['app']\n",
-			want: "Traefik admin API",
+			want: "traefik admin API",
 		},
 		{
 			name: "duplicate SNI for same app",

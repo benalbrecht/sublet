@@ -245,6 +245,11 @@ func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func
 		if err != nil {
 			return err
 		}
+		if !created {
+			if err := s.ensureUIDMapExists(); err != nil {
+				return err
+			}
+		}
 		lock, err := s.acquireLock(appLockRelPath(app))
 		if err != nil {
 			return err
