@@ -466,7 +466,7 @@ healthcheck = "/healthz"
 
 	// 9. Unauthorized sibling UID slice -> direct connect to preserved sni/sni.sock is rejected by kernel SO_PEERCRED.
 	egOffset := readAppUIDOffset(t, appOK)
-	otherOffset := egOffset + 65536
+	otherOffset := disjointUIDOffset(egOffset)
 	outDenied := runAsExpectFail(t, "sublet-runtime", "bash", "-c", fmt.Sprintf(
 		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /run/sublet-egress/sni:/sni:rw %s uds-https /sni/sni.sock auth.example.com`,
 		otherOffset, otherOffset, builtImg,

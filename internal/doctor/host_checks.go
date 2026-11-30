@@ -156,9 +156,21 @@ func (d *Doctor) checkFirewallConflicts(ctx context.Context) CheckResult {
 	conflicts := []string{"firewalld.service", "docker.service"}
 	var active []string
 	for _, svc := range conflicts {
-		res, err := d.Runner.Run(ctx, backend.Cmd{Name: "systemctl", Args: []string{"is-active", svc}})
-		if err == nil && strings.TrimSpace(res.Stdout) == "active" {
+		if d.serviceIsActive(ctx, svc) {
 			active = append(active, svc)
+		}
+	}
+	ufwNFTConflict := d.ufwEnabledInConf() && (d.serviceIsActive(ctx, "nftables.service") || d.serviceIsEnabled(ctx, "nftables.service"))
+	if ufwNFTConflict {
+		msg := "ufw is enabled alongside nftables.service (Debian/Ubuntu /etc/nftables.conf runs `flush ruleset` and can silently wipe UFW rules on boot, reload, or stop)"
+		if len(active) > 0 {
+			msg += "; also active: " + strings.Join(active, ", ")
+		}
+		return CheckResult{
+			Name:    "firewall-conflicts",
+			Status:  StatusWarn,
+			Message: msg,
+			Hint:    "run `sudo systemctl disable --now nftables.service && sudo ufw reload && sudo systemctl restart sublet-nftables.service` so `sublet-nftables.service` coexists cleanly with UFW",
 		}
 	}
 	if len(active) > 0 {
@@ -172,8 +184,39 @@ func (d *Doctor) checkFirewallConflicts(ctx context.Context) CheckResult {
 	return CheckResult{
 		Name:    "firewall-conflicts",
 		Status:  StatusOK,
-		Message: "no conflicting firewalld/docker services active",
+		Message: "no conflicting firewalld/docker or ufw+nftables.service combinations active",
 	}
+}
+
+func (d *Doctor) serviceIsActive(ctx context.Context, svc string) bool {
+	res, err := d.Runner.Run(ctx, backend.Cmd{Name: "systemctl", Args: []string{"is-active", svc}})
+	return err == nil && strings.TrimSpace(res.Stdout) == "active"
+}
+
+func (d *Doctor) serviceIsEnabled(ctx context.Context, svc string) bool {
+	res, err := d.Runner.Run(ctx, backend.Cmd{Name: "systemctl", Args: []string{"is-enabled", svc}})
+	return err == nil && strings.TrimSpace(res.Stdout) == "enabled"
+}
+
+func (d *Doctor) ufwEnabledInConf() bool {
+	raw, err := d.ReadFile("/etc/ufw/ufw.conf")
+	if err != nil {
+		return false
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(k), "ENABLED") {
+			return strings.EqualFold(strings.Trim(strings.TrimSpace(v), `"'`), "yes")
+		}
+	}
+	return false
 }
 
 func (d *Doctor) checkDiskSpace() CheckResult {
@@ -391,10 +434,11 @@ func (d *Doctor) checkStoragePOSIXACL() CheckResult {
 		home,
 		filepath.Join(home, ".local", "share", "containers", "storage"),
 	}
-	var flagged []string
+	var flagged, unreadable []string
 	for _, p := range paths {
 		hasACL, err := d.HasDefaultACL(p)
 		if err != nil {
+			unreadable = append(unreadable, fmt.Sprintf("%s (%v)", p, err))
 			continue
 		}
 		if hasACL {
@@ -407,6 +451,14 @@ func (d *Doctor) checkStoragePOSIXACL() CheckResult {
 			Status:  StatusFail,
 			Message: fmt.Sprintf("POSIX default ACL detected on %s (causes fuse-overlayfs mkdir EINVAL inside rootless user namespaces)", strings.Join(flagged, ", ")),
 			Hint:    fmt.Sprintf("strip inherited default ACLs with `sudo setfacl -b -R %s`", home),
+		}
+	}
+	if len(unreadable) > 0 {
+		return CheckResult{
+			Name:    "runtime-storage-acl",
+			Status:  StatusWarn,
+			Message: "cannot inspect POSIX default ACLs on " + strings.Join(unreadable, ", "),
+			Hint:    "run `sudo sublet doctor` to verify runtime storage paths have no inherited default ACLs",
 		}
 	}
 	return CheckResult{
