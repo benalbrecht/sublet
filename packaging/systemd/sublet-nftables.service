@@ -1,0 +1,14 @@
+[Unit]
+Description=Sublet LAN/Host Egress nftables Policy
+After=nftables.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/sublet _nftables-sync
+ExecReload=/usr/bin/sublet _nftables-sync
+
+[Install]
+WantedBy=multi-user.target nftables.service

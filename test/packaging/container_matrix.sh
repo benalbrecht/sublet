@@ -154,14 +154,23 @@ assert_base_install() {
   fi
   grep -q 'fuse-overlayfs' /home/sublet-runtime/.config/containers/storage.conf
 
-  # Verify nftables ruleset exists, is readable (0644), and passes nft syntax check.
+  # Verify nftables ruleset exists, is readable (0644), has separate log/reject rules, and passes nft syntax check.
   test -f /etc/nftables.d/sublet-egress.nft
+  test -f /usr/lib/systemd/system/sublet-nftables.service
   mode="$(stat -c '%a' /etc/nftables.d/sublet-egress.nft)"
   if [ "$mode" != "644" ]; then
     echo "FAIL: /etc/nftables.d/sublet-egress.nft mode=${mode}, want 644" >&2
     exit 1
   fi
+  grep -Fq 'sublet-egress-drop:' /etc/nftables.d/sublet-egress.nft
+  grep -Fq 'counter reject' /etc/nftables.d/sublet-egress.nft
   nft -c -f /etc/nftables.d/sublet-egress.nft
+
+  # Verify per-UID restart drop-ins exist for builder and runtime.
+  for u in sublet-builder sublet-runtime; do
+    uid="$(id -u "$u")"
+    test -f "/etc/systemd/system/user@${uid}.service.d/sublet-restart.conf"
+  done
 
   # Verify sublet binary runs and reports expected version.
   got_ver="$(/usr/bin/sublet version)"
@@ -314,7 +323,7 @@ for distro in $DISTROS; do
       rm -f /etc/apt/apt.conf.d/docker-clean
       apt-get update -qq >/dev/null
       DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-        podman fuse-overlayfs passt uidmap dbus-user-session nftables acl rsync systemd >/dev/null
+        podman netavark fuse-overlayfs passt uidmap dbus-user-session nftables acl rsync systemd >/dev/null
     '
   "$ENGINE" commit "$deps_ctr" "$deps_img" >/dev/null
   "$ENGINE" rm -f "$deps_ctr" >/dev/null

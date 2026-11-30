@@ -27,6 +27,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/egress"
+	"github.com/benalbrecht/sublet/internal/hostsync"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/mcp"
 	"github.com/benalbrecht/sublet/internal/prune"
@@ -170,6 +171,8 @@ func (c *cli) run(ctx context.Context, args []string) error {
 		return c.runInternalEgressDaemon(ctx, args[1:])
 	case "_egress-sidecar":
 		return c.runInternalEgressSidecar(ctx, args[1:])
+	case "_nftables-sync":
+		return c.runInternalNFTablesSync(ctx, args[1:])
 	case "egress":
 		return c.runEgress(args[1:])
 	case "doctor":
@@ -1469,6 +1472,20 @@ func (c *cli) runInternalEgressSidecar(ctx context.Context, args []string) error
 	}
 	logger := slog.New(slog.NewTextHandler(c.stderr, nil))
 	return egress.RunSidecar(ctx, bindings, logger)
+}
+
+func (c *cli) runInternalNFTablesSync(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("_nftables-sync")
+	path := fs.String("path", hostsync.DefaultNFTablesPath, "destination nftables rules file")
+	writeOnly := fs.Bool("write-only", false, "write and syntax-check rules file without loading into kernel")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return hostsync.SyncNFTables(ctx, hostsync.NFTablesSyncOptions{
+		Path:      *path,
+		WriteOnly: *writeOnly,
+		Runner:    c.runner,
+	})
 }
 
 func (c *cli) printUsage() {

@@ -61,7 +61,21 @@ EOF
 fi
 chown -R sublet-runtime:sublet-runtime /home/sublet-runtime/.config
 
-# 4. Reload systemd for cgroup v2 delegation, enable linger, and enable daily user prune timers.
+# 4. Install per-UID restart drop-ins strictly for sublet-builder and sublet-runtime
+#    (never mutating global user@.service.d/ for interactive users).
+for u in sublet-builder sublet-runtime; do
+  uid="$(id -u "$u")"
+  dropin_dir="/etc/systemd/system/user@${uid}.service.d"
+  install -d -m 0755 "$dropin_dir"
+  cat >"${dropin_dir}/sublet-restart.conf" <<'EOF'
+[Service]
+Restart=on-failure
+RestartSec=2s
+EOF
+  chmod 0644 "${dropin_dir}/sublet-restart.conf"
+done
+
+# 5. Reload systemd for cgroup v2 delegation, enable linger, and enable daily user prune timers.
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
   systemctl enable sublet-egress.service >/dev/null 2>&1 || true
@@ -83,45 +97,18 @@ if [ -d /run/systemd/system ]; then
   done
 fi
 
-# 5. Install and load nftables LAN/host egress isolation for sublet-runtime and sublet-builder.
-#    Explicit boundary: DNS (udp/tcp port 53) is allowed so DHCP/VPC resolver changes never break
-#    container builds or runtime lookups; all other RFC1918/link-local/CGNAT/ULA traffic is rejected.
-builder_uid="$(id -u sublet-builder)"
-runtime_uid="$(id -u sublet-runtime)"
-
-mkdir -p /etc/nftables.d
-cat >/etc/nftables.d/sublet-egress.nft <<EOF
-add table inet sublet_egress
-flush table inet sublet_egress
-
-table inet sublet_egress {
-  chain output {
-    type filter hook output priority 0; policy accept;
-
-    meta skuid != { ${runtime_uid}, ${builder_uid} } accept
-
-    # Allow strictly loopback addresses (NOT oifname "lo", because rootless pasta
-    # routes 169.254.1.2 to the host LAN IP via lo).
-    ip daddr 127.0.0.0/8 accept
-    ip6 daddr ::1 accept
-
-    # Allow DNS egress (udp/tcp 53) so host resolver changes via DHCP/VPC never break lookups.
-    udp dport 53 accept
-    tcp dport 53 accept
-
-    # Block RFC1918 LAN, link-local (including 169.254.1.2 host gw), CGNAT, and IPv6 ULA/link-local.
-    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } reject with icmp type admin-prohibited
-    ip6 daddr { fc00::/7, fe80::/10 } reject with icmpv6 type admin-prohibited
-  }
-}
-EOF
-chmod 0644 /etc/nftables.d/sublet-egress.nft
+# 6. Install and load nftables LAN/host egress isolation via single-source-of-truth sublet _nftables-sync.
+if [ -d /run/systemd/system ]; then
+  /usr/bin/sublet _nftables-sync
+else
+  /usr/bin/sublet _nftables-sync --write-only
+fi
 
 if [ -f /etc/nftables.conf ] && ! grep -Fq 'include "/etc/nftables.d/sublet-egress.nft"' /etc/nftables.conf; then
   printf '\ninclude "/etc/nftables.d/sublet-egress.nft"\n' >> /etc/nftables.conf
 fi
 
-if [ -d /run/systemd/system ] && command -v nft >/dev/null 2>&1; then
-  nft -f /etc/nftables.d/sublet-egress.nft
+if [ -d /run/systemd/system ]; then
   systemctl enable nftables >/dev/null 2>&1 || true
+  systemctl enable --now sublet-nftables.service >/dev/null 2>&1 || true
 fi
