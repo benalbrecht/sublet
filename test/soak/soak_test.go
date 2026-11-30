@@ -868,7 +868,7 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 // SIGKILL mid-prune, daemon-reload, Traefik restart, SIGKILL mid-build, external drift)
 // and verifies recovery & convergence.
 func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *chaosAppState) {
-	switch rng.IntN(7) {
+	switch rng.IntN(10) {
 	case 0:
 		// SIGKILL `sublet _server deploy` mid-flight, then verify .lock recovers and next deploy converges.
 		env.metrics.NemesisKillSrv.Add(1)
@@ -1033,5 +1033,14 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		if !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
 			prober.SetStrictHTTP(app, true)
 		}
+
+	case 7:
+		nemesisRestartNFTables(ctx, env, batch)
+
+	case 8:
+		nemesisReloadEgress(ctx, env, batch)
+
+	case 9:
+		nemesisRestartRuntimeUserManager(ctx, env, prober, batch)
 	}
 }
