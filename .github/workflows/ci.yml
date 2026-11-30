@@ -48,11 +48,26 @@ jobs:
       - name: Run stats module tests
         run: make test-stats
 
-      - name: Verify Linux static and CGO builds
+      - name: Verify macOS stats binary and client_e2e compilation
+        if: runner.os == 'macOS'
+        run: |
+          make build-stats
+          go vet -tags=client_e2e ./test/client/...
+          go test -c -o /dev/null -tags=client_e2e ./test/client/...
+
+      - name: Verify Linux builds and build-tagged test suites
         if: runner.os == 'Linux'
         run: |
           make build-linux
           make build-stats-linux
+          go vet -tags=podman ./test/podman/...
+          go vet -tags=isolation ./test/isolation/...
+          go vet -tags=client_e2e ./test/client/...
+          go vet -tags=podman,soak ./test/soak/...
+          go test -c -o /dev/null -tags=podman ./test/podman/...
+          go test -c -o /dev/null -tags=isolation ./test/isolation/...
+          go test -c -o /dev/null -tags=client_e2e ./test/client/...
+          go test -c -o /dev/null -tags=podman,soak ./test/soak/...
 
   lint:
     name: Lint
@@ -89,6 +104,9 @@ jobs:
 
       - name: Run make lint
         run: make lint
+
+      - name: Lint packaging test shell scripts
+        run: shellcheck -S warning test/packaging/*.sh
 
   vulncheck:
     name: Vulnerability Check
@@ -145,3 +163,86 @@ jobs:
         env:
           DISTROS: ${{ matrix.distro }}
         run: ./test/packaging/container_matrix.sh
+
+  linux-integration:
+    name: Linux Integration (Tier 2, Tier 3 & Client E2E)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            stats/go.sum
+
+      - name: Install nfpm
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+
+      - name: Prepare Ubuntu 26.04 host for Sublet
+        run: |
+          sudo systemctl stop docker.service docker.socket ufw.service || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Build and install .deb packages
+        run: |
+          make debs deb-stats
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            ./dist/sublet_*.deb \
+            ./dist/sublet-traefik_*.deb \
+            ./dist/sublet-stats_*.deb
+
+      - name: Verify installed services and sublet doctor --probe
+        run: |
+          sudo systemctl is-active sublet-traefik.service
+          sudo systemctl is-active sublet-egress.service
+          sudo systemctl is-active sublet-stats.service
+          sudo sublet doctor --probe --json
+
+      - name: Run Tier 2 Podman, Quadlet & Traefik tests
+        run: make test-podman
+
+      - name: Run Tier 3 isolation, nftables & egress tests
+        run: make test-isolation
+
+      - name: Configure loopback SSH for client E2E tests
+        run: |
+          sudo apt-get install -y -qq openssh-server
+          sudo tee /etc/ssh/sshd_config.d/90-sublet.conf >/dev/null <<'EOF'
+          Match User sublet-builder,sublet-runtime
+            PasswordAuthentication no
+            PubkeyAuthentication yes
+            MaxSessions 20
+          EOF
+          sudo sshd -t
+          sudo systemctl enable --now ssh.service || sudo systemctl enable --now ssh.socket
+          sudo systemctl reload ssh.service || sudo systemctl restart ssh.service
+
+          mkdir -p "${HOME}/.ssh"
+          chmod 0700 "${HOME}/.ssh"
+          ssh-keygen -t ed25519 -N "" -f "${HOME}/.ssh/id_ed25519" -C "ci@sublet"
+          PUBKEY="$(cat "${HOME}/.ssh/id_ed25519.pub")"
+          for u in sublet-builder sublet-runtime; do
+            sudo install -d -o "$u" -g "$u" -m 0700 "/home/${u}/.ssh"
+            printf '%s\n' "$PUBKEY" | sudo tee "/home/${u}/.ssh/authorized_keys" >/dev/null
+            sudo chown "${u}:${u}" "/home/${u}/.ssh/authorized_keys"
+            sudo chmod 0600 "/home/${u}/.ssh/authorized_keys"
+          done
+          ssh-keyscan -H 127.0.0.1 >> "${HOME}/.ssh/known_hosts"
+
+      - name: Run Client -> Host SSH/rsync E2E tests
+        env:
+          SUBLET_VM: 127.0.0.1
+        run: make vm-test-client
+
+      - name: Dump host diagnostics on failure
+        if: failure()
+        run: |
+          sudo sublet doctor --probe || true
+          sudo systemctl status sublet-traefik.service sublet-egress.service sublet-stats.service sublet-nftables.service --no-pager || true
+          sudo journalctl -u sublet-traefik.service -u sublet-egress.service -u sublet-stats.service -n 50 --no-pager || true
