@@ -993,3 +993,83 @@ func ReadAllTargetUnits(sd backend.SystemdTarget, app string) (map[string]string
 	}
 	return out, nil
 }
+
+// SetAppAutostart enables or disables the `[Install] WantedBy=default.target` section on
+// app's boot-activated `.container` Quadlet units (`web`, `addon`, `egress`) via *os.Root.
+// Disabling autostart on `sublet stop` prevents `podman-system-generator` from recreating
+// `default.target.wants/` symlinks and resurrecting stopped apps on host reboot or
+// `user@<uid>.service` restart. Returns true if any unit file was modified on disk.
+func SetAppAutostart(unitDir, app string, enabled bool) (bool, error) {
+	if err := validate.AppName(app); err != nil {
+		return false, err
+	}
+	names, err := ListAppUnits(unitDir, app)
+	if err != nil {
+		return false, err
+	}
+	if len(names) == 0 {
+		return false, nil
+	}
+	root, err := os.OpenRoot(unitDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("open unit dir %q: %w", unitDir, err)
+	}
+	defer root.Close()
+
+	changed := false
+	for _, name := range names {
+		u, ok := ParseUnitFile(name)
+		if !ok || u.Ext != ".container" {
+			continue
+		}
+		if u.Role != "web" && u.Role != "addon" && u.Role != "egress" {
+			continue
+		}
+		raw, err := root.ReadFile(name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return changed, fmt.Errorf("read unit %q: %w", name, err)
+		}
+		orig := string(raw)
+		updated := setUnitAutostart(orig, enabled)
+		if updated == orig {
+			continue
+		}
+		if err := atomicfile.Write(root, name, []byte(updated), 0o644); err != nil {
+			return changed, fmt.Errorf("update autostart for unit %q: %w", name, err)
+		}
+		changed = true
+	}
+	return changed, nil
+}
+
+func setUnitAutostart(content string, enabled bool) string {
+	var kept []string
+	inInstall := false
+	for line := range strings.SplitSeq(strings.TrimRight(content, "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inInstall = trimmed == "[Install]"
+		}
+		if inInstall {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	for len(kept) > 0 && strings.TrimSpace(kept[len(kept)-1]) == "" {
+		kept = kept[:len(kept)-1]
+	}
+	base := strings.Join(kept, "\n")
+	if base != "" {
+		base += "\n"
+	}
+	if !enabled {
+		return base
+	}
+	return base + "\n[Install]\nWantedBy=default.target\n"
+}

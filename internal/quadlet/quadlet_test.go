@@ -369,3 +369,84 @@ allow_apps = ["sso-app"]
 		t.Fatalf("expected addon/egress alias conflict error, got %v", err)
 	}
 }
+
+func TestSetAppAutostart(t *testing.T) {
+	unitDir := t.TempDir()
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+	m, err := manifest.Parse([]byte(`
+app = "demo"
+domains = ["demo.example.com"]
+[web]
+port = 3000
+[addons.redis]
+image = "redis:7"
+[workers.bg]
+command = "./bg"
+[cron.nightly]
+schedule = "@daily"
+command = "./nightly"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	units, err := RenderApp(RenderOptions{
+		Manifest:   m,
+		Meta:       &state.Meta{App: "demo", UIDOffset: 1},
+		Backend:    b,
+		Image:      "localhost/sublet-demo:v1",
+		LocalImage: true,
+		Slot:       state.SlotBlue,
+		HostPort:   18002,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	quadlets, _ := SplitUnits(units)
+	if err := WriteUnits(unitDir, "demo", quadlets); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err := SetAppAutostart(unitDir, "demo", false)
+	if err != nil || !changed {
+		t.Fatalf("SetAppAutostart(false) = (%v, %v), want (true, nil)", changed, err)
+	}
+	// Idempotent second call reports changed=false.
+	changed, err = SetAppAutostart(unitDir, "demo", false)
+	if err != nil || changed {
+		t.Fatalf("second SetAppAutostart(false) = (%v, %v), want (false, nil)", changed, err)
+	}
+	for _, f := range []string{WebUnitFile("demo", state.SlotBlue), AddonUnitFile("demo", "redis")} {
+		raw, err := ReadUnit(unitDir, f)
+		if err != nil {
+			t.Fatalf("ReadUnit(%s): %v", f, err)
+		}
+		if strings.Contains(string(raw), "[Install]") || strings.Contains(string(raw), "WantedBy=") {
+			t.Fatalf("%s still contains [Install] after disable:\n%s", f, raw)
+		}
+	}
+	// Worker and cron units never had [Install] and remain unchanged.
+	for _, f := range []string{WorkerUnitFile("demo", "bg"), CronUnitFile("demo", "nightly")} {
+		raw, err := ReadUnit(unitDir, f)
+		if err != nil {
+			t.Fatalf("ReadUnit(%s): %v", f, err)
+		}
+		if strings.Contains(string(raw), "[Install]") {
+			t.Fatalf("%s should not gain [Install]:\n%s", f, raw)
+		}
+	}
+
+	// Re-enabling restores exact original rendered bytes for web and addon.
+	changed, err = SetAppAutostart(unitDir, "demo", true)
+	if err != nil || !changed {
+		t.Fatalf("SetAppAutostart(true) = (%v, %v), want (true, nil)", changed, err)
+	}
+	for _, f := range []string{WebUnitFile("demo", state.SlotBlue), AddonUnitFile("demo", "redis")} {
+		raw, err := ReadUnit(unitDir, f)
+		if err != nil {
+			t.Fatalf("ReadUnit(%s): %v", f, err)
+		}
+		if string(raw) != quadlets[f] {
+			t.Fatalf("%s mismatch after re-enable:\ngot:\n%s\nwant:\n%s", f, raw, quadlets[f])
+		}
+	}
+}

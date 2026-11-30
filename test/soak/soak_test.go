@@ -294,9 +294,10 @@ func (m *liveHegelSM) InvariantNoSecretLeaks(tc hegel.TestCase) {
 }
 
 func TestSoakHegelLifecycle(t *testing.T) {
+	hegelDur := envDuration("SOAK_HEGEL_DURATION", 0)
 	cases := envInt("SOAK_HEGEL_CASES", 3)
-	if cases == 0 {
-		t.Skip("SOAK_HEGEL_CASES=0; skipping Hegel soak")
+	if hegelDur == 0 && cases == 0 {
+		t.Skip("SOAK_HEGEL_CASES=0 and SOAK_HEGEL_DURATION unset; skipping Hegel soak")
 	}
 	steps := envInt("SOAK_HEGEL_STEPS", 6)
 
@@ -315,11 +316,33 @@ func TestSoakHegelLifecycle(t *testing.T) {
 	// Continue-on-failure Hegel runner: libhegel transitions from generation to shrinking
 	// on the first failing case within a single hegel.Test call. Running inside per-round
 	// subtests with fresh seeds and WithDatabase("") lets Hegel shrink each failure cleanly
-	// while still exhausting the full SOAK_HEGEL_CASES budget across subsequent rounds.
+	// while still exhausting the full SOAK_HEGEL_CASES or SOAK_HEGEL_DURATION budget.
+	const durationChunkCases = 10
+	start := time.Now()
+	var deadline time.Time
+	if hegelDur > 0 {
+		deadline = start.Add(hegelDur)
+		t.Logf("Starting timed Hegel soak: duration=%s steps=%d chunk_cases=%d seed=%d", hegelDur, steps, durationChunkCases, seed)
+	}
+
 	remaining := cases
 	rounds := 0
+	totalPassed := 0
 	failedRounds := 0
-	for round := 1; remaining > 0 && t.Context().Err() == nil; round++ {
+	for round := 1; t.Context().Err() == nil; round++ {
+		var roundBudget int
+		if hegelDur > 0 {
+			if !time.Now().Before(deadline) {
+				break
+			}
+			roundBudget = durationChunkCases
+		} else {
+			if remaining <= 0 {
+				break
+			}
+			roundBudget = remaining
+		}
+
 		rounds = round
 		roundSeed := seed + int64(round-1)
 		passingBeforeFail := 0
@@ -373,7 +396,7 @@ func TestSoakHegelLifecycle(t *testing.T) {
 					passingBeforeFail++
 				}
 			},
-				hegel.WithTestCases(remaining),
+				hegel.WithTestCases(roundBudget),
 				hegel.WithSeed(roundSeed),
 				hegel.WithDatabase(""),
 				hegel.WithReportMultipleFailures(true),
@@ -381,14 +404,21 @@ func TestSoakHegelLifecycle(t *testing.T) {
 			)
 		})
 
+		totalPassed += passingBeforeFail
 		if !roundSubtestFailed && !roundSawFail {
+			if hegelDur > 0 {
+				continue
+			}
 			break // all remaining cases passed in this round
 		}
 		failedRounds++
-		consumed := passingBeforeFail + 1
-		remaining -= consumed
+		if hegelDur == 0 {
+			consumed := passingBeforeFail + 1
+			remaining -= consumed
+		}
 	}
-	t.Logf("Hegel soak summary: seed=%d rounds=%d cases_budget=%d failed_rounds=%d", seed, rounds, cases, failedRounds)
+	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d",
+		seed, time.Since(start).Round(time.Millisecond), rounds, totalPassed, cases, hegelDur, failedRounds)
 }
 
 // ============================================================================
