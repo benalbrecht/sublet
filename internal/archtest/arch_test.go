@@ -16,6 +16,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/benalbrecht/sublet/internal/egress"
+	"github.com/benalbrecht/sublet/internal/hostsync"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/traefik"
@@ -270,5 +271,26 @@ func TestControlPlanePortsDisjointFromAppRange(t *testing.T) {
 	}
 	for name, ep := range cfg.EntryPoints {
 		checkAddr("traefik.yml entryPoints."+name, ep.Address)
+	}
+}
+
+func TestNFTablesNeverCombinesLimitAndReject(t *testing.T) {
+	policy := hostsync.RenderNFTablesPolicy(1001, 1002)
+	rejectCount := 0
+	for line := range strings.SplitSeq(policy, "\n") {
+		code, _, _ := strings.Cut(line, "#")
+		code = strings.TrimSpace(code)
+		if code == "" {
+			continue
+		}
+		if strings.Contains(code, "limit ") && strings.Contains(code, "reject") {
+			t.Errorf("nftables rule combines limit and reject (fail-open risk): %s", code)
+		}
+		if strings.Contains(code, "counter reject") {
+			rejectCount++
+		}
+	}
+	if rejectCount < 2 {
+		t.Errorf("expected at least 2 unconditional counter reject rules (IPv4 + IPv6), got %d", rejectCount)
 	}
 }

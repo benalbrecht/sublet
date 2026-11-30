@@ -193,6 +193,26 @@ func TestNFPMConfigsContract(t *testing.T) {
 		}
 	}
 
+	// Verify sublet-nftables.service tracks both restart and reload of nftables.service.
+	nftUnit, err := os.ReadFile(filepath.Join(root, "packaging", "systemd", "sublet-nftables.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nftText := string(nftUnit)
+	for _, want := range []string{
+		"Type=oneshot",
+		"RemainAfterExit=yes",
+		"After=nftables.service",
+		"PartOf=nftables.service",
+		"ReloadPropagatedFrom=nftables.service",
+		"ExecStart=/usr/bin/sublet _nftables-sync",
+		"ExecReload=/usr/bin/sublet _nftables-sync",
+	} {
+		if !strings.Contains(nftText, want) {
+			t.Errorf("sublet-nftables.service missing %q", want)
+		}
+	}
+
 	// Verify sysusers.d and tmpfiles.d declare sublet-egress layout and preserved sni/ subdir.
 	sysusers, err := os.ReadFile(filepath.Join(root, "packaging", "sysusers.d", "sublet.conf"))
 	if err != nil {
@@ -349,7 +369,7 @@ func TestDebArchiveBuildAndInspect(t *testing.T) {
 			pkgName:     "sublet",
 			version:     "0.1.0",
 			wantScripts: []string{"postinst", "postrm"},
-			wantDepends: []string{"podman (>= 5.4)", "fuse-overlayfs", "passt", "uidmap", "nftables"},
+			wantDepends: []string{"podman (>= 5.4)", "netavark", "fuse-overlayfs", "passt", "uidmap", "nftables"},
 		},
 		{
 			config:      "packaging/nfpm-traefik.yaml",
