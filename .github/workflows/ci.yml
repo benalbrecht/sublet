@@ -191,11 +191,12 @@ jobs:
       - name: Prepare Ubuntu 26.04 host for Sublet
         run: |
           sudo systemctl stop docker.service docker.socket ufw.service || true
-          # GitHub Actions runners set XDG_CONFIG_HOME=/home/runner/.config in /etc/environment,
-          # which leaks via PAM into lingered systemd --user instances (sublet-runtime/builder).
+          # GitHub Actions runners set XDG_CONFIG_HOME=/home/runner/.config and
+          # XDG_RUNTIME_DIR=/run/user/1001 in /etc/environment, which leak via PAM
+          # into lingered systemd --user instances (sublet-runtime/builder).
           if [ -f /etc/environment ]; then
-            grep -E '^XDG_(CONFIG|DATA|CACHE)_HOME=' /etc/environment || true
-            sudo sed -i '/^XDG_CONFIG_HOME=/d; /^XDG_DATA_HOME=/d; /^XDG_CACHE_HOME=/d' /etc/environment
+            grep -E '^XDG_(CONFIG|DATA|CACHE|RUNTIME)_' /etc/environment || true
+            sudo sed -i '/^XDG_CONFIG_HOME=/d; /^XDG_DATA_HOME=/d; /^XDG_CACHE_HOME=/d; /^XDG_RUNTIME_DIR=/d' /etc/environment
           fi
 
       - name: Build and install .deb packages
