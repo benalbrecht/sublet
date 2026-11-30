@@ -48,10 +48,30 @@ ssh "$SUBLET_VM" 'set -eu
   echo "    [OK] v0.1.0 installed and doctor --probe passed"
 '
 
-echo "==> [3/7] Deploying persistent-volume app (${APP_NAME}) and verifying diagnose..."
+echo "==> [3/7] Deploying multi-container + egress-enabled app (${APP_NAME}) and verifying diagnose..."
 ssh "$SUBLET_VM" "set -eu
   cd /tmp
   sudo -u sublet-runtime -- sublet rm --purge-data '${APP_NAME}' >/dev/null 2>&1 || true
+
+  # Back up /etc/sublet/egress.toml and configure an egress rule for ${APP_NAME} so the
+  # app_vm-reboot-e2e_egress.container sidecar + uidmap.json are exercised across upgrade & reboot.
+  if [ -f /etc/sublet/egress.toml ]; then
+    sudo cp -a /etc/sublet/egress.toml /tmp/sublet-e2e-egress.toml.bak
+  else
+    sudo rm -f /tmp/sublet-e2e-egress.toml.bak
+  fi
+  sudo tee /etc/sublet/egress.toml >/dev/null <<'EOF'
+[services.e2e-egress]
+target = \"192.168.0.1:443\"
+sni = [\"e2e-upstream.internal\"]
+alias = \"e2e-upstream.internal\"
+port = 443
+allow_apps = [\"${APP_NAME}\"]
+EOF
+  sudo chown root:sublet-egress /etc/sublet/egress.toml
+  sudo chmod 0640 /etc/sublet/egress.toml
+  sudo systemctl reload-or-restart sublet-egress.service
+
   SRC=\"\$(mktemp -d /tmp/sublet-e2e-src.XXXXXX)\"
   trap 'rm -rf \"\$SRC\"' EXIT
   cat >\"\$SRC/Dockerfile\" <<'EOF'
@@ -91,6 +111,9 @@ BOOT_MARKER = \"persisted-ok\"
 port = 3000
 healthcheck = \"/\"
 volumes = [\"data:/data\"]
+[workers.bg]
+command = [\"python3\", \"-c\", \"import time; time.sleep(86400)\"]
+volumes = [\"data:/data\"]
 EOF
 )\"
   printf '%s' \"\$MANIFEST\" | sudo -u sublet-runtime -- sublet _server deploy --stage \"\$STAGE_NAME\" --image 'localhost/sublet-${APP_NAME}:v1' --git-sha v1 >/dev/null
@@ -103,8 +126,10 @@ EOF
     sleep 0.25
   done
   test \"\$BODY\" = \"v1:persisted-ok\"
-  sudo -u sublet-runtime -- sublet diagnose --json '${APP_NAME}' >/dev/null
-  echo \"    [OK] deployed v1 and verified diagnose + response: \$BODY\"
+  DIAG_V1=\"\$(sudo -u sublet-runtime -- sublet diagnose --json '${APP_NAME}')\"
+  printf '%s' \"\$DIAG_V1\" | grep -Fq '\"egress\":'
+  printf '%s' \"\$DIAG_V1\" | grep -Fq 'app_${APP_NAME}_worker-bg.service'
+  echo \"    [OK] deployed multi-container + egress v1 and verified diagnose + response: \$BODY\"
 "
 
 echo "==> [4/7] Restarting & reloading nftables.service -> verifying sublet-nftables keeps egress blocked..."
@@ -155,7 +180,8 @@ ssh "$SUBLET_VM" "set -eu
   sudo -u sublet-runtime -- sublet diagnose --json '${APP_NAME}' >/dev/null
   sudo -u sublet-runtime -- sublet _egress-probe
 
-  # Follow-up blue/green deploy (v2) must preserve the volume marker written before reboot.
+  # Follow-up blue/green deploy (v2) must preserve the volume marker written before reboot
+  # and keep worker + egress sidecar healthy.
   MANIFEST_V2=\"\$(cat <<'EOF'
 app = \"${APP_NAME}\"
 domains = [\"${APP_DOMAIN}\"]
@@ -166,17 +192,28 @@ BOOT_MARKER = \"should-not-overwrite\"
 port = 3000
 healthcheck = \"/\"
 volumes = [\"data:/data\"]
+[workers.bg]
+command = [\"python3\", \"-c\", \"import time; time.sleep(86400)\"]
+volumes = [\"data:/data\"]
 EOF
 )\"
   printf '%s' \"\$MANIFEST_V2\" | sudo -u sublet-runtime -- sublet _server deploy --local --image 'localhost/sublet-${APP_NAME}:v1' --git-sha v2 >/dev/null
   BODY2=\"\$(curl -sk --resolve '${APP_DOMAIN}:443:127.0.0.1' 'https://${APP_DOMAIN}/')\"
   test \"\$BODY2\" = \"v2:persisted-ok\"
-  sudo -u sublet-runtime -- sublet diagnose --json '${APP_NAME}' >/dev/null
+  DIAG_V2=\"\$(sudo -u sublet-runtime -- sublet diagnose --json '${APP_NAME}')\"
+  printf '%s' \"\$DIAG_V2\" | grep -Fq '\"egress\":'
+  printf '%s' \"\$DIAG_V2\" | grep -Fq 'app_${APP_NAME}_worker-bg.service'
 
-  # Clean up temporary test app & debs.
+  # Clean up temporary test app, egress backup, & debs.
   sudo -u sublet-runtime -- sublet rm --purge-data '${APP_NAME}' >/dev/null
+  if [ -f /tmp/sublet-e2e-egress.toml.bak ]; then
+    sudo mv /tmp/sublet-e2e-egress.toml.bak /etc/sublet/egress.toml
+    sudo chown root:sublet-egress /etc/sublet/egress.toml
+    sudo chmod 0640 /etc/sublet/egress.toml
+    sudo systemctl reload-or-restart sublet-egress.service
+  fi
   rm -f /tmp/sublet_0.1.0_amd64.deb /tmp/sublet_0.1.1_amd64.deb
-  echo \"    [OK] post-reboot recovery, doctor --probe, diagnose, egress block, and v2 blue/green deploy PASSED\"
+  echo \"    [OK] post-reboot recovery, doctor --probe, multi-container + egress diagnose, and v2 blue/green deploy PASSED\"
 "
 
 echo ""

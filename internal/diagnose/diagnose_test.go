@@ -65,6 +65,9 @@ domains = ["shop.example.com"]
 port = 3000
 healthcheck = "/healthz"
 volumes = ["uploads:/app/uploads"]
+[addons.redis]
+image = "docker.io/library/redis:7-alpine"
+volumes = ["redis-data:/data"]
 `)
 	if err := store.WithEnsuredApp("shop", b.UIDOffsetForApp, func(tx *state.AppTx) error {
 		meta := tx.Meta()
@@ -121,11 +124,14 @@ allow_apps = ["shop"]
 
 	runner := &diagFakeRunner{
 		results: map[string]backend.Result{
-			"systemctl --user show --property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts app_shop_egress.service app_shop_web-blue.service": {
-				Stdout: "Id=app_shop_web-blue.service\nLoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nNRestarts=0\n\nId=app_shop_egress.service\nLoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nNRestarts=0\n",
+			"systemctl --user show --property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts app_shop_addon-redis.service app_shop_egress.service app_shop_web-blue.service": {
+				Stdout: "Id=app_shop_web-blue.service\nLoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nNRestarts=0\n\nId=app_shop_addon-redis.service\nLoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nNRestarts=0\n\nId=app_shop_egress.service\nLoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nNRestarts=0\n",
 			},
 			"systemctl --user show --property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts app_shop_egress.service": {
 				Stdout: "Id=app_shop_egress.service\nLoadState=loaded\nActiveState=active\nSubState=running\nResult=success\n",
+			},
+			"podman image inspect --format {{.Config.User}} -- docker.io/library/redis:7-alpine": {
+				Stdout: "999:999\n",
 			},
 			"systemctl is-active sublet-egress.service": {Stdout: "active\n"},
 		},
@@ -153,9 +159,14 @@ allow_apps = ["shop"]
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 			}),
 		},
-		// App 1 (offset=1), image UID 1000 -> host UID = 1000000 + (1-1) + 1000 = 1001000.
-		StatOwner: func(string) (uint32, uint32, bool) { return 1001000, 1001000, true },
-		StatMode:  func(string) (fs.FileMode, error) { return 0o640, nil },
+		// App 1 (offset=1): web volume (UID 1000) -> host 1001000, redis addon volume (UID 999) -> host 1000999.
+		StatOwner: func(p string) (uint32, uint32, bool) {
+			if strings.HasSuffix(p, "redis-data") {
+				return 1000999, 1000999, true
+			}
+			return 1001000, 1001000, true
+		},
+		StatMode: func(string) (fs.FileMode, error) { return 0o640, nil },
 	}
 
 	rep, err := diag.Run(t.Context(), "shop")
@@ -163,22 +174,41 @@ allow_apps = ["shop"]
 		t.Fatalf("diagnose Run: %v", err)
 	}
 	if !rep.OK {
-		t.Fatalf("expected healthy diagnose report, got %+v", rep)
+		t.Fatalf("expected healthy diagnose report (including addon-only redis-data volume), got %+v", rep)
 	}
 	if rep.Egress == nil || rep.Egress.NFTRejectStatus != "unavailable (requires root)" {
 		t.Fatalf("expected unprivileged nft counter degrade, got %+v", rep.Egress)
 	}
-	if len(rep.Volumes) != 1 || rep.Volumes[0].ExpectedOwner != "1001000:1001000" {
-		t.Fatalf("unexpected volume check: %+v", rep.Volumes)
+	if len(rep.Volumes) != 2 {
+		t.Fatalf("expected 2 volumes (redis-data + uploads), got %+v", rep.Volumes)
+	}
+	for _, v := range rep.Volumes {
+		if v.Name == "redis-data" && v.ExpectedOwner != "1000999:1000999" {
+			t.Errorf("redis-data ExpectedOwner = %q, want 1000999:1000999", v.ExpectedOwner)
+		}
+		if v.Name == "uploads" && v.ExpectedOwner != "1001000:1001000" {
+			t.Errorf("uploads ExpectedOwner = %q, want 1001000:1001000", v.ExpectedOwner)
+		}
 	}
 
-	// Simulate mismatched volume ownership (1000000 instead of 1001000) -> must fail with exact :uid=1000,gid=1000 hint.
-	diag.StatOwner = func(string) (uint32, uint32, bool) { return 1000000, 1000000, true }
+	// Simulate mismatched volume ownership (1000000 instead of 1001000 on uploads) -> must fail with exact :uid=1000,gid=1000 hint.
+	diag.StatOwner = func(p string) (uint32, uint32, bool) {
+		if strings.HasSuffix(p, "redis-data") {
+			return 1000999, 1000999, true
+		}
+		return 1000000, 1000000, true
+	}
 	repBad, err := diag.Run(t.Context(), "shop")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if repBad.OK || repBad.Volumes[0].OK || !strings.Contains(repBad.Volumes[0].Hint, "uploads:/app/uploads:uid=1000,gid=1000") {
-		t.Fatalf("expected volume ownership mismatch hint, got %+v", repBad.Volumes)
+	foundMismatch := false
+	for _, v := range repBad.Volumes {
+		if v.Name == "uploads" && !v.OK && strings.Contains(v.Hint, "uploads:/app/uploads:uid=1000,gid=1000") {
+			foundMismatch = true
+		}
+	}
+	if repBad.OK || !foundMismatch {
+		t.Fatalf("expected volume ownership mismatch hint on uploads, got %+v", repBad.Volumes)
 	}
 }

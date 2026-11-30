@@ -66,6 +66,7 @@ type Doctor struct {
 	TraefikAPIURL     string
 	EgressGroup       string
 	SubletBin         string
+	Scope             string // "", "all" (default), "runtime", or "builder"
 	Probe             bool
 	Runner            backend.Runner
 	HTTPClient        *http.Client
@@ -172,10 +173,18 @@ func defaultUserGroups(username string) ([]string, error) {
 	return names, nil
 }
 
-// Run executes all host preflight checks (plus live synthetic probes when Probe is true)
-// and returns a structured Report.
+// Run executes host preflight checks (plus live synthetic probes when Probe is true)
+// scoped according to d.Scope ("all"/"" default, "runtime", or "builder").
 func (d *Doctor) Run(ctx context.Context) Report {
 	d.initDefaults()
+	if d.Scope == "builder" {
+		checks := []CheckResult{d.checkBuilderStorage()}
+		if d.Probe {
+			checks = append(checks, d.runBuilderProbes(ctx)...)
+		}
+		return Report{Checks: checks}
+	}
+
 	checks := []CheckResult{
 		d.checkOSSupport(),
 		d.checkBinaries(),

@@ -62,21 +62,33 @@ func walkProdGoFiles(t *testing.T, dir string, fn func(relPath string, fset *tok
 
 func TestBackendBoundary(t *testing.T) {
 	forbidden := []string{"pasta:", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "unshare"}
+	forbiddenBackendTypes := map[string]bool{
+		"Rootless":       true,
+		"NewRootless":    true,
+		"RootlessConfig": true,
+	}
 	for _, pkg := range []string{"internal/deploy", "internal/quadlet", "internal/diagnose"} {
 		walkProdGoFiles(t, pkg, func(rel string, fset *token.FileSet, file *ast.File) {
 			ast.Inspect(file, func(n ast.Node) bool {
-				lit, ok := n.(*ast.BasicLit)
-				if !ok || lit.Kind != token.STRING {
-					return true
-				}
-				val, err := strconv.Unquote(lit.Value)
-				if err != nil {
-					return true
-				}
-				for _, bad := range forbidden {
-					if strings.Contains(val, bad) {
-						pos := fset.Position(lit.Pos())
-						t.Errorf("%s:%d: backend-specific literal %q leaked into %s", rel, pos.Line, bad, pkg)
+				switch node := n.(type) {
+				case *ast.BasicLit:
+					if node.Kind != token.STRING {
+						return true
+					}
+					val, err := strconv.Unquote(node.Value)
+					if err != nil {
+						return true
+					}
+					for _, bad := range forbidden {
+						if strings.Contains(val, bad) {
+							pos := fset.Position(node.Pos())
+							t.Errorf("%s:%d: backend-specific literal %q leaked into %s", rel, pos.Line, bad, pkg)
+						}
+					}
+				case *ast.SelectorExpr:
+					if id, ok := node.X.(*ast.Ident); ok && id.Name == "backend" && forbiddenBackendTypes[node.Sel.Name] {
+						pos := fset.Position(node.Pos())
+						t.Errorf("%s:%d: concrete backend.%s reference forbidden in %s (use backend.Backend interface)", rel, pos.Line, node.Sel.Name, pkg)
 					}
 				}
 				return true

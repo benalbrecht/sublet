@@ -60,7 +60,7 @@ type cli struct {
 	passthrough      func(ctx context.Context, c backend.Cmd) error
 	sshFactory       func(port int) sshRunner
 	onDomainsChanged func(ctx context.Context, app string, domains []string)
-	doctorRunner     func(ctx context.Context, baseDir string, probe bool) doctor.Report
+	doctorRunner     func(ctx context.Context, baseDir string, probe bool, scope string) doctor.Report
 	doctorFixer      func(ctx context.Context, baseDir string, dryRun bool) (doctor.FixReport, error)
 	gitSHADetector   func(ctx context.Context, dir string) string
 	homeDir          func() (string, error)
@@ -83,8 +83,8 @@ func defaultCLI() *cli {
 		sshFactory: func(port int) sshRunner {
 			return &sshclient.Client{Port: port}
 		},
-		doctorRunner: func(ctx context.Context, baseDir string, probe bool) doctor.Report {
-			doc := &doctor.Doctor{BaseDir: baseDir, Probe: probe}
+		doctorRunner: func(ctx context.Context, baseDir string, probe bool, scope string) doctor.Report {
+			doc := &doctor.Doctor{BaseDir: baseDir, Probe: probe, Scope: scope}
 			return doc.Run(ctx)
 		},
 		doctorFixer: func(ctx context.Context, baseDir string, dryRun bool) (doctor.FixReport, error) {

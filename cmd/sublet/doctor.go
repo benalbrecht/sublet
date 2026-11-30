@@ -5,11 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"net"
-	"os"
 	"strings"
-	"syscall"
-	"time"
 
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/sshclient"
@@ -20,12 +16,18 @@ func (c *cli) runDoctor(ctx context.Context, args []string) error {
 	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	asJSON := fs.Bool("json", false, "emit preflight report as JSON")
 	probe := fs.Bool("probe", false, "run live synthetic probes (linger bus, podman unshare, quadlet dryrun, Traefik API, egress block)")
+	scope := fs.String("scope", "all", "check scope: all, runtime, or builder")
 	fix := fs.Bool("fix", false, "run safe idempotent host repairs (requires root)")
 	dryRun := fs.Bool("dry-run", false, "preview --fix actions without modifying the host")
 	host := fs.String("host", "", "run client-side SSH/rsync + remote host doctor preflight against <host>")
 	port := fs.Int("port", 0, "optional SSH port when using --host")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	switch *scope {
+	case "", "all", "runtime", "builder":
+	default:
+		return fmt.Errorf("invalid --scope %q (must be all, runtime, or builder)", *scope)
 	}
 
 	if *fix {
@@ -39,7 +41,7 @@ func (c *cli) runDoctor(ctx context.Context, args []string) error {
 	if *host != "" {
 		rep = c.runDoctorRemote(ctx, *host, *port, *baseDir, *probe)
 	} else {
-		rep = c.doctorRunner(ctx, *baseDir, *probe)
+		rep = c.doctorRunner(ctx, *baseDir, *probe, *scope)
 	}
 
 	if err := c.printDoctorReport(rep, *asJSON); err != nil {
@@ -70,7 +72,7 @@ func (c *cli) printDoctorReport(rep doctor.Report, asJSON bool) error {
 		case doctor.StatusFail:
 			tag = "[FAIL]"
 		}
-		fmt.Fprintf(c.stdout, "%s %-20s %s\n", tag, chk.Name, chk.Message)
+		fmt.Fprintf(c.stdout, "%s %-22s %s\n", tag, chk.Name, chk.Message)
 		if chk.Hint != "" && chk.Status != doctor.StatusOK {
 			fmt.Fprintf(c.stdout, "       hint: %s\n", chk.Hint)
 		}
@@ -125,27 +127,32 @@ func (c *cli) runDoctorRemote(ctx context.Context, host string, port int, baseDi
 	}
 
 	if rtChk.Status == doctor.StatusOK {
-		remoteArgs := []string{"sublet", "doctor", "--dir", baseDir, "--json"}
-		if probe {
-			remoteArgs = append(remoteArgs, "--probe")
-		}
-		res, runErr := ssh.Run(ctx, rtTarget, nil, remoteArgs...)
-		var remoteRep doctor.Report
-		if strings.TrimSpace(res.Stdout) != "" && json.Unmarshal([]byte(res.Stdout), &remoteRep) == nil {
-			checks = append(checks, remoteRep.Checks...)
-		} else if runErr != nil {
-			checks = append(checks, doctor.CheckResult{
-				Name:    "remote-doctor",
-				Status:  doctor.StatusFail,
-				Message: fmt.Sprintf("remote sublet doctor failed on %s: %v", rtTarget, runErr),
-			})
-		}
+		checks = append(checks, runRemoteScopedDoctor(ctx, ssh, rtTarget, baseDir, "runtime", probe)...)
 	}
-
 	if probe && bldChk.Status == doctor.StatusOK {
-		checks = append(checks, probeRemoteBuilderOverSSH(ctx, ssh, bldTarget))
+		checks = append(checks, runRemoteScopedDoctor(ctx, ssh, bldTarget, baseDir, "builder", true)...)
 	}
 	return doctor.Report{Checks: checks}
+}
+
+func runRemoteScopedDoctor(ctx context.Context, ssh sshRunner, target, baseDir, scope string, probe bool) []doctor.CheckResult {
+	remoteArgs := []string{"sublet", "doctor", "--dir", baseDir, "--scope", scope, "--json"}
+	if probe {
+		remoteArgs = append(remoteArgs, "--probe")
+	}
+	res, runErr := ssh.Run(ctx, target, nil, remoteArgs...)
+	var remoteRep doctor.Report
+	if strings.TrimSpace(res.Stdout) != "" && json.Unmarshal([]byte(res.Stdout), &remoteRep) == nil {
+		return remoteRep.Checks
+	}
+	if runErr != nil {
+		return []doctor.CheckResult{{
+			Name:    "remote-doctor-" + scope,
+			Status:  doctor.StatusFail,
+			Message: fmt.Sprintf("remote sublet doctor (%s) failed on %s: %v", scope, target, runErr),
+		}}
+	}
+	return nil
 }
 
 func checkRemoteSSHAccount(ctx context.Context, ssh sshRunner, name, target string) (doctor.CheckResult, string) {
@@ -202,74 +209,13 @@ func checkRemoteVersionParity(bldVer, rtVer string) doctor.CheckResult {
 	}
 }
 
-func probeRemoteBuilderOverSSH(ctx context.Context, ssh sshRunner, bldTarget string) doctor.CheckResult {
-	if _, err := ssh.Run(ctx, bldTarget, nil, "podman", "unshare", "true"); err != nil {
-		return doctor.CheckResult{
-			Name:    "remote-probe-builder",
-			Status:  doctor.StatusFail,
-			Message: fmt.Sprintf("builder `podman unshare true` failed on %s: %v", bldTarget, err),
-			Hint:    "check AppArmor unprivileged userns and /etc/subuid for sublet-builder",
-		}
-	}
-	return doctor.CheckResult{
-		Name:    "remote-probe-builder",
-		Status:  doctor.StatusOK,
-		Message: fmt.Sprintf("%s podman unshare probe succeeded", bldTarget),
-	}
-}
-
-// runInternalEgressProbe runs strictly as an unprivileged runtime/builder user (never uid 0)
-// and verifies that outbound packets to 169.254.1.2 are actively rejected by nftables.
-// It uses a connected UDP socket because Linux TCP treats local-output ICMP admin-prohibited
-// on SYN as a soft error (retrying until timeout), whereas connected UDP immediately surfaces
-// ICMP admin-prohibited as EHOSTUNREACH/EACCES/EPERM on Write/Read.
+// runInternalEgressProbe delegates to doctor.ProbeEgressBlocked so root `doctor --probe`
+// (via runuser) and direct unprivileged `doctor --probe` share one single implementation.
 func (c *cli) runInternalEgressProbe(ctx context.Context, args []string) error {
 	fs := c.newFlagSet("_egress-probe")
-	target := fs.String("target", "169.254.1.2:9", "blocked link-local UDP address to probe")
+	target := fs.String("target", doctor.DefaultEgressProbeTarget, "blocked link-local UDP address to probe")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if os.Geteuid() == 0 {
-		return fmt.Errorf("_egress-probe must run as sublet-runtime (not root uid 0, which bypasses meta skuid)")
-	}
-	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-
-	var d net.Dialer
-	conn, err := d.DialContext(dialCtx, "udp4", *target)
-	if err != nil {
-		if isFastEgressReject(err) {
-			return nil
-		}
-		return fmt.Errorf("egress probe dial %s failed unexpectedly: %w", *target, err)
-	}
-	defer func() { _ = conn.Close() }()
-
-	_ = conn.SetDeadline(time.Now().Add(750 * time.Millisecond))
-	if _, err := conn.Write([]byte("p")); err != nil {
-		if isFastEgressReject(err) {
-			return nil
-		}
-		return fmt.Errorf("egress probe write %s failed unexpectedly: %w", *target, err)
-	}
-	var buf [1]byte
-	if _, err := conn.Read(buf[:]); err != nil {
-		if isFastEgressReject(err) {
-			return nil
-		}
-		return fmt.Errorf("egress probe to %s did not receive nftables ICMP reject: %w", *target, err)
-	}
-	return fmt.Errorf("egress probe unexpectedly received a reply from %s (nftables inet sublet_egress did not block it)", *target)
-}
-
-func isFastEgressReject(err error) bool {
-	if errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.EACCES) ||
-		errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENETUNREACH) {
-		return true
-	}
-	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "no route to host") ||
-		strings.Contains(lower, "permission denied") ||
-		strings.Contains(lower, "operation not permitted") ||
-		strings.Contains(lower, "network is unreachable")
+	return doctor.ProbeEgressBlocked(ctx, *target)
 }

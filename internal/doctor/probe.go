@@ -7,25 +7,101 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/traefik"
 )
 
+const (
+	// DefaultEgressProbeTarget is the link-local UDP endpoint used to verify
+	// that inet sublet_egress actively rejects blocked egress via ICMP admin-prohibited.
+	DefaultEgressProbeTarget = "169.254.1.2:9"
+)
+
 var errCrossUserUnavailable = errors.New("cross-user probe requires root")
 
-func (d *Doctor) runLiveProbes(ctx context.Context) []CheckResult {
+// ProbeEgressBlocked executes a connected UDP probe from the current unprivileged UID
+// (never root uid 0) and verifies that nftables rejects packets to target with a fast
+// kernel ICMP admin-prohibited error (EHOSTUNREACH/EACCES/EPERM/ENETUNREACH).
+func ProbeEgressBlocked(ctx context.Context, target string) error {
+	target = cmp.Or(strings.TrimSpace(target), DefaultEgressProbeTarget)
+	if os.Geteuid() == 0 {
+		return fmt.Errorf("egress probe must run as sublet-runtime (not root uid 0, which bypasses meta skuid)")
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	var d net.Dialer
+	conn, err := d.DialContext(dialCtx, "udp4", target)
+	if err != nil {
+		if isFastEgressReject(err) {
+			return nil
+		}
+		return fmt.Errorf("egress probe dial %s failed unexpectedly: %w", target, err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	_ = conn.SetDeadline(time.Now().Add(750 * time.Millisecond))
+	if _, err := conn.Write([]byte("p")); err != nil {
+		if isFastEgressReject(err) {
+			return nil
+		}
+		return fmt.Errorf("egress probe write %s failed unexpectedly: %w", target, err)
+	}
+	var buf [1]byte
+	if _, err := conn.Read(buf[:]); err != nil {
+		if isFastEgressReject(err) {
+			return nil
+		}
+		return fmt.Errorf("egress probe to %s did not receive nftables ICMP reject: %w", target, err)
+	}
+	return fmt.Errorf("egress probe unexpectedly received a reply from %s (nftables inet sublet_egress did not block it)", target)
+}
+
+func isFastEgressReject(err error) bool {
+	if errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.EACCES) ||
+		errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENETUNREACH) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "no route to host") ||
+		strings.Contains(lower, "permission denied") ||
+		strings.Contains(lower, "operation not permitted") ||
+		strings.Contains(lower, "network is unreachable")
+}
+
+func (d *Doctor) runBuilderProbes(ctx context.Context) []CheckResult {
 	return []CheckResult{
-		d.probeLingeredSystemd(ctx),
-		d.probePodmanUserns(ctx),
+		d.probeLingeredSystemdFor(ctx, "probe-linger-builder", []string{d.BuilderUser}),
+		d.probePodmanUsernsFor(ctx, "probe-podman-builder", []podmanUserSpec{{d.BuilderUser, false}}),
+	}
+}
+
+func (d *Doctor) runLiveProbes(ctx context.Context) []CheckResult {
+	lingerUsers := []string{d.RuntimeUser, d.BuilderUser}
+	podmanUsers := []podmanUserSpec{{d.BuilderUser, false}, {d.RuntimeUser, true}}
+	if d.Scope == "runtime" {
+		lingerUsers = []string{d.RuntimeUser}
+		podmanUsers = []podmanUserSpec{{d.RuntimeUser, true}}
+	}
+	return []CheckResult{
+		d.probeLingeredSystemdFor(ctx, "probe-linger", lingerUsers),
+		d.probePodmanUsernsFor(ctx, "probe-podman", podmanUsers),
 		d.probeQuadletGenerator(ctx),
 		d.probeTraefikAPI(ctx),
 		d.probeLiveEgressBlock(ctx),
 	}
+}
+
+type podmanUserSpec struct {
+	name     string
+	wantFuse bool
 }
 
 func (d *Doctor) runAsUser(ctx context.Context, username string, cmdName string, args ...string) (backend.Result, error) {
@@ -58,9 +134,9 @@ func (d *Doctor) runAsUser(ctx context.Context, username string, cmdName string,
 	return d.Runner.Run(ctx, backend.Cmd{Name: "runuser", Args: runArgs, Dir: "/"})
 }
 
-func (d *Doctor) probeLingeredSystemd(ctx context.Context) CheckResult {
+func (d *Doctor) probeLingeredSystemdFor(ctx context.Context, checkName string, users []string) CheckResult {
 	var fails, warns []string
-	for _, u := range []string{d.RuntimeUser, d.BuilderUser} {
+	for _, u := range users {
 		uid, err := d.LookupUID(u)
 		if err != nil {
 			fails = append(fails, fmt.Sprintf("%s: cannot lookup uid (%v)", u, err))
@@ -97,7 +173,7 @@ func (d *Doctor) probeLingeredSystemd(ctx context.Context) CheckResult {
 
 	if len(fails) > 0 {
 		return CheckResult{
-			Name:    "probe-linger",
+			Name:    checkName,
 			Status:  StatusFail,
 			Message: strings.Join(fails, "; "),
 			Hint:    "run `sudo sublet doctor --fix` to enable linger and start user@<uid>.service",
@@ -105,16 +181,16 @@ func (d *Doctor) probeLingeredSystemd(ctx context.Context) CheckResult {
 	}
 	if len(warns) > 0 {
 		return CheckResult{
-			Name:    "probe-linger",
+			Name:    checkName,
 			Status:  StatusWarn,
 			Message: strings.Join(warns, "; "),
 			Hint:    "run `sudo sublet doctor --probe` to verify both user sessions",
 		}
 	}
 	return CheckResult{
-		Name:    "probe-linger",
+		Name:    checkName,
 		Status:  StatusOK,
-		Message: "lingered user@<uid>.service and D-Bus sessions responsive for builder and runtime",
+		Message: "lingered user@<uid>.service and D-Bus sessions responsive for " + strings.Join(users, " and "),
 	}
 }
 
@@ -125,15 +201,8 @@ type podmanInfoSummary struct {
 	} `json:"store"`
 }
 
-func (d *Doctor) probePodmanUserns(ctx context.Context) CheckResult {
+func (d *Doctor) probePodmanUsernsFor(ctx context.Context, checkName string, users []podmanUserSpec) CheckResult {
 	var fails, warns []string
-	users := []struct {
-		name     string
-		wantFuse bool
-	}{
-		{d.BuilderUser, false},
-		{d.RuntimeUser, true},
-	}
 
 	for _, item := range users {
 		_, err := d.runAsUser(ctx, item.name, "podman", "unshare", "true")
@@ -170,7 +239,7 @@ func (d *Doctor) probePodmanUserns(ctx context.Context) CheckResult {
 
 	if len(fails) > 0 {
 		return CheckResult{
-			Name:    "probe-podman",
+			Name:    checkName,
 			Status:  StatusFail,
 			Message: strings.Join(fails, "; "),
 			Hint:    "verify AppArmor userns policy, /etc/subuid, and storage.conf for builder/runtime",
@@ -178,16 +247,20 @@ func (d *Doctor) probePodmanUserns(ctx context.Context) CheckResult {
 	}
 	if len(warns) > 0 {
 		return CheckResult{
-			Name:    "probe-podman",
+			Name:    checkName,
 			Status:  StatusWarn,
 			Message: strings.Join(warns, "; "),
 			Hint:    "run `sudo sublet doctor --probe` to verify both builder and runtime Podman userns",
 		}
 	}
+	names := make([]string, 0, len(users))
+	for _, u := range users {
+		names = append(names, u.name)
+	}
 	return CheckResult{
-		Name:    "probe-podman",
+		Name:    checkName,
 		Status:  StatusOK,
-		Message: "podman unshare and overlay storage verified for builder (native) and runtime (UID shifting)",
+		Message: "podman unshare and overlay storage verified for " + strings.Join(names, " and "),
 	}
 }
 
@@ -286,14 +359,30 @@ func (d *Doctor) probeLiveEgressBlock(ctx context.Context) CheckResult {
 		}
 	}
 	curUID := d.CurrentUID()
-	if curUID == int(uid) && d.DialProbe != nil {
-		if err := d.DialProbe(ctx, "tcp", "169.254.1.2:22"); err != nil {
+	if curUID == int(uid) {
+		probeFn := d.DialProbe
+		if probeFn == nil {
+			if err := ProbeEgressBlocked(ctx, DefaultEgressProbeTarget); err != nil {
+				return CheckResult{
+					Name:    "probe-egress-block",
+					Status:  StatusFail,
+					Message: err.Error(),
+					Hint:    "run `sudo systemctl restart sublet-nftables.service` and check `sudo nft list table inet sublet_egress`",
+				}
+			}
+			return CheckResult{
+				Name:    "probe-egress-block",
+				Status:  StatusOK,
+				Message: "live egress probe from sublet-runtime to 169.254.1.2 rejected by nftables",
+			}
+		}
+		if err := probeFn(ctx, "udp4", DefaultEgressProbeTarget); err != nil {
 			return classifyEgressProbeErr(err)
 		}
 		return CheckResult{
 			Name:    "probe-egress-block",
 			Status:  StatusFail,
-			Message: "live egress probe to 169.254.1.2:22 connected (inet sublet_egress NOT blocking!)",
+			Message: "live egress probe to " + DefaultEgressProbeTarget + " did not fail (inet sublet_egress NOT blocking!)",
 			Hint:    "run `sudo systemctl restart sublet-nftables.service` immediately",
 		}
 	}
@@ -324,11 +413,7 @@ func (d *Doctor) probeLiveEgressBlock(ctx context.Context) CheckResult {
 }
 
 func classifyEgressProbeErr(err error) CheckResult {
-	lower := strings.ToLower(err.Error())
-	if strings.Contains(lower, "no route to host") ||
-		strings.Contains(lower, "permission denied") ||
-		strings.Contains(lower, "operation not permitted") ||
-		strings.Contains(lower, "network is unreachable") {
+	if isFastEgressReject(err) {
 		return CheckResult{
 			Name:    "probe-egress-block",
 			Status:  StatusOK,
@@ -338,7 +423,7 @@ func classifyEgressProbeErr(err error) CheckResult {
 	return CheckResult{
 		Name:    "probe-egress-block",
 		Status:  StatusFail,
-		Message: fmt.Sprintf("live egress probe to 169.254.1.2:22 returned unexpected error (expected fast reject): %v", err),
+		Message: fmt.Sprintf("live egress probe to %s returned unexpected error (expected fast reject): %v", DefaultEgressProbeTarget, err),
 		Hint:    "run `sudo systemctl restart sublet-nftables.service` and inspect `sudo nft list table inet sublet_egress`",
 	}
 }

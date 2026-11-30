@@ -566,3 +566,36 @@ func (m *Manifest) AllUniqueVolumes() []VolumeMount {
 	}
 	return out
 }
+
+// AddonOnlyVolumeImages maps volume names used exclusively by addons (never web/workers/cron)
+// to their owning addon's image so addon volumes resolve ownership against their addon image
+// rather than inheriting the web image's UID/GID.
+func (m *Manifest) AddonOnlyVolumeImages() map[string]string {
+	appVols := make(map[string]struct{})
+	for _, vm := range m.Web.ParsedVolumes {
+		appVols[vm.Name] = struct{}{}
+	}
+	for _, wk := range m.Workers {
+		for _, vm := range wk.ParsedVolumes {
+			appVols[vm.Name] = struct{}{}
+		}
+	}
+	for _, c := range m.Cron {
+		for _, vm := range c.ParsedVolumes {
+			appVols[vm.Name] = struct{}{}
+		}
+	}
+	addonVolImage := make(map[string]string)
+	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
+		addon := m.Addons[name]
+		for _, vm := range addon.ParsedVolumes {
+			if _, sharedWithApp := appVols[vm.Name]; sharedWithApp {
+				continue
+			}
+			if _, seen := addonVolImage[vm.Name]; !seen {
+				addonVolImage[vm.Name] = addon.Image
+			}
+		}
+	}
+	return addonVolImage
+}

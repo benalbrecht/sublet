@@ -180,17 +180,17 @@ func (d *Doctor) fixPruneTimers(ctx context.Context, dryRun bool) FixAction {
 		{d.RuntimeUser, "sublet-prune-runtime.timer"},
 	}
 	if dryRun {
-		return FixAction{Name: "prune-timers", Status: "planned", Detail: "daemon-reload and start sublet-prune-{builder,runtime}.timer via runuser"}
+		return FixAction{Name: "prune-timers", Status: "planned", Detail: "daemon-reload and enable --now sublet-prune-{builder,runtime}.timer via runuser"}
 	}
 	var started []string
 	for _, t := range timers {
 		if _, err := d.runAsUser(ctx, t.user, "systemctl", "--user", "daemon-reload"); err != nil {
 			return FixAction{Name: "prune-timers", Status: "error", Detail: fmt.Sprintf("%s daemon-reload: %v", t.user, err)}
 		}
-		if _, err := d.runAsUser(ctx, t.user, "systemctl", "--user", "start", t.timer); err != nil {
-			return FixAction{Name: "prune-timers", Status: "error", Detail: fmt.Sprintf("%s start %s: %v", t.user, t.timer, err)}
+		if _, err := d.runAsUser(ctx, t.user, "systemctl", "--user", "enable", "--now", t.timer); err != nil {
+			return FixAction{Name: "prune-timers", Status: "error", Detail: fmt.Sprintf("%s enable --now %s: %v", t.user, t.timer, err)}
 		}
 		started = append(started, t.timer)
 	}
-	return FixAction{Name: "prune-timers", Status: "applied", Detail: "started " + strings.Join(started, ", ")}
+	return FixAction{Name: "prune-timers", Status: "applied", Detail: "enabled and started " + strings.Join(started, ", ")}
 }
