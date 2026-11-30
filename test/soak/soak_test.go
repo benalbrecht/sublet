@@ -55,6 +55,7 @@ type manifestOpts struct {
 	WithVolume   bool
 	WithWorker   bool
 	WithCron     bool
+	WithAddonImg string // non-empty adds [addons.cache] running `/app addon`
 	FailHealth   bool
 	ReleaseHook  string // "", "/app release-ok", "/app release-fail"
 }
@@ -96,6 +97,9 @@ func renderManifest(o manifestOpts) string {
 	}
 	if o.WithCron {
 		fmt.Fprintf(&b, "\n[cron.tick]\non_calendar = \"daily\"\ncommand = [\"/app\", \"release-ok\"]\n")
+	}
+	if o.WithAddonImg != "" {
+		fmt.Fprintf(&b, "\n[addons.cache]\nimage = %q\ncommand = \"addon\"\n", o.WithAddonImg)
 	}
 	return b.String()
 }
@@ -170,6 +174,7 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 	withVol := hegel.Draw(tc, hegel.Booleans())
 	withWorker := hegel.Draw(tc, hegel.Booleans())
 	withCron := hegel.Draw(tc, hegel.Booleans())
+	withAddon := hegel.Draw(tc, hegel.Booleans())
 	fault := hegel.Draw(tc, hegel.SampledFrom([]string{"none", "none", "none", "healthcheck", "release"}))
 
 	m.seq++
@@ -182,6 +187,10 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 	if fault == "release" {
 		rel = "/app release-fail"
 	}
+	addonImg := ""
+	if withAddon {
+		addonImg = m.env.fixtures.imageV1
+	}
 	raw := renderManifest(manifestOpts{
 		App:          app,
 		Version:      ver,
@@ -190,6 +199,7 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 		WithVolume:   withVol,
 		WithWorker:   withWorker,
 		WithCron:     withCron,
+		WithAddonImg: addonImg,
 		FailHealth:   fault == "healthcheck",
 		ReleaseHook:  rel,
 	})
@@ -254,16 +264,32 @@ func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
 	}
 }
 
-func (m *liveHegelSM) InvariantLiveSafety(tc hegel.TestCase) {
+func (m *liveHegelSM) InvariantAppConsistency(tc hegel.TestCase) {
 	before := len(m.env.failures)
 	for _, app := range m.apps {
 		m.env.checkAppConsistency(m.ctx, 0, app)
 	}
+	if len(m.env.failures) > before {
+		last := m.env.failures[len(m.env.failures)-1]
+		tc.Errorf("app consistency invariant failed [%s]: %s", last.Category, last.Message)
+	}
+}
+
+func (m *liveHegelSM) InvariantStatusNoDrift(tc hegel.TestCase) {
+	before := len(m.env.failures)
 	m.env.checkStatusNoDrift(m.ctx, 0, m.apps)
+	if len(m.env.failures) > before {
+		last := m.env.failures[len(m.env.failures)-1]
+		tc.Errorf("status drift invariant failed [%s]: %s", last.Category, last.Message)
+	}
+}
+
+func (m *liveHegelSM) InvariantNoSecretLeaks(tc hegel.TestCase) {
+	before := len(m.env.failures)
 	m.env.checkNoSecretLeaks(m.ctx, 0)
 	if len(m.env.failures) > before {
 		last := m.env.failures[len(m.env.failures)-1]
-		tc.Errorf("live invariant failed [%s]: %s", last.Category, last.Message)
+		tc.Errorf("secret leak invariant failed [%s]: %s", last.Category, last.Message)
 	}
 }
 
@@ -274,8 +300,9 @@ func TestSoakHegelLifecycle(t *testing.T) {
 	}
 	steps := envInt("SOAK_HEGEL_STEPS", 6)
 
+	seed := envSeed()
 	apps := []string{"soak-h", "soak-h-v2"}
-	env := newSoakEnv(t, envSeed(), apps, "")
+	env := newSoakEnv(t, seed, apps, "")
 	env.forceCleanupAll()
 
 	fx, err := env.buildFixtures(t.Context())
@@ -285,33 +312,83 @@ func TestSoakHegelLifecycle(t *testing.T) {
 	env.fixtures = fx
 	env.baselineMount = env.countFuseMounts(t.Context())
 
-	hegel.Test(t, func(ht *hegel.T) {
-		env.cleanupApps(apps)
-		sm := &liveHegelSM{
-			env:    env,
-			ctx:    t.Context(),
-			apps:   apps,
-			active: map[string]bool{},
-			count:  map[string]int{},
+	// Continue-on-failure Hegel runner: libhegel transitions from generation to shrinking
+	// on the first failing case within a single hegel.Test call. Running inside per-round
+	// subtests with fresh seeds and WithDatabase("") lets Hegel shrink each failure cleanly
+	// while still exhausting the full SOAK_HEGEL_CASES budget across subsequent rounds.
+	remaining := cases
+	rounds := 0
+	failedRounds := 0
+	for round := 1; remaining > 0 && t.Context().Err() == nil; round++ {
+		rounds = round
+		roundSeed := seed + int64(round-1)
+		passingBeforeFail := 0
+		roundSawFail := false
+		roundSubtestFailed := false
+
+		t.Run(fmt.Sprintf("round_%d", round), func(st *testing.T) {
+			defer func() {
+				roundSubtestFailed = st.Failed()
+			}()
+			hegel.Test(st, func(ht *hegel.T) {
+				completed := false
+				defer func() {
+					if !completed {
+						roundSawFail = true
+					}
+				}()
+
+				env.cleanupApps(apps)
+				sm := &liveHegelSM{
+					env:    env,
+					ctx:    t.Context(),
+					apps:   apps,
+					active: map[string]bool{},
+					count:  map[string]int{},
+				}
+				hegel.RunStateful(ht, sm,
+					hegel.WithStatefulStepCount(steps),
+					hegel.WithAlwaysCheckInvariants(
+						"InvariantAppConsistency",
+						"InvariantStatusNoDrift",
+						"InvariantNoSecretLeaks",
+					),
+				)
+				// End-of-case zero-leak verification.
+				for _, app := range apps {
+					_, _, _ = env.runAs(t.Context(), "sublet-runtime", "", env.subletBin, "rm", "--purge-data", app)
+				}
+				before := len(env.failures)
+				env.checkZeroLeaks(t.Context(), 0, apps)
+				if len(env.failures) > before {
+					last := env.failures[len(env.failures)-1]
+					ht.Errorf("zero-leak sweep failed [%s]: %s", last.Category, last.Message)
+				}
+				for _, app := range apps {
+					_, _, _ = env.runAs(t.Context(), "root", "", "rm", "-rf", "/srv/sublet/telemetry/apps/"+app)
+				}
+
+				completed = true
+				if !roundSawFail {
+					passingBeforeFail++
+				}
+			},
+				hegel.WithTestCases(remaining),
+				hegel.WithSeed(roundSeed),
+				hegel.WithDatabase(""),
+				hegel.WithReportMultipleFailures(true),
+				hegel.SuppressHealthCheck(hegel.AllHealthChecks()...),
+			)
+		})
+
+		if !roundSubtestFailed && !roundSawFail {
+			break // all remaining cases passed in this round
 		}
-		hegel.RunStateful(ht, sm,
-			hegel.WithStatefulStepCount(steps),
-			hegel.WithAlwaysCheckInvariants("InvariantLiveSafety"),
-		)
-		// End-of-case zero-leak verification.
-		for _, app := range apps {
-			_, _, _ = env.runAs(t.Context(), "sublet-runtime", "", env.subletBin, "rm", "--purge-data", app)
-		}
-		before := len(env.failures)
-		env.checkZeroLeaks(t.Context(), 0, apps)
-		if len(env.failures) > before {
-			last := env.failures[len(env.failures)-1]
-			ht.Errorf("zero-leak sweep failed [%s]: %s", last.Category, last.Message)
-		}
-		for _, app := range apps {
-			_, _, _ = env.runAs(t.Context(), "root", "", "rm", "-rf", "/srv/sublet/telemetry/apps/"+app)
-		}
-	}, hegel.WithTestCases(cases), hegel.SuppressHealthCheck(hegel.AllHealthChecks()...))
+		failedRounds++
+		consumed := passingBeforeFail + 1
+		remaining -= consumed
+	}
+	t.Logf("Hegel soak summary: seed=%d rounds=%d cases_budget=%d failed_rounds=%d", seed, rounds, cases, failedRounds)
 }
 
 // ============================================================================
@@ -425,14 +502,22 @@ func TestSoakChaosDuration(t *testing.T) {
 				// Stop / Start
 				runChaosStopStart(t.Context(), env, prober, rng, batch, app, st)
 			case roll < 82:
-				// Runtime prune
-				env.metrics.Prunes.Add(1)
-				env.logAction("op: _prune --role runtime")
-				if _, stderr, err := env.runAs(t.Context(), "sublet-runtime", "", env.subletBin, "_prune", "--role", "runtime"); err != nil {
-					env.recordFailure(batch, "prune_err", "_prune runtime failed: %v (%s)", err, stderr)
+				// Runtime or builder prune
+				if rng.IntN(4) == 0 {
+					env.metrics.BuilderPrunes.Add(1)
+					env.logAction("op: _prune --role builder")
+					if _, stderr, err := env.runAs(t.Context(), "sublet-builder", "", env.subletBin, "_prune", "--role", "builder"); err != nil {
+						env.recordFailure(batch, "builder_prune_err", "_prune builder failed: %v (%s)", err, stderr)
+					}
+				} else {
+					env.metrics.Prunes.Add(1)
+					env.logAction("op: _prune --role runtime")
+					if _, stderr, err := env.runAs(t.Context(), "sublet-runtime", "", env.subletBin, "_prune", "--role", "runtime"); err != nil {
+						env.recordFailure(batch, "prune_err", "_prune runtime failed: %v (%s)", err, stderr)
+					}
 				}
 			case roll < 90:
-				// Concurrent contention burst (2-3 overlapping commands)
+				// Concurrent contention burst (2-3 overlapping commands, including occasional rm --purge-data on soak-a-v2)
 				seq++
 				runContentionBurst(t.Context(), env, prober, rng, batch, seq, app, st)
 			default:
@@ -449,7 +534,7 @@ func TestSoakChaosDuration(t *testing.T) {
 		}
 		env.checkNoSecretLeaks(t.Context(), batch)
 
-		// Guarantee soak-a is live with /data volume for Tier 3 isolation check under churn.
+		// Guarantee soak-a is live with /data volume for Tier 3 isolation & durability checks under churn.
 		if !states["soak-a"].deployed || states["soak-a"].stopped || states["soak-a"].failed {
 			seq++
 			isoManifest := renderManifest(manifestOpts{
@@ -461,7 +546,12 @@ func TestSoakChaosDuration(t *testing.T) {
 			_, _, _ = env.runAs(t.Context(), "sublet-runtime", isoManifest,
 				env.subletBin, "_server", "deploy", "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("b%diso", batch))
 		}
+		env.checkVolumeDurability(t.Context(), batch, "soak-a", fmt.Sprintf("init-b%d-init", batch))
 		env.checkIsolationUnderChurn(t.Context(), batch, "soak-a")
+		env.checkSecurityBoundaries(t.Context(), batch, "soak-a")
+		if batch == 1 || batch%5 == 0 {
+			env.checkAdversarialInputs(t.Context(), batch, "soak-a")
+		}
 		env.checkStatsHealth(t.Context(), batch)
 
 		// Clean teardown of batch apps via normal `sublet rm --purge-data` -> verify zero leaks.
@@ -546,6 +636,10 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 	} else if rng.IntN(4) == 0 {
 		rel = "/app release-ok"
 	}
+	addonImg := ""
+	if rng.IntN(5) == 0 {
+		addonImg = env.fixtures.imageV1
+	}
 	raw := renderManifest(manifestOpts{
 		App:          app,
 		Version:      ver,
@@ -554,6 +648,7 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 		WithVolume:   app == "soak-a" || rng.IntN(2) == 0,
 		WithWorker:   rng.IntN(3) == 0,
 		WithCron:     rng.IntN(4) == 0,
+		WithAddonImg: addonImg,
 		FailHealth:   fault == "healthcheck",
 		ReleaseHook:  rel,
 	})
@@ -721,6 +816,9 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 	raw1 := renderManifest(manifestOpts{App: app, Version: fmt.Sprintf("c%da", seq), Strategy: "blue-green", WithVolume: app == "soak-a"})
 	raw2 := renderManifest(manifestOpts{App: app, Version: fmt.Sprintf("c%db", seq), Strategy: "blue-green", WithVolume: app == "soak-a"})
 
+	// Exercise concurrent rm --purge-data vs deploy/secret on soak-a-v2 (~25% of bursts)
+	// to stress apps/.locks/<app>.lock + Store.WithPurgingApp under real Podman/systemd load.
+	withPurgeRace := app == "soak-a-v2" && rng.IntN(4) == 0
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		_, _, _ = env.runAs(ctx, "sublet-runtime", raw1, env.subletBin, "_server", "deploy", "--local", "--image", env.fixtures.imageV1, "--git-sha", fmt.Sprintf("c%da", seq))
@@ -728,32 +826,48 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 	wg.Go(func() {
 		_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "secret", "set", app, "API_KEY="+sentinel)
 	})
-	if rng.IntN(2) == 0 {
+	switch {
+	case withPurgeRace:
+		wg.Go(func() {
+			_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "rm", "--purge-data", app)
+		})
+	case rng.IntN(2) == 0:
 		wg.Go(func() {
 			_, _, _ = env.runAs(ctx, "sublet-runtime", raw2, env.subletBin, "_server", "deploy", "--local", "--image", env.fixtures.imageV2, "--git-sha", fmt.Sprintf("c%db", seq))
 		})
-	} else {
+	default:
 		wg.Go(func() {
 			_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "_prune", "--role", "runtime")
 		})
 	}
 	wg.Wait()
 
-	// After concurrent operations settle, state + Quadlets + Traefik must remain internally consistent.
-	st.deployed = true
-	st.stopped = false
-	st.failed = false
-	st.deploysOK++
+	// After concurrent operations settle, reconcile local tracker with actual meta.toml and verify invariants.
+	meta, exists, _ := env.readMeta(ctx, app)
+	if !exists || meta.Status == "undeployed" || meta.ActiveSlot == "" {
+		st.deployed = false
+		st.stopped = false
+		st.failed = false
+		st.maintenance = false
+		st.deploysOK = 0
+	} else {
+		st.deployed = true
+		st.stopped = meta.Status == "stopped"
+		st.failed = meta.Status == "failed"
+		st.maintenance = meta.Maintenance
+		st.deploysOK++
+	}
 	env.checkAppConsistency(ctx, batch, app)
-	if !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
+	if st.deployed && !st.stopped && !st.failed && !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
 		prober.SetStrictHTTP(app, true)
 	}
 }
 
 // runNemesisFault injects real OS/runtime chaos (SIGKILL mid-deploy, SIGKILL container,
-// SIGKILL mid-prune, daemon-reload, Traefik restart) and verifies recovery & convergence.
+// SIGKILL mid-prune, daemon-reload, Traefik restart, SIGKILL mid-build, external drift)
+// and verifies recovery & convergence.
 func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *chaosAppState) {
-	switch rng.IntN(5) {
+	switch rng.IntN(7) {
 	case 0:
 		// SIGKILL `sublet _server deploy` mid-flight, then verify .lock recovers and next deploy converges.
 		env.metrics.NemesisKillSrv.Add(1)
@@ -859,5 +973,64 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		// Give WS prober one cycle before unpausing strict checks.
 		time.Sleep(250 * time.Millisecond)
 		prober.SetTraefikPaused(false)
+
+	case 5:
+		// SIGKILL `sublet _build` mid-flight, then verify `_prune --role builder` reclaims stale stages cleanly.
+		env.metrics.NemesisKillBuild.Add(1)
+		tag := fmt.Sprintf("kb%d", seq)
+		env.logAction("nemesis: SIGKILL _build %s:%s mid-run", app, tag)
+		cmd := exec.CommandContext(ctx, "sudo", "-n", "-u", "sublet-builder", "--",
+			env.subletBin, "_build", "--app", app, "--tag", tag, "--src", env.fixtures.srcDir)
+		cmd.Dir = "/tmp"
+		if err := cmd.Start(); err == nil {
+			time.Sleep(time.Duration(100+rng.IntN(300)) * time.Millisecond)
+			_, _, _ = env.runAs(ctx, "sublet-builder", "", "pkill", "-9", "-f", "_build --app")
+			_, _, _ = env.runAs(ctx, "sublet-builder", "", "pkill", "-9", "-f", "podman build")
+			_ = cmd.Wait()
+		}
+		env.metrics.BuilderPrunes.Add(1)
+		if _, stderr, err := env.runAs(ctx, "sublet-builder", "", env.subletBin, "_prune", "--role", "builder", "--max-stage-age", "1ms"); err != nil {
+			env.recordFailure(batch, "nemesis_build_prune_recover", "_prune builder after SIGKILL _build failed: %v (%s)", err, stderr)
+		}
+
+	case 6:
+		// Negative drift detection check: stop active web unit directly via systemctl (bypassing sublet),
+		// verify `sublet status` flags `!` live drift, then recover with `sublet start` and verify drift clears.
+		if !st.deployed || st.stopped || st.failed {
+			return
+		}
+		meta, ok, err := env.readMeta(ctx, app)
+		if err != nil || !ok || meta.ActiveSlot == "" {
+			return
+		}
+		env.metrics.NemesisDriftCheck.Add(1)
+		prober.SetStrictHTTP(app, false)
+		svc := fmt.Sprintf("app_%s_web-%s.service", app, meta.ActiveSlot)
+		env.logAction("nemesis: external systemctl stop %s -> verify drift alert", svc)
+		_, _, _ = env.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user stop %q`, svc))
+
+		statusOut, _, sErr := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "status")
+		driftDetected := false
+		if sErr == nil {
+			for line := range strings.SplitSeq(statusOut, "\n") {
+				fields := strings.Fields(line)
+				if len(fields) >= 4 && fields[0] == app && strings.Contains(line, " !") {
+					driftDetected = true
+					break
+				}
+			}
+		}
+		if !driftDetected {
+			env.recordFailure(batch, "nemesis_drift_undetected", "sublet status did not flag `!` drift after external stop of %s:\n%s", svc, statusOut)
+		}
+		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "start", app); err != nil {
+			env.recordFailure(batch, "nemesis_drift_recover", "sublet start %s failed recovering from external stop: %v (%s)", app, err, stderr)
+			return
+		}
+		env.checkStatusNoDrift(ctx, batch, []string{app})
+		if !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
+			prober.SetStrictHTTP(app, true)
+		}
 	}
 }

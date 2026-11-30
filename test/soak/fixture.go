@@ -52,6 +52,46 @@ func main() {
 			fmt.Println("worker started")
 			<-sig
 			os.Exit(0)
+		case "addon":
+			ln, err := net.Listen("tcp", ":5432")
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "addon listen:", err)
+				os.Exit(1)
+			}
+			go func() {
+				sig := make(chan os.Signal, 1)
+				signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+				<-sig
+				_ = ln.Close()
+			}()
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					os.Exit(0)
+				}
+				_, _ = io.WriteString(c, "ADDON_OK\n")
+				_ = c.Close()
+			}
+		case "uds-dial":
+			if len(os.Args) < 3 {
+				os.Exit(2)
+			}
+			c, err := net.DialTimeout("unix", os.Args[2], 2*time.Second)
+			if err != nil {
+				fmt.Println("UDS_DENIED:", err)
+				os.Exit(1)
+			}
+			_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+			_, _ = io.WriteString(c, "GET / HTTP/1.0\r\n\r\n")
+			buf := make([]byte, 32)
+			n, rerr := c.Read(buf)
+			_ = c.Close()
+			if rerr != nil || n == 0 {
+				fmt.Println("UDS_DENIED:", rerr)
+				os.Exit(1)
+			}
+			fmt.Println("UDS_OK:", string(buf[:n]))
+			os.Exit(0)
 		case "dial":
 			if len(os.Args) < 3 {
 				os.Exit(2)
@@ -119,6 +159,37 @@ func main() {
 		b, err := os.ReadFile("/data/marker.txt")
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("/caps", func(w http.ResponseWriter, _ *http.Request) {
+		b, err := os.ReadFile("/proc/self/status")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		var nnp, capEff string
+		for line := range strings.SplitSeq(string(b), "\n") {
+			if v, ok := strings.CutPrefix(line, "NoNewPrivs:"); ok {
+				nnp = strings.TrimSpace(v)
+			} else if v, ok := strings.CutPrefix(line, "CapEff:"); ok {
+				capEff = strings.TrimSpace(v)
+			}
+		}
+		fmt.Fprintf(w, "NoNewPrivs=%s CapEff=%s\n", nnp, capEff)
+	})
+	mux.HandleFunc("/addon", func(w http.ResponseWriter, _ *http.Request) {
+		c, err := net.DialTimeout("tcp", "cache:5432", 2*time.Second)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		b, err := io.ReadAll(c)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
 		_, _ = w.Write(b)

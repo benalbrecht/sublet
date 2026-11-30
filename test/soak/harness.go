@@ -33,26 +33,31 @@ type failureRecord struct {
 }
 
 type soakMetrics struct {
-	Batches          atomic.Int64
-	OpsTotal         atomic.Int64
-	Deploys          atomic.Int64
-	Rollbacks        atomic.Int64
-	Secrets          atomic.Int64
-	Maintenance      atomic.Int64
-	StopStart        atomic.Int64
-	Prunes           atomic.Int64
-	Removes          atomic.Int64
-	ContentionBursts atomic.Int64
-	NemesisKillSrv   atomic.Int64
-	NemesisKillCtr   atomic.Int64
-	NemesisKillPrune atomic.Int64
-	NemesisReload    atomic.Int64
-	NemesisTraefik   atomic.Int64
-	BuilderRebuilds  atomic.Int64
-	IsolationChecks  atomic.Int64
-	ZeroLeakSweeps   atomic.Int64
-	StatsChecks      atomic.Int64
-	PeakStatsRSSKB   atomic.Int64
+	Batches           atomic.Int64
+	OpsTotal          atomic.Int64
+	Deploys           atomic.Int64
+	Rollbacks         atomic.Int64
+	Secrets           atomic.Int64
+	Maintenance       atomic.Int64
+	StopStart         atomic.Int64
+	Prunes            atomic.Int64
+	Removes           atomic.Int64
+	ContentionBursts  atomic.Int64
+	NemesisKillSrv    atomic.Int64
+	NemesisKillCtr    atomic.Int64
+	NemesisKillPrune  atomic.Int64
+	NemesisKillBuild  atomic.Int64
+	NemesisReload     atomic.Int64
+	NemesisTraefik    atomic.Int64
+	NemesisDriftCheck atomic.Int64
+	BuilderRebuilds   atomic.Int64
+	BuilderPrunes     atomic.Int64
+	IsolationChecks   atomic.Int64
+	SecurityChecks    atomic.Int64
+	AdversarialChecks atomic.Int64
+	ZeroLeakSweeps    atomic.Int64
+	StatsChecks       atomic.Int64
+	PeakStatsRSSKB    atomic.Int64
 }
 
 type soakEnv struct {
@@ -315,14 +320,16 @@ func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
 		e.metrics.OpsTotal.Load(), e.metrics.Deploys.Load(), e.metrics.Rollbacks.Load(),
 		e.metrics.Secrets.Load(), e.metrics.Maintenance.Load(), e.metrics.StopStart.Load(),
 		e.metrics.Prunes.Load(), e.metrics.Removes.Load())
-	fmt.Fprintf(&b, "Contention bursts: %d | Full builder rebuilds: %d\n",
-		e.metrics.ContentionBursts.Load(), e.metrics.BuilderRebuilds.Load())
-	fmt.Fprintf(&b, "Nemesis faults:    kill_server=%d kill_ctr=%d kill_prune=%d daemon_reload=%d traefik_restart=%d\n",
+	fmt.Fprintf(&b, "Contention bursts: %d | Full builder rebuilds: %d | Builder prunes: %d\n",
+		e.metrics.ContentionBursts.Load(), e.metrics.BuilderRebuilds.Load(), e.metrics.BuilderPrunes.Load())
+	fmt.Fprintf(&b, "Nemesis faults:    kill_server=%d kill_ctr=%d kill_prune=%d kill_build=%d daemon_reload=%d traefik_restart=%d drift_check=%d\n",
 		e.metrics.NemesisKillSrv.Load(), e.metrics.NemesisKillCtr.Load(),
-		e.metrics.NemesisKillPrune.Load(), e.metrics.NemesisReload.Load(), e.metrics.NemesisTraefik.Load())
-	fmt.Fprintf(&b, "Checks:            isolation=%d zero_leak=%d stats=%d (peak_stats_rss=%d KB)\n",
-		e.metrics.IsolationChecks.Load(), e.metrics.ZeroLeakSweeps.Load(),
-		e.metrics.StatsChecks.Load(), e.metrics.PeakStatsRSSKB.Load())
+		e.metrics.NemesisKillPrune.Load(), e.metrics.NemesisKillBuild.Load(),
+		e.metrics.NemesisReload.Load(), e.metrics.NemesisTraefik.Load(),
+		e.metrics.NemesisDriftCheck.Load())
+	fmt.Fprintf(&b, "Checks:            isolation=%d security=%d adversarial=%d zero_leak=%d stats=%d (peak_stats_rss=%d KB)\n",
+		e.metrics.IsolationChecks.Load(), e.metrics.SecurityChecks.Load(), e.metrics.AdversarialChecks.Load(),
+		e.metrics.ZeroLeakSweeps.Load(), e.metrics.StatsChecks.Load(), e.metrics.PeakStatsRSSKB.Load())
 	if prober != nil {
 		fmt.Fprintf(&b, "Live Prober:       http_req=%d http_5xx=%d ws_frames=%d ws_drops=%d\n",
 			prober.httpTotal.Load(), prober.httpUnexpected5xx.Load(),
