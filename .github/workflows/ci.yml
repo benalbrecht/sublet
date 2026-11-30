@@ -186,7 +186,6 @@ jobs:
       - name: Prepare Ubuntu 26.04 host for Sublet
         run: |
           sudo systemctl stop docker.service docker.socket ufw.service || true
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Build and install .deb packages
         run: |
@@ -244,5 +243,6 @@ jobs:
         if: failure()
         run: |
           sudo sublet doctor --probe || true
+          sudo dmesg | grep -i apparmor | tail -n 50 || true
           sudo systemctl status sublet-traefik.service sublet-egress.service sublet-stats.service sublet-nftables.service --no-pager || true
           sudo journalctl -u sublet-traefik.service -u sublet-egress.service -u sublet-stats.service -n 50 --no-pager || true
