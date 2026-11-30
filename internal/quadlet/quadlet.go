@@ -735,7 +735,7 @@ func WriteUnits(unitDir, app string, desired map[string]string) error {
 	if err := validate.AppName(app); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(unitDir, 0o755); err != nil {
+	if err := os.MkdirAll(unitDir, 0o750); err != nil {
 		return fmt.Errorf("mkdir unit dir %q: %w", unitDir, err)
 	}
 	root, err := os.OpenRoot(unitDir)
@@ -868,7 +868,7 @@ func SyncTargetUnits(sd backend.SystemdTarget, app string, desired map[string]st
 		return removedQ, err
 	}
 	removedT, err := SyncUnits(sd.TimerDir(), app, timers, preserve)
-	removed := append(removedQ, removedT...)
+	removed := slices.Concat(removedQ, removedT)
 	slices.Sort(removed)
 	return removed, err
 }

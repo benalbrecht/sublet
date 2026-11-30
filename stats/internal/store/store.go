@@ -97,7 +97,7 @@ func (s *Store) SetArchiveDir(dir string) {
 // Because archived_days is updated in the same transaction as DELETE from hot,
 // uncommitted Parquet files left by a mid-archive crash are never double-counted,
 // and live 1h/24h queries incur zero Parquet I/O. Caller must hold s.mu.RLock.
-func (s *Store) tableSource(tbl string, since, until time.Time) string {
+func (s *Store) tableSource(ctx context.Context, tbl string, since, until time.Time) string {
 	if s.archiveDir == "" {
 		return tbl
 	}
@@ -106,11 +106,11 @@ func (s *Store) tableSource(tbl string, since, until time.Time) string {
 		err  error
 	)
 	if since.IsZero() || until.IsZero() {
-		rows, err = s.db.Query(`SELECT day FROM archived_days WHERE tbl = ? ORDER BY day`, tbl)
+		rows, err = s.db.QueryContext(ctx, `SELECT day FROM archived_days WHERE tbl = ? ORDER BY day`, tbl)
 	} else {
 		sinceDay := since.UTC().Format("2006-01-02")
 		untilDay := until.UTC().Format("2006-01-02")
-		rows, err = s.db.Query(`SELECT day FROM archived_days WHERE tbl = ? AND day >= ? AND day <= ? ORDER BY day`, tbl, sinceDay, untilDay)
+		rows, err = s.db.QueryContext(ctx, `SELECT day FROM archived_days WHERE tbl = ? AND day >= ? AND day <= ? ORDER BY day`, tbl, sinceDay, untilDay)
 	}
 	if err != nil {
 		return tbl
@@ -129,7 +129,7 @@ func (s *Store) tableSource(tbl string, since, until time.Time) string {
 			files = append(files, "'"+escaped+"'")
 		}
 	}
-	if len(files) == 0 {
+	if rows.Err() != nil || len(files) == 0 {
 		return tbl
 	}
 	return fmt.Sprintf("(SELECT * FROM %s UNION ALL SELECT * FROM read_parquet([%s], union_by_name = true))", tbl, strings.Join(files, ", "))
@@ -137,7 +137,7 @@ func (s *Store) tableSource(tbl string, since, until time.Time) string {
 
 // Open opens (or creates) a DuckDB database at dbPath (or ":memory:" for tests)
 // with memory_limit=256MB and threads=2 guardrails applied.
-func Open(dbPath string) (*Store, error) {
+func Open(ctx context.Context, dbPath string) (*Store, error) {
 	if dbPath != "" && dbPath != ":memory:" {
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o750); err != nil {
 			return nil, fmt.Errorf("mkdir db dir: %w", err)
@@ -150,7 +150,7 @@ func Open(dbPath string) (*Store, error) {
 	db := sql.OpenDB(connector)
 	db.SetMaxOpenConns(4)
 
-	writeConn, err := connector.Connect(context.Background())
+	writeConn, err := connector.Connect(ctx)
 	if err != nil {
 		_ = db.Close()
 		_ = connector.Close()
@@ -162,7 +162,7 @@ func Open(dbPath string) (*Store, error) {
 		db:        db,
 		writeConn: writeConn,
 	}
-	if err := s.initSchema(); err != nil {
+	if err := s.initSchema(ctx); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
@@ -175,7 +175,7 @@ func (s *Store) Close() error {
 	defer s.mu.Unlock()
 	var firstErr error
 	if s.writeConn != nil {
-		if err := s.writeConn.Close(); err != nil && firstErr == nil {
+		if err := s.writeConn.Close(); err != nil {
 			firstErr = err
 		}
 		s.writeConn = nil
@@ -195,7 +195,7 @@ func (s *Store) Close() error {
 	return firstErr
 }
 
-func (s *Store) initSchema() error {
+func (s *Store) initSchema(ctx context.Context) error {
 	stmts := []string{
 		`SET memory_limit = '256MB'`,
 		`SET threads = 2`,
@@ -256,7 +256,7 @@ func (s *Store) initSchema() error {
 		)`,
 	}
 	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("duckdb init %q: %w", stmt[:min(40, len(stmt))], err)
 		}
 	}
@@ -365,11 +365,11 @@ func (s *Store) AppendCgroupSamples(rows []CgroupSampleRow) error {
 }
 
 // LoadTailOffsets loads all persisted file-tailer offsets.
-func (s *Store) LoadTailOffsets() (map[string]TailOffset, error) {
+func (s *Store) LoadTailOffsets(ctx context.Context) (map[string]TailOffset, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	rows, err := s.db.Query(`SELECT path, inode, file_offset FROM tail_offsets`)
+	rows, err := s.db.QueryContext(ctx, `SELECT path, inode, file_offset FROM tail_offsets`)
 	if err != nil {
 		return nil, err
 	}
@@ -387,11 +387,12 @@ func (s *Store) LoadTailOffsets() (map[string]TailOffset, error) {
 }
 
 // SaveTailOffset upserts a single file tailer's (inode, offset) state.
-func (s *Store) SaveTailOffset(path string, inode uint64, offset int64) error {
+func (s *Store) SaveTailOffset(ctx context.Context, path string, inode uint64, offset int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	_, err := s.db.Exec(
+	_, err := s.db.ExecContext(
+		ctx,
 		`INSERT OR REPLACE INTO tail_offsets (path, inode, file_offset) VALUES (?, ?, ?)`,
 		path, inode, offset,
 	)
@@ -400,11 +401,35 @@ func (s *Store) SaveTailOffset(path string, inode uint64, offset int64) error {
 
 var archivableTables = []string{"http_requests", "deploys", "app_events", "cgroup_samples"}
 
+func (s *Store) closedDaysBefore(ctx context.Context, tbl string, cutoffDay time.Time) ([]string, error) {
+	dayRows, err := s.db.QueryContext(
+		ctx,
+		fmt.Sprintf(`SELECT DISTINCT strftime(ts, '%%Y-%%m-%%d') FROM %s WHERE ts < ? ORDER BY 1`, tbl),
+		cutoffDay,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer dayRows.Close()
+
+	var days []string
+	for dayRows.Next() {
+		var d string
+		if err := dayRows.Scan(&d); err == nil && d != "" {
+			days = append(days, d)
+		}
+	}
+	if err := dayRows.Err(); err != nil {
+		return nil, err
+	}
+	return days, nil
+}
+
 // ArchiveBefore exports closed UTC calendar days strictly before cutoff's UTC day into
 // ZSTD-compressed <archiveDir>/<table>/YYYY-MM-DD.parquet files. If a day file already
 // exists (e.g., late catch-up logs), hot rows are merged with the existing Parquet file
 // before atomically replacing it, and archived_days + hot DELETE commit in one transaction.
-func (s *Store) ArchiveBefore(archiveDir string, cutoff time.Time) (int, error) {
+func (s *Store) ArchiveBefore(ctx context.Context, archiveDir string, cutoff time.Time) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -414,21 +439,10 @@ func (s *Store) ArchiveBefore(archiveDir string, cutoff time.Time) (int, error) 
 	archived := 0
 
 	for _, tbl := range archivableTables {
-		dayRows, err := s.db.Query(
-			fmt.Sprintf(`SELECT DISTINCT strftime(ts, '%%Y-%%m-%%d') FROM %s WHERE ts < ? ORDER BY 1`, tbl),
-			cutoffDay,
-		)
+		days, err := s.closedDaysBefore(ctx, tbl, cutoffDay)
 		if err != nil {
 			return archived, fmt.Errorf("find closed days for %s: %w", tbl, err)
 		}
-		var days []string
-		for dayRows.Next() {
-			var d string
-			if err := dayRows.Scan(&d); err == nil && d != "" {
-				days = append(days, d)
-			}
-		}
-		_ = dayRows.Close()
 		if len(days) == 0 {
 			continue
 		}
@@ -446,7 +460,8 @@ func (s *Store) ArchiveBefore(archiveDir string, cutoff time.Time) (int, error) 
 			dayEnd := dayStart.Add(24 * time.Hour)
 
 			var count int
-			if err := s.db.QueryRow(
+			if err := s.db.QueryRowContext(
+				ctx,
 				fmt.Sprintf(`SELECT count(*) FROM %s WHERE ts >= ? AND ts < ?`, tbl),
 				dayStart, dayEnd,
 			).Scan(&count); err != nil {
@@ -464,7 +479,7 @@ func (s *Store) ArchiveBefore(archiveDir string, cutoff time.Time) (int, error) 
 
 			// Check if this day was already committed (late catch-up logs): merge to prevent data loss.
 			var alreadyRegistered int
-			_ = s.db.QueryRow(`SELECT count(*) FROM archived_days WHERE tbl = ? AND day = ?`, tbl, dayStr).Scan(&alreadyRegistered)
+			_ = s.db.QueryRowContext(ctx, `SELECT count(*) FROM archived_days WHERE tbl = ? AND day = ?`, tbl, dayStr).Scan(&alreadyRegistered)
 
 			var copySQL string
 			if alreadyRegistered > 0 {
@@ -482,7 +497,7 @@ func (s *Store) ArchiveBefore(archiveDir string, cutoff time.Time) (int, error) 
 					tbl, startLit, endLit, escTmp,
 				)
 			}
-			if _, err := s.db.Exec(copySQL); err != nil {
+			if _, err := s.db.ExecContext(ctx, copySQL); err != nil {
 				_ = os.Remove(tmpFile)
 				return archived, fmt.Errorf("archive %s/%s to parquet: %w", tbl, dayStr, err)
 			}
@@ -491,15 +506,15 @@ func (s *Store) ArchiveBefore(archiveDir string, cutoff time.Time) (int, error) 
 				return archived, fmt.Errorf("rename archived %s/%s parquet: %w", tbl, dayStr, err)
 			}
 
-			tx, err := s.db.Begin()
+			tx, err := s.db.BeginTx(ctx, nil)
 			if err != nil {
 				return archived, fmt.Errorf("begin archive commit tx for %s/%s: %w", tbl, dayStr, err)
 			}
-			if _, err := tx.Exec(`INSERT OR REPLACE INTO archived_days (tbl, day) VALUES (?, ?)`, tbl, dayStr); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO archived_days (tbl, day) VALUES (?, ?)`, tbl, dayStr); err != nil {
 				_ = tx.Rollback()
 				return archived, fmt.Errorf("register archived_days %s/%s: %w", tbl, dayStr, err)
 			}
-			if _, err := tx.Exec(fmt.Sprintf(`DELETE FROM %s WHERE ts >= ? AND ts < ?`, tbl), dayStart, dayEnd); err != nil {
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE ts >= ? AND ts < ?`, tbl), dayStart, dayEnd); err != nil {
 				_ = tx.Rollback()
 				return archived, fmt.Errorf("trim archived %s/%s: %w", tbl, dayStr, err)
 			}
@@ -510,26 +525,20 @@ func (s *Store) ArchiveBefore(archiveDir string, cutoff time.Time) (int, error) 
 		}
 	}
 	if archived > 0 {
-		_, _ = s.db.Exec(`CHECKPOINT`)
+		_, _ = s.db.ExecContext(ctx, `CHECKPOINT`)
 	}
 	return archived, nil
 }
 
-// PruneArchiveBefore removes archived Parquet files and archived_days records strictly
-// older than cutoff's UTC calendar day.
-func (s *Store) PruneArchiveBefore(archiveDir string, cutoff time.Time) (int, error) {
-	if archiveDir == "" {
-		return 0, nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+type expiredDay struct{ tbl, day string }
 
-	cutoffDay := cutoff.UTC().Format("2006-01-02")
-	rows, err := s.db.Query(`SELECT tbl, day FROM archived_days WHERE day < ?`, cutoffDay)
+func (s *Store) listExpiredArchivedDays(ctx context.Context, cutoffDay string) ([]expiredDay, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT tbl, day FROM archived_days WHERE day < ?`, cutoffDay)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	type expiredDay struct{ tbl, day string }
+	defer rows.Close()
+
 	var expired []expiredDay
 	for rows.Next() {
 		var ed expiredDay
@@ -537,13 +546,32 @@ func (s *Store) PruneArchiveBefore(archiveDir string, cutoff time.Time) (int, er
 			expired = append(expired, ed)
 		}
 	}
-	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return expired, nil
+}
+
+// PruneArchiveBefore removes archived Parquet files and archived_days records strictly
+// older than cutoff's UTC calendar day.
+func (s *Store) PruneArchiveBefore(ctx context.Context, archiveDir string, cutoff time.Time) (int, error) {
+	if archiveDir == "" {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cutoffDay := cutoff.UTC().Format("2006-01-02")
+	expired, err := s.listExpiredArchivedDays(ctx, cutoffDay)
+	if err != nil {
+		return 0, err
+	}
 
 	removed := 0
 	for _, ed := range expired {
 		p := filepath.Join(archiveDir, ed.tbl, ed.day+".parquet")
 		_ = os.Remove(p)
-		if _, err := s.db.Exec(`DELETE FROM archived_days WHERE tbl = ? AND day = ?`, ed.tbl, ed.day); err == nil {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM archived_days WHERE tbl = ? AND day = ?`, ed.tbl, ed.day); err == nil {
 			removed++
 		}
 	}

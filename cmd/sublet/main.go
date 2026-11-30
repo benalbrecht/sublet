@@ -59,7 +59,7 @@ type cli struct {
 	sshFactory       func(port int) sshRunner
 	onDomainsChanged func(ctx context.Context, app string, domains []string)
 	doctorRunner     func(ctx context.Context, baseDir string) doctor.Report
-	gitSHADetector   func(dir string) string
+	gitSHADetector   func(ctx context.Context, dir string) string
 	homeDir          func() (string, error)
 	httpClient       *http.Client
 	healthURLFunc    func(port int, healthPath string) string
@@ -94,13 +94,18 @@ func defaultCLI() *cli {
 }
 
 func main() {
+	os.Exit(runMain())
+}
+
+func runMain() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if err := defaultCLI().run(ctx, os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "sublet: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func (c *cli) newFlagSet(name string) *flag.FlagSet {
@@ -500,7 +505,7 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 
 	releaseTag := opts.Tag
 	if releaseTag == "" {
-		releaseTag = c.gitSHADetector(opts.SrcDir)
+		releaseTag = c.gitSHADetector(ctx, opts.SrcDir)
 	}
 	if releaseTag == "" {
 		releaseTag = fmt.Sprintf("r%d", time.Now().UTC().Unix())
@@ -549,7 +554,7 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 		localImg = true
 
 		defer func() {
-			cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer cancel()
 			_, _ = client.Run(cleanCtx, builderTarget, nil, "sublet", "_build", "--cleanup", stageName)
 		}()
@@ -893,8 +898,10 @@ func (c *cli) runDomainHookIfPresent(ctx context.Context, app string, domains []
 	}
 }
 
-func detectGitSHA(dir string) string {
-	cmd := exec.Command("git", "-C", dir, "rev-parse", "--short=7", "HEAD")
+func detectGitSHA(ctx context.Context, dir string) string {
+	gitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(gitCtx, "git", "-C", dir, "rev-parse", "--short=7", "HEAD")
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -1100,6 +1107,7 @@ func (c *cli) runOneOff(ctx context.Context, args []string) error {
 }
 
 func (c *cli) runPassthrough(ctx context.Context, spec backend.Cmd) error {
+	//nolint:gosec // G204: spec is constructed internally by deploy/sshclient helpers
 	cmd := exec.CommandContext(ctx, spec.Name, spec.Args...)
 	if len(spec.Env) > 0 {
 		cmd.Env = append(cmd.Environ(), spec.Env...)
@@ -1242,14 +1250,14 @@ func (c *cli) runInternalPrune(ctx context.Context, args []string) error {
 	var rep *prune.Report
 	switch *role {
 	case "builder":
-		rep, err = prune.PruneBuilder(ctx, b, c.runner, *stageRoot, *maxStageAge)
+		rep, err = prune.Builder(ctx, b, c.runner, *stageRoot, *maxStageAge)
 	case "runtime":
 		store, openErr := state.Open(*baseDir)
 		if openErr != nil {
 			return openErr
 		}
 		defer store.Close()
-		rep, err = prune.PruneRuntime(ctx, b, c.runner, store, *keepN)
+		rep, err = prune.Runtime(ctx, b, c.runner, store, *keepN)
 	default:
 		return fmt.Errorf("invalid --role %q: expected builder or runtime", *role)
 	}
@@ -1283,6 +1291,8 @@ func (c *cli) runDoctor(ctx context.Context, args []string) error {
 		for _, chk := range rep.Checks {
 			tag := "[OK]  "
 			switch chk.Status {
+			case doctor.StatusOK:
+				tag = "[OK]  "
 			case doctor.StatusWarn:
 				tag = "[WARN]"
 			case doctor.StatusFail:

@@ -147,10 +147,10 @@ func TestTraversalRejected(t *testing.T) {
 	}
 	defer store.Close()
 
-	if err := store.WithEnsuredApp("../escape", func(id int) int { return 1 }, func(_ *AppTx) error { return nil }); err == nil {
+	if err := store.WithEnsuredApp("../escape", func(_ int) int { return 1 }, func(_ *AppTx) error { return nil }); err == nil {
 		t.Fatal("expected traversal app name to be rejected")
 	}
-	if err := store.WithEnsuredApp("ok", func(id int) int { return 1 }, func(tx *AppTx) error {
+	if err := store.WithEnsuredApp("ok", func(_ int) int { return 1 }, func(tx *AppTx) error {
 		if _, _, err := tx.EnsureVolumeDir("../escape"); err == nil {
 			t.Fatal("expected traversal volume name to be rejected")
 		}

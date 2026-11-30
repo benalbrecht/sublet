@@ -65,6 +65,7 @@ type Store struct {
 // never fail with EACCES when they lack write permission.
 func Open(telemetryDir string) (*Store, error) {
 	if _, err := os.Stat(telemetryDir); errors.Is(err, os.ErrNotExist) {
+		//nolint:gosec // G301: telemetry root requires 0755 traverse for sublet-runtime and sublet-stats
 		if mkErr := os.MkdirAll(telemetryDir, 0o755); mkErr != nil {
 			return nil, fmt.Errorf("mkdir telemetry dir %q: %w", telemetryDir, mkErr)
 		}

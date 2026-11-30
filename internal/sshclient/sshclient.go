@@ -145,9 +145,11 @@ func (c *Client) SyncSource(ctx context.Context, target, localDir, remoteDir str
 		return 0, fmt.Errorf("prepare remote src dir %q: %w", remoteDir, err)
 	}
 
-	sshCmd := "ssh"
+	var sshCmd strings.Builder
+	sshCmd.WriteString("ssh")
 	for _, opt := range c.SSHOptions() {
-		sshCmd += " " + ShellQuote(opt)
+		sshCmd.WriteByte(' ')
+		sshCmd.WriteString(ShellQuote(opt))
 	}
 
 	args := []string{
@@ -166,7 +168,7 @@ func (c *Client) SyncSource(ctx context.Context, target, localDir, remoteDir str
 	}
 	src := strings.TrimSuffix(localDir, string(filepath.Separator)) + string(filepath.Separator)
 	dst := fmt.Sprintf("%s:%s/", target, strings.TrimSuffix(remoteDir, "/"))
-	args = append(args, "-e", sshCmd, "--", src, dst)
+	args = append(args, "-e", sshCmd.String(), "--", src, dst)
 
 	start := time.Now()
 	if _, err := c.runner().Run(ctx, backend.Cmd{

@@ -59,7 +59,7 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		if _, err := quadlet.SyncTargetUnits(sd, app, map[string]string{}, nil); err != nil {
 			return fail("quadlet", fmt.Errorf("remove quadlet units: %w", err))
 		}
-		if _, err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
 			return fail("daemon_reload", fmt.Errorf("systemd daemon-reload: %w", err))
 		}
 		// Delete app_<app>_net Podman network on remove (kept on `stop`, removed on `rm`).
@@ -142,12 +142,12 @@ func (e *Engine) stopUnitFilesOrdered(ctx context.Context, sd backend.SystemdTar
 		}
 	}
 	for _, u := range timers {
-		_, _ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("disable", "--now", u))
+		_ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("disable", "--now", u))
 	}
 	for _, u := range containers {
-		_, _ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("stop", u))
+		_ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("stop", u))
 	}
 	for _, u := range networks {
-		_, _ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("stop", u))
+		_ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("stop", u))
 	}
 }

@@ -3,6 +3,7 @@ package ingest
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -40,8 +41,8 @@ type Tailer struct {
 }
 
 // NewTailer creates a Tailer and loads persisted offsets from st.
-func NewTailer(telemetryDir string, st *store.Store) (*Tailer, error) {
-	offsets, err := st.LoadTailOffsets()
+func NewTailer(ctx context.Context, telemetryDir string, st *store.Store) (*Tailer, error) {
+	offsets, err := st.LoadTailOffsets(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -55,7 +56,7 @@ func NewTailer(telemetryDir string, st *store.Store) (*Tailer, error) {
 
 // PollOnce reads bounded newly appended lines across telemetry files, flushes micro-batches
 // via DuckDB's Appender, and commits updated file offsets ONLY after all appends succeed.
-func (t *Tailer) PollOnce() (bool, error) {
+func (t *Tailer) PollOnce(ctx context.Context) (bool, error) {
 	batch := t.readPending()
 
 	if err := t.Store.AppendHTTPRequests(batch.httpRows); err != nil {
@@ -71,7 +72,7 @@ func (t *Tailer) PollOnce() (bool, error) {
 	// Commit tentative offsets only after every DuckDB append flush succeeded.
 	for _, off := range batch.offsets {
 		t.offsets[off.Path] = off
-		if err := t.Store.SaveTailOffset(off.Path, off.Inode, off.Offset); err != nil {
+		if err := t.Store.SaveTailOffset(ctx, off.Path, off.Inode, off.Offset); err != nil {
 			return false, err
 		}
 	}

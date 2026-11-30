@@ -53,10 +53,10 @@ type podmanImageJSON struct {
 	Created int64    `json:"Created"`
 }
 
-// PruneBuilder keeps the newest built image tag per app (so --layers cache stays warm),
+// Builder keeps the newest built image tag per app (so --layers cache stays warm),
 // removes older tags, runs `podman image prune -f` for dangling build layers, and deletes
 // orphaned `/srv/sublet/oci-stage/*` directories older than maxStageAge.
-func PruneBuilder(ctx context.Context, b backend.Backend, runner backend.Runner, stageRoot string, maxStageAge time.Duration) (*Report, error) {
+func Builder(ctx context.Context, b backend.Backend, runner backend.Runner, stageRoot string, maxStageAge time.Duration) (*Report, error) {
 	started := time.Now()
 	if runner == nil {
 		runner = backend.ExecRunner{}
@@ -123,10 +123,10 @@ func PruneBuilder(ctx context.Context, b backend.Backend, runner backend.Runner,
 	return rep, nil
 }
 
-// PruneRuntime keeps each app's active image plus its last keepRollbackN release tags
+// Runtime keeps each app's active image plus its last keepRollbackN release tags
 // (plus a grace window for images pulled by concurrent in-flight deploys), removes older
 // `localhost/sublet-*` tags, prunes dangling images, and removes orphaned per-app secrets.
-func PruneRuntime(ctx context.Context, b backend.Backend, runner backend.Runner, store *state.Store, keepRollbackN int) (*Report, error) {
+func Runtime(ctx context.Context, b backend.Backend, runner backend.Runner, store *state.Store, keepRollbackN int) (*Report, error) {
 	return pruneRuntimeAt(ctx, b, runner, store, keepRollbackN, time.Now(), DefaultImageGraceWindow)
 }
 

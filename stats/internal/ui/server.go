@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -211,11 +212,13 @@ func (s *Server) ensureSessionCookie(w http.ResponseWriter, r *http.Request) str
 		return c.Value
 	}
 	sid := newRandomToken()
+	//nolint:gosec // G124: Secure is set dynamically for HTTPS/reverse-proxy requests; plain localhost SSH tunnels are supported
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    sid,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
 		SameSite: http.SameSiteLaxMode,
 	})
 	return sid
@@ -253,12 +256,13 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	//nolint:contextcheck // templ components accept ctx in Render(), not in their constructor
 	if err := Page(tabID, view).Render(r.Context(), w); err != nil {
 		slog.Debug("render index failed", "err", err)
 	}
 }
 
-func (s *Server) handleDatastarJS(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDatastarJS(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	_, _ = w.Write(datastarJS)
@@ -307,6 +311,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 		renderBuf.Reset()
+		//nolint:contextcheck // templ components accept ctx in Render(), not in their constructor
 		if err := DashboardMain(view).Render(streamCtx, &renderBuf); err != nil {
 			slog.Error("stream render failed", "err", err)
 			return false
@@ -394,7 +399,7 @@ func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write([]byte(`{"status":"ok"}` + "\n"))
 }

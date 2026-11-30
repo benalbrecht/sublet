@@ -135,11 +135,11 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	}
 
 	// Prune Parquet inputs to the requested [since, now] range (0 Parquet files for live 1h/24h windows).
-	httpSrc := s.tableSource("http_requests", since, now)
-	deploysSrc := s.tableSource("deploys", since, now)
-	allDeploysSrc := s.tableSource("deploys", time.Time{}, time.Time{})
-	eventsSrc := s.tableSource("app_events", since, now)
-	cgroupSrc := s.tableSource("cgroup_samples", since, now)
+	httpSrc := s.tableSource(ctx, "http_requests", since, now)
+	deploysSrc := s.tableSource(ctx, "deploys", since, now)
+	allDeploysSrc := s.tableSource(ctx, "deploys", time.Time{}, time.Time{})
+	eventsSrc := s.tableSource(ctx, "app_events", since, now)
+	cgroupSrc := s.tableSource(ctx, "cgroup_samples", since, now)
 
 	// 1. Known apps across all active sources.
 	appRows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
@@ -152,13 +152,16 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	if err != nil {
 		return nil, fmt.Errorf("query known apps: %w", err)
 	}
+	defer appRows.Close()
 	for appRows.Next() {
 		var a string
 		if err := appRows.Scan(&a); err == nil {
 			view.KnownApps = append(view.KnownApps, a)
 		}
 	}
-	_ = appRows.Close()
+	if err := appRows.Err(); err != nil {
+		return nil, fmt.Errorf("scan known apps: %w", err)
+	}
 
 	// Build reusable WHERE clause for http_requests bounded strictly to [since, now].
 	unfilteredWhere := `ts >= ? AND ts <= ?`
@@ -171,12 +174,14 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	httpWhere := unfilteredWhere
 	httpArgs := slices.Clone(unfilteredArgs)
 	if f.HideBots {
+		//nolint:gosec // G101: SQL filter clause, not credentials
 		httpWhere += ` AND ua_class != 'bot'`
 	}
 
 	// 2. Summary KPIs (visitor_hash ignores empty strings; BotPct reflects the unfiltered window).
 	var total, visitors, err5xx int64
 	var p50, p95, p99 float64
+	//nolint:gosec // G201: table source and WHERE clause are internal constants; values are bound via ?
 	sumQ := fmt.Sprintf(`
 		SELECT
 			count(*),
@@ -190,6 +195,7 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 		return nil, fmt.Errorf("query summary: %w", err)
 	}
 	var allReqs, botReqs int64
+	//nolint:gosec // G201: table source and WHERE clause are internal constants; values are bound via ?
 	botQ := fmt.Sprintf(`
 		SELECT count(*), coalesce(sum(CASE WHEN ua_class = 'bot' THEN 1 ELSE 0 END), 0)
 		FROM %s WHERE %s`, httpSrc, unfilteredWhere)
@@ -213,6 +219,7 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 
 	// 3. Time-bucketed traffic & latency series (filled to complete grid for smooth SVG rendering).
 	stepSecs := int64(step.Seconds())
+	//nolint:gosec // G201: table source, bucket step, and WHERE clause are internal; values are bound via ?
 	bucketQ := fmt.Sprintf(`
 		SELECT
 			to_timestamp(floor(epoch(ts) / %d) * %d)::TIMESTAMP AS b,
@@ -226,6 +233,7 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	if err != nil {
 		return nil, fmt.Errorf("query buckets: %w", err)
 	}
+	defer bRows.Close()
 	byEpoch := map[int64]TimeBucket{}
 	for bRows.Next() {
 		var tb TimeBucket
@@ -235,7 +243,9 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 			byEpoch[key] = tb
 		}
 	}
-	_ = bRows.Close()
+	if err := bRows.Err(); err != nil {
+		return nil, fmt.Errorf("scan buckets: %w", err)
+	}
 
 	startBucket := (since.Unix() / stepSecs) * stepSecs
 	endBucket := (now.Unix() / stepSecs) * stepSecs
@@ -248,9 +258,11 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	}
 
 	// 4. Deploy count & bucketed chart markers in window (bounded to <= ~61 markers).
+	//nolint:gosec // G101: SQL filter clause, not credentials
 	depWhere := `ts >= ? AND ts <= ?`
 	depArgs := []any{since, now}
 	if f.App != "" {
+		//nolint:gosec // G101: SQL filter clause, not credentials
 		depWhere += ` AND app = ?`
 		depArgs = append(depArgs, f.App)
 	}
@@ -272,6 +284,7 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	if err != nil {
 		return nil, fmt.Errorf("query deploy markers: %w", err)
 	}
+	defer dRows.Close()
 	var totalDeploys int64
 	for dRows.Next() {
 		var dm DeployMarker
@@ -293,7 +306,9 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 			view.DeployMarkers = append(view.DeployMarkers, dm)
 		}
 	}
-	_ = dRows.Close()
+	if err := dRows.Err(); err != nil {
+		return nil, fmt.Errorf("scan deploy markers: %w", err)
+	}
 	view.Summary.DeployCount = totalDeploys
 
 	// 5. Per-app fleet stats (HTTP + latest cgroup snapshot RAM + windowed OOM kills).
@@ -314,6 +329,7 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	if err != nil {
 		return nil, fmt.Errorf("query per-app http: %w", err)
 	}
+	defer aRows.Close()
 	for aRows.Next() {
 		var appName, slot string
 		var reqs, errs int64
@@ -333,7 +349,9 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 			as.ActiveSlot = slot
 		}
 	}
-	_ = aRows.Close()
+	if err := aRows.Err(); err != nil {
+		return nil, fmt.Errorf("scan per-app http: %w", err)
+	}
 
 	// Live RAM gauge: sum memory_bytes ONLY across services seen in each app's most recent
 	// cgroup poll snapshot (within 60s of the app's latest sample) so stopped blue/green slots
@@ -373,6 +391,7 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	if err != nil {
 		return nil, fmt.Errorf("query cgroup stats: %w", err)
 	}
+	defer cgRows.Close()
 	for cgRows.Next() {
 		var appName string
 		var memBytes, ooms int64
@@ -383,7 +402,9 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 			}
 		}
 	}
-	_ = cgRows.Close()
+	if err := cgRows.Err(); err != nil {
+		return nil, fmt.Errorf("scan cgroup stats: %w", err)
+	}
 
 	for _, as := range appMap {
 		view.AppStats = append(view.AppStats, *as)
@@ -407,13 +428,16 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	if err != nil {
 		return nil, fmt.Errorf("query top paths: %w", err)
 	}
+	defer pRows.Close()
 	for pRows.Next() {
 		var ps PathStat
 		if err := pRows.Scan(&ps.App, &ps.Path, &ps.Requests, &ps.Error5xx, &ps.P95MS); err == nil {
 			view.TopPaths = append(view.TopPaths, ps)
 		}
 	}
-	_ = pRows.Close()
+	if err := pRows.Err(); err != nil {
+		return nil, fmt.Errorf("scan top paths: %w", err)
+	}
 
 	// 7. Recent deploys.
 	rdWhere := `1=1`
@@ -428,6 +452,7 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	if err != nil {
 		return nil, fmt.Errorf("query recent deploys: %w", err)
 	}
+	defer rdRows.Close()
 	for rdRows.Next() {
 		var dr DeployRow
 		if err := rdRows.Scan(
@@ -438,7 +463,9 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 			view.RecentDeploys = append(view.RecentDeploys, dr)
 		}
 	}
-	_ = rdRows.Close()
+	if err := rdRows.Err(); err != nil {
+		return nil, fmt.Errorf("scan recent deploys: %w", err)
+	}
 
 	// 8. Recent app wide events.
 	evWhere := `ts >= ? AND ts <= ?`
@@ -453,13 +480,16 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	if err != nil {
 		return nil, fmt.Errorf("query recent events: %w", err)
 	}
+	defer evRows.Close()
 	for evRows.Next() {
 		var er AppEventRow
 		if err := evRows.Scan(&er.Timestamp, &er.App, &er.Role, &er.Stream, &er.Event, &er.Level, &er.Message, &er.Attrs); err == nil {
 			view.RecentEvents = append(view.RecentEvents, er)
 		}
 	}
-	_ = evRows.Close()
+	if err := evRows.Err(); err != nil {
+		return nil, fmt.Errorf("scan recent events: %w", err)
+	}
 
 	return view, nil
 }
