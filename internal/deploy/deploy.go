@@ -72,7 +72,6 @@ type Engine struct {
 	EgressSocketDir    string // optional override for host UDS directory
 	EgressRootfsDir    string // optional override for sidecar empty rootfs
 	EgressSubletBin    string // optional override for static sublet binary
-	EgressUIDMapDir    string // optional override for uidmap.json dir (defaults to <Store.BaseDir>/egress)
 }
 
 const (
@@ -106,10 +105,11 @@ type deployPlan struct {
 	volDir         string
 	routeCfg       traefik.RouteConfig
 	egressSpec     *egress.AppSidecarSpec
+	egressChanged  bool
 	candidateUnits map[string]string
 	fullUnits      map[string]string
-	prevWebUnit    []byte // saved before overwriting in recreate mode for auto_rollback
-	prevRoute      []byte // saved before pre-bounce retry write in recreate mode for auto_rollback
+	prevUnits      map[string]string // full on-disk unit snapshot captured before Phase 2 for transactional rollback
+	prevRoute      []byte            // saved before pre-bounce retry write in recreate mode for auto_rollback
 }
 
 // runCmd executes cmd with an explicit deadline (respecting any tighter parent deadline)
@@ -330,13 +330,13 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 	}
 
 	sd := e.Backend.Systemd()
-	var (
-		prior       priorState
-		prevWebUnit []byte
-	)
+	prevUnits, err := quadlet.ReadAllTargetUnits(sd, m.App)
+	if err != nil {
+		return nil, "quadlet", fmt.Errorf("snapshot existing units: %w", err)
+	}
+	var prior priorState
 	if !firstDeploy {
-		if raw, err := quadlet.ReadUnit(sd.UnitDir, quadlet.WebUnitFile(m.App, oldSlot)); err == nil && len(raw) > 0 {
-			prevWebUnit = raw
+		if prevWeb := prevUnits[quadlet.WebUnitFile(m.App, oldSlot)]; prevWeb != "" {
 			if meta.EffectiveStatus() == state.StatusStopped {
 				prior = priorStopped
 			} else {
@@ -344,6 +344,9 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 			}
 		}
 	}
+
+	egFile := quadlet.EgressUnitFile(m.App)
+	egChanged := egressSpec != nil && prevUnits[egFile] != candUnits[egFile]
 
 	routeCfg := traefik.RouteConfig{
 		App:          m.App,
@@ -370,14 +373,15 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		volDir:         volDir,
 		routeCfg:       routeCfg,
 		egressSpec:     egressSpec,
+		egressChanged:  egChanged,
 		candidateUnits: candUnits,
 		fullUnits:      fullUnits,
-		prevWebUnit:    prevWebUnit,
+		prevUnits:      prevUnits,
 	}, "", nil
 }
 
 func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
-	// Write ONLY pre-cutover candidate units (network, addons, candidate web slot).
+	// Write ONLY pre-cutover candidate units (network, egress sidecar, addons, candidate web slot).
 	// Existing workers, cron timers, and the live blue-green web slot stay untouched on disk.
 	if err := quadlet.WriteUnits(p.sd.UnitDir, p.m.App, p.candidateUnits); err != nil {
 		return "quadlet", fmt.Errorf("write candidate quadlets: %w", err)
@@ -390,13 +394,22 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 	}
 	ev.DaemonReloadMS = time.Since(reloadStart).Milliseconds()
 
-	if err := e.syncEgressUIDMap(p.egressSpec != nil); err != nil {
-		e.rollbackPreStart(ctx, p)
-		return "egress", fmt.Errorf("sync egress uidmap: %w", err)
-	}
-
 	if p.egressSpec != nil {
-		if err := e.resetAndStart(ctx, p.sd, "restart", quadlet.EgressServiceName(p.m.App)); err != nil {
+		// Ensure uidmap.json is present under .alloc.lock (backfills upgraded hosts whose
+		// apps were allocated before state.Store maintained uidmap.json).
+		if e.Store != nil {
+			if err := e.Store.SyncEgressUIDMap(); err != nil {
+				e.rollbackPreStart(ctx, p)
+				return "egress", fmt.Errorf("sync egress uidmap: %w", err)
+			}
+		}
+		// Only restart an already-existing egress sidecar when its rendered unit actually changed;
+		// unchanged sidecars use idempotent "start" so blue/green deploys never sever live egress connections.
+		egAction := "start"
+		if p.egressChanged && p.prevUnits[quadlet.EgressUnitFile(p.m.App)] != "" {
+			egAction = "restart"
+		}
+		if err := e.resetAndStart(ctx, p.sd, egAction, quadlet.EgressServiceName(p.m.App)); err != nil {
 			e.rollbackPreStart(ctx, p)
 			return "egress", fmt.Errorf("start egress sidecar: %w", err)
 		}
@@ -429,22 +442,48 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 	}
 }
 
-func (e *Engine) rollbackPreStart(ctx context.Context, p *deployPlan) {
-	switch {
-	case p.strat == manifest.StrategyBlueGreen || p.prior == priorNone:
-		_ = e.cleanupFailedSlot(ctx, p.sd, p.m.App, p.targetSlot)
-	default: // StrategyRecreate with priorStopped or priorRunning
-		_ = quadlet.WriteUnits(p.sd.UnitDir, p.m.App, map[string]string{
-			quadlet.WebUnitFile(p.m.App, p.targetSlot): string(p.prevWebUnit),
-		})
-		_ = e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload"))
+// restoreUnitSnapshot transactionally restores the exact pre-deploy unit set on disk,
+// stopping and removing any newly introduced units (candidate web slot, egress sidecar,
+// network) and restarting a restored egress sidecar if Phase 2 had modified it.
+func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
+	var added []string
+	for name := range p.candidateUnits {
+		if _, existed := p.prevUnits[name]; !existed {
+			added = append(added, name)
+		}
 	}
+	slices.Sort(added)
+	if len(added) > 0 {
+		e.stopUnitFilesOrdered(ctx, p.sd, added)
+	}
+
+	_, syncErr := quadlet.SyncTargetUnits(p.sd, p.m.App, p.prevUnits, nil)
+	reloadErr := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload"))
+
+	var netErr error
+	netFile := quadlet.NetworkUnitFile(p.m.App)
+	if _, existed := p.prevUnits[netFile]; !existed {
+		if _, staged := p.candidateUnits[netFile]; staged {
+			netErr = e.Backend.RemoveNetwork(ctx, p.m.App)
+		}
+	}
+
+	var egErr error
+	egFile := quadlet.EgressUnitFile(p.m.App)
+	if p.egressChanged && p.prevUnits[egFile] != "" && p.prior == priorRunning {
+		egErr = e.resetAndStart(ctx, p.sd, "restart", quadlet.EgressServiceName(p.m.App))
+	}
+	return errors.Join(syncErr, reloadErr, netErr, egErr)
+}
+
+func (e *Engine) rollbackPreStart(ctx context.Context, p *deployPlan) {
+	_ = e.restoreUnitSnapshot(ctx, p)
 }
 
 func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
 	targetSvc := quadlet.WebServiceName(p.m.App, p.targetSlot)
 	if err := e.resetAndStart(ctx, p.sd, "start", targetSvc); err != nil {
-		_ = e.cleanupFailedSlot(ctx, p.sd, p.m.App, p.targetSlot)
+		_ = e.restoreUnitSnapshot(ctx, p)
 		return "start", fmt.Errorf("start %s: %w", targetSvc, err)
 	}
 
@@ -453,7 +492,7 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 	ev.HealthcheckMS = time.Since(hcStart).Milliseconds()
 	ev.HealthcheckAttempts = attempts
 	if err != nil {
-		_ = e.cleanupFailedSlot(ctx, p.sd, p.m.App, p.targetSlot)
+		_ = e.restoreUnitSnapshot(ctx, p)
 		return "healthcheck", fmt.Errorf("healthcheck failed for %s (previous slot untouched): %w", targetSvc, err)
 	}
 	return "", nil
@@ -499,19 +538,14 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 	switch {
 	case p.prior == priorNone:
 		_ = e.Traefik.RemoveApp(p.m.App)
-		_ = e.cleanupFailedSlot(ctx, p.sd, p.m.App, p.targetSlot)
+		_ = e.restoreUnitSnapshot(ctx, p)
 		return cause
 
 	case p.m.EffectiveAutoRollback():
 		svc := quadlet.WebServiceName(p.m.App, p.targetSlot)
 		_ = e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("stop", svc))
-		if err := quadlet.WriteUnits(p.sd.UnitDir, p.m.App, map[string]string{
-			quadlet.WebUnitFile(p.m.App, p.targetSlot): string(p.prevWebUnit),
-		}); err != nil {
-			return fmt.Errorf("%w (auto-rollback write unit failed: %w)", cause, err)
-		}
-		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
-			return fmt.Errorf("%w (auto-rollback daemon-reload failed: %w)", cause, err)
+		if err := e.restoreUnitSnapshot(ctx, p); err != nil {
+			return fmt.Errorf("%w (auto-rollback restore units failed: %w)", cause, err)
 		}
 		if p.prior == priorRunning {
 			if err := e.resetAndStart(ctx, p.sd, "start", svc); err != nil {
@@ -527,11 +561,12 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 
 	default:
 		// auto_rollback = false: enforce the full StatusFailed invariant — remove Traefik route,
-		// stop all running app units (workers/cron/addons/web), and remove the broken web Quadlet
-		// so neither the broken image nor old workers/timers remain active or auto-boot on reboot.
+		// stop all running app units (workers/cron/addons/egress/web), and remove all app Quadlets
+		// so neither the broken image nor sidecars/workers/timers remain active or auto-boot on reboot.
 		_ = e.Traefik.RemoveApp(p.m.App)
 		_ = e.stopExistingAppUnits(ctx, p.sd, p.m.App)
-		_ = e.cleanupFailedSlot(ctx, p.sd, p.m.App, p.targetSlot)
+		_, _ = quadlet.SyncTargetUnits(p.sd, p.m.App, map[string]string{}, nil)
+		_ = e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload"))
 		_ = p.meta.Apply(state.EventRecreateFailNoRollback)
 		_ = tx.SaveMeta(p.meta)
 		return fmt.Errorf("%w (auto_rollback=false: app marked failed, all units stopped, and route removed; fix and redeploy or run `sublet rollback`)", cause)
@@ -541,7 +576,7 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *deployPlan) (string, error) {
 	if err := e.Traefik.WriteApp(p.routeCfg); err != nil {
 		if p.strat == manifest.StrategyBlueGreen || p.prior != priorRunning {
-			_ = e.cleanupFailedSlot(context.WithoutCancel(ctx), p.sd, p.m.App, p.targetSlot)
+			_ = e.restoreUnitSnapshot(context.WithoutCancel(ctx), p)
 		}
 		return "traefik", fmt.Errorf("write traefik route: %w", err)
 	}
@@ -752,13 +787,6 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (e *Engine) cleanupFailedSlot(ctx context.Context, sd backend.SystemdTarget, app string, slot state.Slot) error {
-	stopErr := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("stop", quadlet.WebServiceName(app, slot)))
-	rmErr := quadlet.RemoveUnit(sd.UnitDir, quadlet.WebUnitFile(app, slot))
-	reloadErr := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload"))
-	return errors.Join(stopErr, rmErr, reloadErr)
-}
-
 func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, meta *state.Meta, imgUID, imgGID int) error {
 	// Identify volumes used by web/workers/cron vs addon-only volumes so addon volumes
 	// never inherit the web image's UID/GID.
@@ -841,33 +869,6 @@ func (e *Engine) loadEgressSpec(app string) (*egress.AppSidecarSpec, error) {
 		return nil, err
 	}
 	return cfg.SpecForApp(app), nil
-}
-
-func (e *Engine) syncEgressUIDMap(required bool) error {
-	if e.Store == nil {
-		return nil
-	}
-	apps, err := e.Store.ListApps()
-	if err != nil {
-		if required {
-			return err
-		}
-		return nil
-	}
-	offsets := make(map[string]int, len(apps))
-	for _, a := range apps {
-		if a.UIDOffset >= 1 {
-			offsets[a.App] = a.UIDOffset
-		}
-	}
-	dir := cmp.Or(e.EgressUIDMapDir, filepath.Join(e.Store.BaseDir(), "egress"))
-	if err := egress.WriteUIDMap(dir, offsets); err != nil {
-		if required {
-			return err
-		}
-		return nil
-	}
-	return nil
 }
 
 func (e *Engine) oneOffContainerArgs(m *manifest.Manifest, meta *state.Meta, image, volDir string, interactive, hasEgress bool, cmdArgs []string) []string {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/manifest"
+	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
@@ -86,12 +87,14 @@ func (e *Engine) RunCommand(app string, interactive bool, cmdArgs []string) (bac
 		return backend.Cmd{}, err
 	}
 
-	egSpec, err := e.loadEgressSpec(m.App)
-	if err != nil {
-		return backend.Cmd{}, err
-	}
+	// Use the app's deployed network topology on disk (not live egress.toml) so editing
+	// egress.toml before redeploying never breaks `sublet run` with a missing Podman network.
+	sd := e.Backend.Systemd()
+	netUnit, netErr := quadlet.ReadUnit(sd.UnitDir, quadlet.NetworkUnitFile(m.App))
+	hasDeployedEgressNet := netErr == nil && len(netUnit) > 0
+
 	volDir := filepath.Join(e.Store.BaseDir(), "apps", m.App, "volumes")
-	args := e.oneOffContainerArgs(m, meta, meta.ActiveImage, volDir, interactive, egSpec != nil, cmdArgs)
+	args := e.oneOffContainerArgs(m, meta, meta.ActiveImage, volDir, interactive, hasDeployedEgressNet, cmdArgs)
 	return backend.Cmd{
 		Name: "podman",
 		Args: args,

@@ -2,9 +2,11 @@ package state
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,7 +19,17 @@ import (
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
-const BasePort = 18000
+const (
+	BasePort = 18000
+	// MaxAppID is the upper bound for monotonic app ID allocation (1..1000),
+	// matching sublet-runtime's 65,536,000 subordinate UID pool (1,000 x 65,536 slices)
+	// and keeping app loopback ports strictly within [MinAppPort, MaxAppPort] (18002..20001).
+	MaxAppID = 1000
+	// MinAppPort is the lowest loopback port allocated to app web slots.
+	MinAppPort = BasePort + 2
+	// MaxAppPort is the highest loopback port allocated to app web slots.
+	MaxAppPort = BasePort + 2*MaxAppID + 1
+)
 
 // Slot identifies one of an app's two blue/green loopback ports and web Quadlet slots.
 type Slot string
@@ -108,6 +120,12 @@ func (m *Meta) InactiveSlot() (Slot, int) {
 type Store struct {
 	baseDir string
 	root    *os.Root
+	// EgressUIDMapDir optionally overrides where uidmap.json is written.
+	// When empty, Store writes egress/uidmap.json inside its *os.Root (<baseDir>/egress/uidmap.json).
+	EgressUIDMapDir string
+	// PortAvailable optionally overrides the 127.0.0.1 TCP bind-probe used when allocating
+	// PortA/PortB under .alloc.lock. When nil, a live loopback listen probe is performed.
+	PortAvailable func(port int) bool
 }
 
 // AppTx is a lock-capability handle representing a held per-app exclusive flock.
@@ -267,7 +285,11 @@ func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool
 		return nil, false, err
 	}
 
-	nextID, err := s.nextFreeIDLocked()
+	allocSt, err := s.loadAllocStateLocked()
+	if err != nil {
+		return nil, false, err
+	}
+	nextID, portA, portB, nextAllocSt, err := s.allocateIDAndPortsLocked(allocSt)
 	if err != nil {
 		return nil, false, err
 	}
@@ -276,8 +298,8 @@ func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool
 		App:           app,
 		ID:            nextID,
 		UIDOffset:     uidOffsetFn(nextID),
-		PortA:         BasePort + 2*nextID,
-		PortB:         BasePort + 2*nextID + 1,
+		PortA:         portA,
+		PortB:         portB,
 		ActiveSlot:    SlotBlue,
 		Status:        StatusUndeployed,
 		ActiveSecrets: map[string]string{},
@@ -291,21 +313,39 @@ func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool
 	if err := s.saveMetaUnlocked(meta); err != nil {
 		return nil, false, err
 	}
+	nextAllocSt.UIDGen++
+	if err := s.saveAllocStateLocked(nextAllocSt); err != nil {
+		return nil, false, err
+	}
+	if err := s.writeUIDMapLocked(nextAllocSt.UIDGen); err != nil {
+		return nil, false, err
+	}
 	return meta, true, nil
 }
 
-func (s *Store) nextFreeIDLocked() (int, error) {
+func defaultPortAvailable(port int) bool {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
+}
+
+func (s *Store) allocateIDAndPortsLocked(st allocState) (id, portA, portB int, updated allocState, err error) {
 	f, err := s.root.Open("apps")
 	if err != nil {
-		return 0, fmt.Errorf("open apps dir: %w", err)
+		return 0, 0, 0, allocState{}, fmt.Errorf("open apps dir: %w", err)
 	}
 	defer f.Close()
 
 	entries, err := f.ReadDir(-1)
 	if err != nil {
-		return 0, fmt.Errorf("readdir apps: %w", err)
+		return 0, 0, 0, allocState{}, fmt.Errorf("readdir apps: %w", err)
 	}
-	used := make(map[int]struct{}, len(entries))
+	usedIDs := make(map[int]struct{}, len(entries))
+	usedPorts := make(map[int]struct{}, len(entries)*2)
 	for _, e := range entries {
 		if !e.IsDir() || validate.AppName(e.Name()) != nil {
 			continue
@@ -315,15 +355,74 @@ func (s *Store) nextFreeIDLocked() (int, error) {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			return 0, fmt.Errorf("read meta for %q: %w", e.Name(), err)
+			return 0, 0, 0, allocState{}, fmt.Errorf("read meta for %q: %w", e.Name(), err)
 		}
-		used[meta.ID] = struct{}{}
-	}
-	for id := 1; ; id++ {
-		if _, exists := used[id]; !exists {
-			return id, nil
+		usedIDs[meta.ID] = struct{}{}
+		if meta.PortA > 0 {
+			usedPorts[meta.PortA] = struct{}{}
+		}
+		if meta.PortB > 0 {
+			usedPorts[meta.PortB] = struct{}{}
 		}
 	}
+
+	// 1. Monotonic ID allocation with wraparound across [1, MaxAppID].
+	startID := st.NextID
+	if startID < 1 || startID > MaxAppID {
+		startID = 1
+	}
+	chosenID := 0
+	for i := range MaxAppID {
+		cand := ((startID - 1 + i) % MaxAppID) + 1
+		if _, exists := usedIDs[cand]; !exists {
+			chosenID = cand
+			break
+		}
+	}
+	if chosenID == 0 {
+		return 0, 0, 0, allocState{}, fmt.Errorf("app ID pool exhausted (max %d concurrent apps)", MaxAppID)
+	}
+
+	// 2. Decoupled even/odd port pair allocation across [MinAppPort, MaxAppPort] with
+	// live loopback bind-probe so ports occupied by foreign host services are skipped.
+	portAvail := s.PortAvailable
+	if portAvail == nil {
+		portAvail = defaultPortAvailable
+	}
+	numPairs := (MaxAppPort - MinAppPort + 1) / 2
+	startPairIdx := 0
+	if st.NextPort >= MinAppPort && st.NextPort <= MaxAppPort-1 && st.NextPort%2 == 0 {
+		startPairIdx = (st.NextPort - MinAppPort) / 2
+	}
+	chosenPortA := 0
+	for i := range numPairs {
+		pairIdx := (startPairIdx + i) % numPairs
+		pA := MinAppPort + 2*pairIdx
+		pB := pA + 1
+		if _, usedA := usedPorts[pA]; usedA {
+			continue
+		}
+		if _, usedB := usedPorts[pB]; usedB {
+			continue
+		}
+		if !portAvail(pA) || !portAvail(pB) {
+			continue
+		}
+		chosenPortA = pA
+		break
+	}
+	if chosenPortA == 0 {
+		return 0, 0, 0, allocState{}, fmt.Errorf("no free loopback port pair available in %d..%d", MinAppPort, MaxAppPort)
+	}
+
+	updated = st
+	updated.NextID = (chosenID % MaxAppID) + 1
+	nextPort := chosenPortA + 2
+	if nextPort > MaxAppPort-1 {
+		nextPort = MinAppPort
+	}
+	updated.NextPort = nextPort
+	return chosenID, chosenPortA, chosenPortA + 1, updated, nil
 }
 
 // LoadMeta reads apps/<app>/meta.toml through *os.Root.
@@ -482,6 +581,9 @@ func (s *Store) WithPurgingApp(app string, fn func(tx *AppTx) error) error {
 	if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
 		return fmt.Errorf("purge app %q: %w", app, err)
 	}
+	if err := s.bumpAndWriteUIDMapLocked(); err != nil {
+		return fmt.Errorf("update uidmap after purging %q: %w", app, err)
+	}
 	return nil
 }
 
@@ -509,6 +611,9 @@ func (s *Store) PurgeApp(app string) error {
 	defer func() { _ = appLock.unlock() }()
 	if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
 		return fmt.Errorf("purge app %q: %w", app, err)
+	}
+	if err := s.bumpAndWriteUIDMapLocked(); err != nil {
+		return fmt.Errorf("update uidmap after purging %q: %w", app, err)
 	}
 	return nil
 }

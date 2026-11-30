@@ -204,7 +204,7 @@ func TestDoctorWarnsOnUnprivilegedNFTCheckAndDetectsMissingBinariesAndDirs(t *te
 }
 
 func TestDoctorEgressChecks(t *testing.T) {
-	base := func(mode fs.FileMode, uid, gid uint32, body string, active bool) CheckResult {
+	baseWithTraefik := func(mode fs.FileMode, uid, gid uint32, body string, active bool, traefikYML string) CheckResult {
 		d := healthyDoctor()
 		origStat := d.Stat
 		d.Stat = func(p string) (fs.FileInfo, error) {
@@ -219,7 +219,7 @@ func TestDoctorEgressChecks(t *testing.T) {
 			case "/etc/sublet/egress.toml":
 				return []byte(body), nil
 			case "/etc/sublet/traefik.yml":
-				return []byte("entryPoints:\n  websecure:\n    address: \":443\"\n  sublet-internal:\n    address: \"127.0.0.1:18443\"\n"), nil
+				return []byte(traefikYML), nil
 			}
 			return origRead(p)
 		}
@@ -241,14 +241,23 @@ func TestDoctorEgressChecks(t *testing.T) {
 		d.initDefaults()
 		return d.checkEgress(t.Context())
 	}
+	defaultTraefik := "entryPoints:\n  websecure:\n    address: \":443\"\n  sublet-internal:\n    address: \"127.0.0.1:17443\"\n"
+	legacyTraefik := "entryPoints:\n  websecure:\n    address: \":443\"\n"
+	base := func(mode fs.FileMode, uid, gid uint32, body string, active bool) CheckResult {
+		return baseWithTraefik(mode, uid, gid, body, active, defaultTraefik)
+	}
 
-	validLocal := "[services.kc]\ntarget='127.0.0.1:18443'\nsni=['auth.example.com']\nalias='auth.example.com'\nport=443\nallow_apps=['myapp']\n"
+	validLocal := "[services.kc]\ntarget='127.0.0.1:17443'\nsni=['auth.example.com']\nalias='auth.example.com'\nport=443\nallow_apps=['myapp']\n"
 	validRemote := "[services.kc]\ntarget='192.168.10.50:443'\nsni=['auth.example.com']\nalias='auth.example.com'\nport=443\nallow_apps=['myapp']\n"
 	frontingLocalLoop := "[services.kc]\ntarget='127.0.0.1:443'\nsni=['auth.example.com']\nalias='auth.example.com'\nport=443\nallow_apps=['myapp']\n"
 	frontingLocalLAN := "[services.kc]\ntarget='192.168.10.10:443'\nsni=['auth.example.com']\nalias='auth.example.com'\nport=443\nallow_apps=['myapp']\n"
+	frontingUnspecified := "[services.kc]\ntarget='0.0.0.0:443'\nsni=['auth.example.com']\nalias='auth.example.com'\nport=443\nallow_apps=['myapp']\n"
 
 	if r := base(0o640, 0, 991, validLocal, true); r.Status != StatusOK {
-		t.Errorf("valid 0640 local 18443 = %+v, want ok", r)
+		t.Errorf("valid 0640 local 17443 = %+v, want ok", r)
+	}
+	if r := baseWithTraefik(0o640, 0, 991, validLocal, true, legacyTraefik); r.Status != StatusFail || !strings.Contains(r.Message, "sublet-internal") {
+		t.Errorf("missing sublet-internal entrypoint in traefik.yml = %+v, want fail", r)
 	}
 	if r := base(0o640, 0, 991, validRemote, true); r.Status != StatusOK {
 		t.Errorf("valid remote LAN target = %+v, want ok", r)
@@ -273,5 +282,8 @@ func TestDoctorEgressChecks(t *testing.T) {
 	}
 	if r := base(0o640, 0, 991, frontingLocalLAN, true); r.Status != StatusWarn || !strings.Contains(r.Message, "domain-fronting") {
 		t.Errorf("local LAN IP :443 = %+v, want warn", r)
+	}
+	if r := base(0o640, 0, 991, frontingUnspecified, true); r.Status != StatusWarn || !strings.Contains(r.Message, "domain-fronting") {
+		t.Errorf("local 0.0.0.0:443 = %+v, want warn", r)
 	}
 }

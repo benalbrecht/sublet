@@ -10,12 +10,12 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/subid"
 )
 
 // Status indicates the outcome of a single host preflight check.
@@ -51,11 +51,7 @@ func (r Report) OK() bool {
 }
 
 // SubIDRange represents one line in /etc/subuid or /etc/subgid.
-type SubIDRange struct {
-	User  string
-	Start int
-	Count int
-}
+type SubIDRange = subid.Range
 
 // Doctor validates Linux host prerequisites for Sublet's 3-user rootless runtime.
 type Doctor struct {
@@ -548,28 +544,7 @@ func (d *Doctor) checkTraefik(ctx context.Context) CheckResult {
 
 // ParseSubIDFile parses /etc/subuid or /etc/subgid lines ("user:start:count").
 func ParseSubIDFile(raw string) []SubIDRange {
-	var out []SubIDRange
-	for line := range strings.SplitSeq(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		parts := strings.Split(line, ":")
-		if len(parts) != 3 {
-			continue
-		}
-		start, err1 := strconv.Atoi(strings.TrimSpace(parts[1]))
-		count, err2 := strconv.Atoi(strings.TrimSpace(parts[2]))
-		if err1 != nil || err2 != nil || start < 0 || count <= 0 {
-			continue
-		}
-		out = append(out, SubIDRange{
-			User:  strings.TrimSpace(parts[0]),
-			Start: start,
-			Count: count,
-		})
-	}
-	return out
+	return subid.Parse(raw)
 }
 
 func rangesOverlap(a, b SubIDRange) bool {

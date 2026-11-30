@@ -20,29 +20,40 @@ import (
 const (
 	// DefaultConfigPath is the root-owned (0640 root:sublet-egress) host egress policy file.
 	DefaultConfigPath = "/etc/sublet/egress.toml"
-	// DefaultSocketDir holds host-side UDS listeners for sublet-egress (mode 0711).
+	// DefaultSocketDir holds host-side per-socket UDS subdirectories for sublet-egress (mode 0711).
 	DefaultSocketDir = "/run/sublet-egress"
-	// DefaultUIDMapDir holds uidmap.json written by sublet-runtime and read by sublet-egress (2750).
+	// DefaultUIDMapDir holds uidmap.json written by state.Store and read by sublet-egress (2750).
 	DefaultUIDMapDir = "/srv/sublet/egress"
 	// UIDMapFileName is the JSON filename inside DefaultUIDMapDir mapping app -> uid_offset.
 	UIDMapFileName = "uidmap.json"
+	// SNISocketDirName is the preserved subdirectory under DefaultSocketDir holding sni.sock.
+	SNISocketDirName = "sni"
 	// SNISocketName is the multiplexed UDS listener filename for TLS SNI-routed services.
 	SNISocketName = "sni.sock"
-	// TCPSocketPrefix prefixes dedicated per-service UDS listeners for non-TLS raw TCP services.
+	// TCPSocketPrefix prefixes preserved per-service UDS subdirectories for non-TLS raw TCP services.
 	TCPSocketPrefix = "tcp-"
+	// TCPSocketFileName is the UDS listener filename inside each tcp-<service>/ subdirectory.
+	TCPSocketFileName = "tcp.sock"
 	// DefaultRootfsDir is the packaged read-only empty rootfs directory for egress sidecars.
 	DefaultRootfsDir = "/usr/lib/sublet/egress-rootfs"
 	// DefaultSubletBin is the host path to the static sublet binary bind-mounted into sidecars.
 	DefaultSubletBin = "/usr/bin/sublet"
-	// ContainerSocketDir is the mount point inside egress sidecar containers for host UDS sockets.
+	// ContainerSocketDir is the mount point inside egress sidecar containers for host UDS dirs.
 	ContainerSocketDir = "/run/egress"
 	// DefaultInternalEntryPointName is Traefik's dedicated loopback-only internal egress entrypoint.
 	DefaultInternalEntryPointName = "sublet-internal"
-	// DefaultInternalEntryPointAddr is the default loopback address for DefaultInternalEntryPointName.
-	DefaultInternalEntryPointAddr = "127.0.0.1:18443"
+	// DefaultInternalEntryPointAddr is the default loopback address for DefaultInternalEntryPointName
+	// (strictly below state.MinAppPort = 18002 to avoid app port collisions).
+	DefaultInternalEntryPointAddr = "127.0.0.1:17443"
+
+	traefikAdminAPIPort = 18000
 )
 
-var singleLabelAliasRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+var (
+	singleLabelAliasRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	metadataIPv4       = netip.MustParseAddr("169.254.169.254")
+	metadataIPv6       = netip.MustParseAddr("fd00:ec2::254")
+)
 
 // Config represents the host-managed /etc/sublet/egress.toml allowlist file.
 type Config struct {
@@ -71,27 +82,40 @@ type ResolvedService struct {
 // IsTLS reports whether the service enforces TLS ClientHello SNI matching.
 func (s ResolvedService) IsTLS() bool { return len(s.SNI) > 0 }
 
-// SocketName returns the UDS filename under DefaultSocketDir that serves this service.
-func (s ResolvedService) SocketName() string {
+// SocketDirName returns the preserved subdirectory name under DefaultSocketDir for this service.
+func (s ResolvedService) SocketDirName() string {
+	if s.IsTLS() {
+		return SNISocketDirName
+	}
+	return TCPSocketPrefix + s.Name
+}
+
+// SocketFileName returns the UDS filename inside SocketDirName().
+func (s ResolvedService) SocketFileName() string {
 	if s.IsTLS() {
 		return SNISocketName
 	}
-	return TCPSocketPrefix + s.Name + ".sock"
+	return TCPSocketFileName
 }
 
-// SidecarRoute maps a TCP listen port inside an app's private network to a mounted UDS filename.
+// SocketRelPath returns the relative POSIX path "<dir>/<file>" under DefaultSocketDir / ContainerSocketDir.
+func (s ResolvedService) SocketRelPath() string {
+	return s.SocketDirName() + "/" + s.SocketFileName()
+}
+
+// SidecarRoute maps a TCP listen port inside an app's private network to a relative UDS path under ContainerSocketDir.
 type SidecarRoute struct {
-	Port       int
-	SocketName string
+	Port          int
+	SocketRelPath string
 }
 
-// AppSidecarSpec is the deterministic set of aliases, sockets, and TCP->UDS routes
+// AppSidecarSpec is the deterministic set of aliases, preserved socket directories, and TCP->UDS routes
 // required by one app's egress sidecar container.
 type AppSidecarSpec struct {
-	Aliases  []string
-	Sockets  []string
-	Routes   []SidecarRoute
-	Services []ResolvedService
+	Aliases    []string
+	SocketDirs []string
+	Routes     []SidecarRoute
+	Services   []ResolvedService
 }
 
 // LoadConfig reads, parses, and validates an egress.toml file.
@@ -193,9 +217,9 @@ func (c *Config) normalizeAndValidate() error {
 
 		c.Services[name] = svc
 
-		sockName := SNISocketName
+		sockRel := SNISocketDirName + "/" + SNISocketName
 		if len(svc.SNI) == 0 {
-			sockName = TCPSocketPrefix + name + ".sock"
+			sockRel = TCPSocketPrefix + name + "/" + TCPSocketFileName
 		}
 		for _, app := range svc.AllowApps {
 			for _, sni := range svc.SNI {
@@ -206,10 +230,10 @@ func (c *Config) normalizeAndValidate() error {
 				seenAppSNI[key] = name
 			}
 			pk := appPort{app: app, port: svc.Port}
-			if prevSock, exists := seenAppPortSock[pk]; exists && prevSock != sockName {
-				return fmt.Errorf("app %q has conflicting socket mappings on port %d (%q vs %q)", app, svc.Port, prevSock, sockName)
+			if prevSock, exists := seenAppPortSock[pk]; exists && prevSock != sockRel {
+				return fmt.Errorf("app %q has conflicting socket mappings on port %d (%q vs %q)", app, svc.Port, prevSock, sockRel)
 			}
-			seenAppPortSock[pk] = sockName
+			seenAppPortSock[pk] = sockRel
 		}
 	}
 
@@ -227,12 +251,29 @@ func validateTarget(target string) error {
 	if err != nil {
 		return fmt.Errorf("invalid target %q: %w", target, err)
 	}
-	if host == "" {
-		return fmt.Errorf("invalid target %q: empty host", target)
+	if host == "" || strings.TrimSpace(host) != host {
+		return fmt.Errorf("invalid target %q: empty or padded host", target)
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
 		return fmt.Errorf("invalid target %q: port must be 1..65535", target)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		if addr == metadataIPv4 || addr == metadataIPv6 {
+			return fmt.Errorf("invalid target %q: cloud metadata address is disallowed", target)
+		}
+		if (addr.IsLoopback() || addr.IsUnspecified()) && port == traefikAdminAPIPort {
+			return fmt.Errorf("invalid target %q: Traefik admin API port %d is disallowed", target, traefikAdminAPIPort)
+		}
+		return nil
+	}
+	lowerHost := strings.ToLower(host)
+	if lowerHost == "localhost" && port == traefikAdminAPIPort {
+		return fmt.Errorf("invalid target %q: Traefik admin API port %d is disallowed", target, traefikAdminAPIPort)
+	}
+	if err := validateAlias(lowerHost); err != nil {
+		return fmt.Errorf("invalid target %q: %w", target, err)
 	}
 	return nil
 }
@@ -289,7 +330,7 @@ func (c *Config) ResolvedServices() []ResolvedService {
 	return out
 }
 
-// SpecForApp builds the deterministic sidecar spec (aliases, sockets, routes) for app.
+// SpecForApp builds the deterministic sidecar spec (aliases, preserved socket dirs, routes) for app.
 // Returns nil when app has no authorized egress services.
 func (c *Config) SpecForApp(app string) *AppSidecarSpec {
 	if c == nil || len(c.Services) == 0 {
@@ -297,7 +338,7 @@ func (c *Config) SpecForApp(app string) *AppSidecarSpec {
 	}
 	var svcs []ResolvedService
 	aliasSet := make(map[string]struct{})
-	socketSet := make(map[string]struct{})
+	socketDirSet := make(map[string]struct{})
 	routeByPort := make(map[int]string)
 
 	for _, svc := range c.ResolvedServices() {
@@ -306,9 +347,8 @@ func (c *Config) SpecForApp(app string) *AppSidecarSpec {
 		}
 		svcs = append(svcs, svc)
 		aliasSet[svc.Alias] = struct{}{}
-		sock := svc.SocketName()
-		socketSet[sock] = struct{}{}
-		routeByPort[svc.Port] = sock
+		socketDirSet[svc.SocketDirName()] = struct{}{}
+		routeByPort[svc.Port] = svc.SocketRelPath()
 	}
 	if len(svcs) == 0 {
 		return nil
@@ -316,16 +356,16 @@ func (c *Config) SpecForApp(app string) *AppSidecarSpec {
 
 	routes := make([]SidecarRoute, 0, len(routeByPort))
 	for _, port := range slices.Sorted(maps.Keys(routeByPort)) {
-		routes = append(routes, SidecarRoute{Port: port, SocketName: routeByPort[port]})
+		routes = append(routes, SidecarRoute{Port: port, SocketRelPath: routeByPort[port]})
 	}
 	slices.SortFunc(routes, func(a, b SidecarRoute) int {
 		return cmp.Compare(a.Port, b.Port)
 	})
 
 	return &AppSidecarSpec{
-		Aliases:  slices.Sorted(maps.Keys(aliasSet)),
-		Sockets:  slices.Sorted(maps.Keys(socketSet)),
-		Routes:   routes,
-		Services: svcs,
+		Aliases:    slices.Sorted(maps.Keys(aliasSet)),
+		SocketDirs: slices.Sorted(maps.Keys(socketDirSet)),
+		Routes:     routes,
+		Services:   svcs,
 	}
 }

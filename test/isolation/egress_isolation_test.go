@@ -3,7 +3,9 @@
 package isolation_test
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -67,7 +69,7 @@ func makeIsolationTLSCert(t *testing.T, dnsName string) (tls.Certificate, string
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, certPEM
 }
 
-func buildEgressProbeImage(t *testing.T, subletBin, app, tag, caPEM string) (image, stageName string) {
+func buildEgressProbeImage(t *testing.T, subletBin, app, tag, caPEM, serverBody string) (image, stageName string) {
 	t.Helper()
 	dir := worldReadableTempDir(t, "sublet-eg-src-*")
 	mainGo := fmt.Sprintf(`package main
@@ -84,11 +86,12 @@ import (
 )
 
 const testCAPEM = %q
+const serverBody = %q
 
-func tlsCfg(sni string) *tls.Config {
+func tlsCfg(sni string, insecure bool) *tls.Config {
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM([]byte(testCAPEM))
-	return &tls.Config{ServerName: sni, RootCAs: pool}
+	return &tls.Config{ServerName: sni, RootCAs: pool, InsecureSkipVerify: insecure}
 }
 
 func main() {
@@ -105,7 +108,7 @@ func main() {
 	if len(os.Args) >= 4 && os.Args[1] == "https" {
 		client := &http.Client{
 			Timeout:   4 * time.Second,
-			Transport: &http.Transport{TLSClientConfig: tlsCfg(os.Args[3])},
+			Transport: &http.Transport{TLSClientConfig: tlsCfg(os.Args[3], false)},
 		}
 		resp, err := client.Get(os.Args[2])
 		if err != nil {
@@ -117,6 +120,28 @@ func main() {
 		fmt.Printf("HTTPS_OK:%%d:%%s\n", resp.StatusCode, string(body))
 		os.Exit(0)
 	}
+	if len(os.Args) >= 5 && os.Args[1] == "front" {
+		// front <url> <sni> <hostHeader> (InsecureSkipVerify=true simulates compromised client)
+		client := &http.Client{
+			Timeout:   4 * time.Second,
+			Transport: &http.Transport{TLSClientConfig: tlsCfg(os.Args[3], true)},
+		}
+		req, err := http.NewRequest(http.MethodGet, os.Args[2], nil)
+		if err != nil {
+			fmt.Println("FRONT_ERR:", err)
+			os.Exit(1)
+		}
+		req.Host = os.Args[4]
+		resp, err := client.Do(req)
+		if err != nil {
+			fmt.Println("FRONT_ERR:", err)
+			os.Exit(1)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		fmt.Printf("FRONT_STATUS:%%d:%%s\n", resp.StatusCode, string(body))
+		os.Exit(0)
+	}
 	if len(os.Args) >= 4 && os.Args[1] == "uds-https" {
 		sockPath := os.Args[2]
 		sni := os.Args[3]
@@ -126,7 +151,7 @@ func main() {
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 					return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", sockPath)
 				},
-				TLSClientConfig: tlsCfg(sni),
+				TLSClientConfig: tlsCfg(sni, false),
 			},
 		}
 		resp, err := client.Get("https://" + sni + "/oidc")
@@ -158,10 +183,45 @@ func main() {
 		fmt.Println("TCP_OK:" + string(out))
 		os.Exit(0)
 	}
+	if len(os.Args) >= 3 && os.Args[1] == "tcp-hold" {
+		c, err := net.DialTimeout("tcp", os.Args[2], 3*time.Second)
+		if err != nil {
+			fmt.Println("HOLD_ERR:", err)
+			os.Exit(1)
+		}
+		defer c.Close()
+		_, _ = c.Write([]byte("ping"))
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(c, buf); err != nil {
+			fmt.Println("HOLD_ERR:", err)
+			os.Exit(1)
+		}
+		fmt.Println("HOLD_READY")
+		_ = c.SetReadDeadline(time.Now().Add(15 * time.Second))
+		n, rErr := c.Read(buf)
+		if rErr != nil && n == 0 {
+			fmt.Println("HOLD_CLOSED")
+			os.Exit(0)
+		}
+		fmt.Printf("HOLD_UNEXPECTED:%%d:%%v\n", n, rErr)
+		os.Exit(1)
+	}
+	if len(os.Args) >= 3 && os.Args[1] == "lookup6" {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		ips, err := net.DefaultResolver.LookupIP(ctx, "ip6", os.Args[2])
+		if err != nil || len(ips) == 0 {
+			fmt.Println("NO_AAAA")
+			os.Exit(0)
+		}
+		fmt.Println("LEAKED_AAAA:", ips)
+		os.Exit(1)
+	}
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+	http.HandleFunc("/id", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, serverBody) })
 	_ = http.ListenAndServe(":3000", nil)
 }
-`, caPEM)
+`, caPEM, serverBody)
 
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainGo), 0o644); err != nil {
 		t.Fatal(err)
@@ -233,6 +293,23 @@ func TestEgressBridgeSNIAndSOPEERCREDIsolation(t *testing.T) {
 	// 2. Back up and write /etc/sublet/egress.toml (0640 root:sublet-egress) and reload sublet-egress.
 	const cfgPath = "/etc/sublet/egress.toml"
 	origCfg, origErr := exec.CommandContext(t.Context(), "sudo", "-n", "cat", cfgPath).Output()
+	writeEgressCfg := func(body string) {
+		t.Helper()
+		writeCmd := exec.CommandContext(t.Context(), "sudo", "-n", "tee", cfgPath)
+		writeCmd.Stdin = strings.NewReader(body)
+		if out, err := writeCmd.CombinedOutput(); err != nil {
+			t.Fatalf("write %s: %v\n%s", cfgPath, err, out)
+		}
+		if out, err := exec.CommandContext(t.Context(), "sudo", "-n", "chown", "root:sublet-egress", cfgPath).CombinedOutput(); err != nil {
+			t.Fatalf("chown %s: %v\n%s", cfgPath, err, out)
+		}
+		if out, err := exec.CommandContext(t.Context(), "sudo", "-n", "chmod", "0640", cfgPath).CombinedOutput(); err != nil {
+			t.Fatalf("chmod %s: %v\n%s", cfgPath, err, out)
+		}
+		if out, err := exec.CommandContext(t.Context(), "sudo", "-n", "systemctl", "reload-or-restart", "sublet-egress.service").CombinedOutput(); err != nil {
+			t.Fatalf("reload sublet-egress.service: %v\n%s", err, out)
+		}
+	}
 	t.Cleanup(func() {
 		if origErr == nil {
 			cmd := exec.Command("sudo", "-n", "tee", cfgPath)
@@ -244,18 +321,43 @@ func TestEgressBridgeSNIAndSOPEERCREDIsolation(t *testing.T) {
 		_ = exec.Command("sudo", "-n", "systemctl", "reload-or-restart", "sublet-egress.service").Run()
 	})
 
-	const appOK = "eg-ok"
-	const tag = "v1"
-	imgOK := fmt.Sprintf("localhost/sublet-%s:%s", appOK, tag)
-
-	cleanupApp := func() {
-		runAsBestEffort("sublet-runtime", subletBin, "rm", "--purge-data", appOK)
-		runAsBestEffort("sublet-runtime", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", imgOK))
-		runAsBestEffort("sublet-builder", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", imgOK))
-		_ = exec.Command("sudo", "-n", "rm", "-rf", filepath.Join("/srv/sublet/telemetry/apps", appOK)).Run()
+	const (
+		appOK    = "eg-ok"
+		appKC    = "eg-kc"
+		appVault = "eg-vault"
+		tag      = "v1"
+	)
+	cleanupApp := func(app string) {
+		img := fmt.Sprintf("localhost/sublet-%s:%s", app, tag)
+		runAsBestEffort("sublet-runtime", subletBin, "rm", "--purge-data", app)
+		runAsBestEffort("sublet-runtime", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", img))
+		runAsBestEffort("sublet-builder", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", img))
+		_ = exec.Command("sudo", "-n", "rm", "-rf", filepath.Join("/srv/sublet/telemetry/apps", app)).Run()
 	}
-	cleanupApp()
-	t.Cleanup(cleanupApp)
+	for _, a := range []string{appOK, appKC, appVault} {
+		cleanupApp(a)
+		appName := a
+		t.Cleanup(func() { cleanupApp(appName) })
+	}
+
+	// Check if local Traefik is listening on sublet-internal (127.0.0.1:17443) for the 421 fronting test.
+	hasLocalInternal := false
+	if c, dErr := net.DialTimeout("tcp", "127.0.0.1:17443", 500*time.Millisecond); dErr == nil {
+		_ = c.Close()
+		hasLocalInternal = true
+	}
+
+	localKCBlock := ""
+	if hasLocalInternal {
+		localKCBlock = fmt.Sprintf(`
+[services.local-kc]
+target     = "127.0.0.1:17443"
+sni        = ["eg-kc.sublet.test"]
+alias      = "eg-kc.sublet.test"
+port       = 443
+allow_apps = [%q]
+`, appOK)
+	}
 
 	testCfg := fmt.Sprintf(`
 [services.keycloak]
@@ -270,29 +372,15 @@ target     = %q
 alias      = "raw-echo"
 port       = 5432
 allow_apps = [%q]
-`, tlsLn.Addr().String(), appOK, tcpLn.Addr().String(), appOK)
-
-	writeCmd := exec.CommandContext(t.Context(), "sudo", "-n", "tee", cfgPath)
-	writeCmd.Stdin = strings.NewReader(testCfg)
-	if out, err := writeCmd.CombinedOutput(); err != nil {
-		t.Fatalf("write %s: %v\n%s", cfgPath, err, out)
-	}
-	if out, err := exec.CommandContext(t.Context(), "sudo", "-n", "chown", "root:sublet-egress", cfgPath).CombinedOutput(); err != nil {
-		t.Fatalf("chown %s: %v\n%s", cfgPath, err, out)
-	}
-	if out, err := exec.CommandContext(t.Context(), "sudo", "-n", "chmod", "0640", cfgPath).CombinedOutput(); err != nil {
-		t.Fatalf("chmod %s: %v\n%s", cfgPath, err, out)
-	}
-	if out, err := exec.CommandContext(t.Context(), "sudo", "-n", "systemctl", "reload-or-restart", "sublet-egress.service").CombinedOutput(); err != nil {
-		t.Fatalf("reload sublet-egress.service: %v\n%s", err, out)
-	}
+%s`, tlsLn.Addr().String(), appOK, tcpLn.Addr().String(), appOK, localKCBlock)
+	writeEgressCfg(testCfg)
 
 	// Verify 0640 root:sublet-egress blocks sublet-builder and sublet-ingress from reading egress.toml.
 	runAsExpectFail(t, "sublet-builder", "cat", cfgPath)
 	runAsExpectFail(t, "sublet-ingress", "cat", cfgPath)
 
 	// 3. Build and deploy eg-ok (single-container manifest; egress.toml auto-wires isolated net + sidecar).
-	builtImg, stageName := buildEgressProbeImage(t, subletBin, appOK, tag, caPEM)
+	builtImg, stageName := buildEgressProbeImage(t, subletBin, appOK, tag, caPEM, "OK_APP")
 	manifestOK := `
 app = "eg-ok"
 domains = ["eg-ok.sublet.test"]
@@ -308,6 +396,24 @@ healthcheck = "/healthz"
 		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman exec systemd-app_eg-ok_web-blue /probe https https://auth.example.com/oidc auth.example.com`)
 	if !strings.Contains(outOK, `HTTPS_OK:200:{"issuer":"https://auth.example.com"}`) {
 		t.Fatalf("expected authorized SNI HTTPS to succeed, got:\n%s", outOK)
+	}
+
+	// 4b. Verify aardvark-dns does not leak an upstream AAAA record for dotted FQDN alias.
+	outAAAA := runAs(t, "sublet-runtime", "", "bash", "-c",
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman exec systemd-app_eg-ok_web-blue /probe lookup6 auth.example.com`)
+	if !strings.Contains(outAAAA, "NO_AAAA") {
+		t.Fatalf("expected no leaked AAAA for auth.example.com, got:\n%s", outAAAA)
+	}
+
+	// 4c. Daemon restart resilience: restart sublet-egress.service WITHOUT touching eg-ok;
+	// preserved per-socket directory mounts must allow eg-ok HTTPS to keep working immediately.
+	if out, err := exec.CommandContext(t.Context(), "sudo", "-n", "systemctl", "restart", "sublet-egress.service").CombinedOutput(); err != nil {
+		t.Fatalf("restart sublet-egress.service: %v\n%s", err, out)
+	}
+	outAfterRestart := runAs(t, "sublet-runtime", "", "bash", "-c",
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman exec systemd-app_eg-ok_web-blue /probe https https://auth.example.com/oidc auth.example.com`)
+	if !strings.Contains(outAfterRestart, `HTTPS_OK:200:{"issuer":"https://auth.example.com"}`) {
+		t.Fatalf("expected HTTPS to survive sublet-egress restart (preserved dir mounts), got:\n%s", outAfterRestart)
 	}
 
 	// 5. Authorized app -> disallowed SNI through sidecar is rejected.
@@ -331,18 +437,107 @@ healthcheck = "/healthz"
 		t.Fatalf("expected raw TCP echo through sidecar, got:\n%s", outTCP)
 	}
 
-	// 8. Unauthorized sibling UID slice -> direct connect to sni.sock is rejected by kernel SO_PEERCRED.
+	// 8. Cross-app Traefik 421 Misdirected Request anti-domain-fronting check on 127.0.0.1:17443.
+	if hasLocalInternal {
+		imgKC, stageKC := buildEgressProbeImage(t, subletBin, appKC, tag, caPEM, "KC_BODY")
+		manifestKC := "app = \"eg-kc\"\ndomains = [\"eg-kc.sublet.test\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[ingress]\ninternal_egress = true\n"
+		_ = runAs(t, "sublet-runtime", manifestKC, subletBin, "_server", "deploy", "--stage", stageKC, "--image", imgKC)
+		runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageKC)
+
+		imgVault, stageVault := buildEgressProbeImage(t, subletBin, appVault, tag, caPEM, "VAULT_SECRET")
+		manifestVault := "app = \"eg-vault\"\ndomains = [\"eg-vault.sublet.test\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[ingress]\ninternal_egress = true\n"
+		_ = runAs(t, "sublet-runtime", manifestVault, subletBin, "_server", "deploy", "--stage", stageVault, "--image", imgVault)
+		runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageVault)
+
+		// Matching SNI + Host reaches eg-kc (200 KC_BODY).
+		outMatch := runAs(t, "sublet-runtime", "", "bash", "-c",
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman exec systemd-app_eg-ok_web-blue /probe front https://eg-kc.sublet.test/id eg-kc.sublet.test eg-kc.sublet.test`)
+		if !strings.Contains(outMatch, "FRONT_STATUS:200:KC_BODY") {
+			t.Fatalf("expected matching SNI/Host to reach eg-kc, got:\n%s", outMatch)
+		}
+
+		// Mismatched SNI=eg-kc + Host=eg-vault MUST be rejected by Traefik snicheck with 421 Misdirected Request!
+		outFront := runAs(t, "sublet-runtime", "", "bash", "-c",
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman exec systemd-app_eg-ok_web-blue /probe front https://eg-kc.sublet.test/id eg-kc.sublet.test eg-vault.sublet.test`)
+		if !strings.Contains(outFront, "FRONT_STATUS:421:") || strings.Contains(outFront, "VAULT_SECRET") {
+			t.Fatalf("expected Traefik 421 Misdirected Request on cross-app SNI/Host fronting, got:\n%s", outFront)
+		}
+	}
+
+	// 9. Unauthorized sibling UID slice -> direct connect to preserved sni/sni.sock is rejected by kernel SO_PEERCRED.
 	egOffset := readAppUIDOffset(t, appOK)
 	otherOffset := egOffset + 65536
 	outDenied := runAsExpectFail(t, "sublet-runtime", "bash", "-c", fmt.Sprintf(
-		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /run/sublet-egress/sni.sock:/sni.sock:rw %s uds-https /sni.sock auth.example.com`,
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /run/sublet-egress/sni:/sni:rw %s uds-https /sni/sni.sock auth.example.com`,
 		otherOffset, otherOffset, builtImg,
 	))
 	if !strings.Contains(outDenied, "UDS_DENIED:") {
 		t.Fatalf("expected unauthorized UID slice to be rejected by SO_PEERCRED (UDS_DENIED), got:\n%s", outDenied)
 	}
 
-	// 9. `sudo sublet doctor --json` passes with live egress allowlist active.
+	// 10. Active-session revocation on `systemctl reload`: hold raw-echo open, revoke eg-ok, verify EOF.
+	holdCtx, holdCancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer holdCancel()
+	holdCmd := exec.CommandContext(holdCtx, "sudo", "-n", "-u", "sublet-runtime", "bash", "-c",
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman exec systemd-app_eg-ok_web-blue /probe tcp-hold raw-echo:5432`)
+	holdCmd.Dir = "/tmp"
+	stdoutPipe, err := holdCmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("tcp-hold stdout pipe: %v", err)
+	}
+	var holdStderr bytes.Buffer
+	holdCmd.Stderr = &holdStderr
+	if err := holdCmd.Start(); err != nil {
+		t.Fatalf("start tcp-hold: %v", err)
+	}
+
+	lineCh := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(stdoutPipe)
+		for sc.Scan() {
+			lineCh <- sc.Text()
+		}
+		close(lineCh)
+	}()
+
+	gotReady := false
+	for !gotReady {
+		select {
+		case line, ok := <-lineCh:
+			if !ok {
+				_ = holdCmd.Wait()
+				t.Fatalf("tcp-hold exited before HOLD_READY (stderr: %s)", holdStderr.String())
+			}
+			if strings.Contains(line, "HOLD_READY") {
+				gotReady = true
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for HOLD_READY (stderr: %s)", holdStderr.String())
+		}
+	}
+
+	revokedCfg := fmt.Sprintf(`
+[services.keycloak]
+target     = %q
+sni        = ["auth.example.com"]
+alias      = "auth.example.com"
+port       = 443
+allow_apps = [%q]
+`, tlsLn.Addr().String(), appOK)
+	writeEgressCfg(revokedCfg)
+
+	var remaining []string
+	for line := range lineCh {
+		remaining = append(remaining, line)
+	}
+	if err := holdCmd.Wait(); err != nil {
+		t.Fatalf("expected held raw TCP session to close cleanly on reload revocation: %v (stdout=%v stderr=%s)", err, remaining, holdStderr.String())
+	}
+	if !strings.Contains(strings.Join(remaining, "\n"), "HOLD_CLOSED") {
+		t.Fatalf("expected HOLD_CLOSED after revocation reload, got stdout=%v stderr=%s", remaining, holdStderr.String())
+	}
+
+	// 11. `sudo sublet doctor --json` passes with live egress allowlist active.
 	docOut, err := exec.CommandContext(t.Context(), "sudo", "-n", subletBin, "doctor", "--json").CombinedOutput()
 	if err != nil {
 		t.Fatalf("sublet doctor failed with active egress config: %v\n%s", err, docOut)

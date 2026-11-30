@@ -1,8 +1,11 @@
 package state
 
 import (
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -249,4 +252,177 @@ func TestWithPurgingAppAndConcurrentLockInodeSafety(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestMonotonicIDWraparoundAndDecoupledPortProbe(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Simulate foreign services occupying 18002 and 18005 (which blocks pair 18004/18005 too).
+	blocked := map[int]bool{
+		MinAppPort:     true, // 18002
+		MinAppPort + 3: true, // 18005
+	}
+	store.PortAvailable = func(port int) bool { return !blocked[port] }
+	uidFn := func(id int) int { return (id-1)*65536 + 1 }
+
+	var first *Meta
+	if err := store.WithEnsuredApp("app-one", uidFn, func(tx *AppTx) error {
+		first = tx.Meta()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if first.ID != 1 {
+		t.Fatalf("first.ID = %d, want 1", first.ID)
+	}
+	if first.PortA != MinAppPort+4 || first.PortB != MinAppPort+5 {
+		t.Fatalf("first ports = %d/%d, want %d/%d (skipped occupied 18002 and 18005)",
+			first.PortA, first.PortB, MinAppPort+4, MinAppPort+5)
+	}
+
+	// Purge app-one and allocate app-two: monotonic cursor must advance to ID=2 (no immediate ABA reuse).
+	if err := store.PurgeApp("app-one"); err != nil {
+		t.Fatal(err)
+	}
+	var second *Meta
+	if err := store.WithEnsuredApp("app-two", uidFn, func(tx *AppTx) error {
+		second = tx.Meta()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if second.ID != 2 {
+		t.Fatalf("second.ID = %d, want 2 (monotonic cursor avoids immediate reuse)", second.ID)
+	}
+
+	// Verify wraparound from MaxAppID back to 1 (skipping active ID=2).
+	if err := store.saveAllocStateLocked(allocState{NextID: MaxAppID, NextPort: MaxAppPort - 1, UIDGen: 5}); err != nil {
+		t.Fatal(err)
+	}
+	var third, fourth *Meta
+	if err := store.WithEnsuredApp("app-max", uidFn, func(tx *AppTx) error {
+		third = tx.Meta()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if third.ID != MaxAppID || third.PortA != MaxAppPort-1 || third.PortB != MaxAppPort {
+		t.Fatalf("third = id:%d ports:%d/%d, want id:%d ports:%d/%d",
+			third.ID, third.PortA, third.PortB, MaxAppID, MaxAppPort-1, MaxAppPort)
+	}
+	if err := store.WithEnsuredApp("app-wrap", uidFn, func(tx *AppTx) error {
+		fourth = tx.Meta()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if fourth.ID != 1 {
+		t.Fatalf("fourth.ID = %d, want 1 after wraparound", fourth.ID)
+	}
+	// Wrapped NextPort to MinAppPort (18002 blocked, 18004/18005 blocked -> lands on 18006/18007).
+	if fourth.PortA != MinAppPort+4 || fourth.PortB != MinAppPort+5 {
+		t.Fatalf("fourth ports = %d/%d, want %d/%d after wraparound",
+			fourth.PortA, fourth.PortB, MinAppPort+4, MinAppPort+5)
+	}
+
+	// Verify uidmap.json reflects exact active apps and incremented generation.
+	raw, err := os.ReadFile(filepath.Join(baseDir, EgressUIDMapDirName, UIDMapFileName))
+	if err != nil {
+		t.Fatalf("read uidmap.json: %v", err)
+	}
+	var um UIDMapFile
+	if err := json.Unmarshal(raw, &um); err != nil {
+		t.Fatalf("parse uidmap.json: %v", err)
+	}
+	wantApps := map[string]int{
+		"app-two":  uidFn(2),
+		"app-max":  uidFn(MaxAppID),
+		"app-wrap": uidFn(1),
+	}
+	if um.Generation < 7 || !maps.Equal(um.Apps, wantApps) {
+		t.Fatalf("uidmap = %+v, want gen>=7 apps=%v", um, wantApps)
+	}
+
+	// Real loopback bind-probe test: occupy a real loopback port and verify allocator skips it.
+	baseDir2 := t.TempDir()
+	store2, err := Open(baseDir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store2.Close()
+
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", MinAppPort))
+	if err == nil {
+		defer ln.Close()
+		var probed *Meta
+		if err := store2.WithEnsuredApp("probe-app", uidFn, func(tx *AppTx) error {
+			probed = tx.Meta()
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if probed.PortA == MinAppPort || probed.PortB == MinAppPort {
+			t.Fatalf("allocator assigned occupied port %d: %+v", MinAppPort, probed)
+		}
+	}
+}
+
+func TestUIDMapConsistentUnderConcurrentAllocAndPurge(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.PortAvailable = func(int) bool { return true }
+	uidFn := func(id int) int { return (id-1)*65536 + 1 }
+
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Go(func() {
+			app := fmt.Sprintf("conc-%d", i)
+			for range 10 {
+				if err := store.WithEnsuredApp(app, uidFn, func(_ *AppTx) error { return nil }); err != nil {
+					t.Errorf("ensure %s: %v", app, err)
+				}
+				if err := store.PurgeApp(app); err != nil {
+					t.Errorf("purge %s: %v", app, err)
+				}
+			}
+			if i%2 == 0 {
+				if err := store.WithEnsuredApp(app, uidFn, func(_ *AppTx) error { return nil }); err != nil {
+					t.Errorf("final ensure %s: %v", app, err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	listed, err := store.ListApps()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make(map[string]int, len(listed))
+	for _, a := range listed {
+		want[a.App] = a.UIDOffset
+	}
+	raw, err := os.ReadFile(filepath.Join(baseDir, EgressUIDMapDirName, UIDMapFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var um UIDMapFile
+	if err := json.Unmarshal(raw, &um); err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(um.Apps, want) {
+		t.Fatalf("uidmap.json drifted from ListApps: got %v, want %v", um.Apps, want)
+	}
+	if um.Generation == 0 {
+		t.Fatalf("expected non-zero uidmap generation")
+	}
 }

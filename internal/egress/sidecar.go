@@ -48,14 +48,19 @@ func RunSidecar(ctx context.Context, bindings []SidecarBinding, logger *slog.Log
 
 	listeners := make([]net.Listener, 0, len(bindings))
 	var (
-		mu    sync.Mutex
-		conns = make(map[net.Conn]struct{})
-		wg    sync.WaitGroup
+		mu      sync.Mutex
+		closing bool
+		conns   = make(map[net.Conn]struct{})
+		wg      sync.WaitGroup
 	)
-	track := func(c net.Conn) {
+	track := func(c net.Conn) bool {
 		mu.Lock()
+		defer mu.Unlock()
+		if closing {
+			return false
+		}
 		conns[c] = struct{}{}
-		mu.Unlock()
+		return true
 	}
 	untrack := func(c net.Conn) {
 		mu.Lock()
@@ -74,32 +79,51 @@ func RunSidecar(ctx context.Context, bindings []SidecarBinding, logger *slog.Log
 			return fmt.Errorf("listen tcp :%d: %w", b.Port, err)
 		}
 		listeners = append(listeners, ln)
-		binding := b
-		listener := ln
+	}
+
+	for i, b := range bindings {
+		ln := listeners[i]
 		wg.Go(func() {
+			backoff := initialAcceptBackoff
 			for {
-				conn, err := listener.Accept()
+				conn, err := ln.Accept()
 				if err != nil {
 					if errors.Is(err, net.ErrClosed) {
 						return
 					}
-					logger.Warn("sidecar accept error", "port", binding.Port, "err", err)
+					logger.Warn("sidecar accept error", "port", b.Port, "err", err, "backoff", backoff)
+					timer := time.NewTimer(backoff)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+					backoff = min(backoff*2, maxAcceptBackoff)
+					continue
+				}
+				backoff = initialAcceptBackoff
+
+				if !track(conn) {
+					_ = conn.Close()
 					continue
 				}
 				wg.Go(func() {
-					track(conn)
 					defer func() {
 						untrack(conn)
 						_ = conn.Close()
 					}()
-					dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					dialCtx, cancel := context.WithTimeout(ctx, defaultDialTimeout)
 					defer cancel()
-					upstream, err := dialer.DialContext(dialCtx, "unix", binding.SocketPath)
+					upstream, err := dialer.DialContext(dialCtx, "unix", b.SocketPath)
 					if err != nil {
-						logger.Warn("sidecar unix dial error", "port", binding.Port, "socket", binding.SocketPath, "err", err)
+						logger.Warn("sidecar unix dial error", "port", b.Port, "socket", b.SocketPath, "err", err)
 						return
 					}
-					track(upstream)
+					if !track(upstream) {
+						_ = upstream.Close()
+						return
+					}
 					defer func() {
 						untrack(upstream)
 						_ = upstream.Close()
@@ -111,14 +135,20 @@ func RunSidecar(ctx context.Context, bindings []SidecarBinding, logger *slog.Log
 	}
 
 	<-ctx.Done()
+	mu.Lock()
+	closing = true
+	toClose := make([]net.Conn, 0, len(conns))
+	for c := range conns {
+		toClose = append(toClose, c)
+	}
+	mu.Unlock()
+
 	for _, ln := range listeners {
 		_ = ln.Close()
 	}
-	mu.Lock()
-	for c := range conns {
+	for _, c := range toClose {
 		_ = c.Close()
 	}
-	mu.Unlock()
 	wg.Wait()
 	return nil
 }
