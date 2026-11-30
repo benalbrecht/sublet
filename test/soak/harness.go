@@ -221,7 +221,7 @@ func (e *soakEnv) runAs(ctx context.Context, user, stdin string, args ...string)
 	if user == "root" || user == "" {
 		full = append([]string{"-n", "--"}, args...)
 	} else {
-		full = append([]string{"-n", "-u", user, "--"}, args...)
+		full = append([]string{"-n", "-H", "-u", user, "--"}, args...)
 	}
 	cmd := exec.CommandContext(cmdCtx, "sudo", full...)
 	cmd.Dir = "/tmp"

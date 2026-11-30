@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -109,8 +110,12 @@ func (d *Doctor) runAsUser(ctx context.Context, username string, cmdName string,
 	if err != nil {
 		return backend.Result{}, fmt.Errorf("lookup uid for %s: %w", username, err)
 	}
+	home := d.HomeDirOf(username)
 	xdg := fmt.Sprintf("/run/user/%d", uid)
 	env := []string{
+		"HOME=" + home,
+		"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
+		"XDG_DATA_HOME=" + filepath.Join(home, ".local", "share"),
 		"XDG_RUNTIME_DIR=" + xdg,
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + xdg + "/bus",
 	}
@@ -126,6 +131,9 @@ func (d *Doctor) runAsUser(ctx context.Context, username string, cmdName string,
 	runArgs := []string{
 		"-u", username, "--",
 		"env",
+		"HOME=" + home,
+		"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
+		"XDG_DATA_HOME=" + filepath.Join(home, ".local", "share"),
 		"XDG_RUNTIME_DIR=" + xdg,
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + xdg + "/bus",
 		cmdName,

@@ -52,7 +52,7 @@ func buildSubletBinary(t *testing.T) string {
 
 func runAs(t *testing.T, user string, stdin string, args ...string) string {
 	t.Helper()
-	full := append([]string{"-n", "-u", user, "--"}, args...)
+	full := append([]string{"-n", "-H", "-u", user, "--"}, args...)
 	cmd := exec.CommandContext(t.Context(), "sudo", full...)
 	cmd.Dir = "/tmp"
 	if stdin != "" {
@@ -70,7 +70,7 @@ func runAs(t *testing.T, user string, stdin string, args ...string) string {
 func runAsBestEffort(user string, args ...string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	full := append([]string{"-n", "-u", user, "--"}, args...)
+	full := append([]string{"-n", "-H", "-u", user, "--"}, args...)
 	cmd := exec.CommandContext(ctx, "sudo", full...)
 	cmd.Dir = "/tmp"
 	_ = cmd.Run()

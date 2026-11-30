@@ -478,7 +478,7 @@ healthcheck = "/healthz"
 	// 10. Active-session revocation on `systemctl reload`: hold raw-echo open, revoke eg-ok, verify EOF.
 	holdCtx, holdCancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer holdCancel()
-	holdCmd := exec.CommandContext(holdCtx, "sudo", "-n", "-u", "sublet-runtime", "bash", "-c",
+	holdCmd := exec.CommandContext(holdCtx, "sudo", "-n", "-H", "-u", "sublet-runtime", "bash", "-c",
 		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman exec systemd-app_eg-ok_web-blue /probe tcp-hold raw-echo:5432`)
 	holdCmd.Dir = "/tmp"
 	stdoutPipe, err := holdCmd.StdoutPipe()

@@ -134,8 +134,10 @@ func TestTailerHandlesAllSourcesPartialLinesRotationAndTruncation(t *testing.T) 
 
 	// Simulate conmon max-size truncation rollover (same inode, smaller size).
 	_ = os.WriteFile(logFile, []byte("2026-11-29T17:55:00Z stdout F {\"event\":\"after_trunc\"}\n"), 0o640)
-	// Simulate logrotate inode rollover on access.log (unlink + new file).
-	_ = os.Remove(accessFile)
+	// Simulate logrotate inode rollover on access.log (rename old file + create new file so Linux doesn't recycle the freed inode).
+	if err := os.Rename(accessFile, accessFile+".1"); err != nil {
+		t.Fatal(err)
+	}
 	_ = os.WriteFile(accessFile, []byte(
 		`{"StartUTC":"2026-11-29T17:56:00Z","RouterName":"app-demo@file","ServiceName":"app-demo-blue@file","DownstreamStatus":200,"Duration":6000000,"RequestMethod":"GET","RequestPath":"/v2","ClientHost":"203.0.113.11","request_User-Agent":"Mozilla/5.0"}`+"\n",
 	), 0o640)
