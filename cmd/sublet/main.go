@@ -60,7 +60,8 @@ type cli struct {
 	passthrough      func(ctx context.Context, c backend.Cmd) error
 	sshFactory       func(port int) sshRunner
 	onDomainsChanged func(ctx context.Context, app string, domains []string)
-	doctorRunner     func(ctx context.Context, baseDir string) doctor.Report
+	doctorRunner     func(ctx context.Context, baseDir string, probe bool) doctor.Report
+	doctorFixer      func(ctx context.Context, baseDir string, dryRun bool) (doctor.FixReport, error)
 	gitSHADetector   func(ctx context.Context, dir string) string
 	homeDir          func() (string, error)
 	httpClient       *http.Client
@@ -82,9 +83,13 @@ func defaultCLI() *cli {
 		sshFactory: func(port int) sshRunner {
 			return &sshclient.Client{Port: port}
 		},
-		doctorRunner: func(ctx context.Context, baseDir string) doctor.Report {
-			doc := &doctor.Doctor{BaseDir: baseDir}
+		doctorRunner: func(ctx context.Context, baseDir string, probe bool) doctor.Report {
+			doc := &doctor.Doctor{BaseDir: baseDir, Probe: probe}
 			return doc.Run(ctx)
+		},
+		doctorFixer: func(ctx context.Context, baseDir string, dryRun bool) (doctor.FixReport, error) {
+			doc := &doctor.Doctor{BaseDir: baseDir}
+			return doc.Fix(ctx, dryRun)
 		},
 		gitSHADetector: detectGitSHA,
 		homeDir:        os.UserHomeDir,
@@ -173,6 +178,8 @@ func (c *cli) run(ctx context.Context, args []string) error {
 		return c.runInternalEgressSidecar(ctx, args[1:])
 	case "_nftables-sync":
 		return c.runInternalNFTablesSync(ctx, args[1:])
+	case "_egress-probe":
+		return c.runInternalEgressProbe(ctx, args[1:])
 	case "egress":
 		return c.runEgress(args[1:])
 	case "doctor":
@@ -1333,44 +1340,6 @@ func (c *cli) runInternalPrune(ctx context.Context, args []string) error {
 		return err
 	}
 	fmt.Fprintln(c.stdout, string(out))
-	return nil
-}
-
-func (c *cli) runDoctor(ctx context.Context, args []string) error {
-	fs := c.newFlagSet("doctor")
-	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
-	asJSON := fs.Bool("json", false, "emit preflight report as JSON")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	rep := c.doctorRunner(ctx, *baseDir)
-	if *asJSON {
-		out, err := json.Marshal(rep)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintln(c.stdout, string(out))
-	} else {
-		for _, chk := range rep.Checks {
-			tag := "[OK]  "
-			switch chk.Status {
-			case doctor.StatusOK:
-				tag = "[OK]  "
-			case doctor.StatusWarn:
-				tag = "[WARN]"
-			case doctor.StatusFail:
-				tag = "[FAIL]"
-			}
-			fmt.Fprintf(c.stdout, "%s %-18s %s\n", tag, chk.Name, chk.Message)
-			if chk.Hint != "" && chk.Status != doctor.StatusOK {
-				fmt.Fprintf(c.stdout, "       hint: %s\n", chk.Hint)
-			}
-		}
-	}
-	if !rep.OK() {
-		return fmt.Errorf("host preflight failed")
-	}
 	return nil
 }
 

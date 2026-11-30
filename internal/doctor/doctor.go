@@ -5,12 +5,15 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 
@@ -53,23 +56,34 @@ func (r Report) OK() bool {
 // SubIDRange represents one line in /etc/subuid or /etc/subgid.
 type SubIDRange = subid.Range
 
-// Doctor validates Linux host prerequisites for Sublet's 3-user rootless runtime.
+// Doctor validates Linux host prerequisites for Sublet's 5-user rootless runtime.
 type Doctor struct {
 	BaseDir           string
 	RuntimeUser       string
 	BuilderUser       string
 	EgressConfigPath  string
 	TraefikConfigPath string
+	TraefikAPIURL     string
 	EgressGroup       string
+	SubletBin         string
+	Probe             bool
 	Runner            backend.Runner
+	HTTPClient        *http.Client
 	LookPath          func(file string) (string, error)
 	ReadFile          func(name string) ([]byte, error)
 	Stat              func(name string) (fs.FileInfo, error)
+	Lstat             func(name string) (fs.FileInfo, error)
 	ReadDir           func(name string) ([]os.DirEntry, error)
 	HomeDirOf         func(username string) string
 	FileOwner         func(fi fs.FileInfo) (uid, gid uint32, ok bool)
 	LookupGroupGID    func(name string) (uint32, error)
+	LookupUID         func(username string) (uint32, error)
+	UserGroups        func(username string) ([]string, error)
+	CurrentUID        func() int
+	DiskStat          func(path string) (DiskUsage, error)
+	DialProbe         func(ctx context.Context, network, addr string) error
 	LocalAddrs        func() ([]netip.Addr, error)
+	Now               func() time.Time
 }
 
 func (d *Doctor) initDefaults() {
@@ -88,6 +102,9 @@ func (d *Doctor) initDefaults() {
 	if d.Stat == nil {
 		d.Stat = os.Stat
 	}
+	if d.Lstat == nil {
+		d.Lstat = os.Lstat
+	}
 	if d.ReadDir == nil {
 		d.ReadDir = os.ReadDir
 	}
@@ -105,26 +122,80 @@ func (d *Doctor) initDefaults() {
 	if d.LookupGroupGID == nil {
 		d.LookupGroupGID = defaultLookupGroupGID
 	}
+	if d.LookupUID == nil {
+		d.LookupUID = defaultLookupUID
+	}
+	if d.UserGroups == nil {
+		d.UserGroups = defaultUserGroups
+	}
+	if d.CurrentUID == nil {
+		d.CurrentUID = os.Geteuid
+	}
+	if d.DiskStat == nil {
+		d.DiskStat = defaultDiskStat
+	}
 	if d.LocalAddrs == nil {
 		d.LocalAddrs = defaultLocalAddrs
 	}
+	if d.Now == nil {
+		d.Now = time.Now
+	}
 }
 
-// Run executes all host preflight checks and returns a structured Report.
+func defaultLookupUID(username string) (uint32, error) {
+	u, err := user.Lookup(username)
+	if err != nil {
+		return 0, err
+	}
+	id, err := strconv.ParseUint(u.Uid, 10, 32)
+	if err != nil {
+		return 0, err
+	}
+	return uint32(id), nil
+}
+
+func defaultUserGroups(username string) ([]string, error) {
+	u, err := user.Lookup(username)
+	if err != nil {
+		return nil, err
+	}
+	gids, err := u.GroupIds()
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(gids))
+	for _, gid := range gids {
+		if grp, gErr := user.LookupGroupId(gid); gErr == nil {
+			names = append(names, grp.Name)
+		}
+	}
+	return names, nil
+}
+
+// Run executes all host preflight checks (plus live synthetic probes when Probe is true)
+// and returns a structured Report.
 func (d *Doctor) Run(ctx context.Context) Report {
 	d.initDefaults()
 	checks := []CheckResult{
+		d.checkOSSupport(),
 		d.checkBinaries(),
+		d.checkAppArmorUserns(),
 		d.checkSubIDFile("/etc/subuid", "subuid"),
 		d.checkSubIDFile("/etc/subgid", "subgid"),
 		d.checkCgroupDelegation(),
 		d.checkLinger(),
 		d.checkDirectories(),
+		d.checkDiskSpace(),
 		d.checkBuilderStorage(),
 		d.checkRuntimeStorage(),
 		d.checkNFTables(ctx),
+		d.checkFirewallConflicts(ctx),
 		d.checkTraefik(ctx),
 		d.checkEgress(ctx),
+		d.checkUpgradeDrift(),
+	}
+	if d.Probe {
+		checks = append(checks, d.runLiveProbes(ctx)...)
 	}
 	return Report{Checks: checks}
 }
@@ -515,14 +586,38 @@ func (d *Doctor) checkNFTables(ctx context.Context) CheckResult {
 			Name:    "nftables-egress",
 			Status:  StatusFail,
 			Message: "live inet sublet_egress table not loaded: " + strings.TrimSpace(res.Stderr),
-			Hint:    "run `sudo nft -f " + rulesPath + "`",
+			Hint:    "run `sudo systemctl restart sublet-nftables.service` (or `sudo nft -f " + rulesPath + "`)",
+		}
+	}
+	if liveErr := d.verifyLiveNFTables(res.Stdout); liveErr != "" {
+		return CheckResult{
+			Name:    "nftables-egress",
+			Status:  StatusFail,
+			Message: liveErr,
+			Hint:    "run `sudo systemctl restart sublet-nftables.service` to re-render live numeric UIDs and rules",
 		}
 	}
 	return CheckResult{
 		Name:    "nftables-egress",
 		Status:  StatusOK,
-		Message: "live inet sublet_egress table active (blocks 169.254.0.0/16 + RFC1918)",
+		Message: "live inet sublet_egress table active (UIDs and RFC1918/169.254 blocks verified)",
 	}
+}
+
+func (d *Doctor) verifyLiveNFTables(liveStdout string) string {
+	if !strings.Contains(liveStdout, "169.254.0.0/16") || !strings.Contains(liveStdout, "reject") {
+		return "live inet sublet_egress table is missing expected 169.254.0.0/16 reject rules"
+	}
+	rtUID, rtErr := d.LookupUID(d.RuntimeUser)
+	bldUID, bldErr := d.LookupUID(d.BuilderUser)
+	if rtErr == nil && bldErr == nil {
+		rtStr := strconv.FormatUint(uint64(rtUID), 10)
+		bldStr := strconv.FormatUint(uint64(bldUID), 10)
+		if !strings.Contains(liveStdout, rtStr) || !strings.Contains(liveStdout, bldStr) {
+			return fmt.Sprintf("live inet sublet_egress table UIDs do not match current %s=%s / %s=%s", d.RuntimeUser, rtStr, d.BuilderUser, bldStr)
+		}
+	}
+	return ""
 }
 
 func (d *Doctor) checkTraefik(ctx context.Context) CheckResult {

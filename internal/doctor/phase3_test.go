@@ -1,0 +1,255 @@
+package doctor
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"io"
+	"io/fs"
+	"math/big"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func makeTestCertPEM(t *testing.T, notAfter time.Time) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "*.paas.example.com"},
+		NotBefore:    notAfter.Add(-48 * time.Hour),
+		NotAfter:     notAfter,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func checkByName(rep Report, name string) (CheckResult, bool) {
+	for _, c := range rep.Checks {
+		if c.Name == name {
+			return c, true
+		}
+	}
+	return CheckResult{}, false
+}
+
+func TestDoctorNewHostChecksDriftAppArmorDiskFirewallAndNFTUIDs(t *testing.T) {
+	d := healthyDoctor()
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	d.Now = func() time.Time { return now }
+	expiredCert := makeTestCertPEM(t, now.Add(-1*time.Hour))
+
+	origRead := d.ReadFile
+	d.ReadFile = func(p string) ([]byte, error) {
+		switch p {
+		case "/etc/os-release":
+			return []byte("ID=arch\nPRETTY_NAME=\"Arch Linux\"\n"), nil
+		case "/proc/sys/kernel/apparmor_restrict_unprivileged_userns":
+			return []byte("1\n"), nil
+		case "/srv/sublet/apps/.alloc.state":
+			return []byte("next_id = 2\nnext_port = 18004\nuid_gen = 1\nsubuid_start = 2000000\nsubgid_start = 2000000\n"), nil
+		case "/srv/sublet/traefik/certs/wildcard.crt":
+			return expiredCert, nil
+		}
+		return origRead(p)
+	}
+	origReadDir := d.ReadDir
+	d.ReadDir = func(p string) ([]os.DirEntry, error) {
+		if p == "/srv/sublet/traefik/certs" {
+			return []os.DirEntry{fakeDirEntry{name: "wildcard.crt"}}, nil
+		}
+		return origReadDir(p)
+	}
+	d.DiskStat = func(string) (DiskUsage, error) {
+		return DiskUsage{FreeBytes: 256 << 20, TotalBytes: 20 << 30, FreeInodes: 50000, TotalInodes: 100000}, nil
+	}
+	d.Runner = &fakeDoctorRunner{
+		results: map[string]backend.Result{
+			// Stale UIDs (9999 instead of 1001/1002) must fail live nftables verification.
+			"nft list table inet sublet_egress":          {Stdout: "table inet sublet_egress { meta skuid != { 9999, 9998 } accept; ip daddr { 169.254.0.0/16 } reject; }\n"},
+			"systemctl is-active sublet-traefik.service": {Stdout: "active\n"},
+			"systemctl is-active ufw.service":            {Stdout: "active\n"},
+		},
+		errs: map[string]error{},
+	}
+
+	rep := d.Run(t.Context())
+	if rep.OK() {
+		t.Fatal("expected report to fail")
+	}
+
+	if c, _ := checkByName(rep, "os-support"); c.Status != StatusWarn {
+		t.Errorf("os-support = %+v, want warn", c)
+	}
+	if c, _ := checkByName(rep, "apparmor-userns"); c.Status != StatusWarn {
+		t.Errorf("apparmor-userns = %+v, want warn", c)
+	}
+	if c, _ := checkByName(rep, "firewall-conflicts"); c.Status != StatusWarn || !strings.Contains(c.Message, "ufw.service") {
+		t.Errorf("firewall-conflicts = %+v, want warn mentioning ufw.service", c)
+	}
+	if c, _ := checkByName(rep, "disk-space"); c.Status != StatusFail {
+		t.Errorf("disk-space = %+v, want fail", c)
+	}
+	if c, _ := checkByName(rep, "nftables-egress"); c.Status != StatusFail || !strings.Contains(c.Message, "UIDs do not match") {
+		t.Errorf("nftables-egress = %+v, want fail on stale UIDs", c)
+	}
+	if c, _ := checkByName(rep, "upgrade-drift"); c.Status != StatusFail || !strings.Contains(c.Message, "expired") || !strings.Contains(c.Message, "drifted") {
+		t.Errorf("upgrade-drift = %+v, want fail on expired cert + subuid drift", c)
+	}
+}
+
+func TestDoctorLiveProbesRootAndUnprivileged(t *testing.T) {
+	d := healthyDoctor()
+	d.Probe = true
+	origStat := d.Stat
+	d.Stat = func(p string) (fs.FileInfo, error) {
+		switch p {
+		case "/run/user/1001/bus", "/run/user/1002/bus":
+			return fakeFileInfo{name: "bus", mode: os.ModeSocket | 0o600}, nil
+		case "/usr/lib/systemd/user-generators/podman-system-generator":
+			return fakeFileInfo{name: "podman-system-generator", mode: 0o755}, nil
+		}
+		return origStat(p)
+	}
+	d.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}),
+	}
+	d.Runner = &fakeDoctorRunner{
+		results: map[string]backend.Result{
+			"nft list table inet sublet_egress":          {Stdout: "meta skuid != { 1001, 1002 } accept; ip daddr { 169.254.0.0/16 } reject;\n"},
+			"systemctl is-active sublet-traefik.service": {Stdout: "active\n"},
+			"systemctl is-active user@1001.service":      {Stdout: "active\n"},
+			"systemctl is-active user@1002.service":      {Stdout: "active\n"},
+			"runuser -u sublet-runtime -- env XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus systemctl --user is-system-running":                                     {Stdout: "running\n"},
+			"runuser -u sublet-builder -- env XDG_RUNTIME_DIR=/run/user/1002 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1002/bus systemctl --user is-system-running":                                     {Stdout: "running\n"},
+			"runuser -u sublet-builder -- env XDG_RUNTIME_DIR=/run/user/1002 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1002/bus podman unshare true":                                                    {},
+			"runuser -u sublet-runtime -- env XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus podman unshare true":                                                    {},
+			"runuser -u sublet-builder -- env XDG_RUNTIME_DIR=/run/user/1002 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1002/bus podman info --format json":                                              {Stdout: `{"store":{"graphDriverName":"overlay","graphStatus":{"Native Overlay Diff":"true"}}}`},
+			"runuser -u sublet-runtime -- env XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus podman info --format json":                                              {Stdout: `{"store":{"graphDriverName":"overlay","graphStatus":{"Supports shifting":"true"}}}`},
+			"runuser -u sublet-runtime -- env XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus /usr/lib/systemd/user-generators/podman-system-generator -user -dryrun": {},
+			"runuser -u sublet-runtime -- env XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus /usr/bin/sublet _egress-probe":                                          {},
+		},
+		errs: map[string]error{},
+	}
+
+	rep := d.Run(t.Context())
+	if !rep.OK() {
+		t.Fatalf("expected all live probes to pass as root, got: %+v", rep.Checks)
+	}
+	for _, name := range []string{"probe-linger", "probe-podman", "probe-quadlet", "probe-traefik-api", "probe-egress-block"} {
+		if c, ok := checkByName(rep, name); !ok || c.Status != StatusOK {
+			t.Errorf("probe %q = %+v, want ok", name, c)
+		}
+	}
+
+	// Unprivileged as sublet-runtime (1001): cross-user builder probes degrade cleanly to StatusWarn,
+	// while runtime direct DialProbe passes cleanly.
+	d.CurrentUID = func() int { return 1001 }
+	d.DialProbe = func(_ context.Context, _, _ string) error {
+		return errors.New("connect: no route to host")
+	}
+	d.Runner = &fakeDoctorRunner{
+		results: map[string]backend.Result{
+			"systemctl is-active sublet-traefik.service":                             {Stdout: "active\n"},
+			"systemctl is-active user@1001.service":                                  {Stdout: "active\n"},
+			"systemctl is-active user@1002.service":                                  {Stdout: "active\n"},
+			"systemctl --user is-system-running":                                     {Stdout: "running\n"},
+			"podman unshare true":                                                    {},
+			"podman info --format json":                                              {Stdout: `{"store":{"graphDriverName":"overlay","graphStatus":{"Supports shifting":"true"}}}`},
+			"/usr/lib/systemd/user-generators/podman-system-generator -user -dryrun": {},
+		},
+		errs: map[string]error{
+			"nft list table inet sublet_egress": errors.New("operation not permitted"),
+		},
+	}
+	repUnpriv := d.Run(t.Context())
+	if !repUnpriv.OK() {
+		t.Fatalf("expected unprivileged runtime probe run to degrade cleanly without fail, got: %+v", repUnpriv.Checks)
+	}
+	if c, _ := checkByName(repUnpriv, "probe-egress-block"); c.Status != StatusOK {
+		t.Errorf("expected runtime direct egress probe OK, got %+v", c)
+	}
+	if c, _ := checkByName(repUnpriv, "probe-podman"); c.Status != StatusWarn {
+		t.Errorf("expected cross-user builder podman probe to warn when unprivileged, got %+v", c)
+	}
+}
+
+func TestDoctorFixGuardsRootSymlinkAndGroupNote(t *testing.T) {
+	d := healthyDoctor()
+	d.CurrentUID = func() int { return 1001 }
+	if _, err := d.Fix(t.Context(), false); err == nil {
+		t.Fatal("expected Fix without root to fail")
+	}
+	// Dry-run works without root.
+	dryRep, err := d.Fix(t.Context(), true)
+	if err != nil || !dryRep.OK() || !dryRep.DryRun {
+		t.Fatalf("Fix dryRun: rep=%+v err=%v", dryRep, err)
+	}
+
+	// Root apply with symlink egress.toml (must refuse chmod/chown) and missing sublet-egress group (must emit note).
+	d.CurrentUID = func() int { return 0 }
+	d.UserGroups = func(string) ([]string, error) { return []string{"sublet-runtime"}, nil }
+	origStat := d.Stat
+	d.Stat = func(p string) (fs.FileInfo, error) {
+		if p == "/usr/lib/tmpfiles.d/sublet.conf" {
+			return fakeFileInfo{name: "sublet.conf", mode: 0o644}, nil
+		}
+		return origStat(p)
+	}
+	d.Lstat = func(p string) (fs.FileInfo, error) {
+		if p == "/etc/sublet/egress.toml" {
+			return fakeFileInfo{name: "egress.toml", mode: os.ModeSymlink | 0o777}, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	rep, err := d.Fix(t.Context(), false)
+	if err != nil || !rep.OK() {
+		t.Fatalf("Fix symlink test: rep=%+v err=%v", rep, err)
+	}
+	foundSymlinkSkip := false
+	for _, a := range rep.Actions {
+		if a.Name == "egress-perms" && a.Status == "skipped" && strings.Contains(a.Detail, "symlink") {
+			foundSymlinkSkip = true
+		}
+	}
+	if !foundSymlinkSkip {
+		t.Fatalf("expected symlink egress.toml to be skipped, got %+v", rep.Actions)
+	}
+
+	// Regular egress.toml + missing group -> chown/chmod + usermod + restart note.
+	d.Lstat = func(p string) (fs.FileInfo, error) {
+		if p == "/etc/sublet/egress.toml" {
+			return fakeFileInfo{name: "egress.toml", mode: 0o644}, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	rep2, err := d.Fix(t.Context(), false)
+	if err != nil || !rep2.OK() {
+		t.Fatalf("Fix regular egress.toml: rep=%+v err=%v", rep2, err)
+	}
+	if len(rep2.Notes) == 0 || !strings.Contains(rep2.Notes[0], "supplementary group") {
+		t.Fatalf("expected supplementary group restart note, got %+v", rep2.Notes)
+	}
+}
