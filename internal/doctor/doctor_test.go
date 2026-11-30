@@ -70,7 +70,6 @@ func healthyDoctor() *Doctor {
 			results: map[string]backend.Result{
 				"nft list table inet sublet_egress":          {Stdout: "table inet sublet_egress { chain output { meta skuid != { 1001, 1002 } accept; ip daddr { 169.254.0.0/16 } counter packets 0 bytes 0 reject; } }\n"},
 				"systemctl is-active sublet-traefik.service": {Stdout: "active\n"},
-				"systemctl is-active ufw.service":            {Stdout: "inactive\n"},
 				"systemctl is-active firewalld.service":      {Stdout: "inactive\n"},
 				"systemctl is-active docker.service":         {Stdout: "inactive\n"},
 			},

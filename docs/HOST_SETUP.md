@@ -11,7 +11,7 @@ This guide walks through provisioning a fresh Linux host for Sublet from package
 | **OS** | Debian 13 (Trixie), Debian Sid, or Ubuntu 26.04 LTS |
 | **Kernel / Cgroups** | Linux cgroup v2 (`systemd` unified hierarchy) |
 | **Container Runtime** | `podman >= 5.4`, `netavark`, `passt`, `fuse-overlayfs`, `uidmap` |
-| **Firewall** | `nftables` (avoid overlapping `ufw` / `firewalld` / `dockerd` rules; `sublet-nftables.service` automatically re-applies `inet sublet_egress` on `nftables.service` restart/reload) |
+| **Firewall** | `nftables` (`table inet sublet_egress` coexists cleanly with `ufw` — just allow inbound `80/tcp` and `443/tcp` if `ufw` is enabled; avoid overlapping `firewalld` / `dockerd` rules; `sublet-nftables.service` automatically re-applies `inet sublet_egress` on `nftables.service` restart/reload) |
 
 ### Ubuntu AppArmor Note
 Ubuntu 26.04 enables `kernel.apparmor_restrict_unprivileged_userns=1` by default and ships built-in AppArmor `userns` profiles for `podman`, `crun`, and `pasta`. Keep this hardening enabled — `sublet.deb` automatically installs a narrow AppArmor drop-in (`/etc/apparmor.d/abstractions/base.d/sublet-podman-signal`) so `podman` can cleanly `SIGTERM`/`SIGKILL` `pasta` during container teardown without weakening AppArmor globally. Verify after install with `sudo sublet doctor --probe`; if a custom host ever reports an AppArmor `userns` denial (`sudo dmesg | grep -i apparmor`), add a targeted per-binary AppArmor `userns` profile rather than setting `kernel.apparmor_restrict_unprivileged_userns=0`.
