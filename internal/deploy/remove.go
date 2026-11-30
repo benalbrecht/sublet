@@ -71,8 +71,9 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		meta.ActiveSecrets = map[string]string{}
 		meta.SecretUpdated = map[string]string{}
 		meta.ActiveImage = ""
-		meta.Maintenance = false
-		meta.Status = state.StatusUndeployed
+		if err := meta.Apply(state.EventRemove); err != nil {
+			return fail("state", err)
+		}
 		if e.Secrets != nil {
 			pruned, err := e.Secrets.PruneUnused(ctx, meta)
 			if err != nil {

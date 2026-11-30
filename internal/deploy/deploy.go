@@ -491,13 +491,15 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 		return fmt.Errorf("%w (auto-rolled back to previous release)", cause)
 
 	default:
-		// auto_rollback = false: stop & remove the broken candidate unit and remove Traefik route
-		// so neither the broken image nor an incompatible old binary auto-boots on host reboot.
+		// auto_rollback = false: enforce the full StatusFailed invariant — remove Traefik route,
+		// stop all running app units (workers/cron/addons/web), and remove the broken web Quadlet
+		// so neither the broken image nor old workers/timers remain active or auto-boot on reboot.
 		_ = e.Traefik.RemoveApp(p.m.App)
+		_ = e.stopExistingAppUnits(ctx, p.sd, p.m.App)
 		_ = e.cleanupFailedSlot(ctx, p.sd, p.m.App, p.targetSlot)
-		p.meta.Status = state.StatusFailed
+		_ = p.meta.Apply(state.EventRecreateFailNoRollback)
 		_ = tx.SaveMeta(p.meta)
-		return fmt.Errorf("%w (auto_rollback=false: app marked failed and route removed; fix and redeploy or run `sublet rollback`)", cause)
+		return fmt.Errorf("%w (auto_rollback=false: app marked failed, all units stopped, and route removed; fix and redeploy or run `sublet rollback`)", cause)
 	}
 }
 
@@ -513,10 +515,8 @@ func (e *Engine) commitLiveTraffic(tx *state.AppTx, p *deployPlan) (string, erro
 	// errors (worker/cron/prune) can never leave meta.toml out of sync with live traffic.
 	p.meta.ActiveSlot = p.targetSlot
 	p.meta.ActiveImage = p.req.Image
-	if p.meta.Maintenance {
-		p.meta.Status = state.StatusMaintenance
-	} else {
-		p.meta.Status = state.StatusRunning
+	if err := p.meta.Apply(state.EventDeployOK); err != nil {
+		return "state", err
 	}
 	if err := tx.SaveMeta(p.meta); err != nil {
 		return "state", err

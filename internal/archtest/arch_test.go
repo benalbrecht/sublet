@@ -195,3 +195,30 @@ func TestCrossModuleNamingContract(t *testing.T) {
 		t.Fatalf("Traefik YAML broke stats router/service contract:\n%s", text)
 	}
 }
+
+func TestLifecycleStateMachineBoundary(t *testing.T) {
+	// Production packages outside internal/state must mutate Meta.Status and Meta.Maintenance
+	// exclusively through Meta.Apply(state.LifecycleEvent) so no ad-hoc state transitions bypass
+	// the authoritative transition table.
+	for _, pkg := range []string{"cmd", "internal/deploy", "internal/mcp", "internal/prune"} {
+		walkProdGoFiles(t, pkg, func(rel string, fset *token.FileSet, file *ast.File) {
+			ast.Inspect(file, func(n ast.Node) bool {
+				assign, ok := n.(*ast.AssignStmt)
+				if !ok {
+					return true
+				}
+				for _, lhs := range assign.Lhs {
+					sel, ok := lhs.(*ast.SelectorExpr)
+					if !ok {
+						continue
+					}
+					if sel.Sel.Name == "Status" || sel.Sel.Name == "Maintenance" {
+						pos := fset.Position(sel.Pos())
+						t.Errorf("%s:%d: direct assignment to .%s forbidden outside internal/state (use meta.Apply(state.Event...))", rel, pos.Line, sel.Sel.Name)
+					}
+				}
+				return true
+			})
+		})
+	}
+}
