@@ -1,0 +1,80 @@
+package main
+
+import (
+	"context"
+	"encoding/json/v2"
+	"io"
+	"strings"
+	"testing"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/doctor"
+)
+
+type doctorFakeSSH struct {
+	responses map[string]backend.Result
+	errs      map[string]error
+}
+
+func (f *doctorFakeSSH) SyncSource(_ context.Context, _, _, _ string) (int64, error) { return 0, nil }
+func (f *doctorFakeSSH) Run(_ context.Context, target string, _ io.Reader, args ...string) (backend.Result, error) {
+	key := target + " " + strings.Join(args, " ")
+	return f.responses[key], f.errs[key]
+}
+
+func TestDoctorRemoteHostAndFixCLI(t *testing.T) {
+	c, baseDir, _, stdout, _ := newTestCLI(t)
+	remoteReport, err := json.Marshal(doctor.Report{
+		Checks: []doctor.CheckResult{
+			{Name: "nftables-egress", Status: doctor.StatusWarn, Message: "run as root"},
+			{Name: "probe-egress-block", Status: doctor.StatusOK, Message: "rejected"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.sshFactory = func(_ int) sshRunner {
+		return &doctorFakeSSH{
+			responses: map[string]backend.Result{
+				"sublet-builder@paas.example.com sublet version":                                     {Stdout: "sublet " + version + "\n"},
+				"sublet-builder@paas.example.com rsync --version":                                    {Stdout: "rsync 3.4\n"},
+				"sublet-runtime@paas.example.com sublet version":                                     {Stdout: "sublet " + version + "\n"},
+				"sublet-runtime@paas.example.com rsync --version":                                    {Stdout: "rsync 3.4\n"},
+				"sublet-runtime@paas.example.com sublet doctor --dir " + baseDir + " --json --probe": {Stdout: string(remoteReport) + "\n"},
+				"sublet-builder@paas.example.com podman unshare true":                                {},
+			},
+			errs: map[string]error{},
+		}
+	}
+
+	if err := c.run(t.Context(), []string{"doctor", "--dir", baseDir, "--host", "paas.example.com", "--probe", "--json"}); err != nil {
+		t.Fatalf("doctor --host --probe failed: %v\nstdout=%s", err, stdout.String())
+	}
+	var got doctor.Report
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal remote doctor json: %v\n%s", err, stdout.String())
+	}
+	seen := map[string]doctor.Status{}
+	for _, chk := range got.Checks {
+		seen[chk.Name] = chk.Status
+	}
+	for _, want := range []string{"ssh-builder", "ssh-runtime", "version-parity", "probe-egress-block", "remote-probe-builder"} {
+		if seen[want] != doctor.StatusOK {
+			t.Errorf("check %q = %q, want ok (all: %+v)", want, seen[want], got.Checks)
+		}
+	}
+
+	// --fix + --host must be rejected.
+	if err := c.run(t.Context(), []string{"doctor", "--fix", "--host", "paas.example.com"}); err == nil {
+		t.Fatal("expected --fix --host to fail")
+	}
+
+	// --fix --dry-run succeeds and prints planned actions.
+	stdout.Reset()
+	if err := c.run(t.Context(), []string{"doctor", "--fix", "--dry-run"}); err != nil {
+		t.Fatalf("doctor --fix --dry-run: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "[PLANNED]") {
+		t.Fatalf("unexpected dry-run output: %q", stdout.String())
+	}
+}

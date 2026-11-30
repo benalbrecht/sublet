@@ -1,0 +1,371 @@
+package doctor
+
+import (
+	"cmp"
+	"context"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+	"gopkg.in/yaml.v3"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/egress"
+	"github.com/benalbrecht/sublet/internal/subid"
+)
+
+const (
+	diskFailFreeBytes  = 512 << 20 // 512 MiB
+	diskWarnFreeBytes  = 2 << 30   // 2 GiB
+	diskFailFreeInodes = 1024
+	certWarnWindow     = 14 * 24 * time.Hour
+)
+
+func (d *Doctor) checkOSSupport() CheckResult {
+	raw, err := d.ReadFile("/etc/os-release")
+	if err != nil {
+		return CheckResult{
+			Name:    "os-support",
+			Status:  StatusWarn,
+			Message: "cannot read /etc/os-release (untested OS)",
+			Hint:    "Sublet is verified on Debian 13 (trixie), Debian Sid, and Ubuntu 26.04+",
+		}
+	}
+	id, verID, codename, pretty := parseOSRelease(string(raw))
+	if isSupportedOS(id, verID, codename) {
+		return CheckResult{
+			Name:    "os-support",
+			Status:  StatusOK,
+			Message: cmp.Or(pretty, id+" "+verID) + " (supported)",
+		}
+	}
+	return CheckResult{
+		Name:    "os-support",
+		Status:  StatusWarn,
+		Message: fmt.Sprintf("%s is outside the tested support matrix", cmp.Or(pretty, id+" "+verID)),
+		Hint:    "Sublet is verified on Debian 13 (trixie), Debian Sid, and Ubuntu 26.04+ with podman >= 5.4 and cgroup v2",
+	}
+}
+
+func parseOSRelease(raw string) (id, versionID, codename, pretty string) {
+	for line := range strings.SplitSeq(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		v = strings.Trim(v, `"'`)
+		switch k {
+		case "ID":
+			id = strings.ToLower(v)
+		case "VERSION_ID":
+			versionID = v
+		case "VERSION_CODENAME":
+			codename = strings.ToLower(v)
+		case "PRETTY_NAME":
+			pretty = v
+		}
+	}
+	return id, versionID, codename, pretty
+}
+
+func isSupportedOS(id, versionID, codename string) bool {
+	switch id {
+	case "debian":
+		if codename == "trixie" || codename == "forky" || codename == "sid" {
+			return true
+		}
+		major, _, _ := strings.Cut(versionID, ".")
+		n, err := strconv.Atoi(major)
+		return err == nil && n >= 13
+	case "ubuntu":
+		major, _, _ := strings.Cut(versionID, ".")
+		n, err := strconv.Atoi(major)
+		return err == nil && n >= 26
+	default:
+		return false
+	}
+}
+
+func (d *Doctor) checkAppArmorUserns() CheckResult {
+	var warnings []string
+
+	if raw, err := d.ReadFile("/proc/sys/user/max_user_namespaces"); err == nil {
+		n, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if parseErr == nil && n <= 0 {
+			return CheckResult{
+				Name:    "apparmor-userns",
+				Status:  StatusFail,
+				Message: fmt.Sprintf("user.max_user_namespaces=%d (unprivileged user namespaces disabled)", n),
+				Hint:    "set `user.max_user_namespaces = 28633` in /etc/sysctl.d/99-sublet.conf and run `sudo sysctl --system`",
+			}
+		}
+		if parseErr == nil && n < 1000 {
+			warnings = append(warnings, fmt.Sprintf("user.max_user_namespaces=%d is low", n))
+		}
+	}
+
+	if raw, err := d.ReadFile("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"); err == nil {
+		if strings.TrimSpace(string(raw)) == "1" {
+			warnings = append(warnings, "kernel.apparmor_restrict_unprivileged_userns=1 (Ubuntu AppArmor restricts unprivileged userns; verify with `sudo sublet doctor --probe`)")
+		}
+	}
+
+	if len(warnings) > 0 {
+		return CheckResult{
+			Name:    "apparmor-userns",
+			Status:  StatusWarn,
+			Message: strings.Join(warnings, "; "),
+			Hint:    "verify `podman unshare true` works for sublet-runtime and sublet-builder via `sudo sublet doctor --probe`, or set `kernel.apparmor_restrict_unprivileged_userns=0`",
+		}
+	}
+	return CheckResult{
+		Name:    "apparmor-userns",
+		Status:  StatusOK,
+		Message: "unprivileged user namespaces permitted",
+	}
+}
+
+func (d *Doctor) checkFirewallConflicts(ctx context.Context) CheckResult {
+	conflicts := []string{"ufw.service", "firewalld.service", "docker.service"}
+	var active []string
+	for _, svc := range conflicts {
+		res, err := d.Runner.Run(ctx, backend.Cmd{Name: "systemctl", Args: []string{"is-active", svc}})
+		if err == nil && strings.TrimSpace(res.Stdout) == "active" {
+			active = append(active, svc)
+		}
+	}
+	if len(active) > 0 {
+		return CheckResult{
+			Name:    "firewall-conflicts",
+			Status:  StatusWarn,
+			Message: "potentially conflicting firewall/container daemon active: " + strings.Join(active, ", "),
+			Hint:    "ensure `sublet-nftables.service` stays enabled and verify `inet sublet_egress` survives firewall reloads",
+		}
+	}
+	return CheckResult{
+		Name:    "firewall-conflicts",
+		Status:  StatusOK,
+		Message: "no conflicting ufw/firewalld/docker services active",
+	}
+}
+
+func (d *Doctor) checkDiskSpace() CheckResult {
+	paths := []string{
+		d.BaseDir,
+		filepath.Join(d.BaseDir, "oci-stage"),
+		d.HomeDirOf(d.RuntimeUser),
+		d.HomeDirOf(d.BuilderUser),
+	}
+	seen := make(map[string]struct{}, len(paths))
+	var fails, warns []string
+
+	for _, p := range paths {
+		clean := filepath.Clean(p)
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		u, err := d.DiskStat(clean)
+		if err != nil || (u.TotalBytes == 0 && u.TotalInodes == 0) {
+			continue
+		}
+		if u.TotalBytes > 0 {
+			pctFree := (u.FreeBytes * 100) / u.TotalBytes
+			if u.FreeBytes < diskFailFreeBytes || pctFree < 5 {
+				fails = append(fails, fmt.Sprintf("%s (%d MiB / %d%% free)", clean, u.FreeBytes>>20, pctFree))
+				continue
+			}
+			if u.FreeBytes < diskWarnFreeBytes || pctFree < 15 {
+				warns = append(warns, fmt.Sprintf("%s (%d MiB / %d%% free)", clean, u.FreeBytes>>20, pctFree))
+			}
+		}
+		if u.TotalInodes > 0 && u.FreeInodes < diskFailFreeInodes {
+			fails = append(fails, fmt.Sprintf("%s (%d free inodes)", clean, u.FreeInodes))
+		}
+	}
+
+	if len(fails) > 0 {
+		return CheckResult{
+			Name:    "disk-space",
+			Status:  StatusFail,
+			Message: "critically low disk/inode headroom: " + strings.Join(fails, "; "),
+			Hint:    "run `sublet _prune` as sublet-builder and sublet-runtime or expand storage before deploying",
+		}
+	}
+	if len(warns) > 0 {
+		return CheckResult{
+			Name:    "disk-space",
+			Status:  StatusWarn,
+			Message: "low disk headroom: " + strings.Join(warns, "; "),
+			Hint:    "monitor storage usage and confirm daily sublet-prune timers are active",
+		}
+	}
+	return CheckResult{
+		Name:    "disk-space",
+		Status:  StatusOK,
+		Message: "adequate disk and inode headroom on /srv/sublet and home directories",
+	}
+}
+
+func (d *Doctor) checkUpgradeDrift() CheckResult {
+	var fails, warns []string
+
+	d.checkTraefikDrift(&fails, &warns)
+	d.checkEgressGroupDrift(&warns)
+	d.checkAllocSubIDDrift(&fails)
+
+	if len(fails) > 0 {
+		return CheckResult{
+			Name:    "upgrade-drift",
+			Status:  StatusFail,
+			Message: strings.Join(fails, "; "),
+			Hint:    "resolve configuration drift before deploying (see `docs/HOST_SETUP.md` or run `sudo sublet doctor --fix` for safe repairs)",
+		}
+	}
+	if len(warns) > 0 {
+		return CheckResult{
+			Name:    "upgrade-drift",
+			Status:  StatusWarn,
+			Message: strings.Join(warns, "; "),
+			Hint:    "update config|noreplace files to match current Sublet defaults or run `sudo sublet doctor --fix`",
+		}
+	}
+	return CheckResult{
+		Name:    "upgrade-drift",
+		Status:  StatusOK,
+		Message: "no upgrade conffile, group, TLS cert, or subuid drift detected",
+	}
+}
+
+func (d *Doctor) checkTraefikDrift(fails, warns *[]string) {
+	traefikPath := cmp.Or(d.TraefikConfigPath, "/etc/sublet/traefik.yml")
+	raw, err := d.ReadFile(traefikPath)
+	if err != nil {
+		return
+	}
+	var cfg traefikStaticConfig
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		*fails = append(*fails, fmt.Sprintf("invalid %s: %v", traefikPath, err))
+		return
+	}
+	if _, ok := cfg.EntryPoints["sublet-api"]; !ok {
+		*warns = append(*warns, traefikPath+" missing entryPoints.sublet-api (127.0.0.1:18000)")
+	}
+	if _, ok := cfg.EntryPoints[egress.DefaultInternalEntryPointName]; !ok {
+		*warns = append(*warns, traefikPath+" missing entryPoints."+egress.DefaultInternalEntryPointName)
+	}
+	apiRoute := filepath.Join(d.BaseDir, "traefik", "apps.d", "_internal", "api.yml")
+	if _, err := d.Stat(apiRoute); err != nil {
+		*warns = append(*warns, "missing "+apiRoute+" (Traefik cutover confirmation API route)")
+	}
+
+	d.checkTLSCertExpiry(fails, warns)
+}
+
+func (d *Doctor) checkTLSCertExpiry(fails, warns *[]string) {
+	certsDir := filepath.Join(d.BaseDir, "traefik", "certs")
+	entries, err := d.ReadDir(certsDir)
+	if err != nil {
+		return
+	}
+	now := d.Now()
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasSuffix(name, ".crt") && !strings.HasSuffix(name, ".pem") {
+			continue
+		}
+		p := filepath.Join(certsDir, name)
+		raw, err := d.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		cert := parseFirstPEMCert(raw)
+		if cert == nil {
+			continue
+		}
+		if now.After(cert.NotAfter) {
+			*fails = append(*fails, fmt.Sprintf("TLS certificate %s expired on %s", p, cert.NotAfter.UTC().Format(time.RFC3339)))
+		} else if cert.NotAfter.Sub(now) < certWarnWindow {
+			*warns = append(*warns, fmt.Sprintf("TLS certificate %s expires within 14d (%s)", p, cert.NotAfter.UTC().Format(time.RFC3339)))
+		}
+	}
+}
+
+func parseFirstPEMCert(raw []byte) *x509.Certificate {
+	rest := raw
+	for len(rest) > 0 {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			return nil
+		}
+		if blk.Type != "CERTIFICATE" {
+			continue
+		}
+		if cert, err := x509.ParseCertificate(blk.Bytes); err == nil {
+			return cert
+		}
+	}
+	return nil
+}
+
+func (d *Doctor) checkEgressGroupDrift(warns *[]string) {
+	cfgPath := cmp.Or(d.EgressConfigPath, egress.DefaultConfigPath)
+	if _, err := d.Stat(cfgPath); err != nil {
+		return
+	}
+	egGroup := cmp.Or(d.EgressGroup, "sublet-egress")
+	groups, err := d.UserGroups(d.RuntimeUser)
+	if err != nil {
+		return
+	}
+	if !slices.Contains(groups, egGroup) {
+		*warns = append(*warns, fmt.Sprintf("%s is not in group %s (cannot read %s)", d.RuntimeUser, egGroup, cfgPath))
+	}
+}
+
+func (d *Doctor) checkAllocSubIDDrift(fails *[]string) {
+	allocPath := filepath.Join(d.BaseDir, "apps", ".alloc.state")
+	raw, err := d.ReadFile(allocPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+			return
+		}
+		return
+	}
+	var st struct {
+		SubUIDStart int `toml:"subuid_start"`
+		SubGIDStart int `toml:"subgid_start"`
+	}
+	if err := toml.Unmarshal(raw, &st); err != nil || st.SubUIDStart <= 0 || st.SubGIDStart <= 0 {
+		return
+	}
+	uidRaw, err1 := d.ReadFile(subid.DefaultSubUIDPath)
+	gidRaw, err2 := d.ReadFile(subid.DefaultSubGIDPath)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	ur, uok := subid.FindSingle(string(uidRaw), d.RuntimeUser)
+	gr, gok := subid.FindSingle(string(gidRaw), d.RuntimeUser)
+	if uok && gok && (ur.Start != st.SubUIDStart || gr.Start != st.SubGIDStart) {
+		*fails = append(*fails, fmt.Sprintf(
+			"/etc/subuid or /etc/subgid start offset drifted for %s (recorded %d:%d in .alloc.state, current %d:%d)",
+			d.RuntimeUser, st.SubUIDStart, st.SubGIDStart, ur.Start, gr.Start,
+		))
+	}
+}

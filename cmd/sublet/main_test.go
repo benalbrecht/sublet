@@ -111,8 +111,11 @@ func newTestCLI(t *testing.T) (*cli, string, *fakeRunner, *bytes.Buffer, *bytes.
 		passthrough:      func(_ context.Context, _ backend.Cmd) error { return nil },
 		sshFactory:       func(_ int) sshRunner { return &fakeSSH{} },
 		onDomainsChanged: func(_ context.Context, _ string, _ []string) {},
-		doctorRunner: func(_ context.Context, _ string) doctor.Report {
+		doctorRunner: func(_ context.Context, _ string, _ bool) doctor.Report {
 			return doctor.Report{Checks: []doctor.CheckResult{{Name: "test", Status: doctor.StatusOK, Message: "ok"}}}
+		},
+		doctorFixer: func(_ context.Context, _ string, dryRun bool) (doctor.FixReport, error) {
+			return doctor.FixReport{DryRun: dryRun, Actions: []doctor.FixAction{{Name: "tmpfiles", Status: "planned", Detail: "ok"}}}, nil
 		},
 		gitSHADetector: func(context.Context, string) string { return "abc1234" },
 		homeDir:        func() (string, error) { return homeDir, nil },
@@ -535,7 +538,7 @@ func TestInternalBuildPruneServerDoctorAndMCP(t *testing.T) {
 	if !strings.Contains(stdout.String(), `"status":"ok"`) {
 		t.Fatalf("unexpected doctor json: %q", stdout.String())
 	}
-	c.doctorRunner = func(_ context.Context, _ string) doctor.Report {
+	c.doctorRunner = func(_ context.Context, _ string, _ bool) doctor.Report {
 		return doctor.Report{Checks: []doctor.CheckResult{{Name: "podman", Status: doctor.StatusFail, Message: "missing", Hint: "install podman"}}}
 	}
 	stdout.Reset()

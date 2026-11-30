@@ -45,27 +45,34 @@ func (r *fakeDoctorRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Resu
 
 func healthyDoctor() *Doctor {
 	files := map[string]string{
-		"/etc/subuid": "debian:100000:65536\nsublet-builder:200000:65536\nsublet-runtime:1000000:65536000\n",
-		"/etc/subgid": "debian:100000:65536\nsublet-builder:200000:65536\nsublet-runtime:1000000:65536000\n",
+		"/etc/os-release":                    "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\n",
+		"/proc/sys/user/max_user_namespaces": "63149\n",
+		"/etc/subuid":                        "debian:100000:65536\nsublet-builder:200000:65536\nsublet-runtime:1000000:65536000\n",
+		"/etc/subgid":                        "debian:100000:65536\nsublet-builder:200000:65536\nsublet-runtime:1000000:65536000\n",
+		"/etc/sublet/traefik.yml":            "entryPoints:\n  web:\n    address: \":80\"\n  websecure:\n    address: \":443\"\n  sublet-internal:\n    address: \"127.0.0.1:17443\"\n  sublet-api:\n    address: \"127.0.0.1:18000\"\n",
 		"/usr/lib/systemd/system/user@.service.d/sublet-delegate.conf": "[Service]\nDelegate=cpu cpuset io memory pids\n",
 		"/home/sublet-builder/.config/containers/storage.conf":         "[storage]\ndriver = \"overlay\"\n# mount_program = \"/usr/bin/fuse-overlayfs\"\n",
 		"/home/sublet-runtime/.config/containers/storage.conf":         "[storage]\ndriver = \"overlay\"\n[storage.options.overlay]\nmount_program = \"/usr/bin/fuse-overlayfs\"\n",
 		"/etc/nftables.d/sublet-egress.nft":                            "ip daddr { 10.0.0.0/8, 169.254.0.0/16, 192.168.0.0/16 } reject\n",
 	}
 	stats := map[string]fs.FileInfo{
-		"/var/lib/systemd/linger/sublet-runtime": fakeFileInfo{name: "sublet-runtime", mode: 0o644},
-		"/var/lib/systemd/linger/sublet-builder": fakeFileInfo{name: "sublet-builder", mode: 0o644},
-		"/srv/sublet/apps":                       fakeFileInfo{name: "apps", mode: fs.ModeDir | 0o750},
-		"/srv/sublet/oci-stage":                  fakeFileInfo{name: "oci-stage", mode: fs.ModeDir | fs.ModeSetgid | 0o750},
-		"/srv/sublet/traefik/apps.d":             fakeFileInfo{name: "apps.d", mode: fs.ModeDir | fs.ModeSetgid | 0o750},
-		"/srv/sublet/telemetry/apps":             fakeFileInfo{name: "apps", mode: fs.ModeDir | fs.ModeSetgid | 0o750},
+		"/var/lib/systemd/linger/sublet-runtime":       fakeFileInfo{name: "sublet-runtime", mode: 0o644},
+		"/var/lib/systemd/linger/sublet-builder":       fakeFileInfo{name: "sublet-builder", mode: 0o644},
+		"/srv/sublet/apps":                             fakeFileInfo{name: "apps", mode: fs.ModeDir | 0o750},
+		"/srv/sublet/oci-stage":                        fakeFileInfo{name: "oci-stage", mode: fs.ModeDir | fs.ModeSetgid | 0o750},
+		"/srv/sublet/traefik/apps.d":                   fakeFileInfo{name: "apps.d", mode: fs.ModeDir | fs.ModeSetgid | 0o750},
+		"/srv/sublet/traefik/apps.d/_internal/api.yml": fakeFileInfo{name: "api.yml", mode: 0o644},
+		"/srv/sublet/telemetry/apps":                   fakeFileInfo{name: "apps", mode: fs.ModeDir | fs.ModeSetgid | 0o750},
 	}
 	return &Doctor{
 		BaseDir: "/srv/sublet",
 		Runner: &fakeDoctorRunner{
 			results: map[string]backend.Result{
-				"nft list table inet sublet_egress":          {Stdout: "table inet sublet_egress {}\n"},
+				"nft list table inet sublet_egress":          {Stdout: "table inet sublet_egress { chain output { meta skuid != { 1001, 1002 } accept; ip daddr { 169.254.0.0/16 } counter packets 0 bytes 0 reject; } }\n"},
 				"systemctl is-active sublet-traefik.service": {Stdout: "active\n"},
+				"systemctl is-active ufw.service":            {Stdout: "inactive\n"},
+				"systemctl is-active firewalld.service":      {Stdout: "inactive\n"},
+				"systemctl is-active docker.service":         {Stdout: "inactive\n"},
 			},
 			errs: map[string]error{},
 		},
@@ -82,6 +89,12 @@ func healthyDoctor() *Doctor {
 			}
 			return nil, os.ErrNotExist
 		},
+		Lstat: func(p string) (fs.FileInfo, error) {
+			if fi, ok := stats[p]; ok {
+				return fi, nil
+			}
+			return nil, os.ErrNotExist
+		},
 		ReadDir: func(p string) ([]os.DirEntry, error) {
 			if p == "/usr/lib/systemd/system/user@.service.d" {
 				return []os.DirEntry{fakeDirEntry{name: "sublet-delegate.conf"}}, nil
@@ -89,6 +102,17 @@ func healthyDoctor() *Doctor {
 			return nil, os.ErrNotExist
 		},
 		HomeDirOf: func(u string) string { return filepath.Join("/home", u) },
+		LookupUID: func(u string) (uint32, error) {
+			if u == "sublet-runtime" {
+				return 1001, nil
+			}
+			return 1002, nil
+		},
+		UserGroups: func(string) ([]string, error) { return []string{"sublet-runtime", "sublet-egress"}, nil },
+		CurrentUID: func() int { return 0 },
+		DiskStat: func(string) (DiskUsage, error) {
+			return DiskUsage{FreeBytes: 20 << 30, TotalBytes: 50 << 30, FreeInodes: 500000, TotalInodes: 1000000}, nil
+		},
 	}
 }
 
