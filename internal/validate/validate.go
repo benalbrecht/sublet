@@ -2,6 +2,7 @@ package validate
 
 import (
 	"fmt"
+	"io/fs"
 	"path"
 	"regexp"
 	"strings"
@@ -95,18 +96,11 @@ func ContainerPath(s string) error {
 
 // RelativePath validates a safe relative file path inside an app repository (e.g. Dockerfile).
 func RelativePath(s string) error {
-	if s == "" {
-		return fmt.Errorf("invalid relative path: empty")
-	}
 	if err := NoControlChars(s); err != nil {
 		return fmt.Errorf("invalid relative path %q: %w", s, err)
 	}
-	if strings.HasPrefix(s, "/") || strings.Contains(s, `\`) {
-		return fmt.Errorf("invalid relative path %q: must be a relative POSIX path", s)
-	}
-	clean := path.Clean(s)
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
-		return fmt.Errorf("invalid relative path %q: escapes repository root", s)
+	if s == "." || strings.Contains(s, `\`) || !fs.ValidPath(s) {
+		return fmt.Errorf("invalid relative path %q: must be a clean relative POSIX path", s)
 	}
 	return nil
 }

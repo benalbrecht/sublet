@@ -1,14 +1,18 @@
 package secrets
 
 import (
-	"bufio"
+	"bytes"
 	"fmt"
 	"io"
-	"strings"
-	"unicode"
+	"maps"
+	"slices"
+
+	"github.com/joho/godotenv"
 
 	"github.com/benalbrecht/sublet/internal/validate"
 )
+
+const maxDotEnvBytes = 4 << 20 // 4 MiB cap on stdin .env payload
 
 // Entry represents a parsed key/value pair from a .env stream.
 type Entry struct {
@@ -16,50 +20,36 @@ type Entry struct {
 	Value SecretValue
 }
 
-// ParseDotEnv parses KEY=VALUE lines from r (ignoring blank lines and # comments,
-// accepting optional "export " prefixes and matching single/double quotes).
-// Duplicate keys are collapsed (last value wins) to avoid creating orphaned secret versions.
-// Errors never include secret values.
+// ParseDotEnv parses KEY=VALUE entries from r using standard .env syntax (supporting
+// comments, inline # comments, optional "export " prefixes, single/double quotes,
+// escape sequences, and multiline quoted values such as PEM keys).
+// Duplicate keys are collapsed (last value wins) and returned sorted by key.
+// Errors are scrubbed so secret values never appear in error messages.
 func ParseDotEnv(r io.Reader) ([]Entry, error) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
-
-	var entries []Entry
-	indexByKey := map[string]int{}
-	lineNo := 0
-	for sc.Scan() {
-		lineNo++
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if rest, ok := strings.CutPrefix(line, "export"); ok && len(rest) > 0 && unicode.IsSpace(rune(rest[0])) {
-			line = strings.TrimSpace(rest)
-		}
-		key, val, ok := strings.Cut(line, "=")
-		if !ok {
-			return nil, fmt.Errorf(".env line %d: expected KEY=VALUE", lineNo)
-		}
-		key = strings.TrimSpace(key)
-		if err := validate.EnvKey(key); err != nil {
-			return nil, fmt.Errorf(".env line %d: %w", lineNo, err)
-		}
-		val = strings.TrimSpace(val)
-		if len(val) >= 2 {
-			if (val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'') {
-				val = val[1 : len(val)-1]
-			}
-		}
-		entry := Entry{Key: key, Value: NewSecretValue(val)}
-		if idx, dup := indexByKey[key]; dup {
-			entries[idx] = entry
-		} else {
-			indexByKey[key] = len(entries)
-			entries = append(entries, entry)
-		}
-	}
-	if err := sc.Err(); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(r, maxDotEnvBytes+1))
+	if err != nil {
 		return nil, fmt.Errorf("read .env: %w", err)
+	}
+	if len(raw) > maxDotEnvBytes {
+		return nil, fmt.Errorf(".env input exceeds %d byte limit", maxDotEnvBytes)
+	}
+
+	parsed, err := godotenv.Parse(bytes.NewReader(raw))
+	if err != nil {
+		// Never return godotenv's raw parse error directly because it can echo
+		// slices of the offending line containing secret values.
+		return nil, fmt.Errorf("invalid .env syntax (details redacted to protect secrets)")
+	}
+
+	entries := make([]Entry, 0, len(parsed))
+	for _, key := range slices.Sorted(maps.Keys(parsed)) {
+		if err := validate.EnvKey(key); err != nil {
+			return nil, fmt.Errorf("invalid .env key: %w", err)
+		}
+		entries = append(entries, Entry{
+			Key:   key,
+			Value: NewSecretValue(parsed[key]),
+		})
 	}
 	return entries, nil
 }

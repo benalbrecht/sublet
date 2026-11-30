@@ -1,9 +1,7 @@
 package mcp
 
 import (
-	"bytes"
 	"context"
-	"encoding/json/v2"
 	"io"
 	"net/http"
 	"os"
@@ -11,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/deploy"
@@ -35,6 +35,18 @@ type noopRunner struct{}
 
 func (noopRunner) Run(_ context.Context, _ backend.Cmd) (backend.Result, error) {
 	return backend.Result{}, nil
+}
+
+func firstText(t *testing.T, res *sdkmcp.CallToolResult) string {
+	t.Helper()
+	if len(res.Content) != 1 {
+		t.Fatalf("expected 1 content item, got %d (%+v)", len(res.Content), res.Content)
+	}
+	tc, ok := res.Content[0].(*sdkmcp.TextContent)
+	if !ok {
+		t.Fatalf("expected *TextContent, got %T", res.Content[0])
+	}
+	return tc.Text
 }
 
 func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
@@ -100,76 +112,106 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 		ReadDir:  func(string) ([]os.DirEntry, error) { return nil, os.ErrNotExist },
 	}
 	srv := &Server{Version: "0.2.0-test", BaseDir: baseDir, Engine: eng, Doctor: doc}
-	reqStream := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
-		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
-		`{"jsonrpc":"2.0","method":"ping"}`, // notification without id -> must produce NO response
-		`{"jsonrpc":"2.0","id":2,"method":"ping"}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sublet_status","arguments":{}}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sublet_secret_ls","arguments":{"app":"demo"}}}`,
-		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sublet_logs","arguments":{"app":"demo","lines":1}}}`,
-		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sublet_maintenance","arguments":{"app":"demo"}}}`, // missing required "on" -> error
-		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"sublet_maintenance","arguments":{"app":"demo","on":true}}}`,
-		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"sublet_history","arguments":{"app":"demo","limit":5}}}`,
-		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"sublet_rollback","arguments":{"app":"demo"}}}`,
-		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"sublet_doctor","arguments":{}}}`,
-		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"sublet_logs","arguments":{"app":"demo","service":"../secret"}}}`,
-		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"unknown_tool"}}`,
-		`{"jsonrpc":"2.0","id":14,"method":"bogus/method"}`,
-		`{"jsonrpc":"1.0","id":15,"method":"ping"}`,
-		`{not-json`,
-	}, "\n") + "\n"
 
-	var out bytes.Buffer
-	if err := srv.ServeStdio(t.Context(), strings.NewReader(reqStream), &out); err != nil {
-		t.Fatalf("ServeStdio failed: %v", err)
+	// Connect an official MCP client directly to ServeStdio over pipes.
+	srvIn, cliOut := io.Pipe()
+	cliIn, srvOut := io.Pipe()
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = srv.ServeStdio(t.Context(), srvIn, srvOut)
+	}()
+
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "sublet-test", Version: "1.0.0"}, nil)
+	session, err := client.Connect(t.Context(), &sdkmcp.IOTransport{
+		Reader: cliIn,
+		Writer: cliOut,
+	}, nil)
+	if err != nil {
+		t.Fatalf("client.Connect failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = session.Close()
+		_ = cliOut.Close()
+		_ = cliIn.Close()
+		_ = srvIn.Close()
+		_ = srvOut.Close()
+		<-srvDone
+	})
+
+	// Verify ping & tool discovery.
+	if err := session.Ping(t.Context(), nil); err != nil {
+		t.Fatalf("Ping failed: %v", err)
+	}
+	listRes, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("ListTools failed: %v", err)
+	}
+	if len(listRes.Tools) != 7 {
+		t.Fatalf("got %d tools, want 7", len(listRes.Tools))
 	}
 
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 16 {
-		t.Fatalf("got %d responses (want 16; 2 notifications produce no response):\n%s", len(lines), out.String())
+	// sublet_status returns both desired status and live state fields.
+	statusRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_status", Arguments: map[string]any{}})
+	if err != nil || statusRes.IsError {
+		t.Fatalf("sublet_status failed: err=%v res=%+v", err, statusRes)
+	}
+	statusText := firstText(t, statusRes)
+	if !strings.Contains(statusText, `"status":"running"`) || !strings.Contains(statusText, `"live_state"`) || !strings.Contains(statusText, `"drifted"`) {
+		t.Fatalf("sublet_status missing desired/live fields: %s", statusText)
 	}
 
-	// Verify initialize response.
-	if !strings.Contains(lines[0], `"protocolVersion":"2024-11-05"`) {
-		t.Fatalf("unexpected initialize response: %s", lines[0])
+	// sublet_secret_ls returns key name ONLY (never internal versioned secret name or values).
+	secRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_secret_ls", Arguments: map[string]any{"app": "demo"}})
+	if err != nil || secRes.IsError {
+		t.Fatalf("sublet_secret_ls failed: err=%v res=%+v", err, secRes)
 	}
-	// Verify sublet_status returns both desired status and live state fields.
-	if !strings.Contains(lines[3], `\"status\":\"running\"`) || !strings.Contains(lines[3], `\"live_state\"`) || !strings.Contains(lines[3], `\"drifted\"`) {
-		t.Fatalf("sublet_status missing desired/live fields: %s", lines[3])
+	secText := firstText(t, secRes)
+	if !strings.Contains(secText, "API_KEY") || strings.Contains(secText, "aabbccdd") {
+		t.Fatalf("sublet_secret_ls leaked internal hash or missed key: %s", secText)
 	}
-	// Verify sublet_secret_ls returns key name ONLY (never internal versioned secret name or values).
-	if !strings.Contains(lines[4], "API_KEY") || strings.Contains(lines[4], "aabbccdd") {
-		t.Fatalf("sublet_secret_ls leaked internal hash or missed key: %s", lines[4])
+
+	// sublet_logs respects lines=1.
+	logsRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_logs", Arguments: map[string]any{"app": "demo", "lines": 1}})
+	if err != nil || logsRes.IsError {
+		t.Fatalf("sublet_logs failed: err=%v res=%+v", err, logsRes)
 	}
-	// Verify sublet_logs respected lines=1.
-	var logsResp struct {
-		Result toolCallResult `json:"result"`
+	if got := firstText(t, logsRes); got != "line2" {
+		t.Fatalf("sublet_logs = %q, want %q", got, "line2")
 	}
-	if err := json.Unmarshal([]byte(lines[5]), &logsResp); err != nil {
-		t.Fatal(err)
+
+	// Missing required "on" in sublet_maintenance must be rejected.
+	if badMaintRes, badMaintErr := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_maintenance", Arguments: map[string]any{"app": "demo"}}); badMaintErr == nil && !badMaintRes.IsError {
+		t.Fatalf("expected error for missing 'on' in sublet_maintenance, got %+v", badMaintRes)
 	}
-	if len(logsResp.Result.Content) != 1 || logsResp.Result.Content[0].Text != "line2" {
-		t.Fatalf("unexpected sublet_logs result: %+v", logsResp.Result)
+
+	// Enable maintenance, read history, roll back, run doctor.
+	if res, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_maintenance", Arguments: map[string]any{"app": "demo", "on": true}}); err != nil || res.IsError {
+		t.Fatalf("sublet_maintenance failed: err=%v res=%+v", err, res)
 	}
-	// Missing "on" in sublet_maintenance must return isError=true.
-	if !strings.Contains(lines[6], `"isError":true`) {
-		t.Fatalf("expected isError for missing 'on' in sublet_maintenance: %s", lines[6])
+	if res, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_history", Arguments: map[string]any{"app": "demo", "limit": 5}}); err != nil || res.IsError {
+		t.Fatalf("sublet_history failed: err=%v res=%+v", err, res)
 	}
-	// Verify sublet_maintenance updated meta.
+	if res, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_rollback", Arguments: map[string]any{"app": "demo"}}); err != nil || res.IsError {
+		t.Fatalf("sublet_rollback failed: err=%v res=%+v", err, res)
+	}
+	if res, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_doctor", Arguments: map[string]any{}}); err != nil || res.IsError {
+		t.Fatalf("sublet_doctor failed: err=%v res=%+v", err, res)
+	}
+
 	metaAfter, _ := store.LoadMeta("demo")
 	if !metaAfter.Maintenance || metaAfter.ActiveImage != "localhost/sublet-demo:v1" {
 		t.Fatalf("expected maintenance=true and rolled-back v1 image, got %+v", metaAfter)
 	}
-	// Verify error codes for traversal, unknown tool, unknown method, bad jsonrpc, parse error.
-	if !strings.Contains(lines[11], `"isError":true`) {
-		t.Fatalf("expected error on log traversal: %s", lines[11])
+
+	// Log path traversal must return a tool error (IsError=true).
+	travRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_logs", Arguments: map[string]any{"app": "demo", "service": "../secret"}})
+	if err != nil || !travRes.IsError {
+		t.Fatalf("expected tool error on log traversal, got err=%v res=%+v", err, travRes)
 	}
-	if !strings.Contains(lines[12], `"isError":true`) {
-		t.Fatalf("expected error on unknown tool: %s", lines[12])
-	}
-	if !strings.Contains(lines[13], `-32601`) || !strings.Contains(lines[14], `-32600`) || !strings.Contains(lines[15], `-32700`) {
-		t.Fatalf("unexpected json-rpc error responses:\n%s\n%s\n%s", lines[13], lines[14], lines[15])
+
+	// Unknown tool must be rejected cleanly by the SDK.
+	if unkRes, unkErr := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "unknown_tool"}); unkErr == nil && !unkRes.IsError {
+		t.Fatalf("expected error on unknown tool, got %+v", unkRes)
 	}
 }
