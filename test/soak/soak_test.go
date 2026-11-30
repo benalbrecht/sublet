@@ -532,6 +532,7 @@ func TestSoakChaosDuration(t *testing.T) {
 			prober.SetStrictHTTP(app, false)
 			env.checkAppConsistency(t.Context(), batch, app)
 		}
+		env.checkStatusNoDrift(t.Context(), batch, soakApps)
 		env.checkNoSecretLeaks(t.Context(), batch)
 
 		// Guarantee soak-a is live with /data volume for Tier 3 isolation & durability checks under churn.

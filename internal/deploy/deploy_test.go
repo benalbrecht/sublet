@@ -1167,3 +1167,85 @@ allow_apps = ["raceapp"]
 		t.Fatal("deadlock detected between concurrent egress Deploy and Remove --purge-data")
 	}
 }
+
+func TestRecreateReleaseHookFailureNeverMutatesLiveWebUnit(t *testing.T) {
+	runner := &fakeRunner{}
+	eng, unitDir, _ := newTestEngine(t, runner, roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	}))
+
+	// 1. Deploy single-container v1 on blue (no app_demo_net.network, Network=pasta:--no-map-gw).
+	v1Manifest := []byte(`
+app = "demo"
+domains = ["demo.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: v1Manifest,
+		Image:       "localhost/sublet-demo:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("v1 deploy failed: %v", err)
+	}
+	v1WebUnit, err := quadlet.ReadUnit(unitDir, "app_demo_web-blue.container")
+	if err != nil {
+		t.Fatalf("read v1 web unit: %v", err)
+	}
+
+	// 2. Deploy v2 with strategy="recreate", adding a worker (introducing app_demo_net.network)
+	// plus a failing release hook. The live web-blue.container MUST remain completely untouched
+	// during the release hook and during rollback of the newly added network unit.
+	var webUnitDuringRelease string
+	var webUnitAtNetworkStop string
+	sawNetworkStop := false
+
+	runner.failWhen = func(cmd backend.Cmd) error {
+		desc := DescribeCmd(cmd)
+		if cmd.Name == "systemd-run" && strings.Contains(desc, "app_demo_release_") {
+			raw, _ := quadlet.ReadUnit(unitDir, "app_demo_web-blue.container")
+			webUnitDuringRelease = string(raw)
+			return errors.New("release hook exited 1")
+		}
+		if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "stop") && slices.Contains(cmd.Args, "app_demo_net-network.service") {
+			sawNetworkStop = true
+			raw, _ := quadlet.ReadUnit(unitDir, "app_demo_web-blue.container")
+			webUnitAtNetworkStop = string(raw)
+		}
+		return nil
+	}
+
+	v2Manifest := []byte(`
+app = "demo"
+domains = ["demo.example.com"]
+[deploy]
+strategy = "recreate"
+release = "false"
+[web]
+port = 3000
+healthcheck = "/healthz"
+[workers.jobs]
+command = "work"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: v2Manifest,
+		Image:       "localhost/sublet-demo:v2",
+		LocalImage:  true,
+	}); err == nil {
+		t.Fatal("expected v2 deploy with failing release hook to fail")
+	}
+
+	if webUnitDuringRelease != string(v1WebUnit) {
+		t.Fatalf("live web-blue unit was mutated BEFORE release hook finished!\nwant:\n%s\ngot:\n%s", string(v1WebUnit), webUnitDuringRelease)
+	}
+	if !sawNetworkStop {
+		t.Fatal("expected rollback to stop newly added app_demo_net-network.service")
+	}
+	if webUnitAtNetworkStop != string(v1WebUnit) {
+		t.Fatalf("live web-blue unit differed when stopping app_demo_net-network.service:\n%s", webUnitAtNetworkStop)
+	}
+	if _, err := os.Stat(filepath.Join(unitDir, "app_demo_net.network")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected app_demo_net.network removed after rollback, stat err=%v", err)
+	}
+}

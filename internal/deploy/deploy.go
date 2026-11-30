@@ -107,6 +107,7 @@ type deployPlan struct {
 	egressSpec     *egress.AppSidecarSpec
 	egressChanged  bool
 	candidateUnits map[string]string
+	stagedUnits    map[string]string // subset of candidateUnits actually written to disk so far
 	fullUnits      map[string]string
 	prevUnits      map[string]string // full on-disk unit snapshot captured before Phase 2 for transactional rollback
 	prevRoute      []byte            // saved before pre-bounce retry write in recreate mode for auto_rollback
@@ -381,18 +382,31 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 }
 
 func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
-	// Write ONLY pre-cutover candidate units (network, egress sidecar, addons, candidate web slot).
-	// Existing workers, cron timers, and the live blue-green web slot stay untouched on disk.
-	if err := quadlet.WriteUnits(p.sd.UnitDir, p.m.App, p.candidateUnits); err != nil {
-		return "quadlet", fmt.Errorf("write candidate quadlets: %w", err)
+	// Write ONLY pre-cutover units safe to stage while the live app is serving traffic:
+	// - blue-green / first deploy / stopped app: network, egress, addons, and candidate web slot.
+	// - recreate on a live app: ONLY prereq infra units (network, egress, addons); the live
+	//   web-<slot>.container stays completely untouched on disk until verifyRecreateCandidate
+	//   has drained and stopped the running container.
+	initialUnits := maps.Clone(p.candidateUnits)
+	if p.strat == manifest.StrategyRecreate && p.prior == priorRunning {
+		delete(initialUnits, quadlet.WebUnitFile(p.m.App, p.targetSlot))
 	}
-	reloadStart := time.Now()
-	if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
+	p.stagedUnits = make(map[string]string, len(p.candidateUnits))
+
+	if len(initialUnits) > 0 {
+		if err := quadlet.WriteUnits(p.sd.UnitDir, p.m.App, initialUnits); err != nil {
+			return "quadlet", fmt.Errorf("write candidate quadlets: %w", err)
+		}
+		maps.Copy(p.stagedUnits, initialUnits)
+
+		reloadStart := time.Now()
+		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
+			ev.DaemonReloadMS = time.Since(reloadStart).Milliseconds()
+			e.rollbackPreStart(ctx, p)
+			return "daemon_reload", fmt.Errorf("systemd daemon-reload: %w", err)
+		}
 		ev.DaemonReloadMS = time.Since(reloadStart).Milliseconds()
-		e.rollbackPreStart(ctx, p)
-		return "daemon_reload", fmt.Errorf("systemd daemon-reload: %w", err)
 	}
-	ev.DaemonReloadMS = time.Since(reloadStart).Milliseconds()
 
 	if p.egressSpec != nil {
 		// Only restart an already-existing egress sidecar when its rendered unit actually changed;
@@ -438,13 +452,31 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 // stopping and removing any newly introduced units (candidate web slot, egress sidecar,
 // network) and restarting a restored egress sidecar if Phase 2 had modified it.
 func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
+	if len(p.stagedUnits) == 0 {
+		return nil
+	}
 	var added []string
-	for name := range p.candidateUnits {
-		if _, existed := p.prevUnits[name]; !existed {
+	modified := make(map[string]string)
+	for name, stagedContent := range p.stagedUnits {
+		prevContent, existed := p.prevUnits[name]
+		if !existed {
 			added = append(added, name)
+		} else if prevContent != stagedContent {
+			modified[name] = prevContent
 		}
 	}
 	slices.Sort(added)
+
+	// Defense-in-depth: restore any overwritten pre-existing units and reload systemd
+	// BEFORE stopping newly added units so systemd cannot propagate stop through Requires=
+	// to any surviving unit.
+	var detachErr error
+	if len(added) > 0 && len(modified) > 0 {
+		detachWriteErr := quadlet.WriteUnits(p.sd.UnitDir, p.m.App, modified)
+		detachReloadErr := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload"))
+		detachErr = errors.Join(detachWriteErr, detachReloadErr)
+	}
+
 	if len(added) > 0 {
 		e.stopUnitFilesOrdered(ctx, p.sd, added)
 	}
@@ -455,7 +487,7 @@ func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
 	var netErr error
 	netFile := quadlet.NetworkUnitFile(p.m.App)
 	if _, existed := p.prevUnits[netFile]; !existed {
-		if _, staged := p.candidateUnits[netFile]; staged {
+		if _, staged := p.stagedUnits[netFile]; staged {
 			netErr = e.Backend.RemoveNetwork(ctx, p.m.App)
 		}
 	}
@@ -465,7 +497,7 @@ func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
 	if p.egressChanged && p.prevUnits[egFile] != "" && p.prior == priorRunning {
 		egErr = e.resetAndStart(ctx, p.sd, "restart", quadlet.EgressServiceName(p.m.App))
 	}
-	return errors.Join(syncErr, reloadErr, netErr, egErr)
+	return errors.Join(detachErr, syncErr, reloadErr, netErr, egErr)
 }
 
 func (e *Engine) rollbackPreStart(ctx context.Context, p *deployPlan) {
@@ -512,6 +544,21 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 			return "drain", fmt.Errorf("stop %s: %w", svc, err)
 		}
 		ev.DrainMS = time.Since(drainStart).Milliseconds()
+
+		// Now that the old live web container is stopped, stage and reload the new web unit.
+		webFile := quadlet.WebUnitFile(p.m.App, p.targetSlot)
+		if webContent, ok := p.candidateUnits[webFile]; ok {
+			if err := quadlet.WriteUnits(p.sd.UnitDir, p.m.App, map[string]string{webFile: webContent}); err != nil {
+				return "quadlet", e.handleRecreateFailure(ctx, tx, p, fmt.Errorf("write recreate web quadlet: %w", err))
+			}
+			p.stagedUnits[webFile] = webContent
+			reloadStart := time.Now()
+			if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
+				ev.DaemonReloadMS += time.Since(reloadStart).Milliseconds()
+				return "daemon_reload", e.handleRecreateFailure(ctx, tx, p, fmt.Errorf("systemd daemon-reload (recreate): %w", err))
+			}
+			ev.DaemonReloadMS += time.Since(reloadStart).Milliseconds()
+		}
 	}
 	if err := e.resetAndStart(ctx, p.sd, "start", svc); err != nil {
 		return "start", e.handleRecreateFailure(ctx, tx, p, fmt.Errorf("start %s: %w", svc, err))
