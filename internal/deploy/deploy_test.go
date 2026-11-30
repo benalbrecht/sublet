@@ -511,7 +511,7 @@ command = "echo hi"
 		t.Fatal("volume dir should be preserved when purgeData=false")
 	}
 
-	// Remove with --purge-data deletes /srv/sublet/apps/<app> entirely.
+	// Remove with --purge-data deletes /var/lib/sublet/apps/<app> entirely.
 	if err := eng.Remove(t.Context(), "rmapp", true); err != nil {
 		t.Fatalf("Remove(purge=true) failed: %v", err)
 	}

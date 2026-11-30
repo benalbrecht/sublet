@@ -66,16 +66,16 @@ func TestDoctorNewHostChecksDriftAppArmorDiskFirewallAndNFTUIDs(t *testing.T) {
 			return []byte("ID=arch\nPRETTY_NAME=\"Arch Linux\"\n"), nil
 		case "/proc/sys/kernel/apparmor_restrict_unprivileged_userns":
 			return []byte("1\n"), nil
-		case "/srv/sublet/apps/.alloc.state":
+		case "/var/lib/sublet/apps/.alloc.state":
 			return []byte("next_id = 2\nnext_port = 18004\nuid_gen = 1\nsubuid_start = 2000000\nsubgid_start = 2000000\n"), nil
-		case "/srv/sublet/traefik/certs/wildcard.crt":
+		case "/var/lib/sublet/traefik/certs/wildcard.crt":
 			return expiredCert, nil
 		}
 		return origRead(p)
 	}
 	origReadDir := d.ReadDir
 	d.ReadDir = func(p string) ([]os.DirEntry, error) {
-		if p == "/srv/sublet/traefik/certs" {
+		if p == "/var/lib/sublet/traefik/certs" {
 			return []os.DirEntry{fakeDirEntry{name: "wildcard.crt"}}, nil
 		}
 		return origReadDir(p)

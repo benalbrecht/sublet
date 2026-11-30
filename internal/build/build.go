@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	DefaultStageRoot          = "/srv/sublet/oci-stage"
+	DefaultStageRoot          = "/var/lib/sublet/oci-stage"
 	defaultMinStageFreeBytes  = 512 << 20 // 512 MiB
 	defaultMinStageFreeInodes = 1024
 )
@@ -38,7 +38,7 @@ func ValidateTag(tag string) error {
 	return nil
 }
 
-// ValidateStageName validates a single-segment ephemeral directory name under /srv/sublet/oci-stage.
+// ValidateStageName validates a single-segment ephemeral directory name under /var/lib/sublet/oci-stage.
 func ValidateStageName(name string) error {
 	if !stageNameRe.MatchString(name) || strings.Contains(name, "..") {
 		return fmt.Errorf("invalid stage directory name %q", name)
@@ -47,7 +47,7 @@ func ValidateStageName(name string) error {
 }
 
 // StageName returns a validated staging directory name "<app>-<tag>-<8-hex-nonce>"
-// so concurrent builds of the same app and git SHA never collide on /srv/sublet/oci-stage.
+// so concurrent builds of the same app and git SHA never collide on /var/lib/sublet/oci-stage.
 func StageName(app, tag string) (string, error) {
 	if err := validate.AppName(app); err != nil {
 		return "", err

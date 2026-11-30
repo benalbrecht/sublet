@@ -55,10 +55,11 @@ Install your operator/CI SSH public key identically on both accounts:
 PUBKEY="ssh-ed25519 AAAA... dev@workstation"
 
 for u in sublet-builder sublet-runtime; do
-  sudo install -d -o "$u" -g "$u" -m 0700 "/home/${u}/.ssh"
-  printf '%s\n' "$PUBKEY" | sudo tee -a "/home/${u}/.ssh/authorized_keys" >/dev/null
-  sudo chown "${u}:${u}" "/home/${u}/.ssh/authorized_keys"
-  sudo chmod 0600 "/home/${u}/.ssh/authorized_keys"
+  h="/var/lib/sublet/${u#sublet-}"
+  sudo install -d -o "$u" -g "$u" -m 0700 "${h}/.ssh"
+  printf '%s\n' "$PUBKEY" | sudo tee -a "${h}/.ssh/authorized_keys" >/dev/null
+  sudo chown "${u}:${u}" "${h}/.ssh/authorized_keys"
+  sudo chmod 0600 "${h}/.ssh/authorized_keys"
 done
 ```
 
@@ -85,20 +86,20 @@ sublet doctor --host paas.example.com --probe
 ## 4. Traefik TLS Configuration
 
 `sublet-traefik.service` runs as unprivileged `sublet-ingress` inside a strict systemd filesystem sandbox:
-- **Read-only:** `/etc/sublet`, `/srv/sublet/traefik` (including `/srv/sublet/traefik/apps.d/`)
-- **Read-write:** `/srv/sublet/traefik/certs` and `/srv/sublet/telemetry/traefik`
+- **Read-only:** `/etc/sublet`, `/var/lib/sublet/traefik` (including `/var/lib/sublet/traefik/apps.d/`)
+- **Read-write:** `/var/lib/sublet/traefik/certs` and `/var/lib/sublet/telemetry/traefik`
 
 > [!IMPORTANT]
-> When editing `/etc/sublet/traefik.yml`, **always preserve** the `sublet-api` (`127.0.0.1:18000`), `sublet-internal` (`127.0.0.1:17443`), `providers.file` (`/srv/sublet/traefik/apps.d`), and JSON `accessLog` sections. Never place dynamic TLS files at `/srv/sublet/traefik/apps.d/<name>.yml` where they could collide with app routes — put internal Traefik dynamic configs under `/srv/sublet/traefik/apps.d/_internal/`.
+> When editing `/etc/sublet/traefik.yml`, **always preserve** the `sublet-api` (`127.0.0.1:18000`), `sublet-internal` (`127.0.0.1:17443`), `providers.file` (`/var/lib/sublet/traefik/apps.d`), and JSON `accessLog` sections. Never place dynamic TLS files at `/var/lib/sublet/traefik/apps.d/<name>.yml` where they could collide with app routes — put internal Traefik dynamic configs under `/var/lib/sublet/traefik/apps.d/_internal/`.
 
 Choose one of the two TLS setups below.
 
 ### Option A: Let's Encrypt ACME (Direct Public Host)
 
-Store `acme.json` strictly inside `/srv/sublet/traefik/certs/` (the writable sandbox path):
+Store `acme.json` strictly inside `/var/lib/sublet/traefik/certs/` (the writable sandbox path):
 
 ```sh
-sudo install -o sublet-ingress -g sublet-ingress -m 0600 /dev/null /srv/sublet/traefik/certs/acme.json
+sudo install -o sublet-ingress -g sublet-ingress -m 0600 /dev/null /var/lib/sublet/traefik/certs/acme.json
 ```
 
 Update `/etc/sublet/traefik.yml`:
@@ -131,18 +132,18 @@ certificatesResolvers:
   letsencrypt:
     acme:
       email: ops@example.com
-      storage: /srv/sublet/traefik/certs/acme.json
+      storage: /var/lib/sublet/traefik/certs/acme.json
       httpChallenge:
         entryPoint: web
 
 providers:
   providersThrottleDuration: 100ms
   file:
-    directory: /srv/sublet/traefik/apps.d
+    directory: /var/lib/sublet/traefik/apps.d
     watch: true
 
 accessLog:
-  filePath: /srv/sublet/telemetry/traefik/access.log
+  filePath: /var/lib/sublet/telemetry/traefik/access.log
   format: json
 ```
 
@@ -157,26 +158,26 @@ sudo sublet doctor --probe
 
 For hosts behind an external reverse proxy (Caddy/Cloudflare/Tailscale/etc.) or using an internal CA wildcard certificate (`*.paas.example.com`):
 
-1. Install the wildcard certificate and private key under `/srv/sublet/traefik/certs/`:
+1. Install the wildcard certificate and private key under `/var/lib/sublet/traefik/certs/`:
    ```sh
-   sudo install -o sublet-ingress -g sublet-ingress -m 0644 wildcard.crt /srv/sublet/traefik/certs/wildcard.crt
-   sudo install -o sublet-ingress -g sublet-ingress -m 0600 wildcard.key /srv/sublet/traefik/certs/wildcard.key
+   sudo install -o sublet-ingress -g sublet-ingress -m 0644 wildcard.crt /var/lib/sublet/traefik/certs/wildcard.crt
+   sudo install -o sublet-ingress -g sublet-ingress -m 0600 wildcard.key /var/lib/sublet/traefik/certs/wildcard.key
    ```
-2. Declare the default TLS store under `/srv/sublet/traefik/apps.d/_internal/tls.yml` (safe from app-route collisions):
+2. Declare the default TLS store under `/var/lib/sublet/traefik/apps.d/_internal/tls.yml` (safe from app-route collisions):
    ```sh
-   sudo tee /srv/sublet/traefik/apps.d/_internal/tls.yml >/dev/null <<'EOF'
+   sudo tee /var/lib/sublet/traefik/apps.d/_internal/tls.yml >/dev/null <<'EOF'
    tls:
      stores:
        default:
          defaultCertificate:
-           certFile: /srv/sublet/traefik/certs/wildcard.crt
-           keyFile: /srv/sublet/traefik/certs/wildcard.key
+           certFile: /var/lib/sublet/traefik/certs/wildcard.crt
+           keyFile: /var/lib/sublet/traefik/certs/wildcard.key
      certificates:
-       - certFile: /srv/sublet/traefik/certs/wildcard.crt
-         keyFile: /srv/sublet/traefik/certs/wildcard.key
+       - certFile: /var/lib/sublet/traefik/certs/wildcard.crt
+         keyFile: /var/lib/sublet/traefik/certs/wildcard.key
    EOF
-   sudo chown root:sublet-ingress /srv/sublet/traefik/apps.d/_internal/tls.yml
-   sudo chmod 0640 /srv/sublet/traefik/apps.d/_internal/tls.yml
+   sudo chown root:sublet-ingress /var/lib/sublet/traefik/apps.d/_internal/tls.yml
+   sudo chmod 0640 /var/lib/sublet/traefik/apps.d/_internal/tls.yml
    ```
 3. *(Optional)* Install an `/etc/sublet/hooks/on_domains_changed` executable script to notify external DNS or edge proxies whenever an app's domains change on deploy/remove:
    ```sh

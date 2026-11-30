@@ -95,16 +95,16 @@ func TestRootlessBackend(t *testing.T) {
 		t.Fatalf("multi-container PodmanNetworkArg = %q", got)
 	}
 
-	if err := b.ChownVolume(t.Context(), "/srv/sublet/apps/hello/volumes/data", 1000, 1000, 1); err != nil {
+	if err := b.ChownVolume(t.Context(), "/var/lib/sublet/apps/hello/volumes/data", 1000, 1000, 1); err != nil {
 		t.Fatalf("ChownVolume failed: %v", err)
 	}
 	if len(rec.cmds) != 2 {
 		t.Fatalf("expected 2 podman unshare commands, got %d", len(rec.cmds))
 	}
-	if !slices.Equal(rec.cmds[0].Args, []string{"unshare", "chown", "1001:1001", "--", "/srv/sublet/apps/hello/volumes/data"}) {
+	if !slices.Equal(rec.cmds[0].Args, []string{"unshare", "chown", "1001:1001", "--", "/var/lib/sublet/apps/hello/volumes/data"}) {
 		t.Fatalf("unexpected chown args: %v", rec.cmds[0].Args)
 	}
-	if !slices.Equal(rec.cmds[1].Args, []string{"unshare", "chmod", "0700", "--", "/srv/sublet/apps/hello/volumes/data"}) {
+	if !slices.Equal(rec.cmds[1].Args, []string{"unshare", "chmod", "0700", "--", "/var/lib/sublet/apps/hello/volumes/data"}) {
 		t.Fatalf("unexpected chmod args: %v", rec.cmds[1].Args)
 	}
 
@@ -165,10 +165,10 @@ func TestPurgeVolumeDir(t *testing.T) {
 			t.Fatalf("expected error for invalid path %q", bad)
 		}
 	}
-	if err := b.PurgeVolumeDir(t.Context(), "/srv/sublet/apps/myapp/volumes"); err != nil {
+	if err := b.PurgeVolumeDir(t.Context(), "/var/lib/sublet/apps/myapp/volumes"); err != nil {
 		t.Fatalf("PurgeVolumeDir failed: %v", err)
 	}
-	if len(rec.cmds) != 1 || rec.cmds[0].Name != "podman" || !slices.Equal(rec.cmds[0].Args, []string{"unshare", "rm", "-rf", "--", "/srv/sublet/apps/myapp/volumes"}) {
+	if len(rec.cmds) != 1 || rec.cmds[0].Name != "podman" || !slices.Equal(rec.cmds[0].Args, []string{"unshare", "rm", "-rf", "--", "/var/lib/sublet/apps/myapp/volumes"}) {
 		t.Fatalf("unexpected PurgeVolumeDir cmd: %+v", rec.cmds)
 	}
 }

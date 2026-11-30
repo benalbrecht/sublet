@@ -33,7 +33,7 @@ func ServiceName(s string) error {
 	return nil
 }
 
-// VolumeName validates a host-side volume directory name under /srv/sublet/apps/<app>/volumes/.
+// VolumeName validates a host-side volume directory name under /var/lib/sublet/apps/<app>/volumes/.
 func VolumeName(s string) error {
 	if !volumeNameRe.MatchString(s) {
 		return fmt.Errorf("invalid volume name %q: must match %s", s, volumeNameRe.String())

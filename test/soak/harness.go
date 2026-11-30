@@ -201,10 +201,10 @@ func (e *soakEnv) captureBundle(idx, batch int, category, msg string) string {
 	dumpCmd("podman-secrets.txt", "sublet-runtime", "bash", "-c", `export XDG_RUNTIME_DIR=/run/user/$(id -u); podman secret ls`)
 	dumpCmd("podman-networks.txt", "sublet-runtime", "bash", "-c", `export XDG_RUNTIME_DIR=/run/user/$(id -u); podman network ls`)
 	dumpCmd("systemd-units.txt", "sublet-runtime", "bash", "-c", `export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user list-units --all "app_soak*"`)
-	dumpCmd("quadlet-files.txt", "sublet-runtime", "bash", "-c", `ls -la /home/sublet-runtime/.config/containers/systemd/ 2>&1`)
-	dumpCmd("traefik-apps.txt", "sublet-runtime", "bash", "-c", `ls -la /srv/sublet/traefik/apps.d/ && head -n 100 /srv/sublet/traefik/apps.d/soak-*.yml 2>&1`)
-	dumpCmd("meta-files.txt", "sublet-runtime", "bash", "-c", `head -n 100 /srv/sublet/apps/soak-*/meta.toml 2>&1`)
-	dumpCmd("deploys-tail.jsonl", "sublet-runtime", "bash", "-c", `tail -n 50 /srv/sublet/telemetry/deploys.jsonl 2>&1`)
+	dumpCmd("quadlet-files.txt", "sublet-runtime", "bash", "-c", `ls -la /var/lib/sublet/runtime/.config/containers/systemd/ 2>&1`)
+	dumpCmd("traefik-apps.txt", "sublet-runtime", "bash", "-c", `ls -la /var/lib/sublet/traefik/apps.d/ && head -n 100 /var/lib/sublet/traefik/apps.d/soak-*.yml 2>&1`)
+	dumpCmd("meta-files.txt", "sublet-runtime", "bash", "-c", `head -n 100 /var/lib/sublet/apps/soak-*/meta.toml 2>&1`)
+	dumpCmd("deploys-tail.jsonl", "sublet-runtime", "bash", "-c", `tail -n 50 /var/lib/sublet/telemetry/deploys.jsonl 2>&1`)
 	dumpCmd("mounts.txt", "root", "bash", "-c", `grep fuse-overlayfs /proc/mounts || true`)
 	return dir
 }
@@ -259,7 +259,7 @@ func (e *soakEnv) cleanupApps(apps []string) {
 		// Best-effort cleanup of any leftover units/routes/dirs after a Nemesis SIGKILL.
 		_, _, _ = e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
 			`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
-			for u in $(ls /home/sublet-runtime/.config/containers/systemd/app_%s_* 2>/dev/null || true); do
+			for u in $(ls /var/lib/sublet/runtime/.config/containers/systemd/app_%s_* 2>/dev/null || true); do
 				base="$(basename "$u")"
 				svc="${base%%.*}.service"
 				systemctl --user stop "$svc" 2>/dev/null || true
@@ -267,19 +267,19 @@ func (e *soakEnv) cleanupApps(apps []string) {
 			done
 			systemctl --user daemon-reload 2>/dev/null || true
 			systemctl --user reset-failed 2>/dev/null || true
-			rm -f /srv/sublet/traefik/apps.d/%s.yml
-			podman unshare rm -rf -- /srv/sublet/apps/%s/volumes 2>/dev/null || true
-			rm -rf /srv/sublet/apps/%s
+			rm -f /var/lib/sublet/traefik/apps.d/%s.yml
+			podman unshare rm -rf -- /var/lib/sublet/apps/%s/volumes 2>/dev/null || true
+			rm -rf /var/lib/sublet/apps/%s
 			for sec in $(podman secret ls --format '{{.Name}}' 2>/dev/null | grep '^%s_' || true); do
 				podman secret rm "$sec" 2>/dev/null || true
 			done
 			podman network rm -f app_%s_net 2>/dev/null || true`,
 			app, app, app, app, app, app,
 		))
-		_, _, _ = e.runAs(ctx, "root", "", "rm", "-rf", filepath.Join("/srv/sublet/telemetry/apps", app))
+		_, _, _ = e.runAs(ctx, "root", "", "rm", "-rf", filepath.Join("/var/lib/sublet/telemetry/apps", app))
 	}
-	// Clean any orphaned soak-* stages in /srv/sublet/oci-stage.
-	_, _, _ = e.runAs(ctx, "sublet-builder", "", "bash", "-c", `rm -rf /srv/sublet/oci-stage/soak-* 2>/dev/null || true`)
+	// Clean any orphaned soak-* stages in /var/lib/sublet/oci-stage.
+	_, _, _ = e.runAs(ctx, "sublet-builder", "", "bash", "-c", `rm -rf /var/lib/sublet/oci-stage/soak-* 2>/dev/null || true`)
 }
 
 func (e *soakEnv) forceCleanupAll() {

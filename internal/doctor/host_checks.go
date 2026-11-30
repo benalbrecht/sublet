@@ -230,7 +230,7 @@ func (d *Doctor) checkDiskSpace() CheckResult {
 	return CheckResult{
 		Name:    "disk-space",
 		Status:  StatusOK,
-		Message: "adequate disk and inode headroom on /srv/sublet and home directories",
+		Message: "adequate disk and inode headroom on /var/lib/sublet and home directories",
 	}
 }
 

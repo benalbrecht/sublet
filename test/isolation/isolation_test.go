@@ -148,7 +148,7 @@ func main() {
 
 func readAppUIDOffset(t *testing.T, app string) int {
 	t.Helper()
-	raw := runAs(t, "sublet-runtime", "", "cat", filepath.Join("/srv/sublet/apps", app, "meta.toml"))
+	raw := runAs(t, "sublet-runtime", "", "cat", filepath.Join("/var/lib/sublet/apps", app, "meta.toml"))
 	for line := range strings.SplitSeq(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if rest, ok := strings.CutPrefix(line, "uid_offset"); ok {
@@ -176,7 +176,7 @@ func TestCrossAppVolumeLoopbackAndLANEgressIsolation(t *testing.T) {
 		runAsBestEffort("sublet-runtime", subletBin, "rm", "--purge-data", appA)
 		runAsBestEffort("sublet-runtime", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", imgA))
 		runAsBestEffort("sublet-builder", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", imgA))
-		_ = exec.Command("sudo", "-n", "rm", "-rf", filepath.Join("/srv/sublet/telemetry/apps", appA)).Run()
+		_ = exec.Command("sudo", "-n", "rm", "-rf", filepath.Join("/var/lib/sublet/telemetry/apps", appA)).Run()
 	}
 	cleanup()
 	t.Cleanup(cleanup)
@@ -221,7 +221,7 @@ volumes = ["vault:/vault"]
 	// Container running under a strictly disjoint 65k UID slice EVEN AS CONTAINER ROOT (UID 0)
 	// must receive EACCES when attempting to read iso-a's 0700/0600 volume file.
 	outVol := runAsExpectFail(t, "sublet-runtime", "bash", "-c", fmt.Sprintf(
-		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /srv/sublet/apps/%s/volumes/vault:/stolen:ro %s read /stolen/secret.txt`,
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /var/lib/sublet/apps/%s/volumes/vault:/stolen:ro %s read /stolen/secret.txt`,
 		otherOffset, otherOffset, appA, builtImg,
 	))
 	if !strings.Contains(outVol, "EACCES:") || !strings.Contains(strings.ToLower(outVol), "permission denied") {
@@ -255,15 +255,15 @@ volumes = ["vault:/vault"]
 }
 
 func TestTraefikAndBuilderPrivilegeSeparation(t *testing.T) {
-	// sublet-ingress can read /srv/sublet/traefik/apps.d/ ...
-	runAs(t, "sublet-ingress", "", "ls", "/srv/sublet/traefik/apps.d")
-	// ... but cannot access /srv/sublet/apps or sublet-runtime's podman secrets.
-	runAsExpectFail(t, "sublet-ingress", "ls", "/srv/sublet/apps")
-	runAsExpectFail(t, "sublet-ingress", "ls", "/home/sublet-runtime/.local/share/containers/storage/secrets")
+	// sublet-ingress can read /var/lib/sublet/traefik/apps.d/ ...
+	runAs(t, "sublet-ingress", "", "ls", "/var/lib/sublet/traefik/apps.d")
+	// ... but cannot access /var/lib/sublet/apps or sublet-runtime's podman secrets.
+	runAsExpectFail(t, "sublet-ingress", "ls", "/var/lib/sublet/apps")
+	runAsExpectFail(t, "sublet-ingress", "ls", "/var/lib/sublet/runtime/.local/share/containers/storage/secrets")
 
 	// sublet-builder cannot access runtime state, volumes, or secrets.
-	runAsExpectFail(t, "sublet-builder", "ls", "/srv/sublet/apps")
-	runAsExpectFail(t, "sublet-builder", "ls", "/home/sublet-runtime/.local/share/containers/storage/secrets")
+	runAsExpectFail(t, "sublet-builder", "ls", "/var/lib/sublet/apps")
+	runAsExpectFail(t, "sublet-builder", "ls", "/var/lib/sublet/runtime/.local/share/containers/storage/secrets")
 }
 
 func TestDoctorPassesOnLiveHost(t *testing.T) {

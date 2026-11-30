@@ -45,7 +45,7 @@ make vm-test-client
 ### Debian 13 Test VM Prerequisites
 - Kernel `6.12+`, `podman` `5.4+`, `fuse-overlayfs`, `passt`, `uidmap`, `dbus-user-session`, `nftables`, `rsync`, Go `1.27+`.
 - Lingered `sublet-runtime` user with a single contiguous `/etc/subuid` & `/etc/subgid` range (e.g. `100000:65536000`).
-- Separate `sublet-ingress` system user running Traefik v3 watching `/srv/sublet/traefik/apps.d/*.yml`.
+- Separate `sublet-ingress` system user running Traefik v3 watching `/var/lib/sublet/traefik/apps.d/*.yml`.
 
 ---
 
@@ -59,7 +59,7 @@ Must remain 100% deterministic, race-clean (`-race`), and runnable on macOS with
 - **`internal/manifest`**: Parses minimal single-container and full multi-container `sublet.toml`, applies defaults (`blue-green`, `30s` timeouts), parses `:uid=U,gid=G` volume overrides, rejects invalid manifests.
 - **`internal/state`**:
   - Exercises `*os.Root` sandboxing against traversal attempts.
-  - Concurrency test (`-race`): multiple goroutines concurrently allocating and purging apps against `.alloc.lock` must receive strictly unique `(id, uid_offset, port_a, port_b)` tuples and keep `/srv/sublet/egress/uidmap.json` consistent with `ListApps()`.
+  - Concurrency test (`-race`): multiple goroutines concurrently allocating and purging apps against `.alloc.lock` must receive strictly unique `(id, uid_offset, port_a, port_b)` tuples and keep `/var/lib/sublet/egress/uidmap.json` consistent with `ListApps()`.
   - Monotonic ID cursor wraparound (`1..1000`), decoupled `PortA`/`PortB` bind-probe skipping occupied loopback ports, atomic `meta.toml` read/write, and release snapshot retention.
   - Hegel stateful model test (`state_hegel_test.go`) driving multi-app allocation, volume creation, metadata updates, purges, and manifest saves while asserting disjoint IDs, non-overlapping 65k UID slices, disjoint port pairs, sorted `ListApps()` parity, and live `uidmap.json` consistency.
 - **`internal/egress`**:
@@ -98,7 +98,7 @@ Planned for v0.1 Linux security verification on Debian 13:
 1. **Cross-app filesystem isolation**: Container root in `app2` cannot read `0600` files in `app1`'s volume.
 2. **Loopback & gateway SSRF isolation**: Neither single-container (`pasta:--no-map-gw`) nor multi-container (`isolate=strict`) apps can connect to another app's `127.0.0.1:<port>`, host `127.0.0.1` services, or `169.254.1.2:22` (host SSH / `0.0.0.0` listeners).
 3. **Cross-bridge & LAN egress isolation**: `app1` on `app_app1_net` cannot reach `app2`'s bridge IP or RFC1918 LAN targets, while same-app DNS, host DNS `:53`, external internet, and `sublet-runtime` healthchecks to `127.0.0.1:<port>` succeed.
-4. **Traefik privilege separation**: Verify `sublet-ingress` can read `/srv/sublet/traefik/apps.d/*.yml` (`0640`) and cannot read `/srv/sublet/apps/` or `~sublet-runtime/.local/share/containers/storage/secrets/`.
+4. **Traefik privilege separation**: Verify `sublet-ingress` can read `/var/lib/sublet/traefik/apps.d/*.yml` (`0640`) and cannot read `/var/lib/sublet/apps/` or `~sublet-runtime/.local/share/containers/storage/secrets/`.
 5. **Per-app SNI-allowlisted UDS egress & anti-fronting (`egress_isolation_test.go`)**:
    - Authorized app reaches allowed TLS SNI service and raw TCP service through its read-only egress sidecar + `sublet-egress.service`, while direct LAN IP dials remain blocked by `nftables` and `aardvark-dns` leaks no upstream `AAAA` records.
    - Restarting `sublet-egress.service` without touching the app leaves egress working immediately (verifying preserved per-socket directory mounts + `RuntimeDirectoryPreserve=yes`).
@@ -118,8 +118,8 @@ Because Sublet is a single-host PaaS with a ~0.5–2s deploy loop, an overnight 
 - **Checker (invariants + live prober):**
   - **Live hitless cutover:** Background HTTP + WebSocket prober asserts **0 HTTP 5xx** on `blue-green` cutovers and **0 dropped WebSockets** on untouched sibling apps.
   - **Crash-recovery & reboot safety:** After any aborted/failed step, `.lock` recovers cleanly, Traefik never routes to a dead port, active/rollback images survive interrupted pruning, and at most one `app_<app>_web-<slot>.container` exists on disk.
-  - **Live secret-leak sweep:** Assert sentinel secret values never appear in CLI stdout/stderr, `/srv/sublet/telemetry/deploys.jsonl`, Quadlet units, Traefik `apps.d/` YAML, or app k8s-file logs.
-  - **Zero-leak end-of-case sweep:** After cleaning up `soak-*` apps, assert zero leaked `podman ps -a` containers, `podman secret`s, `netavark` networks, `fuse-overlayfs` mounts, `/srv/sublet/oci-stage/*` dirs, Quadlet unit files, or `apps.d/` routes.
+  - **Live secret-leak sweep:** Assert sentinel secret values never appear in CLI stdout/stderr, `/var/lib/sublet/telemetry/deploys.jsonl`, Quadlet units, Traefik `apps.d/` YAML, or app k8s-file logs.
+  - **Zero-leak end-of-case sweep:** After cleaning up `soak-*` apps, assert zero leaked `podman ps -a` containers, `podman secret`s, `netavark` networks, `fuse-overlayfs` mounts, `/var/lib/sublet/oci-stage/*` dirs, Quadlet unit files, or `apps.d/` routes.
   - **Isolation under churn (Tier 3):** After multi-app create/delete/network churn, assert `appB` still receives `EACCES` on `appA`'s volumes and remains blocked from `127.0.0.1:<appA_port>`, `169.254.1.2:22`, RFC1918 LAN, and IPv6 ULA/link-local (`fc00::/7`, `fe80::/10`), while positive DNS resolution and host healthchecks succeed.
   - **Telemetry stability under churn (when `sublet-stats` is running):** Assert `sublet-stats.service` stays active with bounded RSS/disk, clean Parquet archival, and zero ingestion/query errors across live deploy and access-log volume.
 

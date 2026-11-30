@@ -332,7 +332,7 @@ func TestEgressBridgeSNIAndSOPEERCREDIsolation(t *testing.T) {
 		runAsBestEffort("sublet-runtime", subletBin, "rm", "--purge-data", app)
 		runAsBestEffort("sublet-runtime", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", img))
 		runAsBestEffort("sublet-builder", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", img))
-		_ = exec.Command("sudo", "-n", "rm", "-rf", filepath.Join("/srv/sublet/telemetry/apps", app)).Run()
+		_ = exec.Command("sudo", "-n", "rm", "-rf", filepath.Join("/var/lib/sublet/telemetry/apps", app)).Run()
 	}
 	for _, a := range []string{appOK, appKC, appVault} {
 		cleanupApp(a)

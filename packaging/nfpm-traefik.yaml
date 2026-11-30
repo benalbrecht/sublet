@@ -32,7 +32,7 @@ contents:
     file_info:
       mode: 0644
   - src: ./packaging/traefik/sublet-api.yml
-    dst: /srv/sublet/traefik/apps.d/_internal/api.yml
+    dst: /var/lib/sublet/traefik/apps.d/_internal/api.yml
     type: config|noreplace
     file_info:
       mode: 0644

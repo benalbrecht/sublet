@@ -77,7 +77,7 @@ func (d *Doctor) fixTmpfiles(ctx context.Context, dryRun bool) FixAction {
 	if err := d.fixRun(ctx, backend.Cmd{Name: "systemd-tmpfiles", Args: []string{"--create", conf}}); err != nil {
 		return FixAction{Name: "tmpfiles", Status: "error", Detail: err.Error()}
 	}
-	return FixAction{Name: "tmpfiles", Status: "applied", Detail: "reconciled /srv/sublet layout and SGID permissions"}
+	return FixAction{Name: "tmpfiles", Status: "applied", Detail: "reconciled /var/lib/sublet layout and SGID permissions"}
 }
 
 func (d *Doctor) fixLingerAndUserSessions(ctx context.Context, dryRun bool) FixAction {

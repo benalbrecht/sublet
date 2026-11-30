@@ -135,7 +135,7 @@ func cleanupApp(subletBin, app string, tags ...string) {
 		runAsBestEffort("sublet-runtime", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", img))
 		runAsBestEffort("sublet-builder", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", img))
 	}
-	_ = exec.Command("sudo", "-n", "rm", "-rf", filepath.Join("/srv/sublet/telemetry/apps", app)).Run()
+	_ = exec.Command("sudo", "-n", "rm", "-rf", filepath.Join("/var/lib/sublet/telemetry/apps", app)).Run()
 }
 
 func TestHitlessBlueGreenCutoverAndRebootSafety(t *testing.T) {
@@ -240,7 +240,7 @@ healthcheck = "/healthz"
 	}
 
 	// Reboot safety: only web-green Quadlet remains on disk.
-	unitList := runAs(t, "sublet-runtime", "", "ls", "/home/sublet-runtime/.config/containers/systemd")
+	unitList := runAs(t, "sublet-runtime", "", "ls", "/var/lib/sublet/runtime/.config/containers/systemd")
 	if strings.Contains(unitList, "app_"+app+"_web-blue.container") {
 		t.Fatalf("old blue slot unit left behind:\n%s", unitList)
 	}
@@ -323,8 +323,8 @@ volumes = ["data:/data"]
 
 	// Explicitly verify `sublet rm --purge-data` cleanly deletes UID-shifted 0700 volumes.
 	runAs(t, "sublet-runtime", "", subletBin, "rm", "--purge-data", app)
-	if out := runAs(t, "sublet-runtime", "", "bash", "-c", fmt.Sprintf("test -e /srv/sublet/apps/%s && echo exists || echo gone", app)); strings.TrimSpace(out) != "gone" {
-		t.Fatalf("expected /srv/sublet/apps/%s purged after rm --purge-data, got %q", app, strings.TrimSpace(out))
+	if out := runAs(t, "sublet-runtime", "", "bash", "-c", fmt.Sprintf("test -e /var/lib/sublet/apps/%s && echo exists || echo gone", app)); strings.TrimSpace(out) != "gone" {
+		t.Fatalf("expected /var/lib/sublet/apps/%s purged after rm --purge-data, got %q", app, strings.TrimSpace(out))
 	}
 }
 

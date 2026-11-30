@@ -56,16 +56,16 @@ func healthyDoctor() *Doctor {
 		"/etc/nftables.d/sublet-egress.nft":                            "ip daddr { 10.0.0.0/8, 169.254.0.0/16, 192.168.0.0/16 } reject\n",
 	}
 	stats := map[string]fs.FileInfo{
-		"/var/lib/systemd/linger/sublet-runtime":       fakeFileInfo{name: "sublet-runtime", mode: 0o644},
-		"/var/lib/systemd/linger/sublet-builder":       fakeFileInfo{name: "sublet-builder", mode: 0o644},
-		"/srv/sublet/apps":                             fakeFileInfo{name: "apps", mode: fs.ModeDir | 0o750},
-		"/srv/sublet/oci-stage":                        fakeFileInfo{name: "oci-stage", mode: fs.ModeDir | fs.ModeSetgid | 0o750},
-		"/srv/sublet/traefik/apps.d":                   fakeFileInfo{name: "apps.d", mode: fs.ModeDir | fs.ModeSetgid | 0o750},
-		"/srv/sublet/traefik/apps.d/_internal/api.yml": fakeFileInfo{name: "api.yml", mode: 0o644},
-		"/srv/sublet/telemetry/apps":                   fakeFileInfo{name: "apps", mode: fs.ModeDir | fs.ModeSetgid | 0o750},
+		"/var/lib/systemd/linger/sublet-runtime":           fakeFileInfo{name: "sublet-runtime", mode: 0o644},
+		"/var/lib/systemd/linger/sublet-builder":           fakeFileInfo{name: "sublet-builder", mode: 0o644},
+		"/var/lib/sublet/apps":                             fakeFileInfo{name: "apps", mode: fs.ModeDir | 0o750},
+		"/var/lib/sublet/oci-stage":                        fakeFileInfo{name: "oci-stage", mode: fs.ModeDir | fs.ModeSetgid | 0o750},
+		"/var/lib/sublet/traefik/apps.d":                   fakeFileInfo{name: "apps.d", mode: fs.ModeDir | fs.ModeSetgid | 0o750},
+		"/var/lib/sublet/traefik/apps.d/_internal/api.yml": fakeFileInfo{name: "api.yml", mode: 0o644},
+		"/var/lib/sublet/telemetry/apps":                   fakeFileInfo{name: "apps", mode: fs.ModeDir | fs.ModeSetgid | 0o750},
 	}
 	return &Doctor{
-		BaseDir: "/srv/sublet",
+		BaseDir: "/var/lib/sublet",
 		Runner: &fakeDoctorRunner{
 			results: map[string]backend.Result{
 				"nft list table inet sublet_egress":          {Stdout: "table inet sublet_egress { chain output { meta skuid != { 1001, 1002 } accept; ip daddr { 169.254.0.0/16 } counter packets 0 bytes 0 reject; } }\n"},
@@ -205,7 +205,7 @@ func TestDoctorWarnsOnUnprivilegedNFTCheckAndDetectsMissingBinariesAndDirs(t *te
 			return fakeFileInfo{name: "nft", mode: 0o755}, nil
 		case "/var/lib/systemd/linger/sublet-builder":
 			return nil, os.ErrNotExist
-		case "/srv/sublet/oci-stage":
+		case "/var/lib/sublet/oci-stage":
 			return fakeFileInfo{name: "oci-stage", mode: fs.ModeDir | 0o750}, nil // missing SGID
 		}
 		return origStat(p)

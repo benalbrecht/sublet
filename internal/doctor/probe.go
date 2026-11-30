@@ -337,7 +337,7 @@ func (d *Doctor) probeTraefikAPI(ctx context.Context) CheckResult {
 			Name:    "probe-traefik-api",
 			Status:  StatusWarn,
 			Message: fmt.Sprintf("Traefik loopback API at %s unreachable: %v", apiURL, err),
-			Hint:    "verify sublet-traefik.service is running and /srv/sublet/traefik/apps.d/_internal/api.yml is present",
+			Hint:    "verify sublet-traefik.service is running and /var/lib/sublet/traefik/apps.d/_internal/api.yml is present",
 		}
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -353,7 +353,7 @@ func (d *Doctor) probeTraefikAPI(ctx context.Context) CheckResult {
 		Name:    "probe-traefik-api",
 		Status:  StatusWarn,
 		Message: fmt.Sprintf("Traefik loopback API at %s returned unexpected HTTP %d", apiURL, resp.StatusCode),
-		Hint:    "check entryPoints.sublet-api in /etc/sublet/traefik.yml and /srv/sublet/traefik/apps.d/_internal/api.yml",
+		Hint:    "check entryPoints.sublet-api in /etc/sublet/traefik.yml and /var/lib/sublet/traefik/apps.d/_internal/api.yml",
 	}
 }
 

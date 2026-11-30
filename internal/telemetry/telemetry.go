@@ -25,7 +25,7 @@ const (
 	maxErrorLength = 512
 )
 
-// DeployEvent is the canonical wide event written to /srv/sublet/telemetry/deploys.jsonl
+// DeployEvent is the canonical wide event written to /var/lib/sublet/telemetry/deploys.jsonl
 // for every deploy, rollback, or removal lifecycle operation.
 type DeployEvent struct {
 	Timestamp           time.Time `json:"ts"`
@@ -52,7 +52,7 @@ type DeployEvent struct {
 	SecretsPruned       int       `json:"secrets_pruned,omitzero"`
 }
 
-// Store manages bounded append-only telemetry handoff files under /srv/sublet/telemetry
+// Store manages bounded append-only telemetry handoff files under /var/lib/sublet/telemetry
 // strictly through an *os.Root.
 type Store struct {
 	dir     string

@@ -16,9 +16,9 @@ entryPoints:
 providers:
   providersThrottleDuration: 100ms
   file:
-    directory: /srv/sublet/traefik/apps.d
+    directory: /var/lib/sublet/traefik/apps.d
     watch: true
 
 accessLog:
-  filePath: /srv/sublet/telemetry/traefik/access.log
+  filePath: /var/lib/sublet/telemetry/traefik/access.log
   format: json

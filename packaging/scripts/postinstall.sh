@@ -12,33 +12,34 @@ fi
 systemd-sysusers /usr/lib/sysusers.d/sublet.conf
 touch /etc/subuid /etc/subgid
 chmod 0644 /etc/subuid /etc/subgid
+install -d -m 0755 /var/lib/sublet
 if ! id -u sublet-builder >/dev/null 2>&1; then
-  useradd -m -s /bin/bash \
+  useradd -m -d /var/lib/sublet/builder -s /bin/bash \
     -K SUB_UID_COUNT=65536 -K SUB_GID_COUNT=65536 \
     sublet-builder
-  # Strip any inherited POSIX default ACLs from /home on fresh creation only
+  # Strip any inherited POSIX default ACLs on fresh creation only
   # (avoids slow recursive walks or wiping admin-added ACLs on upgrades).
   if command -v setfacl >/dev/null 2>&1; then
-    setfacl -b -R /home/sublet-builder 2>/dev/null || true
+    setfacl -b -R /var/lib/sublet/builder 2>/dev/null || true
   fi
 fi
 if ! id -u sublet-runtime >/dev/null 2>&1; then
-  useradd -m -s /bin/bash \
+  useradd -m -d /var/lib/sublet/runtime -s /bin/bash \
     -K SUB_UID_COUNT=65536000 -K SUB_GID_COUNT=65536000 \
     -K SUB_UID_MAX=4294967294 -K SUB_GID_MAX=4294967294 \
     sublet-runtime
-  # Strip any inherited POSIX default ACLs from /home (e.g. default:user:<other>:rwx on
-  # cloud/CI images): fuse-overlayfs inside a rootless user namespace returns EINVAL on
-  # mkdir when the backing storage directory inherits an ACL referencing an unmapped UID.
+  # Strip any inherited POSIX default ACLs on fresh creation only:
+  # fuse-overlayfs inside a rootless user namespace returns EINVAL on mkdir
+  # when the backing storage directory inherits an ACL referencing an unmapped UID.
   if command -v setfacl >/dev/null 2>&1; then
-    setfacl -b -R /home/sublet-runtime 2>/dev/null || true
+    setfacl -b -R /var/lib/sublet/runtime 2>/dev/null || true
   fi
 fi
 
 # Grant sublet-runtime read-only group access to 0640 root:sublet-egress /etc/sublet/egress.toml.
 usermod -aG sublet-egress sublet-runtime || true
 
-# 2. Create /srv/sublet layout with exact privilege boundaries.
+# 2. Create /var/lib/sublet layout with exact privilege boundaries.
 systemd-tmpfiles --create /usr/lib/tmpfiles.d/sublet.conf
 if [ -f /etc/sublet/egress.toml ]; then
   chown root:sublet-egress /etc/sublet/egress.toml
@@ -48,8 +49,8 @@ fi
 # 3. Configure Podman storage drivers:
 #    - sublet-builder: native kernel overlayfs (zero FUSE, no custom uidmap)
 #    - sublet-runtime: fuse-overlayfs (zero-copy UID shifting across 65k slices)
-builder_cfg="/home/sublet-builder/.config/containers"
-install -d -o sublet-builder -g sublet-builder -m 0755 /home/sublet-builder/.config "$builder_cfg"
+builder_cfg="/var/lib/sublet/builder/.config/containers"
+install -d -o sublet-builder -g sublet-builder -m 0755 /var/lib/sublet/builder/.config "$builder_cfg"
 if [ ! -f "${builder_cfg}/storage.conf" ]; then
   cat >"${builder_cfg}/storage.conf" <<'EOF'
 [storage]
@@ -59,10 +60,10 @@ driver = "overlay"
 mountopt = "nodev,metacopy=on"
 EOF
 fi
-chown -R sublet-builder:sublet-builder /home/sublet-builder/.config
+chown -R sublet-builder:sublet-builder /var/lib/sublet/builder/.config
 
-runtime_cfg="/home/sublet-runtime/.config/containers"
-install -d -o sublet-runtime -g sublet-runtime -m 0755 /home/sublet-runtime/.config "$runtime_cfg" "${runtime_cfg}/systemd"
+runtime_cfg="/var/lib/sublet/runtime/.config/containers"
+install -d -o sublet-runtime -g sublet-runtime -m 0755 /var/lib/sublet/runtime/.config "$runtime_cfg" "${runtime_cfg}/systemd"
 if [ ! -f "${runtime_cfg}/storage.conf" ]; then
   cat >"${runtime_cfg}/storage.conf" <<'EOF'
 [storage]
@@ -72,7 +73,7 @@ driver = "overlay"
 mount_program = "/usr/bin/fuse-overlayfs"
 EOF
 fi
-chown -R sublet-runtime:sublet-runtime /home/sublet-runtime/.config
+chown -R sublet-runtime:sublet-runtime /var/lib/sublet/runtime/.config
 
 # 4. Install per-UID restart drop-ins strictly for sublet-builder and sublet-runtime
 #    (never mutating global user@.service.d/ for interactive users).
@@ -100,12 +101,13 @@ if [ -d /run/systemd/system ]; then
     u="${spec%%:*}"
     timer="${spec#*:}"
     uid="$(id -u "$u")"
-    wants="/home/${u}/.config/systemd/user/timers.target.wants"
-    install -d -o "$u" -g "$u" -m 0755 "/home/${u}/.config/systemd" "/home/${u}/.config/systemd/user" "$wants"
+    home_dir="/var/lib/sublet/${u#sublet-}"
+    wants="${home_dir}/.config/systemd/user/timers.target.wants"
+    install -d -o "$u" -g "$u" -m 0755 "${home_dir}/.config/systemd" "${home_dir}/.config/systemd/user" "$wants"
     ln -sf "/usr/lib/systemd/user/${timer}" "${wants}/${timer}"
     chown -h "${u}:${u}" "${wants}/${timer}"
     if [ -S "/run/user/${uid}/bus" ]; then
-      su -s /bin/sh "$u" -c "XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user set-environment HOME=/home/${u} XDG_CONFIG_HOME=/home/${u}/.config XDG_DATA_HOME=/home/${u}/.local/share XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus && XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user start ${timer}" || true
+      su -s /bin/sh "$u" -c "XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user set-environment HOME=${home_dir} XDG_CONFIG_HOME=${home_dir}/.config XDG_DATA_HOME=${home_dir}/.local/share XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus && XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user start ${timer}" || true
     fi
   done
 fi

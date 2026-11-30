@@ -73,7 +73,7 @@ func TestClassifyError(t *testing.T) {
 		},
 		{
 			name:    "volume-eacces",
-			cmd:     backend.Cmd{Name: "podman", Args: []string{"unshare", "chown", "1001:1001", "/srv/sublet/apps/a/volumes/data"}},
+			cmd:     backend.Cmd{Name: "podman", Args: []string{"unshare", "chown", "1001:1001", "/var/lib/sublet/apps/a/volumes/data"}},
 			stderr:  "chown: permission denied",
 			wantCat: "volume-eacces",
 		},

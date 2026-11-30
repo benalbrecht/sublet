@@ -23,7 +23,7 @@ const (
 	// DefaultSocketDir holds host-side per-socket UDS subdirectories for sublet-egress (mode 0711).
 	DefaultSocketDir = "/run/sublet-egress"
 	// DefaultUIDMapDir holds uidmap.json written by state.Store and read by sublet-egress (2750).
-	DefaultUIDMapDir = "/srv/sublet/egress"
+	DefaultUIDMapDir = "/var/lib/sublet/egress"
 	// UIDMapFileName is the JSON filename inside DefaultUIDMapDir mapping app -> uid_offset.
 	UIDMapFileName = "uidmap.json"
 	// SNISocketDirName is the preserved subdirectory under DefaultSocketDir holding sni.sock.

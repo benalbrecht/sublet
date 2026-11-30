@@ -50,11 +50,11 @@ func TestStoreAppenderQueriesBlueGreenRAMAndDayParquetArchive(t *testing.T) {
 	}
 
 	// Verify tail offset round-trip.
-	if err := st.SaveTailOffset(t.Context(), "/srv/sublet/telemetry/deploys.jsonl", 42, 1024); err != nil {
+	if err := st.SaveTailOffset(t.Context(), "/var/lib/sublet/telemetry/deploys.jsonl", 42, 1024); err != nil {
 		t.Fatalf("SaveTailOffset: %v", err)
 	}
 	offsets, err := st.LoadTailOffsets(t.Context())
-	if err != nil || offsets["/srv/sublet/telemetry/deploys.jsonl"].Offset != 1024 {
+	if err != nil || offsets["/var/lib/sublet/telemetry/deploys.jsonl"].Offset != 1024 {
 		t.Fatalf("LoadTailOffsets = (%+v, %v)", offsets, err)
 	}
 

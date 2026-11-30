@@ -114,7 +114,7 @@ func (m *Meta) InactiveSlot() (Slot, int) {
 	return SlotGreen, m.PortB
 }
 
-// Store manages all /srv/sublet state strictly through an *os.Root.
+// Store manages all /var/lib/sublet state strictly through an *os.Root.
 // Mutating operations are exposed only on *AppTx via WithExistingApp / WithEnsuredApp
 // so callers cannot modify app state without holding the per-app exclusive flock.
 type Store struct {
@@ -155,7 +155,7 @@ func Open(baseDir string) (*Store, error) {
 		return nil, fmt.Errorf("open state root %q: %w", baseDir, err)
 	}
 	// Pre-create apps/.alloc.lock so concurrent callers never race on initial file creation inside os.Root
-	// and /srv/sublet itself can stay root-owned (0755) while apps/ is owned by sublet-runtime.
+	// and /var/lib/sublet itself can stay root-owned (0755) while apps/ is owned by sublet-runtime.
 	f, err := root.OpenFile(filepath.Join("apps", ".alloc.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		_ = root.Close()
