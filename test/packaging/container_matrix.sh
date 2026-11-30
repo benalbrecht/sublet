@@ -120,9 +120,10 @@ assert_base_install() {
   want_ver="${1:-0.1.0}"
   min_rt="${2:-65536000}"
 
-  for u in sublet-builder sublet-runtime sublet-ingress sublet-stats; do
+  for u in sublet-builder sublet-runtime sublet-ingress sublet-stats sublet-egress; do
     id -u "$u" >/dev/null
   done
+  id -Gn sublet-runtime | grep -qw sublet-egress
 
   assert_subids_disjoint "$min_rt"
 
@@ -134,6 +135,16 @@ assert_base_install() {
   test -d /srv/sublet/telemetry/traefik
   test -d /srv/sublet/telemetry/apps
   test -f /srv/sublet/telemetry/deploys.jsonl
+  test -d /srv/sublet/egress
+  test -d /run/sublet-egress/sni
+  test -f /usr/lib/sublet/egress-rootfs/sublet
+  test -f /etc/sublet/egress.toml
+  eg_mode="$(stat -c '%a' /etc/sublet/egress.toml)"
+  eg_owner="$(stat -c '%U:%G' /etc/sublet/egress.toml)"
+  if [ "$eg_mode" != "640" ] || [ "$eg_owner" != "root:sublet-egress" ]; then
+    echo "FAIL: /etc/sublet/egress.toml mode=${eg_mode} owner=${eg_owner}, want 640 root:sublet-egress" >&2
+    exit 1
+  fi
 
   # Verify storage driver invariant: builder=native overlay (no fuse), runtime=fuse-overlayfs.
   grep -q 'driver = "overlay"' /home/sublet-builder/.config/containers/storage.conf
@@ -209,8 +220,9 @@ case "$scenario" in
     apt_install_debs /debs/sublet_0.1.0_*.deb
     assert_base_install 0.1.0 6553600
 
-    # Operator edits conffile and storage.conf before upgrading to v0.1.1.
+    # Operator edits conffiles and storage.conf before upgrading to v0.1.1.
     printf '# custom operator logrotate edit\n' >> /etc/logrotate.d/sublet-deploys
+    printf '# custom operator egress edit\n' >> /etc/sublet/egress.toml
     printf '# custom operator storage edit\n' >> /home/sublet-runtime/.config/containers/storage.conf
 
     apt_install_debs /debs/sublet_0.1.1_*.deb
@@ -220,6 +232,7 @@ case "$scenario" in
     grep -Fxq 'sublet-runtime:1000000:6553600' /etc/subgid
     grep -Fxq 'important-db-data' /srv/sublet/apps/keepme/volumes/db.sqlite
     grep -Fq '# custom operator logrotate edit' /etc/logrotate.d/sublet-deploys
+    grep -Fq '# custom operator egress edit' /etc/sublet/egress.toml
     grep -Fq '# custom operator storage edit' /home/sublet-runtime/.config/containers/storage.conf
     count="$(grep -Fc 'include "/etc/nftables.d/sublet-egress.nft"' /etc/nftables.conf)"
     if [ "$count" -ne 1 ]; then
@@ -241,6 +254,10 @@ case "$scenario" in
     DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq sublet
     if [ -e /etc/nftables.d/sublet-egress.nft ]; then
       echo "FAIL: /etc/nftables.d/sublet-egress.nft should be removed on purge" >&2
+      exit 1
+    fi
+    if [ -e /usr/lib/sublet/egress-rootfs ] || [ -e /run/sublet-egress ]; then
+      echo "FAIL: egress runtime/rootfs dirs should be removed on purge" >&2
       exit 1
     fi
     if grep -Fq 'include "/etc/nftables.d/sublet-egress.nft"' /etc/nftables.conf; then

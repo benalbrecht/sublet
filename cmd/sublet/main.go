@@ -84,10 +84,10 @@ func defaultCLI() *cli {
 			doc := &doctor.Doctor{BaseDir: baseDir}
 			return doc.Run(ctx)
 		},
-		gitSHADetector:   detectGitSHA,
-		homeDir:          os.UserHomeDir,
-		egressConfigPath: cmp.Or(os.Getenv("SUBLET_EGRESS_CONFIG"), egress.DefaultConfigPath),
+		gitSHADetector: detectGitSHA,
+		homeDir:        os.UserHomeDir,
 	}
+	c.egressConfigPath = cmp.Or(c.getenv("SUBLET_EGRESS_CONFIG"), egress.DefaultConfigPath)
 	c.passthrough = c.runPassthrough
 	c.onDomainsChanged = c.runDomainHookIfPresent
 	return c
@@ -265,7 +265,32 @@ func (c *cli) runStatus(ctx context.Context, args []string) error {
 		live = deploy.QueryLiveStatus(ctx, b.Systemd(), c.runner, apps)
 	}
 
-	fmt.Fprintf(c.stdout, "%-20s %-6s %-11s %-24s %-8s %-10s %s\n", "APP", "ID", "DESIRED", "LIVE", "SLOT", "PORT", "IMAGE")
+	var egCfg *egress.Config
+	if cfgPath := cmp.Or(c.egressConfigPath, egress.DefaultConfigPath); cfgPath != "" {
+		if loaded, egErr := egress.LoadConfig(cfgPath); egErr == nil {
+			egCfg = loaded
+		}
+	}
+	hasAnyEgress := false
+	egressByApp := make(map[string]string, len(apps))
+	if egCfg != nil {
+		for _, a := range apps {
+			if spec := egCfg.SpecForApp(a.App); spec != nil && len(spec.Services) > 0 {
+				hasAnyEgress = true
+				names := make([]string, 0, len(spec.Services))
+				for _, svc := range spec.Services {
+					names = append(names, svc.Name)
+				}
+				egressByApp[a.App] = strings.Join(names, ",")
+			}
+		}
+	}
+
+	if hasAnyEgress {
+		fmt.Fprintf(c.stdout, "%-20s %-6s %-11s %-24s %-8s %-10s %-18s %s\n", "APP", "ID", "DESIRED", "LIVE", "SLOT", "PORT", "EGRESS", "IMAGE")
+	} else {
+		fmt.Fprintf(c.stdout, "%-20s %-6s %-11s %-24s %-8s %-10s %s\n", "APP", "ID", "DESIRED", "LIVE", "SLOT", "PORT", "IMAGE")
+	}
 	for _, a := range apps {
 		liveStr := "unknown"
 		if ls, ok := live[a.App]; ok && ls.Display != "" {
@@ -274,8 +299,13 @@ func (c *cli) runStatus(ctx context.Context, args []string) error {
 				liveStr += " !"
 			}
 		}
-		fmt.Fprintf(c.stdout, "%-20s %-6d %-11s %-24s %-8s %-10d %s\n",
-			a.App, a.ID, a.EffectiveStatus(), liveStr, a.ActiveSlot, a.ActivePort(), cmp.Or(a.ActiveImage, "-"))
+		if hasAnyEgress {
+			fmt.Fprintf(c.stdout, "%-20s %-6d %-11s %-24s %-8s %-10d %-18s %s\n",
+				a.App, a.ID, a.EffectiveStatus(), liveStr, a.ActiveSlot, a.ActivePort(), cmp.Or(egressByApp[a.App], "-"), cmp.Or(a.ActiveImage, "-"))
+		} else {
+			fmt.Fprintf(c.stdout, "%-20s %-6d %-11s %-24s %-8s %-10d %s\n",
+				a.App, a.ID, a.EffectiveStatus(), liveStr, a.ActiveSlot, a.ActivePort(), cmp.Or(a.ActiveImage, "-"))
+		}
 	}
 	return nil
 }
@@ -1366,11 +1396,11 @@ func (c *cli) runInternalEgressDaemon(ctx context.Context, args []string) error 
 		return err
 	}
 
-	subuidStart, err := egress.ParseRuntimeSubUIDStart(*subuidPath, *runtimeUser)
+	subuidStart, subuidCount, err := egress.ParseRuntimeSubUIDRange(*subuidPath, *runtimeUser)
 	if err != nil {
 		return err
 	}
-	resolver := egress.NewUIDResolver(subuidStart, *uidMapDir)
+	resolver := egress.NewUIDResolver(subuidStart, subuidCount, *uidMapDir)
 	_ = resolver.Refresh()
 
 	logger := slog.New(slog.NewTextHandler(c.stderr, nil))
@@ -1378,26 +1408,17 @@ func (c *cli) runInternalEgressDaemon(ctx context.Context, args []string) error 
 		ConfigPath: *cfgPath,
 		SocketDir:  *sockDir,
 		ResolveUID: resolver.Lookup,
+		RefreshUID: resolver.Refresh,
 		Logger:     logger,
 	}
 
+	// Register SIGHUP before Start sends READY=1 (required by systemd Type=notify-reload),
+	// while Daemon.RunWithReload consumes reload signals strictly after Start completes.
 	sighup := make(chan os.Signal, 1)
 	signal.Notify(sighup, syscall.SIGHUP)
 	defer signal.Stop(sighup)
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-sighup:
-				if err := d.Reload(ctx); err != nil {
-					logger.Error("egress reload failed (keeping previous policy)", "err", err)
-				}
-			}
-		}
-	}()
 
-	return d.Run(ctx)
+	return d.RunWithReload(ctx, sighup)
 }
 
 func (c *cli) runInternalEgressSidecar(ctx context.Context, args []string) error {

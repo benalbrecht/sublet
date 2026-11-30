@@ -4,15 +4,16 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify-reload
 User=sublet-egress
 Group=sublet-egress
 RuntimeDirectory=sublet-egress
 RuntimeDirectoryMode=0711
+RuntimeDirectoryPreserve=yes
 ExecStart=/usr/bin/sublet _egress-daemon --config /etc/sublet/egress.toml
-ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=2
+LimitNOFILE=8192
 NoNewPrivileges=true
 CapabilityBoundingSet=
 ProtectSystem=strict

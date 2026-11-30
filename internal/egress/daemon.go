@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -17,16 +18,35 @@ import (
 	"time"
 )
 
-const defaultDialTimeout = 10 * time.Second
+const (
+	defaultDialTimeout    = 10 * time.Second
+	defaultMaxTotalConns  = 1024
+	defaultMaxConnsPerApp = 128
+	initialAcceptBackoff  = 5 * time.Millisecond
+	maxAcceptBackoff      = 1 * time.Second
+)
 
-// policySnapshot is an immutable compiled lookup table swapped atomically on SIGHUP reload.
+// ErrDaemonNotRunning is returned by Reload when the daemon is not in the running state.
+var ErrDaemonNotRunning = errors.New("egress daemon is not running")
+
+type daemonState uint8
+
+const (
+	stateInit daemonState = iota
+	stateStarting
+	stateRunning
+	stateStopping
+	stateStopped
+)
+
+// policySnapshot is an immutable compiled lookup table swapped atomically on reload.
 type policySnapshot struct {
 	// sniRoutes maps app -> lowercase SNI -> upstream target (host:port) and service name.
 	sniRoutes map[string]map[string]routeTarget
-	// tcpRoutes maps socketName -> app -> upstream target.
+	// tcpRoutes maps sockDir ("tcp-<svc>") -> app -> upstream target.
 	tcpRoutes map[string]map[string]routeTarget
-	// neededSockets is the set of socket filenames that should be listening.
-	neededSockets map[string]bool
+	// neededDirs maps preserved socket subdirectory ("sni" or "tcp-<svc>") -> socket filename.
+	neededDirs map[string]string
 }
 
 type routeTarget struct {
@@ -36,16 +56,16 @@ type routeTarget struct {
 
 func compilePolicy(cfg *Config) *policySnapshot {
 	snap := &policySnapshot{
-		sniRoutes:     make(map[string]map[string]routeTarget),
-		tcpRoutes:     make(map[string]map[string]routeTarget),
-		neededSockets: make(map[string]bool),
+		sniRoutes:  make(map[string]map[string]routeTarget),
+		tcpRoutes:  make(map[string]map[string]routeTarget),
+		neededDirs: make(map[string]string),
 	}
 	if cfg == nil {
 		return snap
 	}
 	for _, svc := range cfg.ResolvedServices() {
-		sock := svc.SocketName()
-		snap.neededSockets[sock] = true
+		dirName := svc.SocketDirName()
+		snap.neededDirs[dirName] = svc.SocketFileName()
 		rt := routeTarget{service: svc.Name, target: svc.Target}
 		if svc.IsTLS() {
 			for _, app := range svc.AllowApps {
@@ -59,10 +79,10 @@ func compilePolicy(cfg *Config) *policySnapshot {
 				}
 			}
 		} else {
-			m := snap.tcpRoutes[sock]
+			m := snap.tcpRoutes[dirName]
 			if m == nil {
 				m = make(map[string]routeTarget)
-				snap.tcpRoutes[sock] = m
+				snap.tcpRoutes[dirName] = m
 			}
 			for _, app := range svc.AllowApps {
 				m[app] = rt
@@ -72,163 +92,320 @@ func compilePolicy(cfg *Config) *policySnapshot {
 	return snap
 }
 
+func (s *policySnapshot) allowsSession(sess *activeSession) bool {
+	if s == nil || sess.app == "" {
+		return false
+	}
+	if sess.sockDir == SNISocketDirName {
+		if sess.sni == "" {
+			return false
+		}
+		rt, ok := s.sniRoutes[sess.app][sess.sni]
+		return ok && rt.service == sess.service && rt.target == sess.target
+	}
+	rt, ok := s.tcpRoutes[sess.sockDir][sess.app]
+	return ok && rt.service == sess.service && rt.target == sess.target
+}
+
+type activeListener struct {
+	dirName  string
+	fileName string
+	ln       *net.UnixListener
+}
+
+type activeSession struct {
+	sockDir  string
+	app      string
+	service  string
+	sni      string
+	target   string
+	client   net.Conn
+	upstream net.Conn
+}
+
 // Daemon runs the host-side sublet-egress UDS bridge with SO_PEERCRED and TLS SNI enforcement.
+// Its lifecycle follows an explicit state machine (Init -> Starting -> Running -> Stopping -> Stopped)
+// with serialized control transitions, preserved per-socket directory mounts, two-phase atomic reload,
+// per-app/global connection budgets, and active-session revocation on reload.
 type Daemon struct {
-	ConfigPath  string
-	SocketDir   string
-	ResolveUID  func(uid uint32) (app string, ok bool)
-	PeerUIDFunc func(conn *net.UnixConn) (uint32, error)
-	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
-	DialTimeout time.Duration
-	SNITimeout  time.Duration
-	Logger      *slog.Logger
+	ConfigPath     string
+	SocketDir      string
+	ResolveUID     func(uid uint32) (app string, ok bool)
+	RefreshUID     func() error
+	PeerUIDFunc    func(conn *net.UnixConn) (uint32, error)
+	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
+	DialTimeout    time.Duration
+	SNITimeout     time.Duration
+	MaxTotalConns  int
+	MaxConnsPerApp int
+	NotifyFunc     func(state string) error
+	Logger         *slog.Logger
 
 	policy atomic.Pointer[policySnapshot]
 
-	mu        sync.Mutex
-	listeners map[string]*net.UnixListener
-	conns     map[net.Conn]struct{}
-	wg        sync.WaitGroup
+	// controlMu serializes Start, Reload, and Shutdown so lifecycle transitions never race.
+	controlMu sync.Mutex
+
+	mu            sync.Mutex
+	state         daemonState
+	listeners     map[string]*activeListener
+	sessions      map[*activeSession]struct{}
+	appConnCounts map[string]int
+	wg            sync.WaitGroup
 }
 
-func (d *Daemon) initDefaults() {
+func (d *Daemon) initDefaultsLocked() {
 	d.ConfigPath = cmp.Or(d.ConfigPath, DefaultConfigPath)
 	d.SocketDir = cmp.Or(d.SocketDir, DefaultSocketDir)
 	if d.PeerUIDFunc == nil {
 		d.PeerUIDFunc = PeerUID
 	}
+	d.DialTimeout = cmp.Or(d.DialTimeout, defaultDialTimeout)
 	if d.DialContext == nil {
-		dialer := &net.Dialer{Timeout: cmp.Or(d.DialTimeout, defaultDialTimeout)}
+		dialer := &net.Dialer{Timeout: d.DialTimeout}
 		d.DialContext = dialer.DialContext
 	}
-	d.DialTimeout = cmp.Or(d.DialTimeout, defaultDialTimeout)
 	d.SNITimeout = cmp.Or(d.SNITimeout, defaultSNITimeout)
+	d.MaxTotalConns = cmp.Or(d.MaxTotalConns, defaultMaxTotalConns)
+	d.MaxConnsPerApp = cmp.Or(d.MaxConnsPerApp, defaultMaxConnsPerApp)
+	if d.NotifyFunc == nil {
+		d.NotifyFunc = sdNotify
+	}
 	if d.Logger == nil {
 		d.Logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
 	}
 	if d.listeners == nil {
-		d.listeners = make(map[string]*net.UnixListener)
+		d.listeners = make(map[string]*activeListener)
 	}
-	if d.conns == nil {
-		d.conns = make(map[net.Conn]struct{})
+	if d.sessions == nil {
+		d.sessions = make(map[*activeSession]struct{})
+	}
+	if d.appConnCounts == nil {
+		d.appConnCounts = make(map[string]int)
 	}
 }
 
-func (d *Daemon) trackConn(c net.Conn) {
-	d.mu.Lock()
-	d.conns[c] = struct{}{}
-	d.mu.Unlock()
+func (d *Daemon) notify(msg string) {
+	if d.NotifyFunc != nil {
+		if err := d.NotifyFunc(msg); err != nil {
+			d.Logger.Warn("sd_notify failed", "err", err)
+		}
+	}
 }
 
-func (d *Daemon) untrackConn(c net.Conn) {
-	d.mu.Lock()
-	delete(d.conns, c)
-	d.mu.Unlock()
-}
-
-// Start loads the initial config and opens all required UDS listeners, returning once ready.
-// Call Wait or cancel ctx to shut down cleanly.
+// Start loads the initial config, opens all required UDS listeners inside preserved
+// per-socket subdirectories, and notifies systemd READY=1 once listening.
 func (d *Daemon) Start(ctx context.Context) error {
-	d.initDefaults()
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
+
+	d.mu.Lock()
+	if d.state != stateInit {
+		st := d.state
+		d.mu.Unlock()
+		return fmt.Errorf("egress daemon cannot start from state %d", st)
+	}
+	d.initDefaultsLocked()
+	d.state = stateStarting
+	d.mu.Unlock()
+
 	if d.ResolveUID == nil {
+		d.setState(stateStopped)
 		return fmt.Errorf("egress daemon: ResolveUID is required")
 	}
 	//nolint:gosec // 0711 prevents directory listing while allowing bind-mounted container UID slices to traverse to sockets gated by SO_PEERCRED.
 	if err := os.MkdirAll(d.SocketDir, 0o711); err != nil {
+		d.setState(stateStopped)
 		return fmt.Errorf("mkdir socket dir %q: %w", d.SocketDir, err)
 	}
 
-	if err := d.Reload(ctx); err != nil {
+	cfg, err := loadConfigOrEmpty(d.ConfigPath)
+	if err != nil {
+		d.setState(stateStopped)
 		return err
 	}
+	if d.RefreshUID != nil {
+		_ = d.RefreshUID()
+	}
+
+	snap := compilePolicy(cfg)
+	if err := d.applyPolicyTwoPhase(ctx, snap, true); err != nil {
+		d.setState(stateStopped)
+		return err
+	}
+
+	d.setState(stateRunning)
+	d.Logger.Info("egress policy loaded", "services", len(cfg.Services), "sockets", len(snap.neededDirs))
+	d.notify(fmt.Sprintf("READY=1\nSTATUS=serving %d service(s) across %d socket(s)", len(cfg.Services), len(snap.neededDirs)))
 	return nil
 }
 
-// Run starts the daemon and blocks until ctx is canceled, then closes all listeners and drains.
+// Run starts the daemon and blocks until ctx is canceled, then shuts down cleanly.
 func (d *Daemon) Run(ctx context.Context) error {
+	return d.RunWithReload(ctx, nil)
+}
+
+// RunWithReload starts the daemon, then serializes reload signals and shutdown in one
+// control loop so SIGHUP can never race Start or Shutdown.
+func (d *Daemon) RunWithReload(ctx context.Context, reloadCh <-chan os.Signal) error {
 	if err := d.Start(ctx); err != nil {
 		return err
 	}
-	<-ctx.Done()
-	d.Shutdown()
-	return nil
-}
-
-// Shutdown closes all active UDS listeners and active connections, then waits for handlers to exit.
-func (d *Daemon) Shutdown() {
-	d.mu.Lock()
-	for name, ln := range d.listeners {
-		_ = ln.Close()
-		_ = os.Remove(filepath.Join(d.SocketDir, name))
-		delete(d.listeners, name)
-	}
-	for c := range d.conns {
-		_ = c.Close()
-	}
-	d.mu.Unlock()
-	d.wg.Wait()
-}
-
-// Reload atomically re-reads ConfigPath, updates the compiled policy, and reconciles UDS listeners.
-// If the new config is invalid, the existing policy and listeners stay active.
-func (d *Daemon) Reload(ctx context.Context) error {
-	cfg, err := LoadConfig(d.ConfigPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			cfg = &Config{}
-		} else {
-			return err
-		}
-	}
-	snap := compilePolicy(cfg)
-	if err := d.reconcileListeners(ctx, snap); err != nil {
-		return err
-	}
-	d.policy.Store(snap)
-	d.Logger.Info("egress policy loaded", "services", len(cfg.Services), "sockets", len(snap.neededSockets))
-	return nil
-}
-
-func (d *Daemon) reconcileListeners(ctx context.Context, snap *policySnapshot) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	// Prune stale sockets on disk that are no longer needed and not owned by active listeners.
-	if entries, err := os.ReadDir(d.SocketDir); err == nil {
-		for _, ent := range entries {
-			name := ent.Name()
-			if !strings.HasSuffix(name, ".sock") {
+	for {
+		select {
+		case <-ctx.Done():
+			d.Shutdown()
+			return nil
+		case _, ok := <-reloadCh:
+			if !ok {
+				reloadCh = nil
 				continue
 			}
-			if _, active := d.listeners[name]; !active && !snap.neededSockets[name] {
-				_ = os.Remove(filepath.Join(d.SocketDir, name))
+			if err := d.Reload(ctx); err != nil {
+				d.Logger.Error("egress reload failed (keeping previous policy)", "err", err)
 			}
 		}
 	}
+}
 
-	// Close listeners no longer required.
-	for name, ln := range d.listeners {
-		if !snap.neededSockets[name] {
-			_ = ln.Close()
-			_ = os.Remove(filepath.Join(d.SocketDir, name))
-			delete(d.listeners, name)
+// Shutdown closes all active UDS listeners and sessions, waits for all handlers to exit,
+// and transitions the daemon to stateStopped. Preserved per-socket subdirectories remain
+// on disk so already-running sidecar directory mounts survive daemon restarts.
+func (d *Daemon) Shutdown() {
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
+
+	d.mu.Lock()
+	if d.state == stateInit || d.state == stateStopped {
+		d.state = stateStopped
+		d.mu.Unlock()
+		return
+	}
+	d.state = stateStopping
+	listeners := d.listeners
+	d.listeners = make(map[string]*activeListener)
+	toClose := make([]net.Conn, 0, len(d.sessions)*2)
+	for s := range d.sessions {
+		if s.client != nil {
+			toClose = append(toClose, s.client)
+		}
+		if s.upstream != nil {
+			toClose = append(toClose, s.upstream)
+		}
+	}
+	d.mu.Unlock()
+
+	d.notify("STOPPING=1")
+	for _, al := range listeners {
+		_ = al.ln.Close()
+		_ = os.Remove(filepath.Join(d.SocketDir, al.dirName, al.fileName))
+	}
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+	d.wg.Wait()
+	d.setState(stateStopped)
+}
+
+// Reload atomically re-reads ConfigPath, refreshes UID mappings, reconciles UDS listeners
+// using a two-phase bind-then-swap sequence, and closes any active sessions whose access
+// was revoked. If config parsing or socket binding fails, the previous policy and all
+// existing listeners remain untouched.
+func (d *Daemon) Reload(ctx context.Context) error {
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
+
+	d.mu.Lock()
+	running := d.state == stateRunning
+	d.mu.Unlock()
+	if !running {
+		return ErrDaemonNotRunning
+	}
+
+	d.notify(formatReloadingNotify())
+
+	cfg, err := loadConfigOrEmpty(d.ConfigPath)
+	if err != nil {
+		d.notify("READY=1\nSTATUS=reload failed (keeping previous policy)")
+		return err
+	}
+	if d.RefreshUID != nil {
+		if rErr := d.RefreshUID(); rErr != nil {
+			d.Logger.Warn("egress uidmap refresh warning during reload", "err", rErr)
 		}
 	}
 
-	// Open any newly required sockets.
-	var needed []string
-	for name := range snap.neededSockets {
-		if _, exists := d.listeners[name]; !exists {
-			needed = append(needed, name)
+	snap := compilePolicy(cfg)
+	if err := d.applyPolicyTwoPhase(ctx, snap, false); err != nil {
+		d.notify("READY=1\nSTATUS=reload failed (keeping previous policy)")
+		return err
+	}
+
+	revoked := d.revokeDisallowedSessions(snap)
+	d.Logger.Info("egress policy loaded", "services", len(cfg.Services), "sockets", len(snap.neededDirs), "revoked_sessions", revoked)
+	d.notify(fmt.Sprintf("READY=1\nSTATUS=serving %d service(s) across %d socket(s)", len(cfg.Services), len(snap.neededDirs)))
+	return nil
+}
+
+func loadConfigOrEmpty(path string) (*Config, error) {
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &Config{}, nil
+		}
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func (d *Daemon) setState(st daemonState) {
+	d.mu.Lock()
+	d.state = st
+	d.mu.Unlock()
+}
+
+// applyPolicyTwoPhase binds all newly required sockets FIRST (rolling back only newly
+// opened sockets on error), stores snap BEFORE starting acceptLoops, and only then
+// closes and removes obsolete listeners.
+func (d *Daemon) applyPolicyTwoPhase(ctx context.Context, snap *policySnapshot, startup bool) error {
+	d.mu.Lock()
+	existing := maps.Clone(d.listeners)
+	d.mu.Unlock()
+
+	var toOpen []string
+	for dirName := range snap.neededDirs {
+		if _, ok := existing[dirName]; !ok {
+			toOpen = append(toOpen, dirName)
 		}
 	}
-	slices.Sort(needed)
+	slices.Sort(toOpen)
 
-	for _, name := range needed {
-		sockPath := filepath.Join(d.SocketDir, name)
+	// Phase A: Open all newly needed sockets before touching existing listeners or policy.
+	opened := make([]*activeListener, 0, len(toOpen))
+	rollbackOpened := func() {
+		for _, al := range opened {
+			_ = al.ln.Close()
+			_ = os.Remove(filepath.Join(d.SocketDir, al.dirName, al.fileName))
+		}
+	}
+	for _, dirName := range toOpen {
+		fileName := snap.neededDirs[dirName]
+		subDir := filepath.Join(d.SocketDir, dirName)
+		//nolint:gosec // 0711 prevents directory listing while allowing bind-mounted container UID slices to traverse to sockets gated by SO_PEERCRED.
+		if err := os.MkdirAll(subDir, 0o711); err != nil {
+			rollbackOpened()
+			return fmt.Errorf("mkdir socket subdir %q: %w", subDir, err)
+		}
+		//nolint:gosec // enforce 0711 even if subdir pre-existed with a different umask.
+		if err := os.Chmod(subDir, 0o711); err != nil {
+			rollbackOpened()
+			return fmt.Errorf("chmod socket subdir %q: %w", subDir, err)
+		}
+		sockPath := filepath.Join(subDir, fileName)
 		_ = os.Remove(sockPath)
 		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
 		if err != nil {
+			rollbackOpened()
 			return fmt.Errorf("listen unix %q: %w", sockPath, err)
 		}
 		// UnlinkOnClose(false) because Shutdown/reconcile removes explicitly without racing restarts.
@@ -239,54 +416,221 @@ func (d *Daemon) reconcileListeners(ctx context.Context, snap *policySnapshot) e
 		if err := os.Chmod(sockPath, 0o666); err != nil {
 			_ = ln.Close()
 			_ = os.Remove(sockPath)
+			rollbackOpened()
 			return fmt.Errorf("chmod unix socket %q: %w", sockPath, err)
 		}
-		d.listeners[name] = ln
-		sockName := name
-		listener := ln
-		d.wg.Go(func() {
-			d.acceptLoop(ctx, sockName, listener)
+		opened = append(opened, &activeListener{
+			dirName:  dirName,
+			fileName: fileName,
+			ln:       ln,
 		})
+	}
+
+	// Phase B: Commit policy snapshot BEFORE spawning accept loops so no accepted connection
+	// can observe nil or stale policy.
+	d.policy.Store(snap)
+
+	var toClose []*activeListener
+	d.mu.Lock()
+	if d.state >= stateStopping {
+		d.mu.Unlock()
+		rollbackOpened()
+		return ErrDaemonNotRunning
+	}
+	for _, al := range opened {
+		d.listeners[al.dirName] = al
+		d.wg.Go(func() {
+			d.acceptLoop(ctx, al.dirName, al.ln)
+		})
+	}
+	for dirName, al := range d.listeners {
+		if _, keep := snap.neededDirs[dirName]; !keep {
+			toClose = append(toClose, al)
+			delete(d.listeners, dirName)
+		}
+	}
+	d.mu.Unlock()
+
+	// Phase C: Close obsolete listeners and prune stale socket files/dirs on disk.
+	for _, al := range toClose {
+		_ = al.ln.Close()
+		_ = os.Remove(filepath.Join(d.SocketDir, al.dirName, al.fileName))
+		if al.dirName != SNISocketDirName {
+			_ = os.Remove(filepath.Join(d.SocketDir, al.dirName))
+		}
+	}
+	if startup || len(toClose) > 0 {
+		d.pruneStaleDiskSockets(snap)
 	}
 	return nil
 }
 
-func (d *Daemon) acceptLoop(ctx context.Context, sockName string, ln *net.UnixListener) {
+func (d *Daemon) pruneStaleDiskSockets(snap *policySnapshot) {
+	entries, err := os.ReadDir(d.SocketDir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		// Clean up legacy flat *.sock files from pre-v2 layout.
+		if !ent.IsDir() && strings.HasSuffix(name, ".sock") {
+			_ = os.Remove(filepath.Join(d.SocketDir, name))
+			continue
+		}
+		if !ent.IsDir() {
+			continue
+		}
+		if _, needed := snap.neededDirs[name]; needed {
+			continue
+		}
+		if name == SNISocketDirName {
+			// Keep preserved sni/ directory intact; only remove stale socket file inside it.
+			_ = os.Remove(filepath.Join(d.SocketDir, name, SNISocketName))
+			continue
+		}
+		if strings.HasPrefix(name, TCPSocketPrefix) {
+			_ = os.Remove(filepath.Join(d.SocketDir, name, TCPSocketFileName))
+			_ = os.Remove(filepath.Join(d.SocketDir, name))
+		}
+	}
+}
+
+func (d *Daemon) revokeDisallowedSessions(snap *policySnapshot) int {
+	d.mu.Lock()
+	var revoked []*activeSession
+	for s := range d.sessions {
+		// Only revoke sessions that have already completed authorization (s.service != "").
+		// In-flight handshakes will check snap when they read policy.
+		if s.service != "" && !snap.allowsSession(s) {
+			revoked = append(revoked, s)
+		}
+	}
+	d.mu.Unlock()
+
+	for _, s := range revoked {
+		if s.client != nil {
+			_ = s.client.Close()
+		}
+		if s.upstream != nil {
+			_ = s.upstream.Close()
+		}
+	}
+	return len(revoked)
+}
+
+func (d *Daemon) registerSession(sockDir string, conn net.Conn) (*activeSession, bool, string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.state >= stateStopping {
+		return nil, false, "stopping"
+	}
+	if len(d.sessions) >= d.MaxTotalConns {
+		return nil, false, "total_conn_limit"
+	}
+	s := &activeSession{sockDir: sockDir, client: conn}
+	d.sessions[s] = struct{}{}
+	return s, true, ""
+}
+
+func (d *Daemon) authorizeSession(s *activeSession, app, service, sni, target string) (bool, string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.state >= stateStopping {
+		return false, "stopping"
+	}
+	if d.appConnCounts[app] >= d.MaxConnsPerApp {
+		return false, "app_conn_limit"
+	}
+	d.appConnCounts[app]++
+	s.app = app
+	s.service = service
+	s.sni = sni
+	s.target = target
+	return true, ""
+}
+
+func (d *Daemon) attachUpstream(s *activeSession, upstream net.Conn) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.state >= stateStopping {
+		return false
+	}
+	// Re-check policy in case Reload revoked access while DialContext was in flight.
+	if snap := d.policy.Load(); !snap.allowsSession(s) {
+		return false
+	}
+	s.upstream = upstream
+	return true
+}
+
+func (d *Daemon) unregisterSession(s *activeSession) {
+	d.mu.Lock()
+	if s.app != "" {
+		if d.appConnCounts[s.app] > 1 {
+			d.appConnCounts[s.app]--
+		} else {
+			delete(d.appConnCounts, s.app)
+		}
+	}
+	delete(d.sessions, s)
+	d.mu.Unlock()
+}
+
+func (d *Daemon) acceptLoop(ctx context.Context, sockDir string, ln *net.UnixListener) {
+	backoff := initialAcceptBackoff
 	for {
 		conn, err := ln.AcceptUnix()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
-			d.Logger.Warn("egress accept error", "socket", sockName, "err", err)
+			d.Logger.Warn("egress accept error", "socket_dir", sockDir, "err", err, "backoff", backoff)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff = min(backoff*2, maxAcceptBackoff)
+			continue
+		}
+		backoff = initialAcceptBackoff
+
+		sess, ok, reason := d.registerSession(sockDir, conn)
+		if !ok {
+			if reason != "stopping" {
+				d.Logger.Warn("egress denied", "socket_dir", sockDir, "reason", reason)
+			}
+			_ = conn.Close()
 			continue
 		}
 		d.wg.Go(func() {
-			d.trackConn(conn)
 			defer func() {
-				d.untrackConn(conn)
+				d.unregisterSession(sess)
 				_ = conn.Close()
 			}()
-			d.handleConn(ctx, sockName, conn)
+			d.handleConn(ctx, sess, conn)
 		})
 	}
 }
 
-func (d *Daemon) handleConn(ctx context.Context, sockName string, conn *net.UnixConn) {
+func (d *Daemon) handleConn(ctx context.Context, sess *activeSession, conn *net.UnixConn) {
+	sockDir := sess.sockDir
 	uid, err := d.PeerUIDFunc(conn)
 	if err != nil {
-		d.Logger.Warn("egress denied", "socket", sockName, "reason", "peercred_error", "err", err)
+		d.Logger.Warn("egress denied", "socket_dir", sockDir, "reason", "peercred_error", "err", err)
 		return
 	}
 	app, ok := d.ResolveUID(uid)
 	if !ok {
-		d.Logger.Warn("egress denied", "socket", sockName, "uid", uid, "reason", "unknown_uid")
+		d.Logger.Warn("egress denied", "socket_dir", sockDir, "uid", uid, "reason", "unknown_uid")
 		return
 	}
 
 	snap := d.policy.Load()
 	if snap == nil {
-		d.Logger.Warn("egress denied", "socket", sockName, "app", app, "uid", uid, "reason", "no_policy")
+		d.Logger.Warn("egress denied", "socket_dir", sockDir, "app", app, "uid", uid, "reason", "no_policy")
 		return
 	}
 
@@ -294,26 +638,37 @@ func (d *Daemon) handleConn(ctx context.Context, sockName string, conn *net.Unix
 	var replay []byte
 	var sni string
 
-	if sockName == SNISocketName {
+	if sockDir == SNISocketDirName {
 		var peekErr error
 		sni, replay, peekErr = PeekClientHelloSNI(ctx, conn, d.SNITimeout)
 		if peekErr != nil {
-			d.Logger.Warn("egress denied", "socket", sockName, "app", app, "uid", uid, "reason", "bad_tls", "err", peekErr)
+			d.Logger.Warn("egress denied", "socket_dir", sockDir, "app", app, "uid", uid, "reason", "bad_tls", "err", peekErr)
 			return
 		}
-		appRoutes := snap.sniRoutes[app]
-		rt, ok = appRoutes[sni]
+		// Reload latest snapshot after potentially blocking on ClientHello read.
+		snap = d.policy.Load()
+		if snap == nil {
+			d.Logger.Warn("egress denied", "socket_dir", sockDir, "app", app, "uid", uid, "reason", "no_policy")
+			return
+		}
+		rt, ok = snap.sniRoutes[app][sni]
 		if !ok {
-			d.Logger.Warn("egress denied", "socket", sockName, "app", app, "uid", uid, "sni", sni, "reason", "sni_not_allowed")
+			d.Logger.Warn("egress denied", "socket_dir", sockDir, "app", app, "uid", uid, "sni", sni, "reason", "sni_not_allowed")
 			return
 		}
 	} else {
-		sockRoutes := snap.tcpRoutes[sockName]
-		rt, ok = sockRoutes[app]
+		rt, ok = snap.tcpRoutes[sockDir][app]
 		if !ok {
-			d.Logger.Warn("egress denied", "socket", sockName, "app", app, "uid", uid, "reason", "app_not_allowed")
+			d.Logger.Warn("egress denied", "socket_dir", sockDir, "app", app, "uid", uid, "reason", "app_not_allowed")
 			return
 		}
+	}
+
+	if ok, reason := d.authorizeSession(sess, app, rt.service, sni, rt.target); !ok {
+		if reason != "stopping" {
+			d.Logger.Warn("egress denied", "socket_dir", sockDir, "app", app, "uid", uid, "service", rt.service, "reason", reason)
+		}
+		return
 	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, d.DialTimeout)
@@ -324,17 +679,19 @@ func (d *Daemon) handleConn(ctx context.Context, sockName string, conn *net.Unix
 		d.Logger.Warn("egress upstream dial failed", "app", app, "service", rt.service, "sni", sni, "target", rt.target, "err", err)
 		return
 	}
-	d.trackConn(upstream)
-	defer func() {
-		d.untrackConn(upstream)
+	if !d.attachUpstream(sess, upstream) {
 		_ = upstream.Close()
-	}()
+		return
+	}
+	defer func() { _ = upstream.Close() }()
 
 	if len(replay) > 0 {
+		_ = upstream.SetWriteDeadline(time.Now().Add(d.DialTimeout))
 		if err := writeAll(upstream, replay); err != nil {
 			d.Logger.Warn("egress replay write failed", "app", app, "service", rt.service, "sni", sni, "err", err)
 			return
 		}
+		_ = upstream.SetWriteDeadline(time.Time{})
 	}
 
 	spliceConns(conn, upstream)

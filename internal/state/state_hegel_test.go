@@ -1,6 +1,7 @@
 package state
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"maps"
 	"os"
@@ -234,6 +235,25 @@ func (m *storeStateMachine) InvariantAllocationsDisjointAndConsistent(tc hegel.T
 		}
 		ranges = append(ranges, cur)
 	}
+
+	// Verify transactional uidmap.json matches the exact set of active apps and UIDOffsets.
+	umPath := filepath.Join(m.baseDir, EgressUIDMapDirName, UIDMapFileName)
+	if raw, err := os.ReadFile(umPath); err == nil {
+		var um UIDMapFile
+		if uErr := json.Unmarshal(raw, &um); uErr != nil {
+			tc.Errorf("uidmap.json invalid JSON: %v", uErr)
+		} else {
+			wantUM := make(map[string]int, len(m.apps))
+			for name, model := range m.apps {
+				wantUM[name] = model.uidOffset
+			}
+			if !maps.Equal(um.Apps, wantUM) {
+				tc.Errorf("uidmap.json mismatch: got %v, want %v", um.Apps, wantUM)
+			}
+		}
+	} else if len(m.apps) > 0 {
+		tc.Errorf("uidmap.json missing with %d active apps: %v", len(m.apps), err)
+	}
 }
 
 func TestHegelStoreStateMachine(t *testing.T) {
@@ -243,6 +263,7 @@ func TestHegelStoreStateMachine(t *testing.T) {
 		if err != nil {
 			ht.Fatalf("Open(%q) failed: %v", baseDir, err)
 		}
+		store.PortAvailable = func(int) bool { return true }
 		defer func() { _ = store.Close() }()
 
 		sm := &storeStateMachine{

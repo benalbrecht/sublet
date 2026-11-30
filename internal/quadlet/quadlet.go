@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -314,6 +315,13 @@ func validateRenderOptions(opts RenderOptions) error {
 	if err := validate.NoControlChars(opts.Image); err != nil {
 		return fmt.Errorf("invalid image %q: %w", opts.Image, err)
 	}
+	if opts.HasEgress() {
+		for _, alias := range opts.EgressSpec.Aliases {
+			if _, conflict := opts.Manifest.Addons[alias]; conflict {
+				return fmt.Errorf("egress alias %q conflicts with addon %q in app %q", alias, alias, opts.Manifest.App)
+			}
+		}
+	}
 	return nil
 }
 
@@ -438,7 +446,7 @@ func renderEgress(opts RenderOptions, uidMap string, netLines []string) (string,
 	argv := make([]string, 0, 2+len(spec.Routes)*2)
 	argv = append(argv, "/sublet", "_egress-sidecar")
 	for _, r := range spec.Routes {
-		argv = append(argv, "--route", fmt.Sprintf("%d=%s", r.Port, filepath.Join(egress.ContainerSocketDir, r.SocketName)))
+		argv = append(argv, "--route", fmt.Sprintf("%d=%s", r.Port, path.Join(egress.ContainerSocketDir, r.SocketRelPath)))
 	}
 	epRaw, err := json.Marshal(argv)
 	if err != nil {
@@ -465,8 +473,8 @@ func renderEgress(opts RenderOptions, uidMap string, netLines []string) (string,
 		w.kv("NetworkAlias", alias)
 	}
 	w.kv("Volume", subletBin+":/sublet:ro")
-	for _, sock := range spec.Sockets {
-		w.kv("Volume", fmt.Sprintf("%s:%s:rw", filepath.Join(sockDir, sock), filepath.Join(egress.ContainerSocketDir, sock)))
+	for _, dir := range spec.SocketDirs {
+		w.kv("Volume", fmt.Sprintf("%s:%s:rw", filepath.Join(sockDir, dir), path.Join(egress.ContainerSocketDir, dir)))
 	}
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, EgressLogFile)
 	w.kv("Entrypoint", string(epRaw))
@@ -959,4 +967,29 @@ func RemoveUnit(unitDir, filename string) error {
 		return err
 	}
 	return nil
+}
+
+// ReadAllTargetUnits snapshots all existing unit files belonging to app across sd.UnitDir
+// and sd.TimerDir() into a filename -> content map for transactional deploy rollback.
+func ReadAllTargetUnits(sd backend.SystemdTarget, app string) (map[string]string, error) {
+	names, err := ListTargetUnits(sd, app)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(names))
+	for _, name := range names {
+		dir := sd.UnitDir
+		if strings.HasSuffix(name, ".timer") {
+			dir = sd.TimerDir()
+		}
+		raw, err := ReadUnit(dir, name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("read unit %q: %w", name, err)
+		}
+		out[name] = string(raw)
+	}
+	return out, nil
 }

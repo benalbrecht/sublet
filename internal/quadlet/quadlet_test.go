@@ -281,7 +281,7 @@ func TestRenderEgressSidecar(t *testing.T) {
 	}
 	cfg, err := egress.ParseConfig([]byte(`
 [services.keycloak]
-target = "127.0.0.1:18443"
+target = "127.0.0.1:17443"
 sni = ["auth.example.com"]
 alias = "auth.example.com"
 port = 443
@@ -328,9 +328,9 @@ allow_apps = ["sso-app"]
 		"NetworkAlias=auth.example.com",
 		"NetworkAlias=shared-pg",
 		"Volume=/usr/bin/sublet:/sublet:ro",
-		"Volume=/run/sublet-egress/sni.sock:/run/egress/sni.sock:rw",
-		"Volume=/run/sublet-egress/tcp-shared-pg.sock:/run/egress/tcp-shared-pg.sock:rw",
-		`Entrypoint=["/sublet","_egress-sidecar","--route","443=/run/egress/sni.sock","--route","5432=/run/egress/tcp-shared-pg.sock"]`,
+		"Volume=/run/sublet-egress/sni:/run/egress/sni:rw",
+		"Volume=/run/sublet-egress/tcp-shared-pg:/run/egress/tcp-shared-pg:rw",
+		`Entrypoint=["/sublet","_egress-sidecar","--route","443=/run/egress/sni/sni.sock","--route","5432=/run/egress/tcp-shared-pg/tcp.sock"]`,
 		"MemoryMax=128M\n",
 		"CPUQuota=50%\n",
 	} {
@@ -349,5 +349,23 @@ allow_apps = ["sso-app"]
 	}
 	if svc, isTimer, ok := SystemdUnitFromFile(EgressUnitFile("sso-app")); !ok || isTimer || svc != EgressServiceName("sso-app") {
 		t.Fatalf("SystemdUnitFromFile = (%q, %v, %v)", svc, isTimer, ok)
+	}
+
+	// Verify egress alias colliding with an addon name is rejected.
+	mConflict, err := manifest.Parse([]byte("app = \"sso-app\"\ndomains = [\"sso.example.com\"]\n[web]\nport = 3000\n[addons.shared-pg]\nimage = \"postgres:16\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RenderApp(RenderOptions{
+		Manifest:   mConflict,
+		Meta:       &state.Meta{App: "sso-app", UIDOffset: 65537},
+		Backend:    b,
+		Image:      "localhost/sublet-sso-app:v1",
+		LocalImage: true,
+		Slot:       state.SlotBlue,
+		HostPort:   18004,
+		EgressSpec: spec,
+	}); err == nil || !strings.Contains(err.Error(), "conflicts with addon") {
+		t.Fatalf("expected addon/egress alias conflict error, got %v", err)
 	}
 }

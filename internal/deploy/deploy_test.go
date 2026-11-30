@@ -80,6 +80,7 @@ func newTestEngine(t *testing.T, fr *fakeRunner, rt roundTripFunc) (*Engine, str
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
+	store.PortAvailable = func(int) bool { return true }
 
 	tw, err := traefik.Open(traefikDir)
 	if err != nil {
@@ -938,25 +939,36 @@ func TestTraefikAPICutoverConfirmationAndFallback(t *testing.T) {
 }
 
 func TestDeployWithEgressSidecarAndInternalIngress(t *testing.T) {
+	var healthy atomic.Bool
+	healthy.Store(true)
+
 	fr := &fakeRunner{secrets: map[string]struct{}{}}
 	eng, unitDir, traefikDir := newTestEngine(t, fr, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		if !healthy.Load() {
+			return httpResp(http.StatusInternalServerError), nil
+		}
 		return httpResp(http.StatusOK), nil
 	}))
+	eng.Store.PortAvailable = func(int) bool { return true }
 
 	egCfg := filepath.Join(t.TempDir(), "egress.toml")
-	if err := os.WriteFile(egCfg, []byte(`
+	writeEgressCfg := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(egCfg, []byte(body), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeEgressCfg(`
 [services.keycloak]
-target     = "127.0.0.1:18443"
+target     = "127.0.0.1:17443"
 sni        = ["auth.example.com"]
 alias      = "auth.example.com"
 port       = 443
-allow_apps = ["client"]
-`), 0o640); err != nil {
-		t.Fatal(err)
-	}
+allow_apps = ["client", "firstfail"]
+`)
 	eng.EgressConfigPath = egCfg
 
-	// 1. Deploy keycloak with [ingress] internal_egress = true.
+	// 1. Deploy keycloak with [ingress] internal_egress = true (verifies sublet-internal + per-app tls.options).
 	kcRaw := []byte("app = \"keycloak\"\ndomains = [\"auth.example.com\"]\n[web]\nport = 8080\n[ingress]\ninternal_egress = true\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: kcRaw, Image: "localhost/sublet-keycloak:v1", LocalImage: true}); err != nil {
 		t.Fatalf("deploy keycloak: %v", err)
@@ -965,16 +977,18 @@ allow_apps = ["client"]
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(kcRoute), "- sublet-internal") {
-		t.Fatalf("expected keycloak route to include sublet-internal:\n%s", kcRoute)
+	if !strings.Contains(string(kcRoute), "- sublet-internal") || !strings.Contains(string(kcRoute), "options: app-keycloak") {
+		t.Fatalf("expected keycloak route to include sublet-internal and per-app tls.options:\n%s", kcRoute)
 	}
 
 	// 2. Deploy client app authorized in egress.toml -> renders sidecar + network + uidmap.json.
-	clRaw := []byte("app = \"client\"\ndomains = [\"client.example.com\"]\n[web]\nport = 3000\n")
+	clRaw := []byte("app = \"client\"\ndomains = [\"client.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[deploy]\ndeploy_timeout = \"50ms\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: clRaw, Image: "localhost/sublet-client:v1", LocalImage: true}); err != nil {
-		t.Fatalf("deploy client: %v", err)
+		t.Fatalf("deploy client v1: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(unitDir, quadlet.EgressUnitFile("client"))); err != nil {
+	egUnitPath := filepath.Join(unitDir, quadlet.EgressUnitFile("client"))
+	egUnitV1, err := os.ReadFile(egUnitPath)
+	if err != nil {
 		t.Fatalf("expected egress sidecar unit on disk: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(unitDir, quadlet.NetworkUnitFile("client"))); err != nil {
@@ -982,17 +996,102 @@ allow_apps = ["client"]
 	}
 	uidMapRaw, err := os.ReadFile(filepath.Join(eng.Store.BaseDir(), "egress", "uidmap.json"))
 	if err != nil {
-		t.Fatalf("expected uidmap.json written: %v", err)
+		t.Fatalf("expected uidmap.json written by Store: %v", err)
 	}
 	if !strings.Contains(string(uidMapRaw), `"client"`) || !strings.Contains(string(uidMapRaw), `"keycloak"`) {
 		t.Fatalf("uidmap.json missing apps:\n%s", uidMapRaw)
 	}
 
-	// 3. Remove client -> egress unit removed and client purged from uidmap.json.
+	// 3. Zero-drop blue/green v2 deploy with UNCHANGED egress.toml must NOT run `restart` on egress sidecar.
+	cmdsBeforeV2 := len(fr.cmds)
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: clRaw, Image: "localhost/sublet-client:v2", LocalImage: true}); err != nil {
+		t.Fatalf("deploy client v2: %v", err)
+	}
+	for _, cmd := range fr.cmds[cmdsBeforeV2:] {
+		if strings.Contains(cmd, "restart "+quadlet.EgressServiceName("client")) {
+			t.Fatalf("unchanged egress sidecar was needlessly restarted during blue/green deploy: %s", cmd)
+		}
+	}
+
+	// 4. Failed blue/green v3 deploy AFTER editing egress.toml must roll back egress unit to v1 content!
+	writeEgressCfg(`
+[services.keycloak]
+target     = "127.0.0.1:17443"
+sni        = ["auth.example.com"]
+alias      = "auth.example.com"
+port       = 443
+allow_apps = ["client", "firstfail"]
+
+[services.shared-pg]
+target     = "192.168.10.20:5432"
+alias      = "shared-pg"
+port       = 5432
+allow_apps = ["client"]
+`)
+	healthy.Store(false)
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: clRaw, Image: "localhost/sublet-client:v3-bad", LocalImage: true}); err == nil {
+		t.Fatal("expected v3-bad deploy to fail healthcheck")
+	}
+	egUnitAfterFail, err := os.ReadFile(egUnitPath)
+	if err != nil {
+		t.Fatalf("expected previous egress unit restored after failed deploy: %v", err)
+	}
+	if string(egUnitAfterFail) != string(egUnitV1) {
+		t.Fatalf("egress unit not rolled back to prior version:\ngot:\n%s\nwant:\n%s", egUnitAfterFail, egUnitV1)
+	}
+
+	// 5. Failed FIRST deploy with egress must NOT leak egress unit or network unit on disk.
+	ffRaw := []byte("app = \"firstfail\"\ndomains = [\"ff.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[deploy]\ndeploy_timeout = \"50ms\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: ffRaw, Image: "localhost/sublet-firstfail:v1", LocalImage: true}); err == nil {
+		t.Fatal("expected firstfail deploy to fail healthcheck")
+	}
+	if _, err := os.Stat(filepath.Join(unitDir, quadlet.EgressUnitFile("firstfail"))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed first deploy leaked egress unit: err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(unitDir, quadlet.NetworkUnitFile("firstfail"))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed first deploy leaked network unit: err=%v", err)
+	}
+
+	// 6. sublet run uses deployed topology (not live egress.toml): adding keycloak to egress.toml
+	//    before redeploying keycloak must NOT force --network app_keycloak_net on single-container keycloak.
+	writeEgressCfg(`
+[services.keycloak]
+target     = "127.0.0.1:17443"
+sni        = ["auth.example.com"]
+alias      = "auth.example.com"
+port       = 443
+allow_apps = ["client", "keycloak"]
+`)
+	runCmd, err := eng.RunCommand("keycloak", false, []string{"echo", "hi"})
+	if err != nil {
+		t.Fatalf("RunCommand(keycloak): %v", err)
+	}
+	if slices.Contains(runCmd.Args, "app_keycloak_net") {
+		t.Fatalf("RunCommand used undeployed egress network from live egress.toml: %v", runCmd.Args)
+	}
+	clRunCmd, err := eng.RunCommand("client", false, []string{"echo", "hi"})
+	if err != nil {
+		t.Fatalf("RunCommand(client): %v", err)
+	}
+	if !slices.Contains(clRunCmd.Args, "app_client_net") {
+		t.Fatalf("RunCommand(client) missing deployed egress network app_client_net: %v", clRunCmd.Args)
+	}
+
+	// 7. Recreate with auto_rollback=false (StatusFailed) removes egress unit so it never auto-boots.
+	recManifest := []byte("app = \"client\"\ndomains = [\"client.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\ndeploy_timeout = \"50ms\"\n")
+	healthy.Store(false)
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: recManifest, Image: "localhost/sublet-client:v4-broken", LocalImage: true}); err == nil {
+		t.Fatal("expected recreate auto_rollback=false deploy to fail")
+	}
+	if _, err := os.Stat(egUnitPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("StatusFailed app still has egress unit on disk: err=%v", err)
+	}
+
+	// 8. Remove client -> egress unit removed and client purged from uidmap.json.
 	if err := eng.Remove(t.Context(), "client", true); err != nil {
 		t.Fatalf("remove client: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(unitDir, quadlet.EgressUnitFile("client"))); !os.IsNotExist(err) {
+	if _, err := os.Stat(egUnitPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected egress unit removed, stat err=%v", err)
 	}
 	uidMapAfter, err := os.ReadFile(filepath.Join(eng.Store.BaseDir(), "egress", "uidmap.json"))

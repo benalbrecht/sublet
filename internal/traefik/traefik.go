@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -18,7 +19,7 @@ const (
 	DefaultAPIAddr = "127.0.0.1:18000"
 	// DefaultAPIURL is the base URL for querying Traefik's loopback router status endpoint.
 	DefaultAPIURL = "http://" + DefaultAPIAddr
-	// InternalEntryPoint is the loopback-only Traefik entryPoint (127.0.0.1:18443) for
+	// InternalEntryPoint is the loopback-only Traefik entryPoint (127.0.0.1:17443) for
 	// apps that opt in via [ingress] internal_egress = true.
 	InternalEntryPoint = "sublet-internal"
 )
@@ -71,7 +72,16 @@ func (w *Writer) Close() error {
 }
 
 type dynamicConfig struct {
-	HTTP httpConfig `yaml:"http"`
+	HTTP httpConfig  `yaml:"http"`
+	TLS  *tlsSection `yaml:"tls,omitempty"`
+}
+
+type tlsSection struct {
+	Options map[string]tlsOptionConfig `yaml:"options,omitempty"`
+}
+
+type tlsOptionConfig struct {
+	MinVersion string `yaml:"minVersion,omitempty"`
 }
 
 type httpConfig struct {
@@ -88,7 +98,9 @@ type routerConfig struct {
 	TLS         *tlsConfig `yaml:"tls,omitempty"`
 }
 
-type tlsConfig struct{}
+type tlsConfig struct {
+	Options string `yaml:"options,omitempty"`
+}
 
 type serviceConfig struct {
 	LoadBalancer loadBalancerConfig `yaml:"loadBalancer"`
@@ -187,8 +199,21 @@ func RenderYAML(cfg RouteConfig) ([]byte, error) {
 		Service:     svcName,
 		Middlewares: attached,
 	}
+	var tlsSec *tlsSection
 	if cfg.TLS {
-		rc.TLS = &tlsConfig{}
+		if slices.Contains(eps, InternalEntryPoint) {
+			// Assign a dedicated per-app tls.options name so Traefik v3's built-in snicheck
+			// enforces SNI/Host parity across internal_egress apps with HTTP 421 Misdirected Request.
+			optName := "app-" + cfg.App
+			rc.TLS = &tlsConfig{Options: optName}
+			tlsSec = &tlsSection{
+				Options: map[string]tlsOptionConfig{
+					optName: {MinVersion: "VersionTLS12"},
+				},
+			}
+		} else {
+			rc.TLS = &tlsConfig{}
+		}
 	}
 
 	doc := dynamicConfig{
@@ -198,6 +223,7 @@ func RenderYAML(cfg RouteConfig) ([]byte, error) {
 				svcName: {LoadBalancer: loadBalancerConfig{Servers: servers}},
 			},
 		},
+		TLS: tlsSec,
 	}
 	if len(middlewares) > 0 {
 		doc.HTTP.Middlewares = middlewares

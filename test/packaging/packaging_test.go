@@ -172,6 +172,50 @@ func TestNFPMConfigsContract(t *testing.T) {
 			t.Errorf("sublet-traefik.service missing %s", want)
 		}
 	}
+
+	// Verify sublet-egress systemd unit uses Type=notify-reload and preserved socket directory.
+	egressUnit, err := os.ReadFile(filepath.Join(root, "packaging", "systemd", "sublet-egress.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	egText := string(egressUnit)
+	for _, want := range []string{
+		"Type=notify-reload",
+		"User=sublet-egress",
+		"RuntimeDirectory=sublet-egress",
+		"RuntimeDirectoryMode=0711",
+		"RuntimeDirectoryPreserve=yes",
+		"ReadOnlyPaths=/etc/sublet /etc/subuid /srv/sublet/egress",
+		"LimitNOFILE=",
+	} {
+		if !strings.Contains(egText, want) {
+			t.Errorf("sublet-egress.service missing %q", want)
+		}
+	}
+
+	// Verify sysusers.d and tmpfiles.d declare sublet-egress layout and preserved sni/ subdir.
+	sysusers, err := os.ReadFile(filepath.Join(root, "packaging", "sysusers.d", "sublet.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(sysusers), "u sublet-egress") {
+		t.Errorf("sysusers.d/sublet.conf missing sublet-egress user")
+	}
+	tmpfiles, err := os.ReadFile(filepath.Join(root, "packaging", "tmpfiles.d", "sublet.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"d /srv/sublet/egress",
+		"d /run/sublet-egress ",
+		"d /run/sublet-egress/sni ",
+		"d /usr/lib/sublet/egress-rootfs ",
+		"f /usr/lib/sublet/egress-rootfs/sublet ",
+	} {
+		if !strings.Contains(string(tmpfiles), want) {
+			t.Errorf("tmpfiles.d/sublet.conf missing %q", want)
+		}
+	}
 }
 
 func findNFPM(t *testing.T) string {

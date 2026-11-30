@@ -5,12 +5,17 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"net"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
+
+	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/traefik"
@@ -193,7 +198,7 @@ func TestCrossModuleNamingContract(t *testing.T) {
 		App:          "my-web-app",
 		Domains:      []string{"my-web-app.example.com"},
 		Slot:         state.SlotGreen,
-		UpstreamPort: 18001,
+		UpstreamPort: 18002,
 	})
 	if err != nil {
 		t.Fatalf("RenderYAML: %v", err)
@@ -228,5 +233,42 @@ func TestLifecycleStateMachineBoundary(t *testing.T) {
 				return true
 			})
 		})
+	}
+}
+
+func TestControlPlanePortsDisjointFromAppRange(t *testing.T) {
+	checkAddr := func(label, addr string) {
+		t.Helper()
+		_, portStr, err := net.SplitHostPort(addr)
+		if err != nil {
+			t.Fatalf("%s (%q): invalid host:port: %v", label, addr, err)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil {
+			t.Fatalf("%s (%q): invalid port: %v", label, addr, err)
+		}
+		if port >= state.MinAppPort && port <= state.MaxAppPort {
+			t.Errorf("%s port %d collides with app loopback allocation range [%d..%d]",
+				label, port, state.MinAppPort, state.MaxAppPort)
+		}
+	}
+
+	checkAddr("traefik.DefaultAPIAddr", traefik.DefaultAPIAddr)
+	checkAddr("egress.DefaultInternalEntryPointAddr", egress.DefaultInternalEntryPointAddr)
+
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), "packaging", "traefik", "traefik.yml"))
+	if err != nil {
+		t.Fatalf("read packaging/traefik/traefik.yml: %v", err)
+	}
+	var cfg struct {
+		EntryPoints map[string]struct {
+			Address string `yaml:"address"`
+		} `yaml:"entryPoints"`
+	}
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		t.Fatalf("parse traefik.yml: %v", err)
+	}
+	for name, ep := range cfg.EntryPoints {
+		checkAddr("traefik.yml entryPoints."+name, ep.Address)
 	}
 }

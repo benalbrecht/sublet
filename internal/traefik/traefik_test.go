@@ -113,19 +113,42 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 		}
 	}
 
-	// Verify internal_egress attaches sublet-internal alongside websecure.
+	// Verify internal_egress attaches sublet-internal alongside websecure and emits per-app tls.options.
 	intYAML, err := RenderYAML(RouteConfig{
 		App:          "keycloak",
 		Slot:         state.SlotBlue,
 		Domains:      []string{"auth.example.com"},
-		UpstreamPort: 18001,
+		UpstreamPort: 18002,
 		EntryPoints:  EntryPointsForIngress(true),
 		TLS:          true,
 	})
 	if err != nil {
 		t.Fatalf("RenderYAML internal_egress failed: %v", err)
 	}
-	if !strings.Contains(string(intYAML), "- websecure") || !strings.Contains(string(intYAML), "- sublet-internal") {
-		t.Fatalf("expected both websecure and sublet-internal entrypoints:\n%s", intYAML)
+	for _, want := range []string{
+		"- websecure",
+		"- sublet-internal",
+		"options: app-keycloak",
+		"minVersion: VersionTLS12",
+	} {
+		if !strings.Contains(string(intYAML), want) {
+			t.Fatalf("expected %q in internal_egress route:\n%s", want, intYAML)
+		}
+	}
+
+	// Verify standard public routes do not emit per-app tls.options (preserving HTTP/2 coalescing on :443).
+	pubYAML, err := RenderYAML(RouteConfig{
+		App:          "blog",
+		Slot:         state.SlotBlue,
+		Domains:      []string{"blog.example.com"},
+		UpstreamPort: 18004,
+		EntryPoints:  EntryPointsForIngress(false),
+		TLS:          true,
+	})
+	if err != nil {
+		t.Fatalf("RenderYAML public failed: %v", err)
+	}
+	if strings.Contains(string(pubYAML), "options: app-blog") {
+		t.Fatalf("unexpected per-app tls.options on public-only route:\n%s", pubYAML)
 	}
 }

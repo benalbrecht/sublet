@@ -68,29 +68,53 @@ type traefikStaticConfig struct {
 	} `yaml:"entryPoints"`
 }
 
-func (d *Doctor) localTraefikWebsecurePort() int {
+type traefikEntryPointSummary struct {
+	configFound   bool
+	websecurePort int
+	hasInternal   bool
+	internalPort  int
+}
+
+func (d *Doctor) loadTraefikEntryPoints() traefikEntryPointSummary {
+	out := traefikEntryPointSummary{websecurePort: 443}
 	path := cmp.Or(d.TraefikConfigPath, "/etc/sublet/traefik.yml")
 	raw, err := d.ReadFile(path)
 	if err != nil {
-		return 443
+		return out
 	}
 	var cfg traefikStaticConfig
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
-		return 443
+		return out
 	}
-	ep, ok := cfg.EntryPoints["websecure"]
-	if !ok || strings.TrimSpace(ep.Address) == "" {
-		return 443
+	out.configFound = true
+	if ep, ok := cfg.EntryPoints["websecure"]; ok {
+		if p, ok := parseEntryPointPort(ep.Address); ok {
+			out.websecurePort = p
+		}
 	}
-	_, portStr, err := net.SplitHostPort(strings.TrimSpace(ep.Address))
+	if ep, ok := cfg.EntryPoints[egress.DefaultInternalEntryPointName]; ok {
+		if p, ok := parseEntryPointPort(ep.Address); ok {
+			out.hasInternal = true
+			out.internalPort = p
+		}
+	}
+	return out
+}
+
+func parseEntryPointPort(addr string) (int, bool) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return 0, false
+	}
+	_, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
-		return 443
+		return 0, false
 	}
 	p, err := strconv.Atoi(portStr)
 	if err != nil || p < 1 || p > 65535 {
-		return 443
+		return 0, false
 	}
-	return p
+	return p, true
 }
 
 func (d *Doctor) isLocalHost(host string, localIPs []netip.Addr) bool {
@@ -102,7 +126,7 @@ func (d *Doctor) isLocalHost(host string, localIPs []netip.Addr) bool {
 		return false
 	}
 	addr = addr.Unmap()
-	if addr.IsLoopback() {
+	if addr.IsLoopback() || addr.IsUnspecified() {
 		return true
 	}
 	return slices.Contains(localIPs, addr)
@@ -206,29 +230,50 @@ func (d *Doctor) checkEgress(ctx context.Context) CheckResult {
 		}
 	}
 
-	// Strictly local domain-fronting check: warn if any service points at local Traefik's
-	// general websecure entrypoint (:443) instead of sublet-internal (127.0.0.1:18443).
-	websecurePort := d.localTraefikWebsecurePort()
+	// Strictly local Traefik checks:
+	// 1. If any service targets the default internal egress port (17443) locally, verify
+	//    sublet-internal is actually declared in /etc/sublet/traefik.yml (catches upgraded
+	//    hosts where traefik.yml is config|noreplace).
+	// 2. Warn if any service targets local Traefik's general websecure entrypoint (:443)
+	//    instead of sublet-internal (127.0.0.1:17443).
+	epSummary := d.loadTraefikEntryPoints()
+	defaultInternalPort, _ := parseEntryPointPort(egress.DefaultInternalEntryPointAddr)
 	localIPs, _ := d.LocalAddrs()
 	var frontingWarnings []string
+	var missingInternalTargets []string
 	for _, svc := range cfg.ResolvedServices() {
 		host, portStr, splitErr := net.SplitHostPort(svc.Target)
 		if splitErr != nil {
 			continue
 		}
 		port, convErr := strconv.Atoi(portStr)
-		if convErr != nil || port != websecurePort {
+		if convErr != nil {
 			continue
 		}
-		if d.isLocalHost(host, localIPs) {
+		if !d.isLocalHost(host, localIPs) {
+			continue
+		}
+		if port == epSummary.websecurePort {
 			frontingWarnings = append(frontingWarnings, fmt.Sprintf("%s (%s)", svc.Name, svc.Target))
+		}
+		if epSummary.configFound && !epSummary.hasInternal && port == defaultInternalPort {
+			missingInternalTargets = append(missingInternalTargets, fmt.Sprintf("%s (%s)", svc.Name, svc.Target))
+		}
+	}
+	if len(missingInternalTargets) > 0 {
+		traefikPath := cmp.Or(d.TraefikConfigPath, "/etc/sublet/traefik.yml")
+		return CheckResult{
+			Name:    "egress-allowlist",
+			Status:  StatusFail,
+			Message: fmt.Sprintf("service(s) %s target %s, but %s is missing entryPoints.%s", strings.Join(missingInternalTargets, ", "), egress.DefaultInternalEntryPointAddr, traefikPath, egress.DefaultInternalEntryPointName),
+			Hint:    fmt.Sprintf("add `%s: { address: %q }` under `entryPoints:` in %s and restart sublet-traefik.service", egress.DefaultInternalEntryPointName, egress.DefaultInternalEntryPointAddr, traefikPath),
 		}
 	}
 	if len(frontingWarnings) > 0 {
 		return CheckResult{
 			Name:    "egress-allowlist",
 			Status:  StatusWarn,
-			Message: fmt.Sprintf("service(s) %s target local Traefik general :%d entrypoint (wildcard-cert domain-fronting risk)", strings.Join(frontingWarnings, ", "), websecurePort),
+			Message: fmt.Sprintf("service(s) %s target local Traefik general :%d entrypoint (domain-fronting risk)", strings.Join(frontingWarnings, ", "), epSummary.websecurePort),
 			Hint:    fmt.Sprintf("set `[ingress] internal_egress = true` on the target app and point target at %s (%s)", egress.DefaultInternalEntryPointAddr, egress.DefaultInternalEntryPointName),
 		}
 	}
