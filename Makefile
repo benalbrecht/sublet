@@ -17,6 +17,12 @@ SOAK_HEGEL_DURATION ?=
 SOAK_HEGEL_CASES    ?= 3
 SOAK_HEGEL_STEPS    ?= 6
 
+SUBLET_GO_SRCS   := $(shell find cmd internal -type f -name '*.go') go.mod go.sum
+SUBLET_PKG_SRCS  := packaging/nfpm.yaml packaging/egress.toml packaging/logrotate-deploys.conf $(shell find packaging/apparmor packaging/scripts packaging/systemd packaging/sysusers.d packaging/tmpfiles.d -type f)
+TRAEFIK_PKG_SRCS := packaging/nfpm-traefik.yaml packaging/systemd/sublet-traefik.service $(wildcard packaging/scripts/traefik-*.sh) $(shell find packaging/traefik -type f)
+STATS_GO_SRCS    := $(shell find stats -type f -name '*.go') stats/go.mod stats/go.sum
+STATS_PKG_SRCS   := packaging/nfpm-stats.yaml packaging/systemd/sublet-stats.service $(wildcard packaging/scripts/stats-*.sh) $(shell find packaging/stats -type f)
+
 .PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak vm-sync vm-install-deb vm-test vm-test-client vm-test-lifecycle vm-soak clean
 
 ## Compile all Go packages for the current host.
@@ -24,9 +30,11 @@ build:
 	$(GO) build ./...
 
 ## Cross-compile a static linux/amd64 binary for deployment to Debian servers.
-build-linux:
+$(BIN_DIR)/sublet-linux-amd64: $(SUBLET_GO_SRCS)
 	mkdir -p $(BIN_DIR)
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o $(BIN_DIR)/sublet-linux-amd64 ./cmd/sublet
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o $@ ./cmd/sublet
+
+build-linux: $(BIN_DIR)/sublet-linux-amd64
 
 ## Compile sublet-stats (CGO DuckDB + templ + Datastar) for the current host.
 build-stats:
@@ -34,10 +42,12 @@ build-stats:
 	cd stats && $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o ../$(BIN_DIR)/sublet-stats ./cmd/sublet-stats
 
 ## Compile sublet-stats linux/amd64 binary (must run on linux/amd64 with gcc for CGO libduckdb).
-build-stats-linux:
+$(BIN_DIR)/sublet-stats-linux-amd64: $(STATS_GO_SRCS)
 	@test "$$($(GO) env GOOS)" = linux -a "$$($(GO) env GOARCH)" = amd64 || { echo "build-stats-linux requires linux/amd64 with gcc for CGO DuckDB" >&2; exit 1; }
 	mkdir -p $(BIN_DIR)
-	cd stats && CGO_ENABLED=1 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o ../$(BIN_DIR)/sublet-stats-linux-amd64 ./cmd/sublet-stats
+	cd stats && CGO_ENABLED=1 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o ../$@ ./cmd/sublet-stats
+
+build-stats-linux: $(BIN_DIR)/sublet-stats-linux-amd64
 
 ## Download and SHA256-verify official Traefik v3 linux/amd64 binary and LICENSE.md into bin/ for companion .deb packaging.
 $(BIN_DIR)/traefik-linux-amd64 $(BIN_DIR)/traefik-LICENSE.md:
@@ -57,19 +67,25 @@ $(BIN_DIR)/traefik-linux-amd64 $(BIN_DIR)/traefik-LICENSE.md:
 	chmod 0644 $(BIN_DIR)/traefik-LICENSE.md
 
 ## Build the sublet Debian package (requires nfpm).
-deb: build-linux
+$(DIST_DIR)/sublet_$(VERSION)_amd64.deb: $(BIN_DIR)/sublet-linux-amd64 $(SUBLET_PKG_SRCS)
 	mkdir -p $(DIST_DIR)
 	VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm.yaml --packager deb --target $(DIST_DIR)/
 
+deb: $(DIST_DIR)/sublet_$(VERSION)_amd64.deb
+
 ## Build the sublet-traefik companion Debian package (requires nfpm).
-deb-traefik: $(BIN_DIR)/traefik-linux-amd64 $(BIN_DIR)/traefik-LICENSE.md
+$(DIST_DIR)/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb: $(BIN_DIR)/traefik-linux-amd64 $(BIN_DIR)/traefik-LICENSE.md $(TRAEFIK_PKG_SRCS)
 	mkdir -p $(DIST_DIR)
 	TRAEFIK_VERSION=$(TRAEFIK_VERSION) $(NFPM) package --config packaging/nfpm-traefik.yaml --packager deb --target $(DIST_DIR)/
 
+deb-traefik: $(DIST_DIR)/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb
+
 ## Build the sublet-stats companion Debian package (requires linux/amd64 binary + nfpm).
-deb-stats: build-stats-linux
+$(DIST_DIR)/sublet-stats_$(VERSION)_amd64.deb: $(BIN_DIR)/sublet-stats-linux-amd64 $(STATS_PKG_SRCS)
 	mkdir -p $(DIST_DIR)
 	VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm-stats.yaml --packager deb --target $(DIST_DIR)/
+
+deb-stats: $(DIST_DIR)/sublet-stats_$(VERSION)_amd64.deb
 
 ## Build both sublet and sublet-traefik Debian packages.
 debs: deb deb-traefik
