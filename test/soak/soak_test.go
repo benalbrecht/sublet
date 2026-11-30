@@ -877,7 +877,7 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		env.logAction("nemesis: SIGKILL _server deploy on %s after %s", app, delay)
 
 		raw := renderManifest(manifestOpts{App: app, Version: fmt.Sprintf("kill%d", seq), Strategy: "blue-green", WithVolume: app == "soak-a"})
-		cmd := exec.CommandContext(ctx, "sudo", "-n", "-u", "sublet-runtime", "--",
+		cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--",
 			env.subletBin, "_server", "deploy", "--local", "--image", env.fixtures.imageV2, "--git-sha", fmt.Sprintf("k%d", seq))
 		cmd.Dir = "/tmp"
 		cmd.Stdin = strings.NewReader(raw)
@@ -937,7 +937,7 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		// SIGKILL `sublet _prune --role runtime` mid-flight, then verify active images still deploy cleanly.
 		env.metrics.NemesisKillPrune.Add(1)
 		env.logAction("nemesis: SIGKILL _prune mid-run")
-		cmd := exec.CommandContext(ctx, "sudo", "-n", "-u", "sublet-runtime", "--", env.subletBin, "_prune", "--role", "runtime")
+		cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--", env.subletBin, "_prune", "--role", "runtime")
 		cmd.Dir = "/tmp"
 		if err := cmd.Start(); err == nil {
 			time.Sleep(time.Duration(50+rng.IntN(200)) * time.Millisecond)
@@ -980,7 +980,7 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		env.metrics.NemesisKillBuild.Add(1)
 		tag := fmt.Sprintf("kb%d", seq)
 		env.logAction("nemesis: SIGKILL _build %s:%s mid-run", app, tag)
-		cmd := exec.CommandContext(ctx, "sudo", "-n", "-u", "sublet-builder", "--",
+		cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-builder", "--",
 			env.subletBin, "_build", "--app", app, "--tag", tag, "--src", env.fixtures.srcDir)
 		cmd.Dir = "/tmp"
 		if err := cmd.Start(); err == nil {

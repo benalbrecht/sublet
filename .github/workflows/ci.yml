@@ -24,12 +24,13 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: "1.27"
+          check-latest: true
           cache-dependency-path: |
             go.sum
             stats/go.sum
@@ -74,12 +75,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: "1.27"
+          check-latest: true
           cache-dependency-path: |
             go.sum
             stats/go.sum
@@ -87,7 +89,7 @@ jobs:
       - name: Install golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2
+          version: v2.15
           install-only: true
 
       - name: Install cccc
@@ -113,12 +115,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: "1.27"
+          check-latest: true
           cache-dependency-path: |
             go.sum
             stats/go.sum
@@ -141,12 +144,13 @@ jobs:
           - ubuntu:26.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: "1.27"
+          check-latest: true
           cache-dependency-path: |
             go.sum
             stats/go.sum
@@ -170,12 +174,13 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: "1.27"
+          check-latest: true
           cache-dependency-path: |
             go.sum
             stats/go.sum
