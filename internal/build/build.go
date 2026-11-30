@@ -19,7 +19,11 @@ import (
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
-const DefaultStageRoot = "/srv/sublet/oci-stage"
+const (
+	DefaultStageRoot          = "/srv/sublet/oci-stage"
+	defaultMinStageFreeBytes  = 512 << 20 // 512 MiB
+	defaultMinStageFreeInodes = 1024
+)
 
 var (
 	tagRe       = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
@@ -104,8 +108,37 @@ type Result struct {
 // Builder executes native-overlayfs builds as sublet-builder and exports uncompressed
 // OCI staging directories for sublet-runtime to pull.
 type Builder struct {
-	Backend backend.Backend
-	Runner  backend.Runner
+	Backend            backend.Backend
+	Runner             backend.Runner
+	DiskStat           func(path string) (DiskUsage, error)
+	MinStageFreeBytes  uint64
+	MinStageFreeInodes uint64
+}
+
+func (b *Builder) checkStageHeadroom(stageRoot string) error {
+	statFn := b.DiskStat
+	if statFn == nil {
+		statFn = defaultDiskStat
+	}
+	usage, err := statFn(stageRoot)
+	if err != nil {
+		return nil //nolint:nilerr // best-effort when statfs is unavailable
+	}
+	minBytes := cmp.Or(b.MinStageFreeBytes, uint64(defaultMinStageFreeBytes))
+	if usage.TotalBytes > 0 && usage.FreeBytes < minBytes {
+		return fmt.Errorf(
+			"insufficient free disk space on %s (%d MiB free, need >= %d MiB for oci-stage export); run `sublet _prune` or free disk space",
+			stageRoot, usage.FreeBytes>>20, minBytes>>20,
+		)
+	}
+	minInodes := cmp.Or(b.MinStageFreeInodes, uint64(defaultMinStageFreeInodes))
+	if usage.TotalInodes > 0 && usage.FreeInodes < minInodes {
+		return fmt.Errorf(
+			"insufficient free inodes on %s (%d free, need >= %d for oci-stage export); run `sublet _prune` or free inodes",
+			stageRoot, usage.FreeInodes, minInodes,
+		)
+	}
+	return nil
 }
 
 // BuildAndStage builds the app image inside a cgroup-capped systemd scope and exports
@@ -152,6 +185,9 @@ func (b *Builder) BuildAndStage(ctx context.Context, req Request) (*Result, erro
 	}
 
 	stageRoot := cmp.Or(req.StageRoot, DefaultStageRoot)
+	if err := b.checkStageHeadroom(stageRoot); err != nil {
+		return nil, err
+	}
 	root, err := os.OpenRoot(stageRoot)
 	if err != nil {
 		return nil, fmt.Errorf("open oci-stage root %q: %w", stageRoot, err)

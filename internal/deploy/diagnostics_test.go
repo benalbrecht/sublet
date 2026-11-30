@@ -1,0 +1,255 @@
+package deploy
+
+import (
+	"errors"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/quadlet"
+	"github.com/benalbrecht/sublet/internal/state"
+)
+
+func TestCandidateCrashLoopFailsFastWithRedactedTelemetryAndVolumeHint(t *testing.T) {
+	fr := &fakeRunner{}
+	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
+		if cmd.Name == "systemctl" && len(cmd.Args) >= 2 && cmd.Args[1] == "show" {
+			return backend.Result{
+				Stdout: "ActiveState=activating\nSubState=auto-restart\nResult=exit-code\nExecMainStatus=13\nNRestarts=2\n",
+			}, true
+		}
+		return backend.Result{}, false
+	}
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return nil, errors.New("connection refused")
+	})
+
+	eng, _, _ := newTestEngine(t, fr, rt)
+	eng.Store.SubIDProvider = func() (int, int, bool) { return 1000000, 1000000, true }
+	// Simulate an existing volume owned by host UID 1000000 (container root) while image runs as UID 1000 (expects 1001000).
+	eng.StatOwner = func(string) (uint32, uint32, bool) { return 1000000, 1000000, true }
+
+	manifestRaw := []byte(`
+app = "crashapp"
+domains = ["crashapp.example.com"]
+[deploy]
+deploy_timeout = "10s"
+[web]
+port = 3000
+healthcheck = "/healthz"
+volumes = ["uploads:/app/uploads"]
+`)
+	// Pre-write a container log containing a sensitive string to verify CLI gets it while deploys.jsonl does NOT.
+	logPath, err := eng.Telemetry.EnsureAppLogFile("crashapp", "web-blue.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("EACCES: /app/uploads/db.sqlite DATABASE_URL=postgres://secret:pw@host/db\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	_, err = eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-crashapp:v1",
+		ImageUID:    1000,
+		ImageGID:    1000,
+	})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected deploy to fail on crash loop")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected crash-loop fail-fast well below 10s deploy_timeout, took %s", elapsed)
+	}
+	// CLI error must contain crash-loop reason, volume ownership hint with exact -1 formula (1001000), and recent logs.
+	msg := err.Error()
+	if !strings.Contains(msg, "crash-looping (2 restarts") {
+		t.Fatalf("expected crash-loop reason in error, got:\n%s", msg)
+	}
+	if !strings.Contains(msg, "expects host 1001000:1001000") || !strings.Contains(msg, "uploads:/app/uploads:uid=1000,gid=1000") {
+		t.Fatalf("expected exact volume owner mismatch hint, got:\n%s", msg)
+	}
+	if !strings.Contains(msg, "recent logs (app_crashapp_web-blue.service)") {
+		t.Fatalf("expected trailing container logs in CLI error, got:\n%s", msg)
+	}
+
+	// Telemetry deploys.jsonl must NEVER contain raw container stdout/stderr.
+	events, err := eng.Telemetry.ReadDeploys("crashapp", 5)
+	if err != nil || len(events) == 0 {
+		t.Fatalf("ReadDeploys: events=%v err=%v", events, err)
+	}
+	if strings.Contains(events[0].Error, "DATABASE_URL") || strings.Contains(events[0].Error, "postgres://secret") {
+		t.Fatalf("deploys.jsonl leaked raw container log content: %q", events[0].Error)
+	}
+	if !strings.Contains(events[0].Error, "restarts=2") {
+		t.Fatalf("expected classified unit status in deploys.jsonl, got %q", events[0].Error)
+	}
+}
+
+func TestVolumeOwnerHintNoFalsePositiveWhenMatching(t *testing.T) {
+	fr := &fakeRunner{}
+	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
+		if cmd.Name == "systemctl" && len(cmd.Args) >= 2 && cmd.Args[1] == "show" {
+			return backend.Result{Stdout: "ActiveState=failed\nResult=oom-kill\nExecMainStatus=137\nNRestarts=0\n"}, true
+		}
+		return backend.Result{}, false
+	}
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return nil, errors.New("connection refused")
+	})
+
+	eng, _, _ := newTestEngine(t, fr, rt)
+	eng.Store.SubIDProvider = func() (int, int, bool) { return 1000000, 1000000, true }
+	// App 1 has offset=1, ImageUID=1000 -> host UID is 1000000 + (1-1) + 1000 = 1001000.
+	eng.StatOwner = func(string) (uint32, uint32, bool) { return 1001000, 1001000, true }
+
+	_, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: []byte("app = \"oomapp\"\ndomains = [\"oom.example.com\"]\n[deploy]\ndeploy_timeout = \"5s\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data\"]\n"),
+		Image:       "localhost/sublet-oomapp:v1",
+		ImageUID:    1000,
+		ImageGID:    1000,
+	})
+	if err == nil {
+		t.Fatal("expected OOM fail-fast error")
+	}
+	if !strings.Contains(err.Error(), "OOM-killed") {
+		t.Fatalf("expected OOM-killed reason, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "re-chown") {
+		t.Fatalf("unexpected false-positive volume mismatch hint for properly owned volume: %v", err)
+	}
+}
+
+func TestTraefikCutoverRejectionRollsBackBeforeSaveMeta(t *testing.T) {
+	fr := &fakeRunner{}
+	var rejectRouter atomic.Bool
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "127.0.0.1:18000" {
+			if rejectRouter.Load() {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"service":"app-swapapp-green","status":"disabled","error":["invalid rule syntax"]}`)),
+					Header:     make(http.Header),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"service":"app-swapapp-blue","status":"enabled"}`)),
+				Header:     make(http.Header),
+			}, nil
+		}
+		return httpResp(http.StatusOK), nil
+	})
+
+	eng, unitDir, traefikDir := newTestEngine(t, fr, rt)
+	eng.TraefikAPIURL = "http://127.0.0.1:18000"
+	eng.CutoverDelay = 5 * time.Millisecond
+	eng.CutoverSettleDelay = -1
+	eng.CutoverConfirmTimeout = 80 * time.Millisecond
+
+	manifestRaw := []byte("app = \"swapapp\"\ndomains = [\"swap.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+
+	// Deploy v1 (blue) cleanly.
+	res1, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-swapapp:v1"})
+	if err != nil || res1.ActiveSlot != state.SlotBlue {
+		t.Fatalf("v1 deploy failed: res=%+v err=%v", res1, err)
+	}
+
+	// Deploy v2 (green) with Traefik rejecting the router.
+	rejectRouter.Store(true)
+	_, err = eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-swapapp:v2"})
+	if err == nil || !strings.Contains(err.Error(), "traefik rejected router") {
+		t.Fatalf("expected traefik rejection error, got %v", err)
+	}
+
+	// meta.toml must STILL point to blue (v1), Traefik YAML must be restored to blue,
+	// and green unit must be removed (reboot safety preserved).
+	meta, err := eng.Store.LoadMeta("swapapp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.ActiveSlot != state.SlotBlue || meta.ActiveImage != "localhost/sublet-swapapp:v1" {
+		t.Fatalf("meta.toml mutated on failed cutover: slot=%s image=%s", meta.ActiveSlot, meta.ActiveImage)
+	}
+	routeRaw, err := os.ReadFile(filepath.Join(traefikDir, "swapapp.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(routeRaw), "app-swapapp-blue") {
+		t.Fatalf("expected Traefik route restored to blue, got:\n%s", string(routeRaw))
+	}
+	if _, err := os.Stat(filepath.Join(unitDir, quadlet.WebUnitFile("swapapp", state.SlotGreen))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected rolled-back green unit removed, stat err=%v", err)
+	}
+}
+
+func TestTraefikCutoverTimeoutRollsBackBeforeSaveMeta(t *testing.T) {
+	fr := &fakeRunner{}
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "127.0.0.1:18000" {
+			// Traefik API is reachable but stays stuck on the old blue slot forever.
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"service":"app-stuckapp-blue","status":"enabled"}`)),
+				Header:     make(http.Header),
+			}, nil
+		}
+		return httpResp(http.StatusOK), nil
+	})
+
+	eng, _, _ := newTestEngine(t, fr, rt)
+	eng.TraefikAPIURL = "http://127.0.0.1:18000"
+	eng.CutoverDelay = 5 * time.Millisecond
+	eng.CutoverSettleDelay = -1
+	eng.CutoverConfirmTimeout = 60 * time.Millisecond
+
+	manifestRaw := []byte("app = \"stuckapp\"\ndomains = [\"stuck.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-stuckapp:v1"}); err != nil {
+		t.Fatalf("v1 deploy: %v", err)
+	}
+
+	_, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-stuckapp:v2"})
+	if err == nil || !strings.Contains(err.Error(), "did not activate router") {
+		t.Fatalf("expected cutover timeout error, got %v", err)
+	}
+	meta, err := eng.Store.LoadMeta("stuckapp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.ActiveSlot != state.SlotBlue {
+		t.Fatalf("expected meta.toml to stay on blue after cutover timeout, got %s", meta.ActiveSlot)
+	}
+}
+
+func TestDeployPreflightFailureAbortsEarly(t *testing.T) {
+	fr := &fakeRunner{}
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) { return httpResp(http.StatusOK), nil })
+	eng, _, _ := newTestEngine(t, fr, rt)
+	eng.Backend = backend.NewRootless(backend.RootlessConfig{
+		RuntimeUID: 1001,
+		HomeDir:    t.TempDir(),
+		Runner:     fr,
+		Stat: func(string) (fs.FileInfo, error) {
+			return nil, os.ErrNotExist
+		},
+	})
+
+	_, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: []byte("app = \"busapp\"\ndomains = [\"bus.example.com\"]\n[web]\nport = 3000\n"),
+		Image:       "localhost/sublet-busapp:v1",
+	})
+	if err == nil || !strings.Contains(err.Error(), "user@1001.service") {
+		t.Fatalf("expected preflight user-bus error, got %v", err)
+	}
+	if len(fr.cmds) != 0 {
+		t.Fatalf("expected zero commands executed on preflight failure, got %v", fr.cmds)
+	}
+}

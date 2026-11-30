@@ -198,14 +198,18 @@ func (r *UIDResolver) Refresh() error {
 			return fmt.Errorf("invalid uid_offset %d for %q in %s", off, app, UIDMapFileName)
 		}
 		// In rootless Podman, intermediate UID 1 maps to subuidStart + 0.
-		start64 := uint64(r.subuidStart) + uint64(off-1)
+		hostStart, ok := subid.HostID(int(r.subuidStart), off, 0)
+		if !ok {
+			return fmt.Errorf("uid slice for %q overflows uint32 (subuidStart=%d, off=%d)", app, r.subuidStart, off)
+		}
+		start64 := uint64(hostStart)
 		end64 := start64 + uint64(r.sliceSize)
-		if start64 > math.MaxUint32 || end64 > subuidEnd || end64 > math.MaxUint32 {
+		if end64 > subuidEnd || end64 > math.MaxUint32 {
 			return fmt.Errorf("uid slice for %q [%d,%d) exceeds subuid range [%d,%d)",
 				app, start64, end64, r.subuidStart, subuidEnd)
 		}
 		ranges = append(ranges, uidRange{
-			start: uint32(start64),
+			start: hostStart,
 			end:   uint32(end64),
 			app:   app,
 		})

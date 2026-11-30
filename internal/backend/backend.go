@@ -50,7 +50,8 @@ func (ExecRunner) Run(ctx context.Context, c Cmd) (Result, error) {
 	err := cmd.Run()
 	res := Result{Stdout: stdout.String(), Stderr: stderr.String()}
 	if err != nil {
-		return res, fmt.Errorf("%s %v failed: %w (stderr: %s)", c.Name, c.Args, err, res.Stderr)
+		baseErr := fmt.Errorf("%s %v failed: %w (stderr: %s)", c.Name, c.Args, err, res.Stderr)
+		return res, ClassifyError(c, res, baseErr)
 	}
 	return res, nil
 }
@@ -93,6 +94,8 @@ func (t SystemdTarget) JournalctlCmd(args ...string) Cmd {
 type Backend interface {
 	Mode() string
 	Systemd() SystemdTarget
+	Preflight(ctx context.Context) error
+	ValidateQuadlets(ctx context.Context, units map[string]string, expectedServices []string) error
 	UIDOffsetForApp(appID int) int
 	ChownVolume(ctx context.Context, hostPath string, appUID, appGID, uidOffset int) error
 	PurgeVolumeDir(ctx context.Context, hostPath string) error

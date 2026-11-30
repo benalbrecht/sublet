@@ -126,6 +126,9 @@ type Store struct {
 	// PortAvailable optionally overrides the 127.0.0.1 TCP bind-probe used when allocating
 	// PortA/PortB under .alloc.lock. When nil, a live loopback listen probe is performed.
 	PortAvailable func(port int) bool
+	// SubIDProvider optionally returns the host's live (subuidStart, subgidStart) for
+	// sublet-runtime so Store can persist and verify start offsets against /etc/subuid drift.
+	SubIDProvider func() (uidStart, gidStart int, ok bool)
 }
 
 // AppTx is a lock-capability handle representing a held per-app exclusive flock.
@@ -238,6 +241,9 @@ func (s *Store) WithExistingApp(app string, fn func(tx *AppTx) error) error {
 // per-app exclusive flock, reloads the latest Meta, and runs fn with *AppTx.
 func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func(tx *AppTx) error) error {
 	if err := validate.AppName(app); err != nil {
+		return err
+	}
+	if err := s.VerifyAndBackfillSubIDStarts(); err != nil {
 		return err
 	}
 	for {

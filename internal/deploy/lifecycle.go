@@ -164,7 +164,7 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 		if err := e.resetAndStart(ctx, sd, "start", webSvc); err != nil {
 			return fmt.Errorf("start %s: %w", webSvc, err)
 		}
-		if _, err := e.waitHealthy(ctx, meta.ActivePort(), m.Web.Healthcheck, m.DeployTimeoutDuration()); err != nil {
+		if _, err := e.waitCandidateReady(ctx, sd, webSvc, meta.ActivePort(), m.Web.Healthcheck, m.DeployTimeoutDuration()); err != nil {
 			return fmt.Errorf("healthcheck failed starting %s: %w", webSvc, err)
 		}
 
