@@ -122,7 +122,7 @@ func (c *cli) run(ctx context.Context, args []string) error {
 		c.printUsage()
 		return nil
 	case "status":
-		return c.runStatus(args[1:])
+		return c.runStatus(ctx, args[1:])
 	case "secret":
 		return c.runSecret(ctx, args[1:])
 	case "registry":
@@ -222,7 +222,7 @@ func (c *cli) openEngine(baseDir string) (*deploy.Engine, func(), error) {
 	return eng, cleanup, nil
 }
 
-func (c *cli) runStatus(args []string) error {
+func (c *cli) runStatus(ctx context.Context, args []string) error {
 	fs := c.newFlagSet("status")
 	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	if err := fs.Parse(args); err != nil {
@@ -242,10 +242,23 @@ func (c *cli) runStatus(args []string) error {
 		fmt.Fprintln(c.stdout, "No apps deployed.")
 		return nil
 	}
-	fmt.Fprintf(c.stdout, "%-20s %-6s %-9s %-8s %-10s %s\n", "APP", "ID", "STATUS", "SLOT", "PORT", "IMAGE")
+
+	var live map[string]deploy.LiveStatus
+	if b, bErr := c.backendFactory(); bErr == nil {
+		live = deploy.QueryLiveStatus(ctx, b.Systemd(), c.runner, apps)
+	}
+
+	fmt.Fprintf(c.stdout, "%-20s %-6s %-11s %-24s %-8s %-10s %s\n", "APP", "ID", "DESIRED", "LIVE", "SLOT", "PORT", "IMAGE")
 	for _, a := range apps {
-		fmt.Fprintf(c.stdout, "%-20s %-6d %-9s %-8s %-10d %s\n",
-			a.App, a.ID, a.EffectiveStatus(), a.ActiveSlot, a.ActivePort(), cmp.Or(a.ActiveImage, "-"))
+		liveStr := "unknown"
+		if ls, ok := live[a.App]; ok && ls.Display != "" {
+			liveStr = ls.Display
+			if ls.Drifted {
+				liveStr += " !"
+			}
+		}
+		fmt.Fprintf(c.stdout, "%-20s %-6d %-11s %-24s %-8s %-10d %s\n",
+			a.App, a.ID, a.EffectiveStatus(), liveStr, a.ActiveSlot, a.ActivePort(), cmp.Or(a.ActiveImage, "-"))
 	}
 	return nil
 }
@@ -638,7 +651,7 @@ func (c *cli) runInternalServer(ctx context.Context, args []string) error {
 	case "rm":
 		return c.runRemove(ctx, args[1:])
 	case "status":
-		return c.runStatus(args[1:])
+		return c.runStatus(ctx, args[1:])
 	case "history":
 		return c.runHistory(args[1:])
 	default:

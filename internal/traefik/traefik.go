@@ -13,6 +13,13 @@ import (
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
+const (
+	// DefaultAPIAddr is the loopback-only Traefik entryPoint exposing read-only app router status.
+	DefaultAPIAddr = "127.0.0.1:18000"
+	// DefaultAPIURL is the base URL for querying Traefik's loopback router status endpoint.
+	DefaultAPIURL = "http://" + DefaultAPIAddr
+)
+
 // RouteConfig defines the dynamic Traefik v3 file-provider route for one app.
 type RouteConfig struct {
 	App          string
@@ -212,7 +219,7 @@ func (w *Writer) WriteRaw(app string, data []byte) error {
 	return atomicfile.Write(w.root, app+".yml", data, 0o640)
 }
 
-// RemoveApp removes apps.d/<app>.yml (idempotent).
+// RemoveApp removes apps.d/<app>.yml and any orphaned atomic-write temp files for <app> (idempotent).
 func (w *Writer) RemoveApp(app string) error {
 	if err := validate.AppName(app); err != nil {
 		return err
@@ -220,5 +227,5 @@ func (w *Writer) RemoveApp(app string) error {
 	if err := w.root.Remove(app + ".yml"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return nil
+	return atomicfile.RemoveTempsFor(w.root, ".", app+".yml")
 }

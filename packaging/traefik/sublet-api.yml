@@ -1,0 +1,7 @@
+http:
+  routers:
+    sublet-api:
+      entryPoints:
+        - sublet-api
+      rule: "Method(`GET`) && PathPrefix(`/api/http/routers/app-`)"
+      service: api@internal

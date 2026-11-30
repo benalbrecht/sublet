@@ -135,6 +135,10 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 	if !strings.Contains(lines[0], `"protocolVersion":"2024-11-05"`) {
 		t.Fatalf("unexpected initialize response: %s", lines[0])
 	}
+	// Verify sublet_status returns both desired status and live state fields.
+	if !strings.Contains(lines[3], `\"status\":\"running\"`) || !strings.Contains(lines[3], `\"live_state\"`) || !strings.Contains(lines[3], `\"drifted\"`) {
+		t.Fatalf("sublet_status missing desired/live fields: %s", lines[3])
+	}
 	// Verify sublet_secret_ls returns key name ONLY (never internal versioned secret name or values).
 	if !strings.Contains(lines[4], "API_KEY") || strings.Contains(lines[4], "aabbccdd") {
 		t.Fatalf("sublet_secret_ls leaked internal hash or missed key: %s", lines[4])

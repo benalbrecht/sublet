@@ -1,8 +1,15 @@
+api:
+  dashboard: false
+  debug: false
+  insecure: false
+
 entryPoints:
   web:
     address: ":80"
   websecure:
     address: ":443"
+  sublet-api:
+    address: "127.0.0.1:18000"
 
 providers:
   providersThrottleDuration: 100ms

@@ -407,8 +407,14 @@ healthcheck = "/health"
 		t.Fatal("traefik route should be removed on auto_rollback=false")
 	}
 	meta, _ = eng.Store.LoadMeta("sqliteapp")
-	if meta.EffectiveStatus() != state.StatusStopped {
-		t.Fatalf("expected status=stopped after auto_rollback=false, got %q", meta.EffectiveStatus())
+	if meta.EffectiveStatus() != state.StatusFailed {
+		t.Fatalf("expected status=failed after auto_rollback=false, got %q", meta.EffectiveStatus())
+	}
+	if err := eng.Start(t.Context(), "sqliteapp"); err == nil || !strings.Contains(err.Error(), "failed state") {
+		t.Fatalf("expected Start to reject failed app with actionable error, got: %v", err)
+	}
+	if err := eng.SetMaintenance(t.Context(), "sqliteapp", true); err == nil || !strings.Contains(err.Error(), "failed state") {
+		t.Fatalf("expected SetMaintenance to reject failed app, got: %v", err)
 	}
 
 	// Recovery via redeploy works cleanly once healthy.
@@ -787,4 +793,139 @@ type runnerFunc func(ctx context.Context, cmd backend.Cmd) (backend.Result, erro
 
 func (f runnerFunc) Run(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
 	return f(ctx, cmd)
+}
+
+func TestQueryLiveStatusAndDrift(t *testing.T) {
+	apps := []*state.Meta{
+		{App: "ok-app", ActiveSlot: state.SlotBlue, ActiveImage: "img:1", Status: state.StatusRunning},
+		{App: "maint-app", ActiveSlot: state.SlotGreen, ActiveImage: "img:1", Status: state.StatusMaintenance, Maintenance: true},
+		{App: "crashed-app", ActiveSlot: state.SlotBlue, ActiveImage: "img:1", Status: state.StatusRunning},
+		{App: "stopped-app", ActiveSlot: state.SlotBlue, ActiveImage: "img:1", Status: state.StatusStopped},
+		{App: "failed-app", ActiveSlot: state.SlotGreen, ActiveImage: "img:1", Status: state.StatusFailed},
+		{App: "fresh-app", ActiveSlot: state.SlotBlue, Status: state.StatusUndeployed},
+	}
+
+	showOut := strings.Join([]string{
+		"Id=app_ok-app_web-blue.service",
+		"LoadState=loaded",
+		"ActiveState=active",
+		"SubState=running",
+		"",
+		"Id=app_maint-app_web-green.service",
+		"LoadState=loaded",
+		"ActiveState=active",
+		"SubState=running",
+		"",
+		"Id=app_crashed-app_web-blue.service",
+		"LoadState=loaded",
+		"ActiveState=activating",
+		"SubState=auto-restart",
+		"",
+		"Id=app_stopped-app_web-blue.service",
+		"LoadState=loaded",
+		"ActiveState=inactive",
+		"SubState=dead",
+		"",
+		"Id=app_failed-app_web-green.service",
+		"LoadState=not-found",
+		"ActiveState=inactive",
+		"SubState=dead",
+	}, "\n")
+
+	var calls int
+	runner := runnerFunc(func(_ context.Context, cmd backend.Cmd) (backend.Result, error) {
+		calls++
+		if cmd.Name != "systemctl" || !slices.Contains(cmd.Args, "show") {
+			t.Fatalf("unexpected cmd: %v", cmd)
+		}
+		return backend.Result{Stdout: showOut}, nil
+	})
+	sd := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir()}).Systemd()
+
+	got := QueryLiveStatus(t.Context(), sd, runner, apps)
+	if calls != 1 {
+		t.Fatalf("expected 1 batched systemctl show call, got %d", calls)
+	}
+	if got["ok-app"].Display != "active (running)" || got["ok-app"].Drifted {
+		t.Fatalf("unexpected ok-app live status: %+v", got["ok-app"])
+	}
+	if got["maint-app"].Display != "active (running)" || got["maint-app"].Drifted {
+		t.Fatalf("unexpected maint-app live status: %+v", got["maint-app"])
+	}
+	if got["crashed-app"].Display != "activating (auto-restart)" || !got["crashed-app"].Drifted {
+		t.Fatalf("expected crashed-app to be drifted, got %+v", got["crashed-app"])
+	}
+	if got["stopped-app"].Display != "inactive (dead)" || got["stopped-app"].Drifted {
+		t.Fatalf("unexpected stopped-app live status: %+v", got["stopped-app"])
+	}
+	if got["failed-app"].Display != "not-found" || got["failed-app"].Drifted {
+		t.Fatalf("unexpected failed-app live status: %+v", got["failed-app"])
+	}
+	if got["fresh-app"].Display != "-" || got["fresh-app"].Drifted {
+		t.Fatalf("unexpected fresh-app live status: %+v", got["fresh-app"])
+	}
+
+	// Graceful fallback when systemd is unreachable.
+	errRunner := runnerFunc(func(_ context.Context, _ backend.Cmd) (backend.Result, error) {
+		return backend.Result{}, errors.New("dbus unavailable")
+	})
+	fallback := QueryLiveStatus(t.Context(), sd, errRunner, apps)
+	if fallback["ok-app"].Display != "unknown" || fallback["ok-app"].Drifted {
+		t.Fatalf("expected unknown fallback on systemd error, got %+v", fallback["ok-app"])
+	}
+}
+
+func TestTraefikAPICutoverConfirmationAndFallback(t *testing.T) {
+	var apiPolls atomic.Int32
+	var oldSlotStoppedAtPoll atomic.Int32
+
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.URL.Path, "/api/http/routers/app-demo@file") {
+			n := apiPolls.Add(1)
+			body := `{"service":"app-demo-blue","status":"enabled"}`
+			if n >= 3 {
+				body = `{"service":"app-demo-green","status":"enabled"}`
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Header:     make(http.Header),
+			}, nil
+		}
+		return httpResp(http.StatusOK), nil
+	})
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, _, _ := newTestEngine(t, fr, rt)
+	eng.TraefikAPIURL = "http://127.0.0.1:18000"
+	eng.CutoverDelay = 5 * time.Millisecond
+	eng.CutoverSettleDelay = -1
+	eng.PollInterval = 5 * time.Millisecond
+	eng.Runner = runnerFunc(func(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
+		if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "stop") && slices.Contains(cmd.Args, "app_demo_web-blue.service") {
+			oldSlotStoppedAtPoll.Store(apiPolls.Load())
+		}
+		return fr.Run(ctx, cmd)
+	})
+
+	raw := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "localhost/sublet-demo:v1", LocalImage: true}); err != nil {
+		t.Fatalf("v1 deploy: %v", err)
+	}
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "localhost/sublet-demo:v2", LocalImage: true}); err != nil {
+		t.Fatalf("v2 deploy: %v", err)
+	}
+	if got := oldSlotStoppedAtPoll.Load(); got < 3 {
+		t.Fatalf("old slot stopped at API poll %d, want >= 3 (after Traefik confirmed green)", got)
+	}
+
+	// Fallback path: if Traefik loopback API refuses connections, CutoverDelay fallback still succeeds cleanly.
+	eng.HTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.URL.Path, "/api/http/routers/") {
+			return nil, errors.New("connection refused")
+		}
+		return httpResp(http.StatusOK), nil
+	})}
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "localhost/sublet-demo:v3", LocalImage: true}); err != nil {
+		t.Fatalf("v3 deploy with API fallback failed: %v", err)
+	}
 }

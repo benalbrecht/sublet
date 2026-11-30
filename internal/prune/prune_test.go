@@ -132,6 +132,27 @@ func TestPruneRuntimeKeepsRollbackTagsGraceWindowAndPrunesOrphanedSecrets(t *tes
 		t.Fatal(err)
 	}
 
+	// Seed stale (>1h) and fresh (<1h) atomicfile .tmp orphans in traefik/apps.d and UnitDir.
+	appsD := filepath.Join(store.BaseDir(), "traefik", "apps.d")
+	if err := os.MkdirAll(filepath.Join(appsD, "_internal"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	staleRouteTmp := filepath.Join(appsD, ".myapp.yml.tmp.111.1")
+	freshRouteTmp := filepath.Join(appsD, ".myapp.yml.tmp.222.2")
+	internalAPI := filepath.Join(appsD, "_internal", "api.yml")
+	staleUnitTmp := filepath.Join(unitDir, ".app_myapp_web-green.container.tmp.333.1")
+	for _, p := range []string{staleRouteTmp, freshRouteTmp, internalAPI, staleUnitTmp} {
+		if err := os.WriteFile(p, []byte("x"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldMod := now.Add(-2 * time.Hour)
+	freshMod := now.Add(-5 * time.Minute)
+	_ = os.Chtimes(staleRouteTmp, oldMod, oldMod)
+	_ = os.Chtimes(staleUnitTmp, oldMod, oldMod)
+	_ = os.Chtimes(freshRouteTmp, freshMod, freshMod)
+	_ = os.Chtimes(internalAPI, oldMod, oldMod)
+
 	// keepRollbackN=2 -> keeps v4 and v3, protects inflight (inside 10m grace window), removes v2, v1, and deleted app image.
 	rep, err := pruneRuntimeAt(t.Context(), b, fr, store, 2, now, DefaultImageGraceWindow)
 	if err != nil {
@@ -147,6 +168,16 @@ func TestPruneRuntimeKeepsRollbackTagsGraceWindowAndPrunesOrphanedSecrets(t *tes
 	}
 	if !slices.Equal(rep.PrunedSecrets, []string{"myapp_API_KEY_old11111"}) {
 		t.Fatalf("PrunedSecrets = %v, want [myapp_API_KEY_old11111]", rep.PrunedSecrets)
+	}
+	wantTemps := []string{".app_myapp_web-green.container.tmp.333.1", ".myapp.yml.tmp.111.1"}
+	if !slices.Equal(rep.RemovedTempFiles, wantTemps) {
+		t.Fatalf("RemovedTempFiles = %v, want %v", rep.RemovedTempFiles, wantTemps)
+	}
+	if _, err := os.Stat(freshRouteTmp); err != nil {
+		t.Fatal("fresh .tmp file should be preserved")
+	}
+	if _, err := os.Stat(internalAPI); err != nil {
+		t.Fatal("_internal/api.yml should never be touched by PruneRuntime")
 	}
 
 	// Corrupt JSON from podman images must fail loud rather than deleting images blindly.
