@@ -14,6 +14,7 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/benalbrecht/sublet/internal/deploy"
+	"github.com/benalbrecht/sublet/internal/diagnose"
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
@@ -101,14 +102,28 @@ func (s *Server) sdkServer() *sdkmcp.Server {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "sublet_doctor",
-		Description: "Run Sublet host preflight checks and return a structured health report.",
+		Description: "Run Sublet host preflight checks (optionally with live probes) and return a structured health report.",
 		Annotations: readOnly,
 	}, s.handleDoctor)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "sublet_diagnose",
+		Description: "Run secret-free hop-by-hop diagnostics for an app across state, Quadlets, volume ownership, loopback, Traefik, egress, and recent logs.",
+		Annotations: readOnly,
+	}, s.handleDiagnose)
 
 	return srv
 }
 
 type emptyInput struct{}
+
+type doctorInput struct {
+	Probe bool `json:"probe,omitempty" jsonschema:"Run live synthetic probes (linger bus, podman unshare, quadlet dry-run, Traefik API, egress block)"`
+}
+
+type diagnoseInput struct {
+	App string `json:"app" jsonschema:"App name to diagnose"`
+}
 
 type historyInput struct {
 	App   string `json:"app,omitempty" jsonschema:"Optional app name filter"`
@@ -152,16 +167,46 @@ func (s *Server) requireEngine() error {
 	return nil
 }
 
-func (s *Server) handleDoctor(ctx context.Context, _ *sdkmcp.CallToolRequest, _ emptyInput) (*sdkmcp.CallToolResult, any, error) {
-	doc := s.Doctor
-	if doc == nil {
+func (s *Server) handleDoctor(ctx context.Context, _ *sdkmcp.CallToolRequest, in doctorInput) (*sdkmcp.CallToolResult, any, error) {
+	var doc doctor.Doctor
+	if s.Doctor != nil {
+		doc = *s.Doctor
+	} else {
 		baseDir := s.BaseDir
 		if baseDir == "" && s.Engine != nil && s.Engine.Store != nil {
 			baseDir = s.Engine.Store.BaseDir()
 		}
-		doc = &doctor.Doctor{BaseDir: baseDir}
+		doc = doctor.Doctor{BaseDir: baseDir}
+	}
+	if in.Probe {
+		doc.Probe = true
 	}
 	return jsonTextResult(doc.Run(ctx))
+}
+
+func (s *Server) handleDiagnose(ctx context.Context, _ *sdkmcp.CallToolRequest, in diagnoseInput) (*sdkmcp.CallToolResult, any, error) {
+	if err := s.requireEngine(); err != nil {
+		return nil, nil, err
+	}
+	if err := validate.AppName(in.App); err != nil {
+		return nil, nil, err
+	}
+	diag := &diagnose.Diagnoser{
+		Store:            s.Engine.Store,
+		Traefik:          s.Engine.Traefik,
+		Telemetry:        s.Engine.Telemetry,
+		Backend:          s.Engine.Backend,
+		Runner:           s.Engine.Runner,
+		HTTPClient:       s.Engine.HTTPClient,
+		TraefikAPIURL:    s.Engine.TraefikAPIURL,
+		EgressConfigPath: s.Engine.EgressConfigPath,
+		HealthURLFunc:    s.Engine.HealthURLFunc,
+	}
+	rep, err := diag.Run(ctx, in.App)
+	if err != nil {
+		return nil, nil, err
+	}
+	return jsonTextResult(rep)
 }
 
 func (s *Server) handleStatus(ctx context.Context, _ *sdkmcp.CallToolRequest, _ emptyInput) (*sdkmcp.CallToolResult, any, error) {

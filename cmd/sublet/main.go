@@ -184,6 +184,8 @@ func (c *cli) run(ctx context.Context, args []string) error {
 		return c.runEgress(args[1:])
 	case "doctor":
 		return c.runDoctor(ctx, args[1:])
+	case "diagnose":
+		return c.runDiagnose(ctx, args[1:])
 	default:
 		c.printUsage()
 		return fmt.Errorf("unknown command %q", args[0])
@@ -1475,6 +1477,7 @@ Commands:
   egress       Inspect host-authorized internal egress services (ls)
   history      Show canonical deploy wide events (--json for agents)
   logs         Read container k8s-file logs for an app
+  diagnose     Run hop-by-hop diagnostics for an app (state, units, volumes, loopback, Traefik, egress)
   rm           Stop and remove an app (--purge-data to delete volumes)
   secret       Manage versioned podman secrets (set, unset, ls, import < .env)
   registry     Authenticate Podman against private OCI registries (login, logout)

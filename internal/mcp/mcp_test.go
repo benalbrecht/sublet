@@ -147,8 +147,8 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools failed: %v", err)
 	}
-	if len(listRes.Tools) != 7 {
-		t.Fatalf("got %d tools, want 7", len(listRes.Tools))
+	if len(listRes.Tools) != 8 {
+		t.Fatalf("got %d tools, want 8", len(listRes.Tools))
 	}
 
 	// sublet_status returns both desired status and live state fields.
@@ -197,6 +197,11 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 	}
 	if res, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_doctor", Arguments: map[string]any{}}); err != nil || res.IsError {
 		t.Fatalf("sublet_doctor failed: err=%v res=%+v", err, res)
+	}
+	if res, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_diagnose", Arguments: map[string]any{"app": "demo"}}); err != nil || res.IsError {
+		t.Fatalf("sublet_diagnose failed: err=%v res=%+v", err, res)
+	} else if !strings.Contains(firstText(t, res), `"app":"demo"`) {
+		t.Fatalf("unexpected sublet_diagnose output: %s", firstText(t, res))
 	}
 
 	metaAfter, _ := store.LoadMeta("demo")
