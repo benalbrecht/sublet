@@ -77,4 +77,22 @@ func TestDoctorRemoteHostAndFixCLI(t *testing.T) {
 	if !strings.Contains(stdout.String(), "[PLANNED]") {
 		t.Fatalf("unexpected dry-run output: %q", stdout.String())
 	}
+
+	// remote diagnose --host --json.
+	diagPayload := `{"app":"web","ok":true,"state":{"id":1,"desired_status":"running","active_slot":"blue","active_port":18002,"uid_offset":1,"subid_ok":true,"subid_message":"ok"},"units":[],"quadlet_check":{"ok":true,"message":"ok"},"loopback":{"ok":true,"message":"HTTP 200"},"traefik":{"ok":true,"message":"enabled"}}`
+	c.sshFactory = func(_ int) sshRunner {
+		return &doctorFakeSSH{
+			responses: map[string]backend.Result{
+				"sublet-runtime@paas.example.com sublet diagnose --dir " + baseDir + " --json web": {Stdout: diagPayload + "\n"},
+			},
+			errs: map[string]error{},
+		}
+	}
+	stdout.Reset()
+	if err := c.run(t.Context(), []string{"diagnose", "--dir", baseDir, "--host", "paas.example.com", "web"}); err != nil {
+		t.Fatalf("diagnose --host failed: %v\nstdout=%s", err, stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "App: web") {
+		t.Fatalf("unexpected diagnose output: %q", stdout.String())
+	}
 }

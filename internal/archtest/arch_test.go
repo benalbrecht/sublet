@@ -62,7 +62,7 @@ func walkProdGoFiles(t *testing.T, dir string, fn func(relPath string, fset *tok
 
 func TestBackendBoundary(t *testing.T) {
 	forbidden := []string{"pasta:", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "unshare"}
-	for _, pkg := range []string{"internal/deploy", "internal/quadlet"} {
+	for _, pkg := range []string{"internal/deploy", "internal/quadlet", "internal/diagnose"} {
 		walkProdGoFiles(t, pkg, func(rel string, fset *token.FileSet, file *ast.File) {
 			ast.Inspect(file, func(n ast.Node) bool {
 				lit, ok := n.(*ast.BasicLit)
