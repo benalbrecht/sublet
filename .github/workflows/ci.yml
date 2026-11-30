@@ -254,10 +254,18 @@ jobs:
       - name: Dump host diagnostics on failure
         if: failure()
         run: |
+          uname -a || true
+          findmnt / /home /tmp || true
+          dpkg-query -W podman crun runc fuse-overlayfs passt netavark uidmap 2>&1 || true
+          cat /etc/subuid /etc/subgid || true
+          ls -la /etc/containers/ /etc/containers/containers.conf.d/ 2>&1 || true
+          head -n 100 /etc/containers/containers.conf /etc/containers/storage.conf /etc/containers/containers.conf.d/* 2>&1 || true
           sudo sublet doctor --probe || true
           rt_uid="$(id -u sublet-runtime 2>/dev/null || true)"
           if [ -n "$rt_uid" ]; then
             sudo -H -u sublet-runtime -- env XDG_RUNTIME_DIR="/run/user/${rt_uid}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${rt_uid}/bus" systemctl --user show-environment || true
+            sudo -H -u sublet-runtime -- env HOME=/home/sublet-runtime XDG_CONFIG_HOME=/home/sublet-runtime/.config XDG_DATA_HOME=/home/sublet-runtime/.local/share XDG_RUNTIME_DIR="/run/user/${rt_uid}" podman unshare cat /proc/self/uid_map || true
+            sudo -H -u sublet-runtime -- env HOME=/home/sublet-runtime XDG_CONFIG_HOME=/home/sublet-runtime/.config XDG_DATA_HOME=/home/sublet-runtime/.local/share XDG_RUNTIME_DIR="/run/user/${rt_uid}" podman info || true
             sudo journalctl _UID="$rt_uid" -n 50 --no-pager || true
           fi
           sudo dmesg | grep -i apparmor | tail -n 50 || true
