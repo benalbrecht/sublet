@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json/v2"
@@ -545,13 +546,27 @@ func TestInternalBuildPruneServerDoctorAndMCP(t *testing.T) {
 		t.Fatalf("unexpected doctor text output: %q", stdout.String())
 	}
 
-	// mcp initialize smoke test.
-	stdout.Reset()
-	c.stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}` + "\n")
-	if err := c.run(ctx, []string{"mcp", "--dir", baseDir}); err != nil {
+	// mcp initialize smoke test over live stdio pipes.
+	mcpInR, mcpInW := io.Pipe()
+	mcpOutR, mcpOutW := io.Pipe()
+	c.stdin = mcpInR
+	c.stdout = mcpOutW
+	mcpErrCh := make(chan error, 1)
+	go func() {
+		mcpErrCh <- c.run(ctx, []string{"mcp", "--dir", baseDir})
+	}()
+	_, _ = io.WriteString(mcpInW, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`+"\n")
+	sc := bufio.NewScanner(mcpOutR)
+	var mcpLine string
+	if sc.Scan() {
+		mcpLine = sc.Text()
+	}
+	_ = mcpInW.Close()
+	_ = mcpOutR.Close()
+	if err := <-mcpErrCh; err != nil {
 		t.Fatalf("mcp: %v", err)
 	}
-	if !strings.Contains(stdout.String(), `"serverInfo"`) {
-		t.Fatalf("unexpected mcp output: %q", stdout.String())
+	if !strings.Contains(mcpLine, `"serverInfo"`) {
+		t.Fatalf("unexpected mcp output: %q", mcpLine)
 	}
 }

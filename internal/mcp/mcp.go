@@ -1,10 +1,8 @@
 package mcp
 
 import (
-	"bufio"
 	"cmp"
 	"context"
-	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -13,6 +11,8 @@ import (
 	"slices"
 	"strings"
 
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/state"
@@ -20,10 +20,9 @@ import (
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
-const protocolVersion = "2024-11-05"
-
-// Server implements a minimal, zero-dependency, agent-safe MCP stdio JSON-RPC 2.0 server.
-// It intentionally exposes only secret-safe inspection and lifecycle tools (never secret values).
+// Server implements an agent-safe MCP stdio server backed by the official
+// github.com/modelcontextprotocol/go-sdk. It intentionally exposes only
+// secret-safe inspection and lifecycle tools (never secret values).
 type Server struct {
 	Version string
 	BaseDir string
@@ -31,252 +30,129 @@ type Server struct {
 	Doctor  *doctor.Doctor
 }
 
-type rpcRequest struct {
-	JSONRPC string         `json:"jsonrpc"`
-	ID      jsontext.Value `json:"id,omitempty"`
-	Method  string         `json:"method"`
-	Params  jsontext.Value `json:"params,omitempty"`
+type nopWriteCloser struct {
+	io.Writer
 }
 
-type rpcResponse struct {
-	JSONRPC string         `json:"jsonrpc"`
-	ID      jsontext.Value `json:"id,omitempty"`
-	Result  any            `json:"result,omitempty"`
-	Error   *rpcError      `json:"error,omitempty"`
-}
+func (nopWriteCloser) Close() error { return nil }
 
-type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
-
-type toolSpec struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
-}
-
-type toolCallParams struct {
-	Name      string         `json:"name"`
-	Arguments jsontext.Value `json:"arguments,omitempty"`
-}
-
-type textContent struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
-}
-
-type toolCallResult struct {
-	Content []textContent `json:"content"`
-	IsError bool          `json:"isError,omitzero"`
-}
-
-// ServeStdio reads newline-delimited JSON-RPC 2.0 messages from in and writes responses to out.
+// ServeStdio serves MCP over newline-delimited JSON-RPC 2.0 on in/out.
 func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
-	sc := bufio.NewScanner(in)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-
-	for sc.Scan() {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		resp := s.handleLine(ctx, []byte(line))
-		if resp == nil {
-			continue
-		}
-		encoded, err := json.Marshal(resp)
-		if err != nil {
-			return err
-		}
-		encoded = append(encoded, '\n')
-		if _, err := out.Write(encoded); err != nil {
-			return err
-		}
-	}
-	return sc.Err()
+	return s.sdkServer().Run(ctx, &sdkmcp.IOTransport{
+		Reader: io.NopCloser(in),
+		Writer: nopWriteCloser{Writer: out},
+	})
 }
 
-func (s *Server) handleLine(ctx context.Context, raw []byte) *rpcResponse {
-	var req rpcRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
-		return &rpcResponse{
-			JSONRPC: "2.0",
-			Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
-		}
-	}
-	if req.JSONRPC != "2.0" {
-		return &rpcResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Error:   &rpcError{Code: -32600, Message: "invalid request: jsonrpc must be \"2.0\""},
-		}
+// sdkServer constructs a configured official MCP SDK server with all Sublet tools.
+func (s *Server) sdkServer() *sdkmcp.Server {
+	srv := sdkmcp.NewServer(&sdkmcp.Implementation{
+		Name:    "sublet",
+		Version: cmp.Or(s.Version, "0.2.0-dev"),
+	}, nil)
+
+	readOnly := &sdkmcp.ToolAnnotations{
+		ReadOnlyHint:  true,
+		OpenWorldHint: new(false),
 	}
 
-	// JSON-RPC notifications have no ID and must never receive a response.
-	isNotification := len(req.ID) == 0 || string(req.ID) == "null"
-	if isNotification {
-		return nil
-	}
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "sublet_status",
+		Description: "List deployed Sublet apps, active blue/green slots, ports, images, status, and maintenance flags.",
+		Annotations: readOnly,
+	}, s.handleStatus)
 
-	switch req.Method {
-	case "initialize":
-		return &rpcResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Result: map[string]any{
-				"protocolVersion": protocolVersion,
-				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo": map[string]any{
-					"name":    "sublet",
-					"version": cmp.Or(s.Version, "0.2.0-dev"),
-				},
-			},
-		}
-	case "ping":
-		return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
-	case "tools/list":
-		return &rpcResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Result:  map[string]any{"tools": s.tools()},
-		}
-	case "tools/call":
-		var params toolCallParams
-		if err := json.Unmarshal(req.Params, &params); err != nil {
-			return &rpcResponse{
-				JSONRPC: "2.0",
-				ID:      req.ID,
-				Error:   &rpcError{Code: -32602, Message: "invalid params: " + err.Error()},
-			}
-		}
-		res := s.callTool(ctx, params.Name, params.Arguments)
-		return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: res}
-	default:
-		return &rpcResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Error:   &rpcError{Code: -32601, Message: "method not found: " + req.Method},
-		}
-	}
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "sublet_history",
+		Description: "Read canonical deploy/rollback/rm wide events with phase timings (newest first).",
+		Annotations: readOnly,
+	}, s.handleHistory)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "sublet_logs",
+		Description: "Read trailing container k8s-file log lines for an app (defaults to active web slot).",
+		Annotations: readOnly,
+	}, s.handleLogs)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "sublet_secret_ls",
+		Description: "List configured secret key names and update timestamps for an app (never returns secret values).",
+		Annotations: readOnly,
+	}, s.handleSecretLs)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "sublet_rollback",
+		Description: "Roll back an app to its previous (or specified) release snapshot.",
+		Annotations: &sdkmcp.ToolAnnotations{
+			DestructiveHint: new(true),
+			OpenWorldHint:   new(false),
+		},
+	}, s.handleRollback)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "sublet_maintenance",
+		Description: "Toggle 503 maintenance mode for an app without stopping running containers.",
+		Annotations: &sdkmcp.ToolAnnotations{
+			DestructiveHint: new(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   new(false),
+		},
+	}, s.handleMaintenance)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "sublet_doctor",
+		Description: "Run Sublet host preflight checks and return a structured health report.",
+		Annotations: readOnly,
+	}, s.handleDoctor)
+
+	return srv
 }
 
-func (s *Server) tools() []toolSpec {
-	return []toolSpec{
-		{
-			Name:        "sublet_status",
-			Description: "List deployed Sublet apps, active blue/green slots, ports, images, status, and maintenance flags.",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-		},
-		{
-			Name:        "sublet_history",
-			Description: "Read canonical deploy/rollback/rm wide events with phase timings (newest first).",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"app":   map[string]any{"type": "string", "description": "Optional app name filter"},
-					"limit": map[string]any{"type": "integer", "description": "Max events to return (default 20)"},
-				},
-			},
-		},
-		{
-			Name:        "sublet_logs",
-			Description: "Read trailing container k8s-file log lines for an app (defaults to active web slot).",
-			InputSchema: map[string]any{
-				"type":     "object",
-				"required": []string{"app"},
-				"properties": map[string]any{
-					"app":     map[string]any{"type": "string", "description": "App name"},
-					"service": map[string]any{"type": "string", "description": "Optional service log name (e.g. web-blue, worker-default, addon-redis)"},
-					"lines":   map[string]any{"type": "integer", "description": "Trailing lines to return (default 100, max 500)"},
-				},
-			},
-		},
-		{
-			Name:        "sublet_secret_ls",
-			Description: "List configured secret key names and update timestamps for an app (never returns secret values).",
-			InputSchema: map[string]any{
-				"type":     "object",
-				"required": []string{"app"},
-				"properties": map[string]any{
-					"app": map[string]any{"type": "string", "description": "App name"},
-				},
-			},
-		},
-		{
-			Name:        "sublet_rollback",
-			Description: "Roll back an app to its previous (or specified) release snapshot.",
-			InputSchema: map[string]any{
-				"type":     "object",
-				"required": []string{"app"},
-				"properties": map[string]any{
-					"app":     map[string]any{"type": "string", "description": "App name"},
-					"release": map[string]any{"type": "string", "description": "Optional release ID (e.g. 000001)"},
-				},
-			},
-		},
-		{
-			Name:        "sublet_maintenance",
-			Description: "Toggle 503 maintenance mode for an app without stopping running containers.",
-			InputSchema: map[string]any{
-				"type":     "object",
-				"required": []string{"app", "on"},
-				"properties": map[string]any{
-					"app": map[string]any{"type": "string", "description": "App name"},
-					"on":  map[string]any{"type": "boolean", "description": "true to enable 503 maintenance, false to restore"},
-				},
-			},
-		},
-		{
-			Name:        "sublet_doctor",
-			Description: "Run Sublet host preflight checks and return a structured health report.",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-		},
-	}
+type emptyInput struct{}
+
+type historyInput struct {
+	App   string `json:"app,omitempty" jsonschema:"Optional app name filter"`
+	Limit int    `json:"limit,omitempty" jsonschema:"Max events to return (default 20)"`
 }
 
-func okJSONResult(v any) toolCallResult {
+type logsInput struct {
+	App     string `json:"app" jsonschema:"App name"`
+	Service string `json:"service,omitempty" jsonschema:"Optional service log name (e.g. web-blue, worker-default, addon-redis)"`
+	Lines   int    `json:"lines,omitempty" jsonschema:"Trailing lines to return (default 100, max 500)"`
+}
+
+type secretLsInput struct {
+	App string `json:"app" jsonschema:"App name"`
+}
+
+type rollbackInput struct {
+	App     string `json:"app" jsonschema:"App name"`
+	Release string `json:"release,omitempty" jsonschema:"Optional release ID (e.g. 000001)"`
+}
+
+type maintenanceInput struct {
+	App string `json:"app" jsonschema:"App name"`
+	On  *bool  `json:"on" jsonschema:"true to enable 503 maintenance, false to restore"`
+}
+
+func jsonTextResult(v any) (*sdkmcp.CallToolResult, any, error) {
 	b, err := json.Marshal(v)
 	if err != nil {
-		return toolCallResult{Content: []textContent{{Type: "text", Text: err.Error()}}, IsError: true}
+		return nil, nil, err
 	}
-	return toolCallResult{Content: []textContent{{Type: "text", Text: string(b)}}}
+	return &sdkmcp.CallToolResult{
+		Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: string(b)}},
+	}, nil, nil
 }
 
-func errToolResult(err error) toolCallResult {
-	return toolCallResult{Content: []textContent{{Type: "text", Text: err.Error()}}, IsError: true}
-}
-
-func (s *Server) callTool(ctx context.Context, name string, rawArgs jsontext.Value) toolCallResult {
-	if name == "sublet_doctor" {
-		return s.callDoctor(ctx)
-	}
+func (s *Server) requireEngine() error {
 	if s.Engine == nil || s.Engine.Store == nil {
-		return errToolResult(fmt.Errorf("mcp server engine is not configured"))
+		return fmt.Errorf("mcp server engine is not configured")
 	}
-
-	switch name {
-	case "sublet_status":
-		return s.callStatus(ctx)
-	case "sublet_history":
-		return s.callHistory(rawArgs)
-	case "sublet_logs":
-		return s.callLogs(rawArgs)
-	case "sublet_secret_ls":
-		return s.callSecretLs(rawArgs)
-	case "sublet_rollback":
-		return s.callRollback(ctx, rawArgs)
-	case "sublet_maintenance":
-		return s.callMaintenance(ctx, rawArgs)
-	default:
-		return errToolResult(fmt.Errorf("unknown tool %q", name))
-	}
+	return nil
 }
 
-func (s *Server) callDoctor(ctx context.Context) toolCallResult {
+func (s *Server) handleDoctor(ctx context.Context, _ *sdkmcp.CallToolRequest, _ emptyInput) (*sdkmcp.CallToolResult, any, error) {
 	doc := s.Doctor
 	if doc == nil {
 		baseDir := s.BaseDir
@@ -285,13 +161,16 @@ func (s *Server) callDoctor(ctx context.Context) toolCallResult {
 		}
 		doc = &doctor.Doctor{BaseDir: baseDir}
 	}
-	return okJSONResult(doc.Run(ctx))
+	return jsonTextResult(doc.Run(ctx))
 }
 
-func (s *Server) callStatus(ctx context.Context) toolCallResult {
+func (s *Server) handleStatus(ctx context.Context, _ *sdkmcp.CallToolRequest, _ emptyInput) (*sdkmcp.CallToolResult, any, error) {
+	if err := s.requireEngine(); err != nil {
+		return nil, nil, err
+	}
 	apps, err := s.Engine.Store.ListApps()
 	if err != nil {
-		return errToolResult(err)
+		return nil, nil, err
 	}
 	live := deploy.QueryLiveStatus(ctx, s.Engine.Backend.Systemd(), s.Engine.Runner, apps)
 	type appStatus struct {
@@ -330,53 +209,39 @@ func (s *Server) callStatus(ctx context.Context) toolCallResult {
 			SecretKeys:   keys,
 		})
 	}
-	return okJSONResult(out)
+	return jsonTextResult(out)
 }
 
-func (s *Server) callHistory(rawArgs jsontext.Value) toolCallResult {
-	var args struct {
-		App   string `json:"app"`
-		Limit int    `json:"limit"`
-	}
-	if len(rawArgs) > 0 {
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return errToolResult(err)
-		}
+func (s *Server) handleHistory(_ context.Context, _ *sdkmcp.CallToolRequest, args historyInput) (*sdkmcp.CallToolResult, any, error) {
+	if err := s.requireEngine(); err != nil {
+		return nil, nil, err
 	}
 	limit := cmp.Or(args.Limit, 20)
 	if s.Engine.Telemetry == nil {
-		return okJSONResult([]telemetry.DeployEvent{})
+		return jsonTextResult([]telemetry.DeployEvent{})
 	}
 	events, err := s.Engine.Telemetry.ReadDeploys(args.App, limit)
 	if err != nil {
-		return errToolResult(err)
+		return nil, nil, err
 	}
 	if events == nil {
 		events = []telemetry.DeployEvent{}
 	}
-	return okJSONResult(events)
+	return jsonTextResult(events)
 }
 
-func (s *Server) callLogs(rawArgs jsontext.Value) toolCallResult {
-	var args struct {
-		App     string `json:"app"`
-		Service string `json:"service"`
-		Lines   int    `json:"lines"`
-	}
-	if len(rawArgs) == 0 {
-		return errToolResult(fmt.Errorf("app is required"))
-	}
-	if err := json.Unmarshal(rawArgs, &args); err != nil {
-		return errToolResult(err)
+func (s *Server) handleLogs(_ context.Context, _ *sdkmcp.CallToolRequest, args logsInput) (*sdkmcp.CallToolResult, any, error) {
+	if err := s.requireEngine(); err != nil {
+		return nil, nil, err
 	}
 	if err := validate.AppName(args.App); err != nil {
-		return errToolResult(err)
+		return nil, nil, err
 	}
 	svc := args.Service
 	if svc == "" {
 		meta, err := s.Engine.Store.LoadMeta(args.App)
 		if err != nil {
-			return errToolResult(err)
+			return nil, nil, err
 		}
 		svc = "web-" + string(cmp.Or(meta.ActiveSlot, state.SlotBlue))
 	}
@@ -387,31 +252,27 @@ func (s *Server) callLogs(rawArgs jsontext.Value) toolCallResult {
 		baseDir := cmp.Or(s.BaseDir, s.Engine.Store.BaseDir())
 		opened, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
 		if err != nil {
-			return errToolResult(err)
+			return nil, nil, err
 		}
 		defer func() { _ = opened.Close() }()
 		tel = opened
 	}
 	outLines, err := tel.ReadAppLogs(args.App, svc, lines)
 	if err != nil {
-		return errToolResult(err)
+		return nil, nil, err
 	}
-	return toolCallResult{Content: []textContent{{Type: "text", Text: strings.Join(outLines, "\n")}}}
+	return &sdkmcp.CallToolResult{
+		Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: strings.Join(outLines, "\n")}},
+	}, nil, nil
 }
 
-func (s *Server) callSecretLs(rawArgs jsontext.Value) toolCallResult {
-	var args struct {
-		App string `json:"app"`
-	}
-	if len(rawArgs) == 0 {
-		return errToolResult(fmt.Errorf("app is required"))
-	}
-	if err := json.Unmarshal(rawArgs, &args); err != nil {
-		return errToolResult(err)
+func (s *Server) handleSecretLs(_ context.Context, _ *sdkmcp.CallToolRequest, args secretLsInput) (*sdkmcp.CallToolResult, any, error) {
+	if err := s.requireEngine(); err != nil {
+		return nil, nil, err
 	}
 	meta, err := s.Engine.Store.LoadMeta(args.App)
 	if err != nil {
-		return errToolResult(err)
+		return nil, nil, err
 	}
 	type safeSecret struct {
 		Key       string `json:"key"`
@@ -427,43 +288,29 @@ func (s *Server) callSecretLs(rawArgs jsontext.Value) toolCallResult {
 			out = append(out, safeSecret{Key: k, UpdatedAt: meta.SecretUpdated[k]})
 		}
 	}
-	return okJSONResult(out)
+	return jsonTextResult(out)
 }
 
-func (s *Server) callRollback(ctx context.Context, rawArgs jsontext.Value) toolCallResult {
-	var args struct {
-		App     string `json:"app"`
-		Release string `json:"release"`
-	}
-	if len(rawArgs) == 0 {
-		return errToolResult(fmt.Errorf("app is required"))
-	}
-	if err := json.Unmarshal(rawArgs, &args); err != nil {
-		return errToolResult(err)
+func (s *Server) handleRollback(ctx context.Context, _ *sdkmcp.CallToolRequest, args rollbackInput) (*sdkmcp.CallToolResult, any, error) {
+	if err := s.requireEngine(); err != nil {
+		return nil, nil, err
 	}
 	res, err := s.Engine.Rollback(ctx, args.App, args.Release)
 	if err != nil {
-		return errToolResult(err)
+		return nil, nil, err
 	}
-	return okJSONResult(res)
+	return jsonTextResult(res)
 }
 
-func (s *Server) callMaintenance(ctx context.Context, rawArgs jsontext.Value) toolCallResult {
-	var args struct {
-		App string `json:"app"`
-		On  *bool  `json:"on"`
-	}
-	if len(rawArgs) == 0 {
-		return errToolResult(fmt.Errorf("app and on are required"))
-	}
-	if err := json.Unmarshal(rawArgs, &args); err != nil {
-		return errToolResult(err)
+func (s *Server) handleMaintenance(ctx context.Context, _ *sdkmcp.CallToolRequest, args maintenanceInput) (*sdkmcp.CallToolResult, any, error) {
+	if err := s.requireEngine(); err != nil {
+		return nil, nil, err
 	}
 	if args.On == nil {
-		return errToolResult(fmt.Errorf("required boolean field \"on\" is missing"))
+		return nil, nil, fmt.Errorf("required boolean field \"on\" is missing")
 	}
 	if err := s.Engine.SetMaintenance(ctx, args.App, *args.On); err != nil {
-		return errToolResult(err)
+		return nil, nil, err
 	}
-	return okJSONResult(map[string]any{"app": args.App, "maintenance": *args.On})
+	return jsonTextResult(map[string]any{"app": args.App, "maintenance": *args.On})
 }
