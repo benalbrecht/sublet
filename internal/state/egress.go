@@ -31,11 +31,78 @@ type UIDMapFile struct {
 	Apps       map[string]int `json:"apps"`
 }
 
-// allocState tracks monotonic ID/port allocation cursors and UIDMap generation under .alloc.lock.
+// allocState tracks monotonic ID/port allocation cursors, UIDMap generation, and
+// the host's /etc/subuid & /etc/subgid start offsets under .alloc.lock so drift
+// underneath existing volumes fails fast.
 type allocState struct {
-	NextID   int    `toml:"next_id"`
-	NextPort int    `toml:"next_port"`
-	UIDGen   uint64 `toml:"uid_gen"`
+	NextID      int    `toml:"next_id"`
+	NextPort    int    `toml:"next_port"`
+	UIDGen      uint64 `toml:"uid_gen"`
+	SubUIDStart int    `toml:"subuid_start,omitempty"`
+	SubGIDStart int    `toml:"subgid_start,omitempty"`
+}
+
+// AllocSubIDStarts returns the persisted subordinate UID/GID start offsets recorded
+// in apps/.alloc.state, or recorded=false when not yet captured.
+func (s *Store) AllocSubIDStarts() (uidStart, gidStart int, recorded bool, err error) {
+	st, err := s.loadAllocStateLocked()
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if st.SubUIDStart <= 0 || st.SubGIDStart <= 0 {
+		return 0, 0, false, nil
+	}
+	return st.SubUIDStart, st.SubGIDStart, true, nil
+}
+
+// VerifyAndBackfillSubIDStarts verifies that the host's subordinate UID/GID start
+// offsets for sublet-runtime have not drifted underneath existing volumes.
+// On upgraded hosts where apps/.alloc.state does not yet record start offsets, it
+// backfills them atomically under .alloc.lock.
+// Lock ordering: callers must NOT hold any per-app flock (apps/.locks/<app>.lock).
+func (s *Store) VerifyAndBackfillSubIDStarts() error {
+	if s.SubIDProvider == nil {
+		return nil
+	}
+	liveUID, liveGID, ok := s.SubIDProvider()
+	if !ok || liveUID <= 0 || liveGID <= 0 {
+		return nil
+	}
+	// Fast path: check persisted starts without acquiring .alloc.lock.
+	st, err := s.loadAllocStateLocked()
+	if err != nil {
+		return err
+	}
+	if st.SubUIDStart > 0 && st.SubGIDStart > 0 {
+		return checkSubIDDrift(st.SubUIDStart, st.SubGIDStart, liveUID, liveGID)
+	}
+
+	allocLock, err := s.acquireLock(filepath.Join("apps", ".alloc.lock"))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = allocLock.unlock() }()
+
+	st, err = s.loadAllocStateLocked()
+	if err != nil {
+		return err
+	}
+	if st.SubUIDStart > 0 && st.SubGIDStart > 0 {
+		return checkSubIDDrift(st.SubUIDStart, st.SubGIDStart, liveUID, liveGID)
+	}
+	st.SubUIDStart = liveUID
+	st.SubGIDStart = liveGID
+	return s.saveAllocStateLocked(st)
+}
+
+func checkSubIDDrift(recordedUID, recordedGID, liveUID, liveGID int) error {
+	if recordedUID == liveUID && recordedGID == liveGID {
+		return nil
+	}
+	return fmt.Errorf(
+		"host /etc/subuid or /etc/subgid start offset drifted for sublet-runtime (recorded %d:%d, current %d:%d); refusing to deploy to prevent volume UID/GID corruption — restore original /etc/subuid & /etc/subgid entries or migrate volume ownership",
+		recordedUID, recordedGID, liveUID, liveGID,
+	)
 }
 
 func (s *Store) loadAllocStateLocked() (allocState, error) {

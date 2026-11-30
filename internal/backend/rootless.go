@@ -4,8 +4,12 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/benalbrecht/sublet/internal/validate"
 )
@@ -15,18 +19,42 @@ const (
 	UIDSliceSize = 65536
 )
 
+var defaultQuadletGenerators = []string{
+	"/usr/lib/systemd/user-generators/podman-system-generator",
+	"/usr/libexec/podman/quadlet",
+	"/usr/lib/podman/quadlet",
+}
+
+// FindQuadletGenerator returns the first installed Podman Quadlet generator path,
+// or "" if none is present on the current host.
+func FindQuadletGenerator(statFn func(string) (fs.FileInfo, error)) string {
+	if statFn == nil {
+		statFn = os.Stat
+	}
+	for _, p := range defaultQuadletGenerators {
+		if fi, err := statFn(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
 // RootlessConfig configures the v0.1 rootless Podman backend.
 type RootlessConfig struct {
-	RuntimeUID int
-	HomeDir    string
-	Runner     Runner
+	RuntimeUID           int
+	HomeDir              string
+	Runner               Runner
+	Stat                 func(string) (fs.FileInfo, error)
+	QuadletGeneratorPath string
 }
 
 // Rootless implements Backend for single-user rootless Podman + fuse-overlayfs.
 type Rootless struct {
-	uid     int
-	homeDir string
-	runner  Runner
+	uid                  int
+	homeDir              string
+	runner               Runner
+	stat                 func(string) (fs.FileInfo, error)
+	quadletGeneratorPath string
 }
 
 // NewRootless creates a rootless backend.
@@ -36,9 +64,11 @@ func NewRootless(cfg RootlessConfig) *Rootless {
 		r = ExecRunner{}
 	}
 	return &Rootless{
-		uid:     cfg.RuntimeUID,
-		homeDir: cfg.HomeDir,
-		runner:  r,
+		uid:                  cfg.RuntimeUID,
+		homeDir:              cfg.HomeDir,
+		runner:               r,
+		stat:                 cfg.Stat,
+		quadletGeneratorPath: cfg.QuadletGeneratorPath,
 	}
 }
 
@@ -55,6 +85,122 @@ func (r *Rootless) Systemd() SystemdTarget {
 			"DBUS_SESSION_BUS_ADDRESS=unix:path=" + xdg + "/bus",
 		},
 	}
+}
+
+// Preflight verifies that the lingered systemd --user D-Bus socket is present
+// before running deploy or lifecycle mutations.
+func (r *Rootless) Preflight(_ context.Context) error {
+	statFn := r.stat
+	if statFn == nil {
+		if _, isReal := r.runner.(ExecRunner); !isReal {
+			return nil
+		}
+		statFn = os.Stat
+	}
+	busPath := fmt.Sprintf("/run/user/%d/bus", r.uid)
+	fi, err := statFn(busPath)
+	if err != nil {
+		return &HintError{
+			Err:      fmt.Errorf("systemd user bus %s unavailable: %w", busPath, err),
+			Category: "user-bus",
+			Hint:     fmt.Sprintf("user@%d.service session bus is unavailable; run `sudo loginctl enable-linger sublet-runtime` and `sudo systemctl start user@%d.service` (or `sudo sublet doctor --fix`)", r.uid, r.uid),
+		}
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		return &HintError{
+			Err:      fmt.Errorf("systemd user bus %s is not a socket (mode %s)", busPath, fi.Mode()),
+			Category: "user-bus",
+			Hint:     fmt.Sprintf("restart `sudo systemctl restart user@%d.service` and re-run `sudo sublet doctor --probe`", r.uid),
+		}
+	}
+	return nil
+}
+
+// ValidateQuadlets stages only the target app's Quadlet units into an isolated
+// temporary directory and runs `podman-system-generator -user -dryrun` with
+// QUADLET_UNIT_DIRS so syntax or Podman-version incompatibilities fail fast with
+// exact generator stderr before daemon-reload, without being affected by other apps.
+func (r *Rootless) ValidateQuadlets(ctx context.Context, units map[string]string, expectedServices []string) error {
+	if len(units) == 0 {
+		return nil
+	}
+	genPath := r.quadletGeneratorPath
+	if genPath == "" {
+		if _, isReal := r.runner.(ExecRunner); !isReal {
+			return nil
+		}
+		genPath = FindQuadletGenerator(r.stat)
+		if genPath == "" {
+			return nil
+		}
+	}
+
+	tmpDir, err := os.MkdirTemp("", "sublet-quadlet-check-*")
+	if err != nil {
+		return fmt.Errorf("create quadlet dryrun dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	staged, err := stageQuadletFiles(tmpDir, units)
+	if err != nil {
+		return err
+	}
+	if staged == 0 {
+		return nil
+	}
+
+	env := append(slices.Clone(r.Systemd().Env), "QUADLET_UNIT_DIRS="+tmpDir)
+	cmd := Cmd{
+		Name: genPath,
+		Args: []string{"-user", "-dryrun"},
+		Env:  env,
+	}
+	res, runErr := r.runner.Run(ctx, cmd)
+	if runErr != nil {
+		return ClassifyError(cmd, res, fmt.Errorf("quadlet dry-run validation failed: %w", runErr))
+	}
+
+	var missing []string
+	for _, svc := range expectedServices {
+		if !strings.Contains(res.Stdout, "---"+svc+"---") {
+			missing = append(missing, svc)
+		}
+	}
+	if len(missing) > 0 {
+		detail := strings.TrimSpace(res.Stderr)
+		if detail != "" {
+			detail = ": " + detail
+		}
+		return &HintError{
+			Err:      fmt.Errorf("quadlet generator skipped expected unit(s) %s%s", strings.Join(missing, ", "), detail),
+			Category: "quadlet",
+			Hint:     "check Podman version compatibility and unit directives with `sublet diagnose <app>`",
+		}
+	}
+	return nil
+}
+
+func stageQuadletFiles(dir string, units map[string]string) (int, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return 0, fmt.Errorf("open quadlet dryrun dir: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	count := 0
+	for name, content := range units {
+		if !strings.HasSuffix(name, ".container") && !strings.HasSuffix(name, ".network") {
+			continue
+		}
+		if strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
+			return 0, fmt.Errorf("invalid quadlet filename %q", name)
+		}
+		if err := root.WriteFile(name, []byte(content), 0o600); err != nil {
+			return 0, fmt.Errorf("stage quadlet %q: %w", name, err)
+		}
+		count++
+	}
+	return count, nil
 }
 
 // UIDOffsetForApp returns the deterministic intermediate UID offset (1-based)

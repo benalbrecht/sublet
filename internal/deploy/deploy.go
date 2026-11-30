@@ -55,23 +55,25 @@ type Result struct {
 
 // Engine reconciles Quadlets, Traefik routes, secrets, and systemd lifecycle for deploys.
 type Engine struct {
-	Store              *state.Store
-	Traefik            *traefik.Writer
-	Telemetry          *telemetry.Store
-	Backend            backend.Backend
-	Runner             backend.Runner
-	Secrets            *secrets.Manager
-	HTTPClient         *http.Client
-	PollInterval       time.Duration
-	CutoverDelay       time.Duration // fallback wait after writing Traefik YAML if Traefik API is unavailable (default 1s; negative disables unless TraefikAPIURL is explicitly set)
-	TraefikAPIURL      string        // loopback Traefik router status API base URL (default traefik.DefaultAPIURL when CutoverDelay >= 0; "off" disables)
-	CutoverSettleDelay time.Duration // short floor wait after Traefik API confirms target slot (default 100ms; negative disables)
-	HealthURLFunc      func(port int, healthPath string) string
-	OnDomainsChanged   func(ctx context.Context, app string, domains []string)
-	EgressConfigPath   string // optional host egress.toml path (empty disables; CLI sets egress.DefaultConfigPath)
-	EgressSocketDir    string // optional override for host UDS directory
-	EgressRootfsDir    string // optional override for sidecar empty rootfs
-	EgressSubletBin    string // optional override for static sublet binary
+	Store                 *state.Store
+	Traefik               *traefik.Writer
+	Telemetry             *telemetry.Store
+	Backend               backend.Backend
+	Runner                backend.Runner
+	Secrets               *secrets.Manager
+	HTTPClient            *http.Client
+	PollInterval          time.Duration
+	CutoverDelay          time.Duration // fallback wait after writing Traefik YAML if Traefik API is unavailable (default 1s; negative disables unless TraefikAPIURL is explicitly set)
+	TraefikAPIURL         string        // loopback Traefik router status API base URL (default traefik.DefaultAPIURL when CutoverDelay >= 0; "off" disables)
+	CutoverSettleDelay    time.Duration // short floor wait after Traefik API confirms target slot (default 100ms; negative disables)
+	CutoverConfirmTimeout time.Duration // max wait for reachable Traefik API to activate target slot (default 5s)
+	HealthURLFunc         func(port int, healthPath string) string
+	OnDomainsChanged      func(ctx context.Context, app string, domains []string)
+	StatOwner             func(path string) (uid, gid uint32, ok bool) // optional override for volume owner mismatch hints
+	EgressConfigPath      string                                       // optional host egress.toml path (empty disables; CLI sets egress.DefaultConfigPath)
+	EgressSocketDir       string                                       // optional override for host UDS directory
+	EgressRootfsDir       string                                       // optional override for sidecar empty rootfs
+	EgressSubletBin       string                                       // optional override for static sublet binary
 }
 
 const (
@@ -149,6 +151,10 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 		e.recordEarlyFailure(req, m.App, "validate", err)
 		return nil, err
 	}
+	if err := e.Backend.Preflight(ctx); err != nil {
+		e.recordEarlyFailure(req, m.App, "preflight", err)
+		return nil, err
+	}
 
 	var out *Result
 	err := e.Store.WithEnsuredApp(m.App, e.Backend.UIDOffsetForApp, func(tx *state.AppTx) error {
@@ -199,7 +205,11 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 	fail := func(stage string, err error) (*Result, error) {
 		ev.Result = "error"
 		ev.ErrorStage = stage
-		ev.Error = err.Error()
+		if ce, ok := errors.AsType[*CandidateFailureError](err); ok {
+			ev.Error = ce.TelemetrySummary()
+		} else {
+			ev.Error = err.Error()
+		}
 		return nil, err
 	}
 	defer func() {
@@ -381,7 +391,27 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 	}, "", nil
 }
 
+func expectedQuadletServices(units map[string]string) []string {
+	out := make([]string, 0, len(units))
+	for name := range units {
+		switch {
+		case strings.HasSuffix(name, ".container"):
+			out = append(out, strings.TrimSuffix(name, ".container")+".service")
+		case strings.HasSuffix(name, ".network"):
+			out = append(out, strings.TrimSuffix(name, ".network")+"-network.service")
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
+	// Pre-validate all rendered Quadlets for this app in an isolated QUADLET_UNIT_DIRS
+	// dry-run before writing anything to disk or reloading systemd.
+	if err := e.Backend.ValidateQuadlets(ctx, p.candidateUnits, expectedQuadletServices(p.candidateUnits)); err != nil {
+		return "quadlet", err
+	}
+
 	// Write ONLY pre-cutover units safe to stage while the live app is serving traffic:
 	// - blue-green / first deploy / stopped app: network, egress, addons, and candidate web slot.
 	// - recreate on a live app: ONLY prereq infra units (network, egress, addons); the live
@@ -507,17 +537,19 @@ func (e *Engine) rollbackPreStart(ctx context.Context, p *deployPlan) {
 func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
 	targetSvc := quadlet.WebServiceName(p.m.App, p.targetSlot)
 	if err := e.resetAndStart(ctx, p.sd, "start", targetSvc); err != nil {
+		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("start %s", targetSvc), err)
 		_ = e.restoreUnitSnapshot(ctx, p)
-		return "start", fmt.Errorf("start %s: %w", targetSvc, err)
+		return "start", wrapped
 	}
 
 	hcStart := time.Now()
-	attempts, err := e.waitHealthy(ctx, p.targetPort, p.m.Web.Healthcheck, p.m.DeployTimeoutDuration())
+	attempts, err := e.waitCandidateReady(ctx, p.sd, targetSvc, p.targetPort, p.m.Web.Healthcheck, p.m.DeployTimeoutDuration())
 	ev.HealthcheckMS = time.Since(hcStart).Milliseconds()
 	ev.HealthcheckAttempts = attempts
 	if err != nil {
+		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("healthcheck failed for %s (previous slot untouched)", targetSvc), err)
 		_ = e.restoreUnitSnapshot(ctx, p)
-		return "healthcheck", fmt.Errorf("healthcheck failed for %s (previous slot untouched): %w", targetSvc, err)
+		return "healthcheck", wrapped
 	}
 	return "", nil
 }
@@ -561,14 +593,16 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 		}
 	}
 	if err := e.resetAndStart(ctx, p.sd, "start", svc); err != nil {
-		return "start", e.handleRecreateFailure(ctx, tx, p, fmt.Errorf("start %s: %w", svc, err))
+		wrapped := e.wrapCandidateFailure(ctx, p, svc, fmt.Sprintf("start %s", svc), err)
+		return "start", e.handleRecreateFailure(ctx, tx, p, wrapped)
 	}
 	hcStart := time.Now()
-	attempts, err := e.waitHealthy(ctx, p.targetPort, p.m.Web.Healthcheck, p.m.DeployTimeoutDuration())
+	attempts, err := e.waitCandidateReady(ctx, p.sd, svc, p.targetPort, p.m.Web.Healthcheck, p.m.DeployTimeoutDuration())
 	ev.HealthcheckMS = time.Since(hcStart).Milliseconds()
 	ev.HealthcheckAttempts = attempts
 	if err != nil {
-		return "healthcheck", e.handleRecreateFailure(ctx, tx, p, fmt.Errorf("healthcheck failed after recreate for %s: %w", svc, err))
+		wrapped := e.wrapCandidateFailure(ctx, p, svc, fmt.Sprintf("healthcheck failed after recreate for %s", svc), err)
+		return "healthcheck", e.handleRecreateFailure(ctx, tx, p, wrapped)
 	}
 	return "", nil
 }
@@ -613,6 +647,14 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 }
 
 func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *deployPlan) (string, error) {
+	isBlueGreenSwap := p.strat == manifest.StrategyBlueGreen && p.prior != priorNone && p.oldSlot != p.targetSlot
+	var prevRoute []byte
+	if isBlueGreenSwap {
+		if raw, err := e.Traefik.ReadRaw(p.m.App); err == nil {
+			prevRoute = raw
+		}
+	}
+
 	if err := e.Traefik.WriteApp(p.routeCfg); err != nil {
 		if p.strat == manifest.StrategyBlueGreen || p.prior != priorRunning {
 			_ = e.restoreUnitSnapshot(context.WithoutCancel(ctx), p)
@@ -620,7 +662,21 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 		return "traefik", fmt.Errorf("write traefik route: %w", err)
 	}
 
-	// Persist meta.toml immediately alongside the live Traefik route so post-commit
+	// Confirm Traefik actually activated the target slot BEFORE persisting meta.toml
+	// or draining the old slot so a rejected/stalled route never causes split-brain.
+	if isBlueGreenSwap {
+		if err := e.waitForTraefikCutover(ctx, p.m.App, p.targetSlot); err != nil {
+			if len(prevRoute) > 0 {
+				_ = e.Traefik.WriteRaw(p.m.App, prevRoute)
+			} else {
+				_ = e.Traefik.RemoveApp(p.m.App)
+			}
+			_ = e.restoreUnitSnapshot(context.WithoutCancel(ctx), p)
+			return "traefik", err
+		}
+	}
+
+	// Persist meta.toml immediately alongside the confirmed live Traefik route so post-commit
 	// errors (worker/cron/prune) can never leave meta.toml out of sync with live traffic.
 	p.meta.ActiveSlot = p.targetSlot
 	p.meta.ActiveImage = p.req.Image
@@ -649,10 +705,8 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 
 func (e *Engine) convergePostCommit(ctx context.Context, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
 	// 1. Drain and delete old blue-green web slot (reboot safety).
+	// Cutover confirmation already completed in commitLiveTraffic before meta.toml was saved.
 	if p.strat == manifest.StrategyBlueGreen && p.prior != priorNone && p.oldSlot != p.targetSlot {
-		if err := e.waitForTraefikCutover(ctx, p.m.App, p.targetSlot); err != nil {
-			return "drain", err
-		}
 		drainStart := time.Now()
 		oldSvc := quadlet.WebServiceName(p.m.App, p.oldSlot)
 		if err := e.runCmd(ctx, p.m.DrainTimeoutDuration()+15*time.Second, p.sd.SystemctlCmd("stop", oldSvc)); err != nil {
@@ -738,8 +792,7 @@ func (e *Engine) waitForTraefikCutover(ctx context.Context, app string, targetSl
 			return sleepContext(ctx, floor)
 		}
 		if !fallback {
-			// API was reachable and we already waited the full confirm window.
-			return nil
+			return fmt.Errorf("traefik loopback API at %s did not confirm router app-%s@file for slot %s", apiURL, app, targetSlot)
 		}
 	}
 
@@ -749,6 +802,14 @@ func (e *Engine) waitForTraefikCutover(ctx context.Context, app string, targetSl
 	}
 	return sleepContext(ctx, fallbackDelay)
 }
+
+type routerProbeState uint8
+
+const (
+	routerPending routerProbeState = iota
+	routerConfirmed
+	routerFallback
+)
 
 func (e *Engine) pollTraefikRouterSlot(ctx context.Context, apiURL, app string, targetSlot state.Slot) (confirmed bool, fallback bool, err error) {
 	client := e.HTTPClient
@@ -762,47 +823,24 @@ func (e *Engine) pollTraefikRouterSlot(ctx context.Context, apiURL, app string, 
 	if e.PollInterval > 0 && e.PollInterval < poll {
 		poll = e.PollInterval
 	}
-	deadline := time.Now().Add(defaultCutoverConfirmLimit)
+	confirmLimit := cmp.Or(e.CutoverConfirmTimeout, defaultCutoverConfirmLimit)
+	deadline := time.Now().Add(confirmLimit)
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 
-	type routerResp struct {
-		Service string `json:"service"`
-		Status  string `json:"status"`
-	}
-
 	for {
-		reqCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
-		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
-		if reqErr != nil {
-			cancel()
+		st, probeErr := probeTraefikRouterOnce(ctx, client, endpoint, app, wantService)
+		if probeErr != nil {
+			return false, false, probeErr
+		}
+		if st == routerConfirmed {
+			return true, false, nil
+		}
+		if st == routerFallback {
 			return false, true, nil
 		}
-		resp, doErr := client.Do(req)
-		if doErr != nil {
-			cancel()
-			if ctx.Err() != nil {
-				return false, false, ctx.Err()
-			}
-			// Loopback API not configured or unreachable: fall back to fixed CutoverDelay.
-			return false, true, nil
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
-		_ = resp.Body.Close()
-		cancel()
-
-		if resp.StatusCode == http.StatusOK && readErr == nil {
-			var rr routerResp
-			if json.Unmarshal(body, &rr) == nil && rr.Status == "enabled" && rr.Service == wantService {
-				return true, false, nil
-			}
-		} else if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusOK {
-			// Unexpected non-API response on that port: fall back safely.
-			return false, true, nil
-		}
-
 		if !time.Now().Before(deadline) {
-			return false, false, nil
+			return false, false, fmt.Errorf("traefik loopback API at %s did not activate router app-%s@file -> %s within %s (previous slot preserved)", apiURL, app, wantService, confirmLimit)
 		}
 		select {
 		case <-ctx.Done():
@@ -810,6 +848,55 @@ func (e *Engine) pollTraefikRouterSlot(ctx context.Context, apiURL, app string, 
 		case <-ticker.C:
 		}
 	}
+}
+
+func probeTraefikRouterOnce(ctx context.Context, client *http.Client, endpoint, app, wantService string) (routerProbeState, error) {
+	type routerResp struct {
+		Service string   `json:"service"`
+		Status  string   `json:"status"`
+		Error   []string `json:"error"`
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return routerFallback, nil //nolint:nilerr // malformed API URL degrades to CutoverDelay
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return routerPending, ctx.Err()
+		}
+		// Loopback API not configured or unreachable: fall back to fixed CutoverDelay.
+		return routerFallback, nil
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+	_ = resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return routerPending, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return routerFallback, nil
+	}
+	if readErr != nil {
+		return routerPending, nil
+	}
+
+	var rr routerResp
+	if json.Unmarshal(body, &rr) != nil {
+		return routerPending, nil
+	}
+	if rr.Status == "enabled" && rr.Service == wantService && len(rr.Error) == 0 {
+		return routerConfirmed, nil
+	}
+	if rr.Status == "disabled" || rr.Status == "warning" || len(rr.Error) > 0 {
+		detail := cmp.Or(strings.Join(rr.Error, "; "), "status="+rr.Status)
+		return routerPending, fmt.Errorf("traefik rejected router app-%s@file (%s); previous slot preserved", app, detail)
+	}
+	return routerPending, nil
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {
@@ -979,53 +1066,6 @@ func (e *Engine) runReleaseHook(ctx context.Context, m *manifest.Manifest, meta 
 		return fmt.Errorf("deploy.release failed: %w", err)
 	}
 	return nil
-}
-
-func (e *Engine) waitHealthy(ctx context.Context, port int, healthPath string, timeout time.Duration) (int, error) {
-	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("timed out after %s waiting for %s", timeout, healthPath))
-	defer cancel()
-
-	client := e.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Second}
-	}
-	poll := cmp.Or(e.PollInterval, 250*time.Millisecond)
-	urlFn := e.HealthURLFunc
-	if urlFn == nil {
-		urlFn = func(p int, path string) string {
-			return fmt.Sprintf("http://127.0.0.1:%d%s", p, path)
-		}
-	}
-	targetURL := urlFn(port, healthPath)
-
-	var lastErr error
-	attempts := 0
-	ticker := time.NewTicker(poll)
-	defer ticker.Stop()
-
-	for {
-		attempts++
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-		if err != nil {
-			return attempts, err
-		}
-		resp, err := client.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 400 {
-				return attempts, nil
-			}
-			lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, targetURL)
-		} else {
-			lastErr = err
-		}
-
-		select {
-		case <-ctx.Done():
-			return attempts, fmt.Errorf("%w (last probe: %w)", context.Cause(ctx), lastErr)
-		case <-ticker.C:
-		}
-	}
 }
 
 // DescribeCmd returns a concise string for test diagnostics.

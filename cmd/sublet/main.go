@@ -34,6 +34,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/sshclient"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/subid"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/traefik"
 	"github.com/benalbrecht/sublet/internal/validate"
@@ -199,6 +200,9 @@ func (c *cli) openEngine(baseDir string) (*deploy.Engine, func(), error) {
 	store, err := state.Open(baseDir)
 	if err != nil {
 		return nil, nil, err
+	}
+	store.SubIDProvider = func() (int, int, bool) {
+		return subid.LookupUserStarts("sublet-runtime")
 	}
 	tw, err := traefik.Open(filepath.Join(baseDir, "traefik", "apps.d"))
 	if err != nil {
