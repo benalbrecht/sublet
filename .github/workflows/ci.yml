@@ -255,7 +255,8 @@ jobs:
         if: failure()
         run: |
           uname -a || true
-          findmnt / /home /tmp || true
+          findmnt / || true
+          findmnt /home || true
           dpkg-query -W podman crun runc fuse-overlayfs passt netavark uidmap 2>&1 || true
           cat /etc/subuid /etc/subgid || true
           ls -la /etc/containers/ /etc/containers/containers.conf.d/ 2>&1 || true
@@ -263,9 +264,19 @@ jobs:
           sudo sublet doctor --probe || true
           rt_uid="$(id -u sublet-runtime 2>/dev/null || true)"
           if [ -n "$rt_uid" ]; then
-            sudo -H -u sublet-runtime -- env XDG_RUNTIME_DIR="/run/user/${rt_uid}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${rt_uid}/bus" systemctl --user show-environment || true
-            sudo -H -u sublet-runtime -- env HOME=/home/sublet-runtime XDG_CONFIG_HOME=/home/sublet-runtime/.config XDG_DATA_HOME=/home/sublet-runtime/.local/share XDG_RUNTIME_DIR="/run/user/${rt_uid}" podman unshare cat /proc/self/uid_map || true
-            sudo -H -u sublet-runtime -- env HOME=/home/sublet-runtime XDG_CONFIG_HOME=/home/sublet-runtime/.config XDG_DATA_HOME=/home/sublet-runtime/.local/share XDG_RUNTIME_DIR="/run/user/${rt_uid}" podman info || true
+            (
+              cd /tmp
+              sudo -H -u sublet-runtime -- env XDG_RUNTIME_DIR="/run/user/${rt_uid}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${rt_uid}/bus" systemctl --user show-environment || true
+              sudo -H -u sublet-runtime -- env HOME=/home/sublet-runtime XDG_CONFIG_HOME=/home/sublet-runtime/.config XDG_DATA_HOME=/home/sublet-runtime/.local/share XDG_RUNTIME_DIR="/run/user/${rt_uid}" podman unshare cat /proc/self/uid_map || true
+              sudo -H -u sublet-runtime -- env HOME=/home/sublet-runtime XDG_CONFIG_HOME=/home/sublet-runtime/.config XDG_DATA_HOME=/home/sublet-runtime/.local/share XDG_RUNTIME_DIR="/run/user/${rt_uid}" podman info || true
+              d="$(mktemp -d /tmp/dbg-scratch.XXXXXX)"
+              chmod 0755 "$d"
+              printf 'FROM scratch\nCOPY true /true\n' > "$d/Dockerfile"
+              cp /bin/true "$d/true"
+              sudo -H -u sublet-runtime -- env HOME=/home/sublet-runtime XDG_CONFIG_HOME=/home/sublet-runtime/.config XDG_DATA_HOME=/home/sublet-runtime/.local/share XDG_RUNTIME_DIR="/run/user/${rt_uid}" podman build -q -t localhost/dbg-scratch:1 "$d" || true
+              sudo -H -u sublet-runtime -- env HOME=/home/sublet-runtime XDG_CONFIG_HOME=/home/sublet-runtime/.config XDG_DATA_HOME=/home/sublet-runtime/.local/share XDG_RUNTIME_DIR="/run/user/${rt_uid}" podman --log-level=debug run --rm --uidmap 0:65537:65536 --gidmap 0:65537:65536 --network=pasta:--no-map-gw localhost/dbg-scratch:1 /true 2>&1 | tail -n 120 || true
+              rm -rf "$d"
+            )
             sudo journalctl _UID="$rt_uid" -n 50 --no-pager || true
           fi
           sudo dmesg | grep -i apparmor | tail -n 50 || true
