@@ -7,6 +7,7 @@ priority: optional
 maintainer: "Sublet Maintainers"
 description: "SSH-first, rootless-first Podman PaaS engine (Traefik v3 + UID-sliced Quadlets)"
 homepage: "https://github.com/benalbrecht/sublet"
+license: "Apache-2.0"
 
 depends:
   - podman (>= 5.4)
