@@ -117,3 +117,66 @@ func TestStoreAppenderQueriesBlueGreenRAMAndDayParquetArchive(t *testing.T) {
 		t.Fatalf("expected pruned parquet file removed")
 	}
 }
+
+func TestDeployMarkersBucketedUnderSoakLoad(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	const totalDeploys = 600
+	rows := make([]DeployRow, 0, totalDeploys)
+	for i := range totalDeploys {
+		res := "ok"
+		if i == 100 {
+			res = "failed"
+		} else if i == 250 {
+			res = "warn"
+		}
+		rows = append(rows, DeployRow{
+			Timestamp: now.Add(-24*time.Hour + time.Duration(i)*2*time.Minute),
+			Event:     "sublet.deploy",
+			App:       "soak-a",
+			GitSHA:    "abcdef123456",
+			Strategy:  "blue-green",
+			SlotFrom:  "blue",
+			SlotTo:    "green",
+			Result:    res,
+		})
+	}
+	if err := st.AppendDeploys(rows); err != nil {
+		t.Fatalf("AppendDeploys: %v", err)
+	}
+
+	view, err := st.QueryDashboard(t.Context(), Filter{Window: "24h"}, now)
+	if err != nil {
+		t.Fatalf("QueryDashboard: %v", err)
+	}
+	if view.Summary.DeployCount != totalDeploys {
+		t.Fatalf("Summary.DeployCount = %d, want %d", view.Summary.DeployCount, totalDeploys)
+	}
+	if len(view.DeployMarkers) == 0 || len(view.DeployMarkers) > maxDeployMarkerBuckets+1 {
+		t.Fatalf("len(DeployMarkers) = %d, want 1..%d", len(view.DeployMarkers), maxDeployMarkerBuckets+1)
+	}
+	var sumCount, sumFailed, sumWarn int64
+	var sawFailedResult, sawWarnResult bool
+	for _, m := range view.DeployMarkers {
+		sumCount += m.Count
+		sumFailed += m.FailedCount
+		sumWarn += m.WarnCount
+		if m.FailedCount > 0 && m.Result == "failed" {
+			sawFailedResult = true
+		}
+		if m.WarnCount > 0 && m.FailedCount == 0 && m.Result == "warn" {
+			sawWarnResult = true
+		}
+	}
+	if sumCount != totalDeploys || sumFailed != 1 || sumWarn != 1 {
+		t.Fatalf("marker sums = (count=%d, failed=%d, warn=%d), want (%d, 1, 1)", sumCount, sumFailed, sumWarn, totalDeploys)
+	}
+	if !sawFailedResult || !sawWarnResult {
+		t.Fatalf("clustered marker worst-severity results not preserved: failed=%v warn=%v", sawFailedResult, sawWarnResult)
+	}
+}

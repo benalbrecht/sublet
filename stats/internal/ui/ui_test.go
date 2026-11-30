@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -72,6 +73,7 @@ func TestDashboardCQRSCookieTabIDAnd204Commands(t *testing.T) {
 		`@post('/filter?toggleBots=1')`,
 		`<main id="dashboard">`,
 		`<svg class="chart"`,
+		`data-ignore`,
 		`alpha`,
 		`deadbee`,
 		`checkout.failed`,
@@ -325,6 +327,131 @@ func TestHealthzSessionPoolCapAndChartHelpers(t *testing.T) {
 	if gotFilter.App != "alpha" || gotFilter.Window != "7d" || !gotFilter.HideBots {
 		t.Fatalf("pre-seeded filter = %+v, want {App:alpha Window:7d HideBots:true}", gotFilter)
 	}
+}
+
+func TestBuildMarkersClusteringAndSSEDeduplication(t *testing.T) {
+	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	winStart := now.Add(-24 * time.Hour)
+
+	// Dense raw markers must cluster cleanly below chartPlotW/minMarkerGapPx + 2
+	// and preserve worst-severity color (#ef4444) and clustered tooltips.
+	raw := make([]store.DeployMarker, 0, 1000)
+	for i := range 1000 {
+		res := "ok"
+		if i == 500 {
+			res = "failed"
+		}
+		raw = append(raw, store.DeployMarker{
+			Timestamp: winStart.Add(time.Duration(i) * time.Minute),
+			App:       "soak-a",
+			GitSHA:    "1234567890",
+			Result:    res,
+		})
+	}
+	clustered := buildMarkers(raw, winStart, now)
+	maxAllowed := int(math.Ceil(chartPlotW/minMarkerGapPx)) + 2
+	if len(clustered) == 0 || len(clustered) > maxAllowed {
+		t.Fatalf("len(clustered) = %d, want 1..%d", len(clustered), maxAllowed)
+	}
+	var sawRedCluster bool
+	for _, m := range clustered {
+		if m.Color == "#ef4444" && strings.Contains(m.Tooltip, "deploys (") && strings.Contains(m.Tooltip, "1 failed") {
+			sawRedCluster = true
+		}
+	}
+	if !sawRedCluster {
+		t.Fatalf("expected clustered red marker with failed count tooltip, got %+v", clustered[:min(5, len(clustered))])
+	}
+
+	// SSE stream skips duplicate identical HTML frames on unchanged Notify().
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	srv := NewServer(st)
+	srv.now = func() time.Time { return now }
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	var sessCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil {
+		t.Fatal("missing session cookie")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	pr, pw := io.Pipe()
+	rw := &pipeResponseWriter{h: make(http.Header), pw: pw}
+	req := httptest.NewRequest(http.MethodGet, "/stream?datastar="+url.QueryEscape(`{"tabId":"dedup-tab"}`), nil).WithContext(ctx)
+	req.AddCookie(sessCookie)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer pw.Close()
+		srv.ServeHTTP(rw, req)
+	}()
+
+	reader := bufio.NewReader(pr)
+	frames := make(chan string, 4)
+	go func() {
+		var buf strings.Builder
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if line == "\n" && buf.Len() == 0 {
+				continue
+			}
+			buf.WriteString(line)
+			if line == "\n" {
+				frames <- buf.String()
+				buf.Reset()
+			}
+		}
+	}()
+
+	// Initial frame arrives.
+	select {
+	case <-frames:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial SSE frame")
+	}
+
+	// Notify with no data/time change must NOT emit a duplicate frame.
+	srv.Notify()
+	select {
+	case extra := <-frames:
+		t.Fatalf("unexpected duplicate SSE frame on unchanged Notify(): %q", extra[:min(120, len(extra))])
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Appending data + Notify MUST emit a new frame.
+	if err := st.AppendHTTPRequests([]store.HTTPRequestRow{
+		{Timestamp: now.Add(-1 * time.Minute), App: "alpha", Slot: "blue", Status: 200, DurationMS: 5, Method: "GET", Path: "/dedup-check", UAClass: "human", VisitorHash: "v1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv.Notify()
+	select {
+	case f := <-frames:
+		if !strings.Contains(f, "/dedup-check") {
+			t.Fatalf("updated frame missing /dedup-check")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for updated SSE frame after data change")
+	}
+
+	cancel()
+	_ = pr.Close()
+	<-done
 }
 
 type pipeResponseWriter struct {

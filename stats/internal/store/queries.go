@@ -50,14 +50,23 @@ type TimeBucket struct {
 	P95MS     float64   `json:"p95_ms"`
 }
 
-// DeployMarker represents a deploy vertical annotation on the time-series charts.
+// maxDeployMarkerBuckets bounds the number of clustered deploy markers returned for
+// time-series charts so high-churn periods (e.g. soak runs with thousands of deploys)
+// never bloat the SVG DOM or JSON API while preserving the exact Summary.DeployCount.
+const maxDeployMarkerBuckets = 60
+
+// DeployMarker represents a deploy (or time-bucketed cluster of deploys) vertical
+// annotation on the time-series charts.
 type DeployMarker struct {
-	Timestamp time.Time `json:"ts"`
-	App       string    `json:"app"`
-	GitSHA    string    `json:"git_sha"`
-	SlotFrom  string    `json:"slot_from"`
-	SlotTo    string    `json:"slot_to"`
-	Result    string    `json:"result"`
+	Timestamp   time.Time `json:"ts"`
+	App         string    `json:"app"`
+	GitSHA      string    `json:"git_sha"`
+	SlotFrom    string    `json:"slot_from"`
+	SlotTo      string    `json:"slot_to"`
+	Result      string    `json:"result"`
+	Count       int64     `json:"count,omitzero"`
+	FailedCount int64     `json:"failed_count,omitzero"`
+	WarnCount   int64     `json:"warn_count,omitzero"`
 }
 
 // AppSummary aggregates per-app traffic, latency, active slot, and cgroup resources.
@@ -238,27 +247,54 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 		}
 	}
 
-	// 4. Deploy count & chart markers in window.
+	// 4. Deploy count & bucketed chart markers in window (bounded to <= ~61 markers).
 	depWhere := `ts >= ? AND ts <= ?`
 	depArgs := []any{since, now}
 	if f.App != "" {
 		depWhere += ` AND app = ?`
 		depArgs = append(depArgs, f.App)
 	}
+	markerStepSecs := max(int64(winDur.Seconds())/maxDeployMarkerBuckets, 1)
 	dRows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
-		SELECT ts, app, git_sha, slot_from, slot_to, result
-		FROM %s WHERE %s ORDER BY ts ASC`, deploysSrc, depWhere), depArgs...)
+		SELECT
+			max(ts) AS latest_ts,
+			count(*) AS cnt,
+			coalesce(sum(CASE WHEN result IN ('failed', 'error') THEN 1 ELSE 0 END), 0) AS failed_cnt,
+			coalesce(sum(CASE WHEN result NOT IN ('ok', '', 'failed', 'error') THEN 1 ELSE 0 END), 0) AS warn_cnt,
+			arg_max(app, ts),
+			arg_max(git_sha, ts),
+			arg_max(slot_from, ts),
+			arg_max(slot_to, ts),
+			arg_max(result, ts)
+		FROM %s WHERE %s
+		GROUP BY floor(epoch(ts) / %d)
+		ORDER BY 1 ASC`, deploysSrc, depWhere, markerStepSecs), depArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("query deploy markers: %w", err)
 	}
+	var totalDeploys int64
 	for dRows.Next() {
 		var dm DeployMarker
-		if err := dRows.Scan(&dm.Timestamp, &dm.App, &dm.GitSHA, &dm.SlotFrom, &dm.SlotTo, &dm.Result); err == nil {
+		if err := dRows.Scan(
+			&dm.Timestamp, &dm.Count, &dm.FailedCount, &dm.WarnCount,
+			&dm.App, &dm.GitSHA, &dm.SlotFrom, &dm.SlotTo, &dm.Result,
+		); err == nil {
+			totalDeploys += dm.Count
+			if dm.Count > 1 {
+				switch {
+				case dm.FailedCount > 0:
+					dm.Result = "failed"
+				case dm.WarnCount > 0:
+					dm.Result = "warn"
+				default:
+					dm.Result = "ok"
+				}
+			}
 			view.DeployMarkers = append(view.DeployMarkers, dm)
 		}
 	}
 	_ = dRows.Close()
-	view.Summary.DeployCount = int64(len(view.DeployMarkers))
+	view.Summary.DeployCount = totalDeploys
 
 	// 5. Per-app fleet stats (HTTP + latest cgroup snapshot RAM + windowed OOM kills).
 	appMap := map[string]*AppSummary{}
