@@ -1,0 +1,362 @@
+//go:build linux && podman && soak
+
+package soak_test
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const maxFailureBundles = 20
+
+type failureRecord struct {
+	Time      time.Time
+	Batch     int
+	Category  string
+	Message   string
+	BundleDir string
+}
+
+type soakMetrics struct {
+	Batches          atomic.Int64
+	OpsTotal         atomic.Int64
+	Deploys          atomic.Int64
+	Rollbacks        atomic.Int64
+	Secrets          atomic.Int64
+	Maintenance      atomic.Int64
+	StopStart        atomic.Int64
+	Prunes           atomic.Int64
+	Removes          atomic.Int64
+	ContentionBursts atomic.Int64
+	NemesisKillSrv   atomic.Int64
+	NemesisKillCtr   atomic.Int64
+	NemesisKillPrune atomic.Int64
+	NemesisReload    atomic.Int64
+	NemesisTraefik   atomic.Int64
+	BuilderRebuilds  atomic.Int64
+	IsolationChecks  atomic.Int64
+	ZeroLeakSweeps   atomic.Int64
+	StatsChecks      atomic.Int64
+	PeakStatsRSSKB   atomic.Int64
+}
+
+type soakEnv struct {
+	t         *testing.T
+	runID     string
+	seed      int64
+	subletBin string
+	binDir    string
+	fixtures  *soakFixtures
+	soakApps  []string
+	wsApp     string
+
+	mu            sync.Mutex
+	actions       []string
+	sentinels     []string // secret plaintext sentinels that must never appear anywhere
+	failures      []failureRecord
+	bundleCount   int
+	baselineMount int
+	metrics       soakMetrics
+}
+
+func newSoakEnv(t *testing.T, seed int64, soakApps []string, wsApp string) *soakEnv {
+	t.Helper()
+	binDir, err := os.MkdirTemp("", "sublet-soak-bin-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(binDir, "sublet")
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "../../cmd/sublet")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build sublet binary: %v\n%s", err, out)
+	}
+	if err := os.Chmod(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := &soakEnv{
+		t:         t,
+		runID:     time.Now().UTC().Format("20060102-150405"),
+		seed:      seed,
+		subletBin: bin,
+		binDir:    binDir,
+		soakApps:  soakApps,
+		wsApp:     wsApp,
+	}
+	t.Cleanup(func() {
+		env.forceCleanupAll()
+		if env.fixtures != nil && env.fixtures.srcDir != "" {
+			_ = os.RemoveAll(env.fixtures.srcDir)
+		}
+		_ = os.RemoveAll(binDir)
+	})
+	return env
+}
+
+func (e *soakEnv) logAction(format string, args ...any) {
+	line := fmt.Sprintf("%s %s", time.Now().UTC().Format("15:04:05.000"), fmt.Sprintf(format, args...))
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.actions = append(e.actions, line)
+	if len(e.actions) > 500 {
+		e.actions = e.actions[len(e.actions)-500:]
+	}
+}
+
+func (e *soakEnv) trackSentinel(val string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !slices.Contains(e.sentinels, val) {
+		e.sentinels = append(e.sentinels, val)
+	}
+}
+
+func (e *soakEnv) currentSentinels() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.sentinels)
+}
+
+// recordFailure logs an invariant violation without aborting the soak run,
+// captures a forensic bundle (capped at maxFailureBundles), and stores it in the ledger.
+func (e *soakEnv) recordFailure(batch int, category, format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	e.logAction("FAILURE [batch=%d cat=%s]: %s", batch, category, msg)
+
+	e.mu.Lock()
+	shouldBundle := e.bundleCount < maxFailureBundles
+	bundleIdx := e.bundleCount + 1
+	if shouldBundle {
+		e.bundleCount++
+	}
+	e.mu.Unlock()
+
+	var bundleDir string
+	if shouldBundle {
+		bundleDir = e.captureBundle(bundleIdx, batch, category, msg)
+	}
+
+	e.mu.Lock()
+	e.failures = append(e.failures, failureRecord{
+		Time:      time.Now().UTC(),
+		Batch:     batch,
+		Category:  category,
+		Message:   msg,
+		BundleDir: bundleDir,
+	})
+	e.mu.Unlock()
+
+	e.t.Logf("[SOAK FAIL batch=%d cat=%s] %s (bundle=%s)", batch, category, msg, bundleDir)
+}
+
+func (e *soakEnv) captureBundle(idx, batch int, category, msg string) string {
+	safeCat := strings.NewReplacer("/", "_", " ", "_", ":", "_").Replace(category)
+	dir := filepath.Join("/tmp", fmt.Sprintf("sublet-soak-fail-%s", e.runID), fmt.Sprintf("bundle-%02d-%s", idx, safeCat))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	e.mu.Lock()
+	actionsCopy := slices.Clone(e.actions)
+	e.mu.Unlock()
+
+	_ = os.WriteFile(filepath.Join(dir, "summary.txt"),
+		[]byte(fmt.Sprintf("run_id=%s\nseed=%d\nbatch=%d\ncategory=%s\ntime=%s\nmessage=%s\n",
+			e.runID, e.seed, batch, category, time.Now().UTC().Format(time.RFC3339), msg)), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "actions.log"), []byte(strings.Join(actionsCopy, "\n")+"\n"), 0o644)
+
+	dumpCmd := func(filename, user string, args ...string) {
+		stdout, stderr, err := e.runAs(ctx, user, "", args...)
+		content := stdout
+		if stderr != "" {
+			content += "\n--- stderr ---\n" + stderr
+		}
+		if err != nil {
+			content += fmt.Sprintf("\n--- err: %v ---\n", err)
+		}
+		_ = os.WriteFile(filepath.Join(dir, filename), []byte(content), 0o644)
+	}
+
+	dumpCmd("podman-ps.txt", "sublet-runtime", "bash", "-c", `export XDG_RUNTIME_DIR=/run/user/$(id -u); podman ps -a`)
+	dumpCmd("podman-secrets.txt", "sublet-runtime", "bash", "-c", `export XDG_RUNTIME_DIR=/run/user/$(id -u); podman secret ls`)
+	dumpCmd("podman-networks.txt", "sublet-runtime", "bash", "-c", `export XDG_RUNTIME_DIR=/run/user/$(id -u); podman network ls`)
+	dumpCmd("systemd-units.txt", "sublet-runtime", "bash", "-c", `export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user list-units --all "app_soak*"`)
+	dumpCmd("quadlet-files.txt", "sublet-runtime", "bash", "-c", `ls -la /home/sublet-runtime/.config/containers/systemd/ 2>&1`)
+	dumpCmd("traefik-apps.txt", "sublet-runtime", "bash", "-c", `ls -la /srv/sublet/traefik/apps.d/ && head -n 100 /srv/sublet/traefik/apps.d/soak-*.yml 2>&1`)
+	dumpCmd("meta-files.txt", "sublet-runtime", "bash", "-c", `head -n 100 /srv/sublet/apps/soak-*/meta.toml 2>&1`)
+	dumpCmd("deploys-tail.jsonl", "sublet-runtime", "bash", "-c", `tail -n 50 /srv/sublet/telemetry/deploys.jsonl 2>&1`)
+	dumpCmd("mounts.txt", "root", "bash", "-c", `grep fuse-overlayfs /proc/mounts || true`)
+	return dir
+}
+
+func (e *soakEnv) runAs(ctx context.Context, user, stdin string, args ...string) (string, string, error) {
+	// Bound every subprocess so a hung command can never wedge an 8-hour soak run.
+	cmdCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		cmdCtx, cancel = context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+	}
+	var full []string
+	if user == "root" || user == "" {
+		full = append([]string{"-n", "--"}, args...)
+	} else {
+		full = append([]string{"-n", "-u", user, "--"}, args...)
+	}
+	cmd := exec.CommandContext(cmdCtx, "sudo", full...)
+	cmd.Dir = "/tmp"
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	outStr, errStr := stdout.String(), stderr.String()
+
+	// Check every CLI output immediately for accidental secret plaintext leakage.
+	for _, s := range e.currentSentinels() {
+		if strings.Contains(outStr, s) || strings.Contains(errStr, s) {
+			e.recordFailure(int(e.metrics.Batches.Load()), "secret_leak_cli",
+				"sentinel secret leaked in output of `sudo -u %s %v`", user, args)
+		}
+	}
+	return outStr, errStr, err
+}
+
+func (e *soakEnv) allManagedApps() []string {
+	apps := make([]string, 0, len(e.soakApps)+1)
+	apps = append(apps, e.soakApps...)
+	if e.wsApp != "" {
+		apps = append(apps, e.wsApp)
+	}
+	return apps
+}
+
+func (e *soakEnv) cleanupApps(apps []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	for _, app := range apps {
+		_, _, _ = e.runAs(ctx, "sublet-runtime", "", e.subletBin, "rm", "--purge-data", app)
+		// Best-effort cleanup of any leftover units/routes/dirs after a Nemesis SIGKILL.
+		_, _, _ = e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
+			for u in $(ls /home/sublet-runtime/.config/containers/systemd/app_%s_* 2>/dev/null || true); do
+				base="$(basename "$u")"
+				svc="${base%%.*}.service"
+				systemctl --user stop "$svc" 2>/dev/null || true
+				rm -f "$u"
+			done
+			systemctl --user daemon-reload 2>/dev/null || true
+			systemctl --user reset-failed 2>/dev/null || true
+			rm -f /srv/sublet/traefik/apps.d/%s.yml
+			podman unshare rm -rf -- /srv/sublet/apps/%s/volumes 2>/dev/null || true
+			rm -rf /srv/sublet/apps/%s
+			for sec in $(podman secret ls --format '{{.Name}}' 2>/dev/null | grep '^%s_' || true); do
+				podman secret rm "$sec" 2>/dev/null || true
+			done
+			podman network rm -f app_%s_net 2>/dev/null || true`,
+			app, app, app, app, app, app,
+		))
+		_, _, _ = e.runAs(ctx, "root", "", "rm", "-rf", filepath.Join("/srv/sublet/telemetry/apps", app))
+	}
+	// Clean any orphaned soak-* stages in /srv/sublet/oci-stage.
+	_, _, _ = e.runAs(ctx, "sublet-builder", "", "bash", "-c", `rm -rf /srv/sublet/oci-stage/soak-* 2>/dev/null || true`)
+}
+
+func (e *soakEnv) forceCleanupAll() {
+	e.cleanupApps(e.allManagedApps())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, u := range []string{"sublet-runtime", "sublet-builder"} {
+		_, _, _ = e.runAs(ctx, u, "", "bash", "-c", `export XDG_RUNTIME_DIR=/run/user/$(id -u)
+			for img in $(podman images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep 'sublet-soak-' || true); do
+				podman rmi -f "$img" 2>/dev/null || true
+			done`)
+	}
+}
+
+func (e *soakEnv) countFuseMounts(ctx context.Context) int {
+	out, _, err := e.runAs(ctx, "root", "", "bash", "-c", `grep -c 'fuse-overlayfs' /proc/mounts || true`)
+	if err != nil {
+		return -1
+	}
+	n, _ := strconv.Atoi(strings.TrimSpace(out))
+	return n
+}
+
+func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
+	e.mu.Lock()
+	failures := slices.Clone(e.failures)
+	e.mu.Unlock()
+
+	byCat := map[string]int{}
+	for _, f := range failures {
+		byCat[f.Category]++
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n================ SUBLET SOAK SUMMARY ================\n")
+	fmt.Fprintf(&b, "Run ID:            %s\n", e.runID)
+	fmt.Fprintf(&b, "Seed:              %d\n", e.seed)
+	fmt.Fprintf(&b, "Elapsed:           %s\n", elapsed.Round(time.Millisecond))
+	fmt.Fprintf(&b, "Batches:           %d\n", e.metrics.Batches.Load())
+	fmt.Fprintf(&b, "Operations:        %d (deploy=%d rollback=%d secret=%d maint=%d stop/start=%d prune=%d rm=%d)\n",
+		e.metrics.OpsTotal.Load(), e.metrics.Deploys.Load(), e.metrics.Rollbacks.Load(),
+		e.metrics.Secrets.Load(), e.metrics.Maintenance.Load(), e.metrics.StopStart.Load(),
+		e.metrics.Prunes.Load(), e.metrics.Removes.Load())
+	fmt.Fprintf(&b, "Contention bursts: %d | Full builder rebuilds: %d\n",
+		e.metrics.ContentionBursts.Load(), e.metrics.BuilderRebuilds.Load())
+	fmt.Fprintf(&b, "Nemesis faults:    kill_server=%d kill_ctr=%d kill_prune=%d daemon_reload=%d traefik_restart=%d\n",
+		e.metrics.NemesisKillSrv.Load(), e.metrics.NemesisKillCtr.Load(),
+		e.metrics.NemesisKillPrune.Load(), e.metrics.NemesisReload.Load(), e.metrics.NemesisTraefik.Load())
+	fmt.Fprintf(&b, "Checks:            isolation=%d zero_leak=%d stats=%d (peak_stats_rss=%d KB)\n",
+		e.metrics.IsolationChecks.Load(), e.metrics.ZeroLeakSweeps.Load(),
+		e.metrics.StatsChecks.Load(), e.metrics.PeakStatsRSSKB.Load())
+	if prober != nil {
+		fmt.Fprintf(&b, "Live Prober:       http_req=%d http_5xx=%d ws_frames=%d ws_drops=%d\n",
+			prober.httpTotal.Load(), prober.httpUnexpected5xx.Load(),
+			prober.wsFrames.Load(), prober.wsUnexpectedDrops.Load())
+	}
+	fmt.Fprintf(&b, "Total Failures:    %d\n", len(failures))
+	for _, cat := range slices.Sorted(maps.Keys(byCat)) {
+		fmt.Fprintf(&b, "  - %-28s %d\n", cat, byCat[cat])
+	}
+	if len(failures) > 0 {
+		fmt.Fprintf(&b, "Sample failure bundles:\n")
+		shown := 0
+		for _, f := range failures {
+			if f.BundleDir != "" {
+				fmt.Fprintf(&b, "  [%s] batch=%d: %s -> %s\n", f.Category, f.Batch, f.Message, f.BundleDir)
+				shown++
+				if shown >= 10 {
+					break
+				}
+			}
+		}
+	}
+	fmt.Fprintf(&b, "=====================================================\n")
+	e.t.Log(b.String())
+
+	if len(failures) > 0 {
+		e.t.Errorf("soak finished %s with %d total failure(s) across %d categories (see summary above)",
+			elapsed.Round(time.Second), len(failures), len(byCat))
+	}
+}

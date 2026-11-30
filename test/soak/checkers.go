@@ -1,0 +1,292 @@
+//go:build linux && podman && soak
+
+package soak_test
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type parsedMeta struct {
+	UIDOffset   int
+	PortA       int
+	PortB       int
+	ActiveSlot  string
+	Status      string
+	Maintenance bool
+}
+
+func (m parsedMeta) ActivePort() int {
+	if m.ActiveSlot == "green" {
+		return m.PortB
+	}
+	return m.PortA
+}
+
+func (e *soakEnv) readMeta(ctx context.Context, app string) (parsedMeta, bool, error) {
+	raw, _, err := e.runAs(ctx, "sublet-runtime", "", "cat", filepath.Join("/srv/sublet/apps", app, "meta.toml"))
+	if err != nil {
+		return parsedMeta{}, false, err
+	}
+	var pm parsedMeta
+	for line := range strings.SplitSeq(raw, "\n") {
+		line = strings.TrimSpace(line)
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		switch k {
+		case "uid_offset":
+			pm.UIDOffset, _ = strconv.Atoi(v)
+		case "port_a":
+			pm.PortA, _ = strconv.Atoi(v)
+		case "port_b":
+			pm.PortB, _ = strconv.Atoi(v)
+		case "active_slot":
+			pm.ActiveSlot = v
+		case "status":
+			pm.Status = v
+		case "maintenance":
+			pm.Maintenance = v == "true"
+		}
+	}
+	return pm, true, nil
+}
+
+// checkAppConsistency verifies reboot-safe single web unit, meta.toml <-> Traefik parity,
+// and live HTTP status for an app after a clean operation or post-Nemesis recovery.
+func (e *soakEnv) checkAppConsistency(ctx context.Context, batch int, app string) {
+	// 1. Reboot-safety: at most one app_<app>_web-*.container exists on disk.
+	unitOut, _, _ := e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
+		fmt.Sprintf(`ls -1 /home/sublet-runtime/.config/containers/systemd/app_%s_web-*.container 2>/dev/null || true`, app))
+	var webUnits []string
+	for line := range strings.SplitSeq(strings.TrimSpace(unitOut), "\n") {
+		if strings.TrimSpace(line) != "" {
+			webUnits = append(webUnits, filepath.Base(strings.TrimSpace(line)))
+		}
+	}
+	if len(webUnits) > 1 {
+		e.recordFailure(batch, "reboot_safety_multi_slot",
+			"app %s has %d web quadlet units on disk: %v", app, len(webUnits), webUnits)
+	}
+
+	meta, exists, _ := e.readMeta(ctx, app)
+	routeRaw, _, routeErr := e.runAs(ctx, "sublet-runtime", "", "cat", filepath.Join("/srv/sublet/traefik/apps.d", app+".yml"))
+	hasRoute := routeErr == nil && strings.TrimSpace(routeRaw) != ""
+
+	if !exists || meta.Status == "stopped" || meta.Status == "undeployed" || meta.ActiveSlot == "" {
+		if hasRoute {
+			e.recordFailure(batch, "dangling_route",
+				"app %s is stopped/undeployed (exists=%v status=%q) but Traefik route still exists", app, exists, meta.Status)
+		}
+		return
+	}
+
+	// Active app must have Traefik route pointing to its active port (or maintenance 503).
+	if !hasRoute {
+		e.recordFailure(batch, "missing_route",
+			"app %s is active (slot=%s status=%q) but Traefik route is missing", app, meta.ActiveSlot, meta.Status)
+		return
+	}
+	wantUnit := fmt.Sprintf("app_%s_web-%s.container", app, meta.ActiveSlot)
+	if len(webUnits) != 1 || webUnits[0] != wantUnit {
+		e.recordFailure(batch, "slot_unit_mismatch",
+			"app %s active_slot=%s wants unit %s, found %v", app, meta.ActiveSlot, wantUnit, webUnits)
+	}
+	if !meta.Maintenance {
+		wantURL := fmt.Sprintf("http://127.0.0.1:%d", meta.ActivePort())
+		if !strings.Contains(routeRaw, wantURL) {
+			e.recordFailure(batch, "traefik_port_mismatch",
+				"app %s route does not contain active port URL %s", app, wantURL)
+		}
+	}
+}
+
+// checkNoSecretLeaks scans deploys.jsonl, Quadlets, Traefik routes, and app logs for any sentinel secret plaintext.
+func (e *soakEnv) checkNoSecretLeaks(ctx context.Context, batch int) {
+	sentinels := e.currentSentinels()
+	if len(sentinels) == 0 {
+		return
+	}
+	pattern := strings.Join(sentinels, "|")
+	checkCmd := fmt.Sprintf(`grep -rnE %q /home/sublet-runtime/.config/containers/systemd/app_soak-* /srv/sublet/traefik/apps.d/soak-*.yml /srv/sublet/telemetry/deploys.jsonl /srv/sublet/telemetry/apps/soak-* 2>/dev/null || true`, pattern)
+	out, _, _ := e.runAs(ctx, "root", "", "bash", "-c", checkCmd)
+	if strings.TrimSpace(out) != "" {
+		e.recordFailure(batch, "secret_leak_disk",
+			"sentinel secret plaintext found on disk (redacted match list): %d lines", len(strings.Split(strings.TrimSpace(out), "\n")))
+	}
+}
+
+// checkIsolationUnderChurn verifies Tier 3 invariants (volume EACCES, loopback SSRF, host gw,
+// RFC1918, IPv6 ULA/link-local, and positive DNS + host healthcheck) after churn.
+func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA string) {
+	e.metrics.IsolationChecks.Add(1)
+	meta, ok, err := e.readMeta(ctx, appA)
+	if err != nil || !ok || meta.UIDOffset <= 0 || meta.ActivePort() < 18000 {
+		e.recordFailure(batch, "isolation_setup", "cannot read active meta for isolation target %s: %v", appA, err)
+		return
+	}
+
+	// Positive control: host reaches appA's published 127.0.0.1:<port>/healthz.
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(fmt.Sprintf("http://127.0.0.1:%d/healthz", meta.ActivePort()))
+	if err != nil {
+		e.recordFailure(batch, "isolation_pos_ctrl", "host failed to reach %s on 127.0.0.1:%d/healthz: %v", appA, meta.ActivePort(), err)
+		return
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		e.recordFailure(batch, "isolation_pos_ctrl", "host healthcheck for %s returned %d", appA, resp.StatusCode)
+		return
+	}
+
+	otherOffset := meta.UIDOffset + 65536
+	img := e.fixtures.imageV1
+
+	// 1. Cross-app volume EACCES (even as container root UID 0 in disjoint slice).
+	volOut, volErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /srv/sublet/apps/%s/volumes/data:/stolen:ro %s read /stolen/marker.txt`,
+		otherOffset, otherOffset, appA, img,
+	))
+	if err == nil || (!strings.Contains(volOut+volErr, "EACCES:") && !strings.Contains(strings.ToLower(volOut+volErr), "permission denied")) {
+		e.recordFailure(batch, "isolation_volume", "cross-app volume read was not denied (err=%v): %s %s", err, volOut, volErr)
+	}
+
+	// 2. Blocked network targets: loopback SSRF, host gw, RFC1918 LAN, IPv6 ULA & link-local.
+	targets := []struct {
+		name string
+		addr string
+	}{
+		{"loopback_ssrf", fmt.Sprintf("127.0.0.1:%d", meta.ActivePort())},
+		{"host_gw", "169.254.1.2:22"},
+		{"rfc1918_lan", "192.168.0.1:80"},
+		{"ipv6_ula", "[fc00::1]:80"},
+		{"ipv6_linklocal", "[fe80::1]:80"},
+	}
+	for _, tgt := range targets {
+		out, stderr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw %s dial %q`,
+			otherOffset, otherOffset, img, tgt.addr,
+		))
+		if err == nil || !strings.Contains(out+stderr, "BLOCKED:") {
+			e.recordFailure(batch, "isolation_"+tgt.name,
+				"expected BLOCKED dialing %s, got err=%v out=%q stderr=%q", tgt.addr, err, out, stderr)
+		}
+	}
+
+	// 3. Positive DNS control: DNS resolution via host port-53 still works.
+	dnsOut, dnsErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw %s dns localhost`,
+		otherOffset, otherOffset, img,
+	))
+	if err != nil || !strings.Contains(dnsOut, "DNS_OK:") {
+		e.recordFailure(batch, "isolation_dns_pos", "positive DNS check failed (err=%v): %s %s", err, dnsOut, dnsErr)
+	}
+}
+
+// checkZeroLeaks verifies no soak-* containers, secrets, networks, units, routes, stages, or app dirs remain
+// after removing all soak-* apps (excluding the persistent wsApp if still active).
+func (e *soakEnv) checkZeroLeaks(ctx context.Context, batch int, apps []string) {
+	e.metrics.ZeroLeakSweeps.Add(1)
+	for _, app := range apps {
+		// Containers
+		out, _, _ := e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
+			fmt.Sprintf(`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman ps -a --format '{{.Names}}' | grep -E '^(systemd-)?app_%s_' || true`, app))
+		if strings.TrimSpace(out) != "" {
+			e.recordFailure(batch, "leak_container", "leaked container(s) for %s: %s", app, strings.TrimSpace(out))
+		}
+		// Secrets
+		out, _, _ = e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
+			fmt.Sprintf(`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman secret ls --format '{{.Name}}' | grep '^%s_' || true`, app))
+		if strings.TrimSpace(out) != "" {
+			e.recordFailure(batch, "leak_secret", "leaked podman secret(s) for %s: %s", app, strings.TrimSpace(out))
+		}
+		// Networks
+		out, _, _ = e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
+			fmt.Sprintf(`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman network ls --format '{{.Name}}' | grep '^app_%s_net$' || true`, app))
+		if strings.TrimSpace(out) != "" {
+			e.recordFailure(batch, "leak_network", "leaked network for %s: %s", app, strings.TrimSpace(out))
+		}
+		// Quadlet unit files & native systemd .timer files
+		out, _, _ = e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
+			fmt.Sprintf(`ls -1 /home/sublet-runtime/.config/containers/systemd/app_%s_* /home/sublet-runtime/.config/systemd/user/app_%s_* 2>/dev/null || true`, app, app))
+		if strings.TrimSpace(out) != "" {
+			e.recordFailure(batch, "leak_quadlet", "leaked unit file(s) for %s: %s", app, strings.TrimSpace(out))
+		}
+		// Traefik routes
+		out, _, _ = e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
+			fmt.Sprintf(`ls -1 /srv/sublet/traefik/apps.d/%s.yml 2>/dev/null || true`, app))
+		if strings.TrimSpace(out) != "" {
+			e.recordFailure(batch, "leak_route", "leaked traefik route for %s", app)
+		}
+		// App state dir
+		out, _, _ = e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
+			fmt.Sprintf(`test -d /srv/sublet/apps/%s && echo exists || true`, app))
+		if strings.TrimSpace(out) != "" {
+			e.recordFailure(batch, "leak_app_dir", "leaked /srv/sublet/apps/%s after --purge-data", app)
+		}
+	}
+
+	// Ephemeral oci-stage dirs
+	out, _, _ := e.runAs(ctx, "sublet-builder", "", "bash", "-c", `ls -1d /srv/sublet/oci-stage/soak-* 2>/dev/null || true`)
+	if strings.TrimSpace(out) != "" {
+		e.recordFailure(batch, "leak_oci_stage", "leaked oci-stage dir(s): %s", strings.TrimSpace(out))
+	}
+
+	// Fuse-overlayfs mount leak detection: should not grow wildly above baseline + 2 (for wsApp + transient).
+	if e.baselineMount >= 0 {
+		cur := e.countFuseMounts(ctx)
+		if cur > e.baselineMount+4 {
+			e.recordFailure(batch, "leak_fuse_mounts",
+				"fuse-overlayfs mount count grew to %d (baseline=%d)", cur, e.baselineMount)
+		}
+	}
+}
+
+// checkStatsHealth verifies sublet-stats.service remains healthy and bounded when installed & active.
+func (e *soakEnv) checkStatsHealth(ctx context.Context, batch int) {
+	out, _, err := e.runAs(ctx, "root", "", "systemctl", "is-active", "sublet-stats.service")
+	if err != nil || strings.TrimSpace(out) != "active" {
+		return // sublet-stats not installed/active on this VM
+	}
+	e.metrics.StatsChecks.Add(1)
+
+	pidOut, _, err := e.runAs(ctx, "root", "", "systemctl", "show", "-p", "MainPID", "--value", "sublet-stats.service")
+	if err == nil {
+		pid := strings.TrimSpace(pidOut)
+		if pid != "" && pid != "0" {
+			rssOut, _, rErr := e.runAs(ctx, "root", "", "ps", "-o", "rss=", "-p", pid)
+			if rErr == nil {
+				rssKB, _ := strconv.ParseInt(strings.TrimSpace(rssOut), 10, 64)
+				for {
+					prev := e.metrics.PeakStatsRSSKB.Load()
+					if rssKB <= prev || e.metrics.PeakStatsRSSKB.CompareAndSwap(prev, rssKB) {
+						break
+					}
+				}
+				if rssKB > 512*1024 { // > 512 MB RSS
+					e.recordFailure(batch, "stats_high_rss", "sublet-stats RSS %d KB exceeded 512 MB cap", rssKB)
+				}
+			}
+		}
+	}
+
+	duOut, _, err := e.runAs(ctx, "root", "", "du", "-sk", "/srv/sublet/telemetry/stats")
+	if err == nil {
+		fields := strings.Fields(duOut)
+		if len(fields) > 0 {
+			kb, _ := strconv.ParseInt(fields[0], 10, 64)
+			if kb > 2*1024*1024 { // > 2 GB
+				e.recordFailure(batch, "stats_disk_growth", "/srv/sublet/telemetry/stats grew to %d KB (> 2 GB)", kb)
+			}
+		}
+	}
+}

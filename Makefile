@@ -6,11 +6,14 @@ TRAEFIK_VERSION ?= 3.8.0
 TRAEFIK_SHA256 ?= 266f4b02a3c9d16880c6d913053c6358df8163e296b6f0899ed4544d0a742bd6
 NFPM ?= $(shell command -v nfpm 2>/dev/null || echo $(HOME)/go/bin/nfpm)
 
-SUBLET_VM ?= debian@192.0.2.60
-VM_DIR    ?= ~/sublet
-VM_PATH   := /usr/local/go/bin:$$HOME/go/bin:$$PATH
+SUBLET_VM        ?= debian@192.0.2.60
+VM_DIR           ?= ~/sublet
+VM_PATH          := /usr/local/go/bin:$$HOME/go/bin:$$PATH
+SOAK_DURATION    ?= 2m
+SOAK_HEGEL_CASES ?= 3
+SOAK_HEGEL_STEPS ?= 6
 
-.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet test test-unit test-stats test-deb-container test-podman test-isolation vm-sync vm-install-deb vm-test clean
+.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet test test-unit test-stats test-deb-container test-podman test-isolation test-soak vm-sync vm-install-deb vm-test vm-soak clean
 
 ## Compile all Go packages for the current host.
 build:
@@ -96,6 +99,12 @@ test-isolation:
 	@test "$$($(GO) env GOOS)" = linux || { echo "test-isolation requires Linux" >&2; exit 1; }
 	$(GO) test -count=1 -v -race -tags=isolation ./test/isolation/...
 
+## Overnight Soak (Tier 2/3 Hegel + Timed Mini-Jepsen chaos, opt-in).
+test-soak:
+	@test "$$($(GO) env GOOS)" = linux || { echo "test-soak requires Linux" >&2; exit 1; }
+	SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS) \
+		$(GO) test -count=1 -v -race -timeout=13h -tags=podman,soak ./test/soak/...
+
 ## Sync local repository to the Debian 13 test VM.
 vm-sync:
 	rsync -az --delete --exclude '.git' --exclude '$(BIN_DIR)/' --exclude '$(DIST_DIR)/' ./ $(SUBLET_VM):$(VM_DIR)/
@@ -108,6 +117,10 @@ vm-install-deb: debs
 ## Run build, vet, and all test tiers on the Debian 13 test VM.
 vm-test: vm-sync
 	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && cd $(VM_DIR) && make build vet test-unit test-podman test-isolation'
+
+## Run the Tier 2/3 Hegel + chaos soak suite on the Debian 13 test VM (override SOAK_DURATION=8h overnight).
+vm-soak: vm-sync
+	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && cd $(VM_DIR) && make test-soak SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS)'
 
 clean:
 	rm -rf $(BIN_DIR) $(DIST_DIR)
