@@ -1,0 +1,90 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard
+  enable:
+    # Correctness & bug detection
+    - bodyclose
+    - contextcheck
+    - copyloopvar
+    - durationcheck
+    - errorlint
+    - exhaustive
+    - fatcontext
+    - nilerr
+    - nilnesserr
+    - noctx
+    - rowserrcheck
+    - sloglint
+    - sqlclosecheck
+    - thelper
+    # Security
+    - gosec
+    # Modern Go & code quality
+    - gocritic
+    - misspell
+    - modernize
+    - revive
+    - unconvert
+    - unparam
+    - usetesting
+
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+        - shadow
+
+    exhaustive:
+      default-signifies-exhaustive: true
+
+    errcheck:
+      check-type-assertions: true
+
+    gosec:
+      excludes:
+        - G104 # Duplicate of errcheck
+
+    misspell:
+      ignore-rules:
+        - strat
+
+    sloglint:
+      no-mixed-args: true
+      kv-only: true
+      attr-only: false
+      static-msg: true
+
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - std-error-handling
+      - common-false-positives
+    rules:
+      - path: internal/backend/backend\.go
+        linters:
+          - gosec
+        text: "G204"
+      - path: _test\.go
+        linters:
+          - gosec
+          - noctx
+          - unparam
+          - contextcheck
+
+formatters:
+  enable:
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/benalbrecht/sublet
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
