@@ -88,7 +88,7 @@ func TestDoctorNewHostChecksDriftAppArmorDiskFirewallAndNFTUIDs(t *testing.T) {
 			// Stale UIDs (9999 instead of 1001/1002) must fail live nftables verification.
 			"nft list table inet sublet_egress":          {Stdout: "table inet sublet_egress { meta skuid != { 9999, 9998 } accept; ip daddr { 169.254.0.0/16 } reject; }\n"},
 			"systemctl is-active sublet-traefik.service": {Stdout: "active\n"},
-			"systemctl is-active ufw.service":            {Stdout: "active\n"},
+			"systemctl is-active firewalld.service":      {Stdout: "active\n"},
 		},
 		errs: map[string]error{},
 	}
@@ -104,8 +104,8 @@ func TestDoctorNewHostChecksDriftAppArmorDiskFirewallAndNFTUIDs(t *testing.T) {
 	if c, _ := checkByName(rep, "apparmor-userns"); c.Status != StatusWarn {
 		t.Errorf("apparmor-userns = %+v, want warn", c)
 	}
-	if c, _ := checkByName(rep, "firewall-conflicts"); c.Status != StatusWarn || !strings.Contains(c.Message, "ufw.service") {
-		t.Errorf("firewall-conflicts = %+v, want warn mentioning ufw.service", c)
+	if c, _ := checkByName(rep, "firewall-conflicts"); c.Status != StatusWarn || !strings.Contains(c.Message, "firewalld.service") {
+		t.Errorf("firewall-conflicts = %+v, want warn mentioning firewalld.service", c)
 	}
 	if c, _ := checkByName(rep, "disk-space"); c.Status != StatusFail {
 		t.Errorf("disk-space = %+v, want fail", c)

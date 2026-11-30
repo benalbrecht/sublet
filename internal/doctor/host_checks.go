@@ -153,7 +153,7 @@ func (d *Doctor) checkAppArmorUserns() CheckResult {
 }
 
 func (d *Doctor) checkFirewallConflicts(ctx context.Context) CheckResult {
-	conflicts := []string{"ufw.service", "firewalld.service", "docker.service"}
+	conflicts := []string{"firewalld.service", "docker.service"}
 	var active []string
 	for _, svc := range conflicts {
 		res, err := d.Runner.Run(ctx, backend.Cmd{Name: "systemctl", Args: []string{"is-active", svc}})
@@ -172,7 +172,7 @@ func (d *Doctor) checkFirewallConflicts(ctx context.Context) CheckResult {
 	return CheckResult{
 		Name:    "firewall-conflicts",
 		Status:  StatusOK,
-		Message: "no conflicting ufw/firewalld/docker services active",
+		Message: "no conflicting firewalld/docker services active",
 	}
 }
 

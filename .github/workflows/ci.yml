@@ -220,7 +220,7 @@ jobs:
 
       - name: Prepare Ubuntu 26.04 host for Sublet
         run: |
-          sudo systemctl stop docker.service docker.socket ufw.service || true
+          sudo systemctl stop docker.service docker.socket || true
           # GitHub Actions runners set XDG_CONFIG_HOME=/home/runner/.config and
           # XDG_RUNTIME_DIR=/run/user/1001 in /etc/environment, which leak via PAM
           # into lingered systemd --user instances (sublet-runtime/builder).
