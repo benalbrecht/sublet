@@ -5,6 +5,7 @@ VERSION ?= 0.1.0
 TRAEFIK_VERSION ?= 3.8.0
 TRAEFIK_SHA256 ?= 266f4b02a3c9d16880c6d913053c6358df8163e296b6f0899ed4544d0a742bd6
 NFPM ?= $(shell command -v nfpm 2>/dev/null || echo $(HOME)/go/bin/nfpm)
+GOLANGCI_LINT ?= $(shell command -v golangci-lint 2>/dev/null || echo $(HOME)/go/bin/golangci-lint)
 
 SUBLET_VM        ?= debian@192.0.2.60
 VM_DIR           ?= ~/sublet
@@ -13,7 +14,7 @@ SOAK_DURATION    ?= 2m
 SOAK_HEGEL_CASES ?= 3
 SOAK_HEGEL_STEPS ?= 6
 
-.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet test test-unit test-stats test-deb-container test-podman test-isolation test-soak vm-sync vm-install-deb vm-test vm-soak clean
+.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet lint test test-unit test-stats test-deb-container test-podman test-isolation test-soak vm-sync vm-install-deb vm-test vm-soak clean
 
 ## Compile all Go packages for the current host.
 build:
@@ -73,6 +74,11 @@ debs: deb deb-traefik
 ## Run static Go analysis.
 vet:
 	$(GO) vet ./...
+
+## Run golangci-lint across root and stats modules.
+lint:
+	$(GOLANGCI_LINT) run ./...
+	cd stats && $(GOLANGCI_LINT) run --config ../.golangci.yml ./...
 
 ## Run default Tier 1 test suite.
 test: test-unit
