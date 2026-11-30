@@ -4,3 +4,4 @@
 *.test
 .hegel/
 .DS_Store
+docs/launch
