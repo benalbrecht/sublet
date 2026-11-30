@@ -50,6 +50,9 @@ type soakMetrics struct {
 	NemesisReload     atomic.Int64
 	NemesisTraefik    atomic.Int64
 	NemesisDriftCheck atomic.Int64
+	NemesisNFTables   atomic.Int64
+	NemesisEgress     atomic.Int64
+	NemesisUserMgr    atomic.Int64
 	BuilderRebuilds   atomic.Int64
 	BuilderPrunes     atomic.Int64
 	IsolationChecks   atomic.Int64

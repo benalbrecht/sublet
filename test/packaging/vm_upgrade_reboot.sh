@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# VM Lifecycle E2E test: verifies v1 -> deploy -> nftables restart/reload -> v2 .deb upgrade
+# -> full host reboot -> lingered startup, Traefik route, egress block, diagnose, and follow-up
+# blue/green deploy on the configured Debian 13 VM (SUBLET_VM).
+
+ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+SUBLET_VM="${SUBLET_VM:-debian@192.0.2.60}"
+NFPM="${NFPM:-$(command -v nfpm 2>/dev/null || echo "${HOME}/go/bin/nfpm")}"
+APP_NAME="vm-reboot-e2e"
+APP_DOMAIN="${APP_NAME}.sublet.test"
+
+if [[ ! -x "$NFPM" ]]; then
+  echo "error: nfpm not found at $NFPM" >&2
+  exit 1
+fi
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sublet-vm-lifecycle.XXXXXX")"
+cleanup() {
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
+
+echo "==> [1/7] Building v0.1.0 and v0.1.1 linux/amd64 .deb packages..."
+(
+  cd "$ROOT_DIR"
+  STAGE="${WORK_DIR}/stage"
+  mkdir -p "${STAGE}/bin" "${WORK_DIR}/debs"
+  ln -s "${ROOT_DIR}/packaging" "${STAGE}/packaging"
+
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+    -ldflags="-s -w -X main.version=0.1.0" \
+    -o "${STAGE}/bin/sublet-linux-amd64" ./cmd/sublet
+  (cd "$STAGE" && VERSION=0.1.0 "$NFPM" package --config packaging/nfpm.yaml --packager deb --target "${WORK_DIR}/debs")
+
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+    -ldflags="-s -w -X main.version=0.1.1" \
+    -o "${STAGE}/bin/sublet-linux-amd64" ./cmd/sublet
+  (cd "$STAGE" && VERSION=0.1.1 "$NFPM" package --config packaging/nfpm.yaml --packager deb --target "${WORK_DIR}/debs")
+)
+
+echo "==> [2/7] Installing v0.1.0 .deb on ${SUBLET_VM} and verifying doctor --probe..."
+scp -q "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" "${WORK_DIR}/debs/sublet_0.1.1_amd64.deb" "${SUBLET_VM}:/tmp/"
+ssh "$SUBLET_VM" 'set -eu
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-downgrades /tmp/sublet_0.1.0_amd64.deb
+  sudo sublet doctor --probe --json >/dev/null
+  echo "    [OK] v0.1.0 installed and doctor --probe passed"
+'
+
+echo "==> [3/7] Deploying persistent-volume app (${APP_NAME}) and verifying diagnose..."
+ssh "$SUBLET_VM" "set -eu
+  sudo -u sublet-runtime -- sublet rm --purge-data '${APP_NAME}' >/dev/null 2>&1 || true
+  SRC=\"\$(mktemp -d /tmp/sublet-e2e-src.XXXXXX)\"
+  trap 'rm -rf \"\$SRC\"' EXIT
+  cat >\"\$SRC/Dockerfile\" <<'EOF'
+FROM docker.io/library/python:3.12-alpine
+WORKDIR /app
+COPY server.py /app/server.py
+EXPOSE 3000
+CMD [\"python3\", \"/app/server.py\"]
+EOF
+  cat >\"\$SRC/server.py\" <<'EOF'
+import http.server, os
+MARKER = \"/data/marker.txt\"
+if not os.path.exists(MARKER):
+    with open(MARKER, \"w\") as f:
+        f.write(os.environ.get(\"BOOT_MARKER\", \"init\"))
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(MARKER) as f:
+            val = f.read().strip()
+        body = f\"{os.environ.get('RELEASE_TAG','v1')}:{val}\n\".encode()
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args): pass
+http.server.HTTPServer((\"0.0.0.0\", 3000), H).serve_forever()
+EOF
+  chmod -R a+rX \"\$SRC\"
+  BUILD_JSON=\"\$(sudo -u sublet-builder -- sublet _build --app '${APP_NAME}' --tag v1 --src \"\$SRC\")\"
+  STAGE_NAME=\"\$(printf '%s' \"\$BUILD_JSON\" | sed -n 's/.*\"stage_name\":\"\\([^\"]*\\)\".*/\\1/p')\"
+  MANIFEST=\"\$(cat <<'EOF'
+app = \"${APP_NAME}\"
+domains = [\"${APP_DOMAIN}\"]
+[env]
+RELEASE_TAG = \"v1\"
+BOOT_MARKER = \"persisted-ok\"
+[web]
+port = 3000
+healthcheck = \"/\"
+volumes = [\"data:/data\"]
+EOF
+)\"
+  printf '%s' \"\$MANIFEST\" | sudo -u sublet-runtime -- sublet _server deploy --stage \"\$STAGE_NAME\" --image 'localhost/sublet-${APP_NAME}:v1' --git-sha v1 >/dev/null
+  sudo -u sublet-runtime -- sublet diagnose --json '${APP_NAME}' >/dev/null
+  BODY=\"\$(curl -sk --resolve '${APP_DOMAIN}:443:127.0.0.1' 'https://${APP_DOMAIN}/')\"
+  test \"\$BODY\" = \"v1:persisted-ok\"
+  echo \"    [OK] deployed v1 and verified response: \$BODY\"
+"
+
+echo "==> [4/7] Restarting & reloading nftables.service -> verifying sublet-nftables keeps egress blocked..."
+ssh "$SUBLET_VM" 'set -eu
+  sudo systemctl restart nftables.service
+  sudo systemctl reload nftables.service || true
+  sudo nft list table inet sublet_egress | grep -Fq "169.254.0.0/16"
+  sudo -u sublet-runtime -- sublet _egress-probe
+  echo "    [OK] inet sublet_egress survived nftables restart/reload"
+'
+
+echo "==> [5/7] Upgrading sublet .deb v0.1.0 -> v0.1.1..."
+ssh "$SUBLET_VM" "set -eu
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/sublet_0.1.1_amd64.deb
+  test \"\$(sublet version)\" = \"sublet 0.1.1\"
+  BODY=\"\$(curl -sk --resolve '${APP_DOMAIN}:443:127.0.0.1' 'https://${APP_DOMAIN}/')\"
+  test \"\$BODY\" = \"v1:persisted-ok\"
+  echo \"    [OK] upgraded to 0.1.1 with live app untouched\"
+"
+
+echo "==> [6/7] Rebooting ${SUBLET_VM} and waiting for SSH recovery..."
+ssh "$SUBLET_VM" 'sudo nohup sh -c "sleep 1 && reboot" >/dev/null 2>&1 &' || true
+sleep 5
+for i in $(seq 1 60); do
+  if ssh -o ConnectTimeout=3 -o BatchMode=yes "$SUBLET_VM" 'systemctl is-system-running --wait >/dev/null 2>&1 || true; exit 0' 2>/dev/null; then
+    break
+  fi
+  if [[ "$i" -eq 60 ]]; then
+    echo "FAIL: VM did not return after reboot within 180s" >&2
+    exit 1
+  fi
+  sleep 3
+done
+echo "    [OK] VM back online after reboot"
+
+echo "==> [7/7] Verifying post-reboot linger auto-boot, doctor --probe, diagnose, egress block, and blue/green v2 deploy..."
+ssh "$SUBLET_VM" "set -eu
+  for i in \$(seq 1 20); do
+    BODY=\"\$(curl -sk --resolve '${APP_DOMAIN}:443:127.0.0.1' 'https://${APP_DOMAIN}/' || true)\"
+    if [ \"\$BODY\" = \"v1:persisted-ok\" ]; then
+      break
+    fi
+    sleep 1
+  done
+  test \"\$BODY\" = \"v1:persisted-ok\"
+  sudo sublet doctor --probe --json >/dev/null
+  sudo -u sublet-runtime -- sublet diagnose --json '${APP_NAME}' >/dev/null
+  sudo -u sublet-runtime -- sublet _egress-probe
+
+  # Follow-up blue/green deploy (v2) must preserve the volume marker written before reboot.
+  MANIFEST_V2=\"\$(cat <<'EOF'
+app = \"${APP_NAME}\"
+domains = [\"${APP_DOMAIN}\"]
+[env]
+RELEASE_TAG = \"v2\"
+BOOT_MARKER = \"should-not-overwrite\"
+[web]
+port = 3000
+healthcheck = \"/\"
+volumes = [\"data:/data\"]
+EOF
+)\"
+  printf '%s' \"\$MANIFEST_V2\" | sudo -u sublet-runtime -- sublet _server deploy --local --image 'localhost/sublet-${APP_NAME}:v1' --git-sha v2 >/dev/null
+  BODY2=\"\$(curl -sk --resolve '${APP_DOMAIN}:443:127.0.0.1' 'https://${APP_DOMAIN}/')\"
+  test \"\$BODY2\" = \"v2:persisted-ok\"
+  sudo -u sublet-runtime -- sublet diagnose --json '${APP_NAME}' >/dev/null
+
+  # Clean up temporary test app & debs.
+  sudo -u sublet-runtime -- sublet rm --purge-data '${APP_NAME}' >/dev/null
+  rm -f /tmp/sublet_0.1.0_amd64.deb /tmp/sublet_0.1.1_amd64.deb
+  echo \"    [OK] post-reboot recovery, doctor --probe, diagnose, egress block, and v2 blue/green deploy PASSED\"
+"
+
+echo ""
+echo "VM lifecycle upgrade + firewall-restart + reboot E2E test PASSED!"
