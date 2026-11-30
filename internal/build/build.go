@@ -208,6 +208,7 @@ func (b *Builder) BuildAndStage(ctx context.Context, req Request) (*Result, erro
 		Name: "systemd-run",
 		Args: buildArgs,
 		Env:  env,
+		Dir:  req.SrcDir,
 	}); err != nil {
 		return nil, fmt.Errorf("podman build %s: %w", image, err)
 	}
