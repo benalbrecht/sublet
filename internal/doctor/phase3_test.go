@@ -337,3 +337,30 @@ func TestDoctorFixGuardsRootSymlinkAndGroupNote(t *testing.T) {
 		t.Fatalf("expected supplementary group restart note, got %+v", rep2.Notes)
 	}
 }
+
+func TestCheckStoragePOSIXACL(t *testing.T) {
+	t.Parallel()
+
+	d := &Doctor{
+		RuntimeUser: "sublet-runtime",
+		HomeDirOf:   func(string) string { return "/home/sublet-runtime" },
+		HasDefaultACL: func(string) (bool, error) {
+			return false, nil
+		},
+	}
+	d.initDefaults()
+	if got := d.checkStoragePOSIXACL(); got.Status != StatusOK {
+		t.Fatalf("expected StatusOK when no default ACL present, got %+v", got)
+	}
+
+	d.HasDefaultACL = func(p string) (bool, error) {
+		return p == "/home/sublet-runtime", nil
+	}
+	got := d.checkStoragePOSIXACL()
+	if got.Status != StatusFail {
+		t.Fatalf("expected StatusFail when default ACL present, got %+v", got)
+	}
+	if !strings.Contains(got.Hint, "setfacl -b -R /home/sublet-runtime") {
+		t.Fatalf("expected setfacl hint, got %q", got.Hint)
+	}
+}
