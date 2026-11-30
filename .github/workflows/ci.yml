@@ -305,6 +305,8 @@ jobs:
               cp /bin/true "$d/true"
               sudo -H -u sublet-runtime -- env HOME=/home/sublet-runtime XDG_CONFIG_HOME=/home/sublet-runtime/.config XDG_DATA_HOME=/home/sublet-runtime/.local/share XDG_RUNTIME_DIR="/run/user/${rt_uid}" podman build -q -t localhost/dbg-scratch:1 "$d" || true
               sudo -H -u sublet-runtime -- env HOME=/home/sublet-runtime XDG_CONFIG_HOME=/home/sublet-runtime/.config XDG_DATA_HOME=/home/sublet-runtime/.local/share XDG_RUNTIME_DIR="/run/user/${rt_uid}" podman --log-level=debug run --rm --uidmap 0:65537:65536 --gidmap 0:65537:65536 --network=pasta:--no-map-gw localhost/dbg-scratch:1 /true 2>&1 | tail -n 120 || true
+              sudo apt-get install -y -qq strace >/dev/null 2>&1 || true
+              sudo -H -u sublet-runtime -- env HOME=/home/sublet-runtime XDG_CONFIG_HOME=/home/sublet-runtime/.config XDG_DATA_HOME=/home/sublet-runtime/.local/share XDG_RUNTIME_DIR="/run/user/${rt_uid}" strace -f -e trace=mkdir,mkdirat,chown,fchown,fchownat,lchown,mount,mount_setattr,open_tree,setxattr podman run --rm --uidmap 0:65537:65536 --gidmap 0:65537:65536 --network=pasta:--no-map-gw localhost/dbg-scratch:1 /true 2>&1 | grep -B 5 -A 2 "EINVAL" | tail -n 60 || true
               rm -rf "$d"
             )
             sudo journalctl _UID="$rt_uid" -n 50 --no-pager || true
