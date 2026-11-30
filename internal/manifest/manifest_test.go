@@ -35,6 +35,14 @@ volumes = ["data:/data:uid=1000,gid=1000"]
 	if m.IsMultiContainer() {
 		t.Fatalf("expected single-container app")
 	}
+	// A web-only app with a release hook stays single-container (no dedicated Podman network needed).
+	mRelOnly, err := Parse([]byte("app = \"relonly\"\ndomains = [\"r.example.com\"]\n[deploy]\nrelease = \"/app migrate\"\n[web]\nport = 8080\n"))
+	if err != nil {
+		t.Fatalf("Parse release-only manifest failed: %v", err)
+	}
+	if mRelOnly.IsMultiContainer() {
+		t.Fatalf("expected web+release app without addons/workers/cron to stay single-container")
+	}
 	if len(m.Web.ParsedVolumes) != 1 {
 		t.Fatalf("expected 1 volume, got %d", len(m.Web.ParsedVolumes))
 	}
@@ -218,5 +226,50 @@ func TestParseMemoryLimitNormalization(t *testing.T) {
 	m, err := Parse([]byte("app = \"ok\"\ndomains = [\"a.example.com\"]\n[resources]\nmemory = \"2GiB\"\n[web]\nport = 8080\n"))
 	if err != nil || m.Resources.Memory != "2G" {
 		t.Fatalf("expected manifest memory normalized to 2G, got (%+v, %v)", m, err)
+	}
+}
+
+func TestCommandShellAndExecForms(t *testing.T) {
+	m, err := Parse([]byte(`
+app = "cmdapp"
+domains = ["cmd.example.com"]
+[deploy]
+release = ["/app", "migrate", "--strict"]
+[web]
+port = 8080
+command = "node server.js && echo done"
+[workers.bg]
+command = ["/app", "worker"]
+[cron.tick]
+on_calendar = "hourly"
+command = "echo tick"
+`))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if got := m.Deploy.Release.ExecArgv(); len(got) != 3 || got[0] != "/app" || got[1] != "migrate" || got[2] != "--strict" {
+		t.Fatalf("unexpected release argv: %v", got)
+	}
+	if got := m.Web.Command.ExecArgv(); len(got) != 3 || got[0] != "/bin/sh" || got[1] != "-c" || got[2] != "node server.js && echo done" {
+		t.Fatalf("unexpected web shell argv: %v", got)
+	}
+	if got := m.Workers["bg"].Command.ExecArgv(); len(got) != 2 || got[0] != "/app" || got[1] != "worker" {
+		t.Fatalf("unexpected worker argv: %v", got)
+	}
+	if got := m.Cron["tick"].Command.ExecArgv(); len(got) != 3 || got[0] != "/bin/sh" || got[2] != "echo tick" {
+		t.Fatalf("unexpected cron shell argv: %v", got)
+	}
+
+	// Reject empty array, non-string array element, empty executable, and control characters.
+	badManifests := []string{
+		"app = \"x\"\ndomains = [\"x.example.com\"]\n[deploy]\nrelease = []\n[web]\nport = 8080\n",
+		"app = \"x\"\ndomains = [\"x.example.com\"]\n[deploy]\nrelease = [123]\n[web]\nport = 8080\n",
+		"app = \"x\"\ndomains = [\"x.example.com\"]\n[deploy]\nrelease = [\"\", \"arg\"]\n[web]\nport = 8080\n",
+		"app = \"x\"\ndomains = [\"x.example.com\"]\n[workers.w]\ncommand = [\"/app\", \"bad\\nline\"]\n[web]\nport = 8080\n",
+	}
+	for i, raw := range badManifests {
+		if _, err := Parse([]byte(raw)); err == nil {
+			t.Errorf("case %d unexpectedly succeeded:\n%s", i, raw)
+		}
 	}
 }

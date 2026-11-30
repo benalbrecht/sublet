@@ -3,8 +3,11 @@ package deploy
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
@@ -50,14 +53,18 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		}
 
 		sd := e.Backend.Systemd()
-		if err := e.stopExistingAppUnits(ctx, sd.UnitDir, app); err != nil {
+		if err := e.stopExistingAppUnits(ctx, sd, app); err != nil {
 			return fail("stop", err)
 		}
-		if _, err := quadlet.SyncUnits(sd.UnitDir, app, map[string]string{}, nil); err != nil {
+		if _, err := quadlet.SyncTargetUnits(sd, app, map[string]string{}, nil); err != nil {
 			return fail("quadlet", fmt.Errorf("remove quadlet units: %w", err))
 		}
-		if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("daemon-reload")); err != nil {
+		if _, err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
 			return fail("daemon_reload", fmt.Errorf("systemd daemon-reload: %w", err))
+		}
+		// Delete app_<app>_net Podman network on remove (kept on `stop`, removed on `rm`).
+		if err := e.Backend.RemoveNetwork(ctx, app); err != nil {
+			return fail("network", err)
 		}
 
 		// Prune all versioned podman secrets belonging to this app.
@@ -87,6 +94,10 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 	}
 
 	if purgeData {
+		volDir := filepath.Join(e.Store.BaseDir(), "apps", app, "volumes")
+		if err := e.Backend.PurgeVolumeDir(ctx, volDir); err != nil {
+			return fail("state", err)
+		}
 		if err := e.Store.PurgeApp(app); err != nil {
 			return fail("state", err)
 		}
@@ -98,22 +109,40 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 	return nil
 }
 
-func (e *Engine) stopExistingAppUnits(ctx context.Context, unitDir, app string) error {
-	names, err := quadlet.ListAppUnits(unitDir, app)
+func (e *Engine) stopExistingAppUnits(ctx context.Context, sd backend.SystemdTarget, app string) error {
+	names, err := quadlet.ListTargetUnits(sd, app)
 	if err != nil {
 		return err
 	}
-	sd := e.Backend.Systemd()
-	for _, name := range names {
+	e.stopUnitFilesOrdered(ctx, sd, names)
+	return nil
+}
+
+// stopUnitFilesOrdered stops timers first, then containers, then networks last so
+// containers are cleanly down before any network service is stopped.
+func (e *Engine) stopUnitFilesOrdered(ctx context.Context, sd backend.SystemdTarget, filenames []string) {
+	var timers, containers, networks []string
+	for _, name := range filenames {
 		unitName, isTimer, ok := quadlet.SystemdUnitFromFile(name)
 		if !ok {
 			continue
 		}
-		if isTimer {
-			_, _ = e.Runner.Run(ctx, sd.SystemctlCmd("disable", "--now", unitName))
-		} else {
-			_, _ = e.Runner.Run(ctx, sd.SystemctlCmd("stop", unitName))
+		switch {
+		case isTimer:
+			timers = append(timers, unitName)
+		case strings.HasSuffix(name, ".network"):
+			networks = append(networks, unitName)
+		default:
+			containers = append(containers, unitName)
 		}
 	}
-	return nil
+	for _, u := range timers {
+		_, _ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("disable", "--now", u))
+	}
+	for _, u := range containers {
+		_, _ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("stop", u))
+	}
+	for _, u := range networks {
+		_, _ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("stop", u))
+	}
 }

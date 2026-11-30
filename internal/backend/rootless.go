@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strconv"
+
+	"github.com/benalbrecht/sublet/internal/validate"
 )
 
 const (
@@ -45,8 +47,9 @@ func (r *Rootless) Mode() string { return "rootless" }
 func (r *Rootless) Systemd() SystemdTarget {
 	xdg := fmt.Sprintf("/run/user/%d", r.uid)
 	return SystemdTarget{
-		UserMode: true,
-		UnitDir:  filepath.Join(r.homeDir, ".config", "containers", "systemd"),
+		UserMode:   true,
+		UnitDir:    filepath.Join(r.homeDir, ".config", "containers", "systemd"),
+		SystemdDir: filepath.Join(r.homeDir, ".config", "systemd", "user"),
 		Env: []string{
 			"XDG_RUNTIME_DIR=" + xdg,
 			"DBUS_SESSION_BUS_ADDRESS=unix:path=" + xdg + "/bus",
@@ -97,6 +100,50 @@ func (r *Rootless) ChownVolume(ctx context.Context, hostPath string, appUID, app
 	return nil
 }
 
+// PurgeVolumeDir removes a volume directory tree whose subdirectories/files may be owned
+// by subordinate UIDs (via `podman unshare rm -rf`), which plain os.RemoveAll cannot delete
+// as the unprivileged sublet-runtime host UID.
+func (r *Rootless) PurgeVolumeDir(ctx context.Context, hostPath string) error {
+	clean := filepath.Clean(hostPath)
+	if !filepath.IsAbs(clean) || clean == "/" {
+		return fmt.Errorf("refusing to purge invalid volume path %q", hostPath)
+	}
+	if _, err := r.runner.Run(ctx, Cmd{
+		Name: "podman",
+		Args: []string{"unshare", "rm", "-rf", "--", clean},
+		Env:  r.Systemd().Env,
+	}); err != nil {
+		return fmt.Errorf("purge volume dir %q: %w", clean, err)
+	}
+	return nil
+}
+
+// RemoveNetwork deletes an app's isolated Podman network (`app_<app>_net`) if present.
+// Podman 5.4 Quadlet's `*-network.service` intentionally does not delete networks on stop,
+// so Sublet removes the network explicitly on `sublet rm` and multi->single downgrades.
+func (r *Rootless) RemoveNetwork(ctx context.Context, app string) error {
+	if err := validate.AppName(app); err != nil {
+		return err
+	}
+	netName := "app_" + app + "_net"
+	env := r.Systemd().Env
+	if _, err := r.runner.Run(ctx, Cmd{
+		Name: "podman",
+		Args: []string{"network", "exists", netName},
+		Env:  env,
+	}); err != nil {
+		return nil // network does not exist
+	}
+	if _, err := r.runner.Run(ctx, Cmd{
+		Name: "podman",
+		Args: []string{"network", "rm", "-f", "--", netName},
+		Env:  env,
+	}); err != nil {
+		return fmt.Errorf("remove podman network %q: %w", netName, err)
+	}
+	return nil
+}
+
 // NetworkDirectives returns Quadlet [Container] Network= lines for rootless mode.
 func (r *Rootless) NetworkDirectives(app string, multiContainer bool) []string {
 	if multiContainer {
@@ -111,6 +158,34 @@ func (r *Rootless) PodmanNetworkArg(app string, multiContainer bool) string {
 		return "app_" + app + "_net"
 	}
 	return "pasta:--no-map-gw"
+}
+
+// ReleaseRunCmd wraps a one-off `podman run` release/migration hook in a transient
+// systemd user service (`systemd-run --user --quiet --wait --collect --pipe`).
+// When multiContainer is true, it declares native systemd Requires=/After= on the
+// app's Quadlet network service (`app_<app>_net-network.service`), matching .container units.
+func (r *Rootless) ReleaseRunCmd(app, unitName string, multiContainer bool, memLimit, cpuQuota string, podmanArgs []string) Cmd {
+	args := []string{"--user", "--quiet", "--wait", "--collect", "--pipe"}
+	if unitName != "" {
+		args = append(args, "--unit", unitName)
+	}
+	if multiContainer {
+		netSvc := "app_" + app + "_net-network.service"
+		args = append(args, "-p", "Requires="+netSvc, "-p", "After="+netSvc)
+	}
+	if memLimit != "" {
+		args = append(args, "-p", "MemoryMax="+memLimit)
+	}
+	if cpuQuota != "" {
+		args = append(args, "-p", "CPUQuota="+cpuQuota)
+	}
+	args = append(args, "--", "podman")
+	args = append(args, podmanArgs...)
+	return Cmd{
+		Name: "systemd-run",
+		Args: args,
+		Env:  r.Systemd().Env,
+	}
 }
 
 // BuildScopeArgs returns the systemd-run --user --scope prefix and podman build

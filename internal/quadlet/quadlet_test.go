@@ -83,7 +83,7 @@ command = "/app/server --port 8080"
 		"Network=pasta:--no-map-gw",
 		`Environment="GREETING=hello world 100%%"`,
 		`Environment="QUOTED=a\"b\\c"`,
-		"Exec=/app/server --port 8080",
+		`Entrypoint=["/bin/sh","-c","/app/server --port 8080"]`,
 	} {
 		if !strings.Contains(soloWeb, needle) {
 			t.Errorf("single-container web unit missing %q:\n%s", needle, soloWeb)
@@ -112,7 +112,7 @@ cpu = "200%"
 port = 3000
 volumes = ["uploads:/app/uploads"]
 [workers.default]
-command = "npm run worker"
+command = ["/app", "worker", "--concurrency=4"]
 [cron.cleanup]
 on_calendar = "*-*-* 03:00:00"
 command = "npm run cleanup"
@@ -166,7 +166,9 @@ image = "docker.io/library/redis:7-alpine"
 		"Network=app_api_net.network",
 		"PublishPort=127.0.0.1:18005:3000",
 		"LogDriver=k8s-file",
-		"PodmanArgs=--log-opt=path=/srv/sublet/telemetry/apps/api/web-green.log --log-opt=max-size=10mb",
+		"LogOpt=path=/srv/sublet/telemetry/apps/api/web-green.log",
+		"LogOpt=max-size=10mb",
+		"RestartSec=1s",
 		"UMask=0027",
 		"NoNewPrivileges=true",
 		"Environment=NODE_ENV=production",
@@ -228,11 +230,32 @@ image = "docker.io/library/redis:7-alpine"
 	if err := RemoveUnit(unitDir, "../escape.container"); err == nil {
 		t.Fatal("expected RemoveUnit to reject invalid filename")
 	}
+
+	// Verify SyncTargetUnits / ListTargetUnits split .timer units into SystemdDir and Quadlets into UnitDir.
+	qDir := filepath.Join(t.TempDir(), "containers", "systemd")
+	sDir := filepath.Join(t.TempDir(), "systemd", "user")
+	sdTarget := backend.SystemdTarget{UserMode: true, UnitDir: qDir, SystemdDir: sDir}
+	if _, err := SyncTargetUnits(sdTarget, "api", units, nil); err != nil {
+		t.Fatalf("SyncTargetUnits failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sDir, "app_api_cron-cleanup.timer")); err != nil {
+		t.Fatalf("expected .timer unit in SystemdDir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(qDir, "app_api_cron-cleanup.timer")); !os.IsNotExist(err) {
+		t.Fatalf(".timer unit must NOT be placed in Quadlet UnitDir, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(qDir, "app_api_cron-cleanup.container")); err != nil {
+		t.Fatalf("expected .container unit in Quadlet UnitDir: %v", err)
+	}
+	allListed, err := ListTargetUnits(sdTarget, "api")
+	if err != nil || !slices.Contains(allListed, "app_api_cron-cleanup.timer") || !slices.Contains(allListed, "app_api_web-green.container") {
+		t.Fatalf("ListTargetUnits = (%v, %v)", allListed, err)
+	}
 }
 
 func TestSystemdWriterRejectsTrailingBackslash(t *testing.T) {
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: "/home/sublet-runtime"})
-	m, err := manifest.Parse([]byte("app = \"ok\"\ndomains = [\"ok.example.com\"]\n[web]\nport = 3000\ncommand = \"run \\\\\"\n"))
+	m, err := manifest.Parse([]byte("app = \"ok\"\ndomains = [\"ok.example.com\"]\n[web]\nport = 3000\n[addons.redis]\nimage = \"docker.io/library/redis:7-alpine\"\ncommand = \"run \\\\\"\n"))
 	if err != nil {
 		t.Fatal(err)
 	}

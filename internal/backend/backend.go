@@ -2,6 +2,7 @@ package backend
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -56,9 +57,15 @@ func (ExecRunner) Run(ctx context.Context, c Cmd) (Result, error) {
 
 // SystemdTarget captures mode-specific systemd invocation details.
 type SystemdTarget struct {
-	UserMode bool
-	UnitDir  string
-	Env      []string
+	UserMode   bool
+	UnitDir    string // Quadlet unit files (.container, .network)
+	SystemdDir string // Native systemd unit files (.timer); falls back to UnitDir when empty
+	Env        []string
+}
+
+// TimerDir returns the directory where native systemd .timer units are installed.
+func (t SystemdTarget) TimerDir() string {
+	return cmp.Or(t.SystemdDir, t.UnitDir)
 }
 
 // SystemctlCmd constructs a systemctl command for this target.
@@ -88,7 +95,10 @@ type Backend interface {
 	Systemd() SystemdTarget
 	UIDOffsetForApp(appID int) int
 	ChownVolume(ctx context.Context, hostPath string, appUID, appGID, uidOffset int) error
+	PurgeVolumeDir(ctx context.Context, hostPath string) error
+	RemoveNetwork(ctx context.Context, app string) error
 	NetworkDirectives(app string, multiContainer bool) []string
 	PodmanNetworkArg(app string, multiContainer bool) string
+	ReleaseRunCmd(app, unitName string, multiContainer bool, memLimit, cpuQuota string, podmanArgs []string) Cmd
 	BuildScopeArgs(memLimit, cpuQuota string) []string
 }
