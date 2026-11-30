@@ -22,7 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [1/7] Building v0.1.0 and v0.1.1 linux/amd64 .deb packages..."
+echo "==> [1/8] Building v0.1.0 and v0.1.1 linux/amd64 .deb packages..."
 (
   cd "$ROOT_DIR"
   STAGE="${WORK_DIR}/stage"
@@ -40,7 +40,7 @@ echo "==> [1/7] Building v0.1.0 and v0.1.1 linux/amd64 .deb packages..."
   (cd "$STAGE" && VERSION=0.1.1 "$NFPM" package --config packaging/nfpm.yaml --packager deb --target "${WORK_DIR}/debs")
 )
 
-echo "==> [2/7] Installing v0.1.0 .deb on ${SUBLET_VM} and verifying doctor --probe..."
+echo "==> [2/8] Installing v0.1.0 .deb on ${SUBLET_VM} and verifying doctor --probe..."
 scp -q "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" "${WORK_DIR}/debs/sublet_0.1.1_amd64.deb" "${SUBLET_VM}:/tmp/"
 ssh "$SUBLET_VM" 'set -eu
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --allow-downgrades /tmp/sublet_0.1.0_amd64.deb
@@ -48,7 +48,7 @@ ssh "$SUBLET_VM" 'set -eu
   echo "    [OK] v0.1.0 installed and doctor --probe passed"
 '
 
-echo "==> [3/7] Deploying multi-container + egress-enabled app (${APP_NAME}) and verifying diagnose..."
+echo "==> [3/8] Deploying multi-container + egress-enabled app (${APP_NAME}) and verifying diagnose..."
 ssh "$SUBLET_VM" "set -eu
   cd /tmp
   sudo -u sublet-runtime -- sublet rm --purge-data '${APP_NAME}' >/dev/null 2>&1 || true
@@ -132,7 +132,7 @@ EOF
   echo \"    [OK] deployed multi-container + egress v1 and verified diagnose + response: \$BODY\"
 "
 
-echo "==> [4/7] Restarting & reloading nftables.service -> verifying sublet-nftables keeps egress blocked..."
+echo "==> [4/8] Restarting & reloading nftables.service -> verifying sublet-nftables keeps egress blocked..."
 ssh "$SUBLET_VM" 'set -eu
   sudo systemctl restart nftables.service
   sudo systemctl reload nftables.service || true
@@ -141,7 +141,7 @@ ssh "$SUBLET_VM" 'set -eu
   echo "    [OK] inet sublet_egress survived nftables restart/reload"
 '
 
-echo "==> [5/7] Upgrading sublet .deb v0.1.0 -> v0.1.1..."
+echo "==> [5/8] Upgrading sublet .deb v0.1.0 -> v0.1.1..."
 ssh "$SUBLET_VM" "set -eu
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall /tmp/sublet_0.1.1_amd64.deb
   test \"\$(sublet version)\" = \"sublet 0.1.1\"
@@ -150,7 +150,7 @@ ssh "$SUBLET_VM" "set -eu
   echo \"    [OK] upgraded to 0.1.1 with live app untouched\"
 "
 
-echo "==> [6/7] Rebooting ${SUBLET_VM} and waiting for SSH recovery..."
+echo "==> [6/8] Rebooting ${SUBLET_VM} and waiting for SSH recovery..."
 ssh "$SUBLET_VM" 'sudo nohup sh -c "sleep 1 && reboot" >/dev/null 2>&1 &' || true
 sleep 5
 for i in $(seq 1 60); do
@@ -165,7 +165,7 @@ for i in $(seq 1 60); do
 done
 echo "    [OK] VM back online after reboot"
 
-echo "==> [7/7] Verifying post-reboot linger auto-boot, doctor --probe, diagnose, egress block, and blue/green v2 deploy..."
+echo "==> [7/8] Verifying post-reboot linger auto-boot, doctor --probe, diagnose, egress block, and blue/green v2 deploy..."
 ssh "$SUBLET_VM" "set -eu
   cd /tmp
   for i in \$(seq 1 20); do
@@ -215,6 +215,15 @@ EOF
   rm -f /tmp/sublet_0.1.0_amd64.deb /tmp/sublet_0.1.1_amd64.deb
   echo \"    [OK] post-reboot recovery, doctor --probe, multi-container + egress diagnose, and v2 blue/green deploy PASSED\"
 "
+
+echo "==> [8/8] Downgrading sublet .deb back to v0.1.0 on ${SUBLET_VM}..."
+scp -q "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" "${SUBLET_VM}:/tmp/"
+ssh "$SUBLET_VM" 'set -eu
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --allow-downgrades /tmp/sublet_0.1.0_amd64.deb
+  test "$(sublet version)" = "sublet 0.1.0"
+  rm -f /tmp/sublet_0.1.0_amd64.deb
+  echo "    [OK] downgraded back to 0.1.0"
+'
 
 echo ""
 echo "VM lifecycle upgrade + firewall-restart + reboot E2E test PASSED!"
