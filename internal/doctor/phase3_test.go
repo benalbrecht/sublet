@@ -118,6 +118,58 @@ func TestDoctorNewHostChecksDriftAppArmorDiskFirewallAndNFTUIDs(t *testing.T) {
 	}
 }
 
+func TestDoctorAppArmorTargetedProfiles(t *testing.T) {
+	t.Run("ok when podman profile and sublet-podman-signal drop-in exist", func(t *testing.T) {
+		d := healthyDoctor()
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			if p == "/proc/sys/kernel/apparmor_restrict_unprivileged_userns" {
+				return []byte("1\n"), nil
+			}
+			return origRead(p)
+		}
+		origStat := d.Stat
+		d.Stat = func(p string) (os.FileInfo, error) {
+			switch p {
+			case "/etc/apparmor.d/podman",
+				"/etc/apparmor.d/usr.bin.pasta",
+				"/etc/apparmor.d/abstractions/base.d/sublet-podman-signal":
+				return fakeFileInfo{mode: 0o644}, nil
+			}
+			return origStat(p)
+		}
+		chk := d.checkAppArmorUserns()
+		if chk.Status != StatusOK {
+			t.Fatalf("apparmor-userns = %+v, want OK", chk)
+		}
+	})
+
+	t.Run("warns when pasta profile exists without sublet-podman-signal drop-in", func(t *testing.T) {
+		d := healthyDoctor()
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			if p == "/proc/sys/kernel/apparmor_restrict_unprivileged_userns" {
+				return []byte("1\n"), nil
+			}
+			return origRead(p)
+		}
+		origStat := d.Stat
+		d.Stat = func(p string) (os.FileInfo, error) {
+			switch p {
+			case "/etc/apparmor.d/podman", "/etc/apparmor.d/usr.bin.pasta":
+				return fakeFileInfo{mode: 0o644}, nil
+			case "/etc/apparmor.d/abstractions/base.d/sublet-podman-signal":
+				return nil, os.ErrNotExist
+			}
+			return origStat(p)
+		}
+		chk := d.checkAppArmorUserns()
+		if chk.Status != StatusWarn || !strings.Contains(chk.Message, "sublet-podman-signal") {
+			t.Fatalf("apparmor-userns = %+v, want warn mentioning sublet-podman-signal", chk)
+		}
+	})
+}
+
 func TestDoctorLiveProbesRootAndUnprivileged(t *testing.T) {
 	d := healthyDoctor()
 	d.Probe = true

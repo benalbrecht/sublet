@@ -112,3 +112,10 @@ if [ -d /run/systemd/system ]; then
   systemctl enable nftables >/dev/null 2>&1 || true
   systemctl enable --now sublet-nftables.service >/dev/null 2>&1 || true
 fi
+
+# 7. Reload pasta's AppArmor profile (when AppArmor is active) so Ubuntu's named
+#    podman profile can cleanly signal pasta during container teardown via
+#    /etc/apparmor.d/abstractions/base.d/sublet-podman-signal.
+if [ -d /sys/kernel/security/apparmor ] && [ -f /etc/apparmor.d/usr.bin.pasta ] && command -v apparmor_parser >/dev/null 2>&1; then
+  apparmor_parser -r /etc/apparmor.d/usr.bin.pasta >/dev/null 2>&1 || true
+fi

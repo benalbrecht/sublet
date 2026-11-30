@@ -118,7 +118,22 @@ func (d *Doctor) checkAppArmorUserns() CheckResult {
 
 	if raw, err := d.ReadFile("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"); err == nil {
 		if strings.TrimSpace(string(raw)) == "1" {
-			warnings = append(warnings, "kernel.apparmor_restrict_unprivileged_userns=1 (Ubuntu AppArmor restricts unprivileged userns; verify with `sudo sublet doctor --probe`)")
+			_, podmanProfErr := d.Stat("/etc/apparmor.d/podman")
+			_, pastaProfErr := d.Stat("/etc/apparmor.d/usr.bin.pasta")
+			_, sigDropInErr := d.Stat("/etc/apparmor.d/abstractions/base.d/sublet-podman-signal")
+			switch {
+			case podmanProfErr != nil:
+				warnings = append(warnings, "kernel.apparmor_restrict_unprivileged_userns=1 without /etc/apparmor.d/podman (verify with `sudo sublet doctor --probe`)")
+			case pastaProfErr == nil && sigDropInErr != nil:
+				warnings = append(warnings, "AppArmor /etc/apparmor.d/usr.bin.pasta is present without /etc/apparmor.d/abstractions/base.d/sublet-podman-signal (podman SIGTERM to pasta may be denied during teardown)")
+			}
+			if len(warnings) == 0 {
+				return CheckResult{
+					Name:    "apparmor-userns",
+					Status:  StatusOK,
+					Message: "unprivileged user namespaces restricted by AppArmor with podman/pasta profiles active",
+				}
+			}
 		}
 	}
 
@@ -127,7 +142,7 @@ func (d *Doctor) checkAppArmorUserns() CheckResult {
 			Name:    "apparmor-userns",
 			Status:  StatusWarn,
 			Message: strings.Join(warnings, "; "),
-			Hint:    "verify `podman unshare true` works for sublet-runtime and sublet-builder via `sudo sublet doctor --probe`, or set `kernel.apparmor_restrict_unprivileged_userns=0`",
+			Hint:    "verify `podman unshare true` via `sudo sublet doctor --probe`; keep userns=1 and install targeted AppArmor profiles (reinstall `sublet` for /etc/apparmor.d/abstractions/base.d/sublet-podman-signal) rather than disabling AppArmor globally",
 		}
 	}
 	return CheckResult{
