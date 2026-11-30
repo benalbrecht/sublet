@@ -216,10 +216,24 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 		return
 	}
 
+	// 1. Live container hardening check: NoNewPrivs=1 and CapEff=0 inside the deployed web container.
+	capsReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/caps", meta.ActivePort()), nil)
+	capsResp, capsErr := healthClient.Do(capsReq)
+	if capsErr != nil {
+		e.recordFailure(batch, "hardening_caps_err", "failed to fetch /caps on %s: %v", appA, capsErr)
+	} else {
+		capsBody, _ := io.ReadAll(capsResp.Body)
+		_ = capsResp.Body.Close()
+		capsStr := strings.TrimSpace(string(capsBody))
+		if capsResp.StatusCode != http.StatusOK || !strings.Contains(capsStr, "NoNewPrivs=1") || !strings.Contains(capsStr, "CapEff=0000000000000000") {
+			e.recordFailure(batch, "hardening_caps", "live container %s failed NoNewPrivs/CapEff check: status=%d body=%q", appA, capsResp.StatusCode, capsStr)
+		}
+	}
+
 	otherOffset := meta.UIDOffset + 65536
 	img := e.fixtures.imageV1
 
-	// 1. Cross-app volume EACCES (even as container root UID 0 in disjoint slice).
+	// 2. Cross-app volume EACCES (even as container root UID 0 in disjoint slice).
 	volOut, volErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
 		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /srv/sublet/apps/%s/volumes/data:/stolen:ro %s read /stolen/marker.txt`,
 		otherOffset, otherOffset, appA, img,
@@ -228,12 +242,13 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 		e.recordFailure(batch, "isolation_volume", "cross-app volume read was not denied (err=%v): %s %s", err, volOut, volErr)
 	}
 
-	// 2. Blocked network targets: loopback SSRF, host gw, RFC1918 LAN, IPv6 ULA & link-local.
+	// 3. Blocked network targets: app loopback SSRF, Traefik loopback API (18000), host gw, RFC1918 LAN, IPv6 ULA & link-local.
 	targets := []struct {
 		name string
 		addr string
 	}{
 		{"loopback_ssrf", fmt.Sprintf("127.0.0.1:%d", meta.ActivePort())},
+		{"traefik_api", "127.0.0.1:18000"},
 		{"host_gw", "169.254.1.2:22"},
 		{"rfc1918_lan", "192.168.0.1:80"},
 		{"ipv6_ula", "[fc00::1]:80"},
@@ -250,7 +265,7 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 		}
 	}
 
-	// 3. Positive DNS control: DNS resolution via host port-53 still works.
+	// 4. Positive DNS control: DNS resolution via host port-53 still works.
 	dnsOut, dnsErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
 		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw %s dns localhost`,
 		otherOffset, otherOffset, img,
@@ -258,6 +273,155 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 	if err != nil || !strings.Contains(dnsOut, "DNS_OK:") {
 		e.recordFailure(batch, "isolation_dns_pos", "positive DNS check failed (err=%v): %s %s", err, dnsOut, dnsErr)
 	}
+
+	// 5. Egress UDS SO_PEERCRED check: if sublet-egress sni.sock exists, an unauthorized UID slice must be denied.
+	if sockOut, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-egress/sni.sock && echo yes || true`); strings.TrimSpace(sockOut) == "yes" {
+		udsOut, udsErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /run/sublet-egress/sni.sock:/sni.sock:rw %s uds-dial /sni.sock`,
+			otherOffset, otherOffset, img,
+		))
+		if err == nil || !strings.Contains(udsOut+udsErr, "UDS_DENIED:") {
+			e.recordFailure(batch, "isolation_egress_sopeercred",
+				"unauthorized UID slice was not denied on /run/sublet-egress/sni.sock (err=%v): %s %s", err, udsOut, udsErr)
+		}
+	}
+}
+
+// checkVolumeDurability verifies appA's /data/marker.txt still contains the original
+// batch-init marker after all deploy/rollback/recreate/nemesis churn in the batch.
+func (e *soakEnv) checkVolumeDurability(ctx context.Context, batch int, appA, wantMarker string) {
+	meta, ok, err := e.readMeta(ctx, appA)
+	if err != nil || !ok || meta.ActivePort() < 18000 || (meta.Status != "running" && meta.Status != "maintenance") {
+		return
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/vol", meta.ActivePort()), nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		e.recordFailure(batch, "volume_durability_err", "GET /vol on %s failed: %v", appA, err)
+		return
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	got := strings.TrimSpace(string(body))
+	if resp.StatusCode != http.StatusOK || got != wantMarker {
+		e.recordFailure(batch, "volume_durability", "volume marker on %s drifted: status=%d got=%q want=%q", appA, resp.StatusCode, got, wantMarker)
+	}
+}
+
+// checkSecurityBoundaries verifies Traefik loopback API narrow-rule enforcement and
+// 3-user OS privilege separation (sublet-builder / sublet-ingress) under churn.
+func (e *soakEnv) checkSecurityBoundaries(ctx context.Context, batch int, appA string) {
+	e.metrics.SecurityChecks.Add(1)
+
+	// 1. 3-user privilege separation probes.
+	if _, _, err := e.runAs(ctx, "sublet-builder", "", "cat", filepath.Join("/srv/sublet/apps", appA, "meta.toml")); err == nil {
+		e.recordFailure(batch, "privsep_builder_meta", "sublet-builder unexpectedly read %s meta.toml", appA)
+	}
+	if _, _, err := e.runAs(ctx, "sublet-builder", "", "cat", filepath.Join("/srv/sublet/apps", appA, "volumes/data/marker.txt")); err == nil {
+		e.recordFailure(batch, "privsep_builder_vol", "sublet-builder unexpectedly read %s volume marker", appA)
+	}
+	if _, _, err := e.runAs(ctx, "sublet-ingress", "", "cat", filepath.Join("/srv/sublet/apps", appA, "meta.toml")); err == nil {
+		e.recordFailure(batch, "privsep_ingress_meta", "sublet-ingress unexpectedly read %s meta.toml", appA)
+	}
+	if _, _, err := e.runAs(ctx, "sublet-ingress", "", "touch", "/srv/sublet/traefik/apps.d/.soak-ingress-write-test"); err == nil {
+		_, _, _ = e.runAs(ctx, "root", "", "rm", "-f", "/srv/sublet/traefik/apps.d/.soak-ingress-write-test")
+		e.recordFailure(batch, "privsep_ingress_write", "sublet-ingress unexpectedly wrote into /srv/sublet/traefik/apps.d/")
+	}
+	if cfgExists, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -f /etc/sublet/egress.toml && echo yes || true`); strings.TrimSpace(cfgExists) == "yes" {
+		if _, _, err := e.runAs(ctx, "sublet-builder", "", "cat", "/etc/sublet/egress.toml"); err == nil {
+			e.recordFailure(batch, "privsep_builder_egress_cfg", "sublet-builder unexpectedly read /etc/sublet/egress.toml")
+		}
+		if _, _, err := e.runAs(ctx, "sublet-ingress", "", "cat", "/etc/sublet/egress.toml"); err == nil {
+			e.recordFailure(batch, "privsep_ingress_egress_cfg", "sublet-ingress unexpectedly read /etc/sublet/egress.toml")
+		}
+	}
+
+	// 2. Traefik loopback API narrow-rule enforcement (127.0.0.1:18000).
+	client := &http.Client{Timeout: 2 * time.Second}
+	meta, ok, _ := e.readMeta(ctx, appA)
+	if ok && meta.ActiveSlot != "" && (meta.Status == "running" || meta.Status == "maintenance") {
+		apiReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:18000/api/http/routers/app-%s@file", appA), nil)
+		resp, err := client.Do(apiReq)
+		if err != nil {
+			return // loopback API not enabled on this host
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		wantSvc := fmt.Sprintf(`"service":"app-%s-%s"`, appA, meta.ActiveSlot)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), wantSvc) {
+			e.recordFailure(batch, "traefik_api_slot", "GET /api/http/routers/app-%s@file status=%d body=%q want %s", appA, resp.StatusCode, string(body), wantSvc)
+		}
+		// Disallowed endpoints and methods must all return 404.
+		blockedPaths := []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/api/rawdata"},
+			{http.MethodGet, "/api/overview"},
+			{http.MethodGet, "/api/http/routers"},
+			{http.MethodGet, "/api/http/services"},
+			{http.MethodGet, "/dashboard/"},
+			{http.MethodGet, "/debug/pprof/"},
+			{http.MethodPost, fmt.Sprintf("/api/http/routers/app-%s@file", appA)},
+		}
+		for _, bp := range blockedPaths {
+			req, _ := http.NewRequestWithContext(ctx, bp.method, "http://127.0.0.1:18000"+bp.path, nil)
+			r, rErr := client.Do(req)
+			if rErr != nil {
+				continue
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			_ = r.Body.Close()
+			if r.StatusCode != http.StatusNotFound {
+				e.recordFailure(batch, "traefik_api_exposed", "Traefik loopback API allowed %s %s (status=%d, want 404)", bp.method, bp.path, r.StatusCode)
+			}
+		}
+	}
+}
+
+// checkAdversarialInputs throws hostile manifests and CLI arguments at the real sublet
+// binary and asserts every injection/traversal attempt is rejected without harming live apps.
+func (e *soakEnv) checkAdversarialInputs(ctx context.Context, batch int, liveApp string) {
+	e.metrics.AdversarialChecks.Add(1)
+	hostileManifests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			"app_traversal",
+			"app = \"../evil\"\ndomains = [\"evil.sublet.test\"]\n[web]\nport = 3000\n",
+		},
+		{
+			"app_reserved_prefix",
+			"app = \"_internal\"\ndomains = [\"int.sublet.test\"]\n[web]\nport = 3000\n",
+		},
+		{
+			"volume_traversal",
+			fmt.Sprintf("app = %q\ndomains = [\"%s.sublet.test\"]\n[web]\nport = 3000\nvolumes = [\"../../etc:/stolen\"]\n", liveApp, liveApp),
+		},
+		{
+			"domain_rule_injection",
+			fmt.Sprintf("app = %q\ndomains = [\"a.sublet.test`) || PathPrefix(`/\"]\n[web]\nport = 3000\n", liveApp),
+		},
+		{
+			"env_directive_injection",
+			fmt.Sprintf("app = %q\ndomains = [\"%s.sublet.test\"]\n[env]\n\"FOO\\nExecStart\" = \"/bin/sh\"\n[web]\nport = 3000\n", liveApp, liveApp),
+		},
+	}
+	for _, tc := range hostileManifests {
+		if _, _, err := e.runAs(ctx, "sublet-runtime", tc.raw,
+			e.subletBin, "_server", "deploy", "--local", "--image", e.fixtures.imageV1, "--git-sha", "adv"); err == nil {
+			e.recordFailure(batch, "adversarial_accepted", "hostile manifest %q was unexpectedly accepted", tc.name)
+		}
+	}
+	if _, _, err := e.runAs(ctx, "sublet-runtime", "", e.subletBin, "rm", "../"+liveApp); err == nil {
+		e.recordFailure(batch, "adversarial_rm_traversal", "hostile `sublet rm ../%s` unexpectedly succeeded", liveApp)
+	}
+	if _, _, err := e.runAs(ctx, "sublet-runtime", "", e.subletBin, "secret", "set", liveApp, "BAD-KEY=1"); err == nil {
+		e.recordFailure(batch, "adversarial_secret_key", "hostile secret key BAD-KEY unexpectedly succeeded")
+	}
+	e.checkAppConsistency(ctx, batch, liveApp)
 }
 
 // checkZeroLeaks verifies no soak-* containers, secrets, networks, units, routes, stages, or app dirs remain
@@ -300,6 +464,12 @@ func (e *soakEnv) checkZeroLeaks(ctx context.Context, batch int, apps []string) 
 			fmt.Sprintf(`test -d /srv/sublet/apps/%s && echo exists || true`, app))
 		if strings.TrimSpace(out) != "" {
 			e.recordFailure(batch, "leak_app_dir", "leaked /srv/sublet/apps/%s after --purge-data", app)
+		}
+		// Stale egress uidmap.json entry (prevents recycled app IDs inheriting old egress authorization)
+		out, _, _ = e.runAs(ctx, "root", "", "bash", "-c",
+			fmt.Sprintf(`test -f /srv/sublet/egress/uidmap.json && grep -F %q /srv/sublet/egress/uidmap.json || true`, fmt.Sprintf(`"app":%q`, app)))
+		if strings.TrimSpace(out) != "" {
+			e.recordFailure(batch, "leak_egress_uidmap", "purged app %s still referenced in /srv/sublet/egress/uidmap.json", app)
 		}
 	}
 
