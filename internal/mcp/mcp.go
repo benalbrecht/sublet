@@ -272,15 +272,20 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs jsontext.Val
 		if err != nil {
 			return errRes(err)
 		}
+		live := deploy.QueryLiveStatus(ctx, s.Engine.Backend.Systemd(), s.Engine.Runner, apps)
 		type appStatus struct {
-			App         string          `json:"app"`
-			ID          int             `json:"id"`
-			Status      state.AppStatus `json:"status"`
-			ActiveSlot  state.Slot      `json:"active_slot"`
-			ActivePort  int             `json:"active_port"`
-			ActiveImage string          `json:"active_image,omitempty"`
-			Maintenance bool            `json:"maintenance"`
-			SecretKeys  []string        `json:"secret_keys"`
+			App          string          `json:"app"`
+			ID           int             `json:"id"`
+			Status       state.AppStatus `json:"status"`
+			LiveState    string          `json:"live_state"`
+			LiveSubState string          `json:"live_sub_state,omitempty"`
+			LiveDisplay  string          `json:"live_display"`
+			Drifted      bool            `json:"drifted"`
+			ActiveSlot   state.Slot      `json:"active_slot"`
+			ActivePort   int             `json:"active_port"`
+			ActiveImage  string          `json:"active_image,omitempty"`
+			Maintenance  bool            `json:"maintenance"`
+			SecretKeys   []string        `json:"secret_keys"`
 		}
 		out := make([]appStatus, 0, len(apps))
 		for _, a := range apps {
@@ -288,15 +293,20 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs jsontext.Val
 			if keys == nil {
 				keys = []string{}
 			}
+			ls := live[a.App]
 			out = append(out, appStatus{
-				App:         a.App,
-				ID:          a.ID,
-				Status:      a.EffectiveStatus(),
-				ActiveSlot:  a.ActiveSlot,
-				ActivePort:  a.ActivePort(),
-				ActiveImage: a.ActiveImage,
-				Maintenance: a.Maintenance,
-				SecretKeys:  keys,
+				App:          a.App,
+				ID:           a.ID,
+				Status:       a.EffectiveStatus(),
+				LiveState:    cmp.Or(ls.Active, "unknown"),
+				LiveSubState: ls.Sub,
+				LiveDisplay:  cmp.Or(ls.Display, "unknown"),
+				Drifted:      ls.Drifted,
+				ActiveSlot:   a.ActiveSlot,
+				ActivePort:   a.ActivePort(),
+				ActiveImage:  a.ActiveImage,
+				Maintenance:  a.Maintenance,
+				SecretKeys:   keys,
 			})
 		}
 		return okJSON(out)

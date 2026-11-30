@@ -52,6 +52,7 @@ const (
 	StatusRunning     AppStatus = "running"
 	StatusMaintenance AppStatus = "maintenance"
 	StatusStopped     AppStatus = "stopped"
+	StatusFailed      AppStatus = "failed"
 )
 
 // Meta stores immutable per-app allocations plus active slot, status, and secret versions.
@@ -125,7 +126,7 @@ func (tx *AppTx) Created() bool { return tx.created }
 
 // Open opens (creating if necessary) the Sublet state directory under an *os.Root.
 func Open(baseDir string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Join(baseDir, "apps"), 0o750); err != nil {
+	if err := os.MkdirAll(filepath.Join(baseDir, "apps", ".locks"), 0o750); err != nil {
 		return nil, fmt.Errorf("create apps dir: %w", err)
 	}
 	root, err := os.OpenRoot(baseDir)
@@ -185,6 +186,13 @@ func (s *Store) acquireLock(relPath string) (*flockHandle, error) {
 	return &flockHandle{file: f}, nil
 }
 
+// appLockRelPath stores per-app lock files outside apps/<app>/ so RemoveAll("apps/<app>")
+// never unlinks an in-use lock inode and concurrent lockers never re-create files inside a
+// directory being purged (eliminating both the POSIX flock+unlink inode race and ENOTEMPTY).
+func appLockRelPath(app string) string {
+	return filepath.Join("apps", ".locks", app+".lock")
+}
+
 // WithExistingApp acquires the per-app exclusive flock for an already allocated app
 // (never creating apps/<app> for typos or nonexistent apps) and runs fn with *AppTx.
 func (s *Store) WithExistingApp(app string, fn func(tx *AppTx) error) error {
@@ -195,7 +203,7 @@ func (s *Store) WithExistingApp(app string, fn func(tx *AppTx) error) error {
 	if _, err := s.root.Stat(metaPath); err != nil {
 		return err
 	}
-	lock, err := s.acquireLock(filepath.Join("apps", app, ".lock"))
+	lock, err := s.acquireLock(appLockRelPath(app))
 	if err != nil {
 		return err
 	}
@@ -214,21 +222,29 @@ func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func
 	if err := validate.AppName(app); err != nil {
 		return err
 	}
-	_, created, err := s.ensureApp(app, uidOffsetFn)
-	if err != nil {
-		return err
+	for {
+		_, created, err := s.ensureApp(app, uidOffsetFn)
+		if err != nil {
+			return err
+		}
+		lock, err := s.acquireLock(appLockRelPath(app))
+		if err != nil {
+			return err
+		}
+		meta, err := s.LoadMeta(app)
+		if err != nil {
+			_ = lock.unlock()
+			if errors.Is(err, os.ErrNotExist) {
+				// A concurrent PurgeApp/WithPurgingApp deleted apps/<app> before we acquired
+				// the per-app lock; loop and re-allocate cleanly.
+				continue
+			}
+			return err
+		}
+		fnErr := fn(&AppTx{store: s, app: app, meta: meta, created: created})
+		_ = lock.unlock()
+		return fnErr
 	}
-	lock, err := s.acquireLock(filepath.Join("apps", app, ".lock"))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = lock.unlock() }()
-
-	meta, err := s.LoadMeta(app)
-	if err != nil {
-		return err
-	}
-	return fn(&AppTx{store: s, app: app, meta: meta, created: created})
 }
 
 func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool, error) {
@@ -431,6 +447,44 @@ func (s *Store) ListApps() ([]*Meta, error) {
 	return out, nil
 }
 
+// WithPurgingApp holds .alloc.lock and then apps/<app>/.lock across fn and the subsequent
+// deletion of apps/<app>. This closes any window between app teardown (stopping units,
+// purging volume dirs) and deleting apps/<app> where a concurrent deploy or secret set
+// could recreate state that would then be wiped. If fn returns an error, apps/<app> is
+// preserved untouched so the operator can retry.
+func (s *Store) WithPurgingApp(app string, fn func(tx *AppTx) error) error {
+	if err := validate.AppName(app); err != nil {
+		return err
+	}
+	allocLock, err := s.acquireLock(filepath.Join("apps", ".alloc.lock"))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = allocLock.unlock() }()
+
+	metaPath := filepath.Join("apps", app, "meta.toml")
+	if _, err := s.root.Stat(metaPath); err != nil {
+		return err
+	}
+	appLock, err := s.acquireLock(appLockRelPath(app))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = appLock.unlock() }()
+
+	meta, err := s.LoadMeta(app)
+	if err != nil {
+		return err
+	}
+	if err := fn(&AppTx{store: s, app: app, meta: meta}); err != nil {
+		return err
+	}
+	if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
+		return fmt.Errorf("purge app %q: %w", app, err)
+	}
+	return nil
+}
+
 // PurgeApp deletes apps/<app> (including volumes and state) inside *os.Root under .alloc.lock
 // so purging can never race with a concurrent EnsureApp allocation.
 func (s *Store) PurgeApp(app string) error {
@@ -446,11 +500,13 @@ func (s *Store) PurgeApp(app string) error {
 	if _, err := s.root.Stat(filepath.Join("apps", app)); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	// Hold the per-app lock (if present) across RemoveAll while under .alloc.lock so any
+	// Hold the per-app lock across RemoveAll while under .alloc.lock so any
 	// in-flight per-app transaction completes first and no WithExistingApp can enter mid-delete.
-	if appLock, err := s.acquireLock(filepath.Join("apps", app, ".lock")); err == nil {
-		defer func() { _ = appLock.unlock() }()
+	appLock, err := s.acquireLock(appLockRelPath(app))
+	if err != nil {
+		return err
 	}
+	defer func() { _ = appLock.unlock() }()
 	if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
 		return fmt.Errorf("purge app %q: %w", app, err)
 	}

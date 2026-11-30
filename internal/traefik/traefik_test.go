@@ -71,6 +71,17 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 		t.Fatalf("unexpected maintenance yaml:\n%s", maintRaw)
 	}
 
+	// Seed an orphaned atomicfile temp file for myapp and another app; RemoveApp must remove
+	// only myapp's route and temp file while leaving other apps untouched.
+	orphanSelf := filepath.Join(dir, ".myapp.yml.tmp.9999.1")
+	orphanOther := filepath.Join(dir, ".other.yml.tmp.9999.1")
+	if err := os.WriteFile(orphanSelf, []byte("partial"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(orphanOther, []byte("partial"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := w.RemoveApp("myapp"); err != nil {
 		t.Fatalf("RemoveApp failed: %v", err)
 	}
@@ -79,6 +90,12 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("expected route file removed")
+	}
+	if _, err := os.Stat(orphanSelf); !os.IsNotExist(err) {
+		t.Fatal("expected orphaned temp file for myapp removed")
+	}
+	if _, err := os.Stat(orphanOther); err != nil {
+		t.Fatal("sibling app temp file should not be removed by RemoveApp(myapp)")
 	}
 
 	// Reject invalid RouteConfigs.

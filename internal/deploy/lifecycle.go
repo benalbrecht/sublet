@@ -64,8 +64,11 @@ func (e *Engine) SetMaintenance(ctx context.Context, app string, on bool) error 
 		if meta.ActiveImage == "" {
 			return fmt.Errorf("app %q has not been deployed yet", app)
 		}
-		if meta.EffectiveStatus() == state.StatusStopped {
+		switch meta.EffectiveStatus() {
+		case state.StatusStopped:
 			return fmt.Errorf("app %q is stopped (run `sublet start %s` first)", app, app)
+		case state.StatusFailed:
+			return fmt.Errorf("app %q is in failed state (redeploy a fix or run `sublet rollback %s`)", app, app)
 		}
 		raw, err := tx.LoadManifest()
 		if err != nil {
@@ -145,6 +148,12 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 		}
 
 		sd := e.Backend.Systemd()
+		if meta.EffectiveStatus() == state.StatusFailed {
+			return fmt.Errorf("app %q is in failed state with no active web unit on disk; redeploy a fix or run `sublet rollback %s`", app, app)
+		}
+		if rawUnit, uErr := quadlet.ReadUnit(sd.UnitDir, quadlet.WebUnitFile(m.App, meta.ActiveSlot)); uErr != nil || len(rawUnit) == 0 {
+			return fmt.Errorf("app %q has no active web unit (%s) on disk; redeploy a fix or run `sublet rollback %s`", app, quadlet.WebUnitFile(m.App, meta.ActiveSlot), app)
+		}
 		for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
 			if err := e.resetAndStart(ctx, sd, "start", quadlet.AddonServiceName(m.App, name)); err != nil {
 				return fmt.Errorf("start addon %q: %w", name, err)

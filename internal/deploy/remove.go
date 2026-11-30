@@ -41,7 +41,7 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		}
 	}()
 
-	err := e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
+	teardown := func(tx *state.AppTx) error {
 		meta := tx.Meta()
 		ev.SlotFrom = string(meta.ActiveSlot)
 		ev.Image = meta.ActiveImage
@@ -84,23 +84,26 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		if err := tx.SaveMeta(meta); err != nil {
 			return fail("state", err)
 		}
+		if purgeData {
+			volDir := filepath.Join(e.Store.BaseDir(), "apps", app, "volumes")
+			if err := e.Backend.PurgeVolumeDir(ctx, volDir); err != nil {
+				return fail("state", err)
+			}
+		}
 		return nil
-	})
+	}
+
+	var err error
+	if purgeData {
+		err = e.Store.WithPurgingApp(app, teardown)
+	} else {
+		err = e.Store.WithExistingApp(app, teardown)
+	}
 	if err != nil {
 		if ev.ErrorStage == "" {
 			return fail("state", err)
 		}
 		return err
-	}
-
-	if purgeData {
-		volDir := filepath.Join(e.Store.BaseDir(), "apps", app, "volumes")
-		if err := e.Backend.PurgeVolumeDir(ctx, volDir); err != nil {
-			return fail("state", err)
-		}
-		if err := e.Store.PurgeApp(app); err != nil {
-			return fail("state", err)
-		}
 	}
 
 	if e.OnDomainsChanged != nil {

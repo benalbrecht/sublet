@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"path/filepath"
@@ -57,14 +59,21 @@ type Engine struct {
 	Backend          backend.Backend
 	Runner           backend.Runner
 	Secrets          *secrets.Manager
-	HTTPClient       *http.Client
-	PollInterval     time.Duration
-	CutoverDelay     time.Duration // wait after writing Traefik YAML before stopping old blue/green slot (default 500ms; negative disables)
-	HealthURLFunc    func(port int, healthPath string) string
-	OnDomainsChanged func(ctx context.Context, app string, domains []string)
+	HTTPClient         *http.Client
+	PollInterval       time.Duration
+	CutoverDelay       time.Duration // fallback wait after writing Traefik YAML if Traefik API is unavailable (default 1s; negative disables unless TraefikAPIURL is explicitly set)
+	TraefikAPIURL      string        // loopback Traefik router status API base URL (default traefik.DefaultAPIURL when CutoverDelay >= 0; "off" disables)
+	CutoverSettleDelay time.Duration // short floor wait after Traefik API confirms target slot (default 100ms; negative disables)
+	HealthURLFunc      func(port int, healthPath string) string
+	OnDomainsChanged   func(ctx context.Context, app string, domains []string)
 }
 
-const defaultCmdTimeout = 60 * time.Second
+const (
+	defaultCmdTimeout          = 60 * time.Second
+	defaultCutoverFallback     = 1 * time.Second
+	defaultCutoverSettleFloor  = 100 * time.Millisecond
+	defaultCutoverConfirmLimit = 5 * time.Second
+)
 
 // priorState classifies the app's pre-deploy state so rollback and drain decisions
 // are exhaustive rather than spread across overlapping booleans.
@@ -486,9 +495,9 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 		// so neither the broken image nor an incompatible old binary auto-boots on host reboot.
 		_ = e.Traefik.RemoveApp(p.m.App)
 		_ = e.cleanupFailedSlot(ctx, p.sd, p.m.App, p.targetSlot)
-		p.meta.Status = state.StatusStopped
+		p.meta.Status = state.StatusFailed
 		_ = tx.SaveMeta(p.meta)
-		return fmt.Errorf("%w (auto_rollback=false: app stopped and route removed; fix and redeploy or run `sublet rollback`)", cause)
+		return fmt.Errorf("%w (auto_rollback=false: app marked failed and route removed; fix and redeploy or run `sublet rollback`)", cause)
 	}
 }
 
@@ -532,18 +541,8 @@ func (e *Engine) commitLiveTraffic(tx *state.AppTx, p *deployPlan) (string, erro
 func (e *Engine) convergePostCommit(ctx context.Context, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
 	// 1. Drain and delete old blue-green web slot (reboot safety).
 	if p.strat == manifest.StrategyBlueGreen && p.prior != priorNone && p.oldSlot != p.targetSlot {
-		settle := e.CutoverDelay
-		if settle == 0 {
-			settle = 500 * time.Millisecond
-		}
-		if settle > 0 {
-			timer := time.NewTimer(settle)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return "drain", ctx.Err()
-			case <-timer.C:
-			}
+		if err := e.waitForTraefikCutover(ctx, p.m.App, p.targetSlot); err != nil {
+			return "drain", err
 		}
 		drainStart := time.Now()
 		oldSvc := quadlet.WebServiceName(p.m.App, p.oldSlot)
@@ -610,6 +609,112 @@ func (e *Engine) convergePostCommit(ctx context.Context, p *deployPlan, ev *tele
 		ev.SecretsPruned = len(pruned)
 	}
 	return "", nil
+}
+
+func (e *Engine) waitForTraefikCutover(ctx context.Context, app string, targetSlot state.Slot) error {
+	apiURL := strings.TrimSpace(e.TraefikAPIURL)
+	if apiURL == "" && e.CutoverDelay >= 0 {
+		apiURL = traefik.DefaultAPIURL
+	}
+	if apiURL != "" && !strings.EqualFold(apiURL, "off") {
+		confirmed, fallback, err := e.pollTraefikRouterSlot(ctx, apiURL, app, targetSlot)
+		if err != nil {
+			return err
+		}
+		if confirmed {
+			floor := e.CutoverSettleDelay
+			if floor == 0 {
+				floor = defaultCutoverSettleFloor
+			}
+			return sleepContext(ctx, floor)
+		}
+		if !fallback {
+			// API was reachable and we already waited the full confirm window.
+			return nil
+		}
+	}
+
+	fallbackDelay := e.CutoverDelay
+	if fallbackDelay == 0 {
+		fallbackDelay = defaultCutoverFallback
+	}
+	return sleepContext(ctx, fallbackDelay)
+}
+
+func (e *Engine) pollTraefikRouterSlot(ctx context.Context, apiURL, app string, targetSlot state.Slot) (confirmed bool, fallback bool, err error) {
+	client := e.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 1 * time.Second}
+	}
+	endpoint := fmt.Sprintf("%s/api/http/routers/app-%s@file", strings.TrimRight(apiURL, "/"), app)
+	wantService := fmt.Sprintf("app-%s-%s", app, targetSlot)
+
+	poll := 25 * time.Millisecond
+	if e.PollInterval > 0 && e.PollInterval < poll {
+		poll = e.PollInterval
+	}
+	deadline := time.Now().Add(defaultCutoverConfirmLimit)
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+
+	type routerResp struct {
+		Service string `json:"service"`
+		Status  string `json:"status"`
+	}
+
+	for {
+		reqCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+		if reqErr != nil {
+			cancel()
+			return false, true, nil
+		}
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			cancel()
+			if ctx.Err() != nil {
+				return false, false, ctx.Err()
+			}
+			// Loopback API not configured or unreachable: fall back to fixed CutoverDelay.
+			return false, true, nil
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		_ = resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode == http.StatusOK && readErr == nil {
+			var rr routerResp
+			if json.Unmarshal(body, &rr) == nil && rr.Status == "enabled" && rr.Service == wantService {
+				return true, false, nil
+			}
+		} else if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusOK {
+			// Unexpected non-API response on that port: fall back safely.
+			return false, true, nil
+		}
+
+		if !time.Now().Before(deadline) {
+			return false, false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return false, false, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (e *Engine) cleanupFailedSlot(ctx context.Context, sd backend.SystemdTarget, app string, slot state.Slot) error {

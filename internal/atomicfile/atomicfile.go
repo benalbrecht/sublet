@@ -1,10 +1,14 @@
 package atomicfile
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync/atomic"
+	"time"
 )
 
 var tmpSeq atomic.Uint64
@@ -57,5 +61,91 @@ func Write(root *os.Root, relPath string, data []byte, mode os.FileMode) error {
 		return fmt.Errorf("rename %q -> %q: %w", tmpPath, relPath, err)
 	}
 	cleanup = false
+	return nil
+}
+
+// IsTempName reports whether name matches the dot-prefixed temp file naming convention
+// produced by Write (".<base>.tmp.<pid>.<seq>").
+func IsTempName(name string) bool {
+	return strings.HasPrefix(name, ".") && strings.Contains(name, ".tmp.")
+}
+
+// SweepStaleTemps removes orphaned atomicfile temp files inside root/dir whose mtime
+// is at least maxAge older than now.
+func SweepStaleTemps(root *os.Root, dir string, maxAge time.Duration, now time.Time) ([]string, error) {
+	if dir == "" {
+		dir = "."
+	}
+	f, err := root.Open(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	var removed []string
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || !IsTempName(name) {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if now.Sub(info.ModTime()) < maxAge {
+			continue
+		}
+		rel := name
+		if dir != "." {
+			rel = filepath.Join(dir, name)
+		}
+		if err := root.Remove(rel); err == nil {
+			removed = append(removed, name)
+		}
+	}
+	slices.Sort(removed)
+	return removed, nil
+}
+
+// RemoveTempsFor removes any orphaned atomicfile temp files for base inside root/dir.
+// Callers must hold the relevant per-resource lock so no live Write for base is concurrent.
+func RemoveTempsFor(root *os.Root, dir, base string) error {
+	if dir == "" {
+		dir = "."
+	}
+	prefix := "." + base + ".tmp."
+	f, err := root.Open(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		rel := name
+		if dir != "." {
+			rel = filepath.Join(dir, name)
+		}
+		if err := root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	return nil
 }

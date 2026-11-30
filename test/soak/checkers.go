@@ -82,10 +82,14 @@ func (e *soakEnv) checkAppConsistency(ctx context.Context, batch int, app string
 	routeRaw, _, routeErr := e.runAs(ctx, "sublet-runtime", "", "cat", filepath.Join("/srv/sublet/traefik/apps.d", app+".yml"))
 	hasRoute := routeErr == nil && strings.TrimSpace(routeRaw) != ""
 
-	if !exists || meta.Status == "stopped" || meta.Status == "undeployed" || meta.ActiveSlot == "" {
+	if !exists || meta.Status == "stopped" || meta.Status == "failed" || meta.Status == "undeployed" || meta.ActiveSlot == "" {
 		if hasRoute {
 			e.recordFailure(batch, "dangling_route",
-				"app %s is stopped/undeployed (exists=%v status=%q) but Traefik route still exists", app, exists, meta.Status)
+				"app %s is stopped/failed/undeployed (exists=%v status=%q) but Traefik route still exists", app, exists, meta.Status)
+		}
+		if exists && meta.Status == "failed" && len(webUnits) > 0 {
+			e.recordFailure(batch, "failed_unit_present",
+				"app %s is failed (auto_rollback=false) but web quadlet unit still exists: %v", app, webUnits)
 		}
 		return
 	}
@@ -135,16 +139,39 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 		return
 	}
 
-	// Positive control: host reaches appA's published 127.0.0.1:<port>/healthz.
-	resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(fmt.Sprintf("http://127.0.0.1:%d/healthz", meta.ActivePort()))
-	if err != nil {
-		e.recordFailure(batch, "isolation_pos_ctrl", "host failed to reach %s on 127.0.0.1:%d/healthz: %v", appA, meta.ActivePort(), err)
-		return
+	// Positive control: host reaches appA's published 127.0.0.1:<port>/healthz
+	// (short 3-attempt retry absorbs single-packet transient TCP resets while logging if a retry occurred).
+	healthClient := &http.Client{Timeout: 3 * time.Second}
+	healthURL := fmt.Sprintf("http://127.0.0.1:%d/healthz", meta.ActivePort())
+	var posErr error
+	var posStatus int
+	for attempt := 1; attempt <= 3; attempt++ {
+		resp, err := healthClient.Get(healthURL)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			posStatus = resp.StatusCode
+			if resp.StatusCode == http.StatusOK {
+				posErr = nil
+				if attempt > 1 {
+					e.logAction("note: isolation_pos_ctrl for %s succeeded on attempt %d", appA, attempt)
+				}
+				break
+			}
+			posErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+		} else {
+			posErr = err
+		}
+		if attempt < 3 {
+			time.Sleep(250 * time.Millisecond)
+		}
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		e.recordFailure(batch, "isolation_pos_ctrl", "host healthcheck for %s returned %d", appA, resp.StatusCode)
+	if posErr != nil {
+		if posStatus != 0 && posStatus != http.StatusOK {
+			e.recordFailure(batch, "isolation_pos_ctrl", "host healthcheck for %s returned %d", appA, posStatus)
+		} else {
+			e.recordFailure(batch, "isolation_pos_ctrl", "host failed to reach %s on 127.0.0.1:%d/healthz: %v", appA, meta.ActivePort(), posErr)
+		}
 		return
 	}
 
@@ -221,11 +248,11 @@ func (e *soakEnv) checkZeroLeaks(ctx context.Context, batch int, apps []string) 
 		if strings.TrimSpace(out) != "" {
 			e.recordFailure(batch, "leak_quadlet", "leaked unit file(s) for %s: %s", app, strings.TrimSpace(out))
 		}
-		// Traefik routes
+		// Traefik routes & orphaned atomic-write temp files
 		out, _, _ = e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
-			fmt.Sprintf(`ls -1 /srv/sublet/traefik/apps.d/%s.yml 2>/dev/null || true`, app))
+			fmt.Sprintf(`ls -1 /srv/sublet/traefik/apps.d/%s.yml /srv/sublet/traefik/apps.d/.%s.yml.tmp.* 2>/dev/null || true`, app, app))
 		if strings.TrimSpace(out) != "" {
-			e.recordFailure(batch, "leak_route", "leaked traefik route for %s", app)
+			e.recordFailure(batch, "leak_route", "leaked traefik route/temp for %s: %s", app, strings.TrimSpace(out))
 		}
 		// App state dir
 		out, _, _ = e.runAs(ctx, "sublet-runtime", "", "bash", "-c",

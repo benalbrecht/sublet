@@ -267,12 +267,12 @@ image = "ghcr.io/org/demo:v1"
 		t.Fatalf("deploy v2: %v", err)
 	}
 
-	// Status shows STATUS column.
+	// Status shows DESIRED and LIVE columns.
 	stdout.Reset()
 	if err := c.run(ctx, []string{"status", "--dir", baseDir}); err != nil {
 		t.Fatalf("status: %v", err)
 	}
-	if !strings.Contains(stdout.String(), "STATUS") || !strings.Contains(stdout.String(), "running") || !strings.Contains(stdout.String(), "demo") {
+	if !strings.Contains(stdout.String(), "DESIRED") || !strings.Contains(stdout.String(), "LIVE") || !strings.Contains(stdout.String(), "running") || !strings.Contains(stdout.String(), "demo") {
 		t.Fatalf("unexpected status output:\n%s", stdout.String())
 	}
 

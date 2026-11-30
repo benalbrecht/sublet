@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/build"
 	"github.com/benalbrecht/sublet/internal/quadlet"
@@ -32,11 +34,12 @@ const (
 
 // Report summarizes resources reclaimed by a builder or runtime prune pass.
 type Report struct {
-	Role          string   `json:"role"`
-	RemovedImages []string `json:"removed_images"`
-	RemovedStages []string `json:"removed_stages"`
-	PrunedSecrets []string `json:"pruned_secrets"`
-	DurationMS    int64    `json:"duration_ms"`
+	Role             string   `json:"role"`
+	RemovedImages    []string `json:"removed_images"`
+	RemovedStages    []string `json:"removed_stages"`
+	PrunedSecrets    []string `json:"pruned_secrets"`
+	RemovedTempFiles []string `json:"removed_temp_files,omitempty"`
+	DurationMS       int64    `json:"duration_ms"`
 }
 
 type localImage struct {
@@ -209,6 +212,24 @@ func pruneRuntimeAt(ctx context.Context, b backend.Backend, runner backend.Runne
 	}); err != nil {
 		return nil, fmt.Errorf("runtime image prune: %w", err)
 	}
+
+	// Sweep stale atomicfile .tmp orphans (e.g. from SIGKILLed deploys) in Traefik apps.d and Quadlet UnitDir.
+	for _, dir := range []string{
+		filepath.Join(store.BaseDir(), "traefik", "apps.d"),
+		b.Systemd().UnitDir,
+	} {
+		if dir == "" {
+			continue
+		}
+		root, rErr := os.OpenRoot(dir)
+		if rErr != nil {
+			continue
+		}
+		swept, _ := atomicfile.SweepStaleTemps(root, ".", DefaultMaxStageAge, now)
+		_ = root.Close()
+		rep.RemovedTempFiles = append(rep.RemovedTempFiles, swept...)
+	}
+	slices.Sort(rep.RemovedTempFiles)
 
 	rep.DurationMS = time.Since(started).Milliseconds()
 	return rep, nil

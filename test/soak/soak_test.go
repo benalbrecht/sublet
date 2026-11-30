@@ -123,6 +123,30 @@ func waitTraefikStatus(ctx context.Context, host string, wantStatus int, timeout
 	return fmt.Errorf("timed out waiting for https://%s/ status=%d (last status=%d err=%v)", host, wantStatus, lastStatus, lastErr)
 }
 
+func waitDirectHealth(ctx context.Context, port int, timeout time.Duration) error {
+	client := &http.Client{Timeout: 2 * time.Second}
+	url := fmt.Sprintf("http://127.0.0.1:%d/healthz", port)
+	deadline := time.Now().Add(timeout)
+	var lastStatus int
+	var lastErr error
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		resp, err := client.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			lastStatus = resp.StatusCode
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+		} else {
+			lastErr = err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for %s (last status=%d err=%v)", url, lastStatus, lastErr)
+}
+
 // ============================================================================
 // Mode A: Live Hegel Stateful Model (deterministic shrinking against Podman)
 // ============================================================================
@@ -291,6 +315,7 @@ func TestSoakHegelLifecycle(t *testing.T) {
 type chaosAppState struct {
 	deployed    bool
 	stopped     bool
+	failed      bool
 	maintenance bool
 	deploysOK   int
 }
@@ -419,7 +444,7 @@ func TestSoakChaosDuration(t *testing.T) {
 		env.checkNoSecretLeaks(t.Context(), batch)
 
 		// Guarantee soak-a is live with /data volume for Tier 3 isolation check under churn.
-		if !states["soak-a"].deployed || states["soak-a"].stopped {
+		if !states["soak-a"].deployed || states["soak-a"].stopped || states["soak-a"].failed {
 			seq++
 			isoManifest := renderManifest(manifestOpts{
 				App:        "soak-a",
@@ -550,6 +575,7 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 		}
 		st.deployed = true
 		st.stopped = false
+		st.failed = false
 		st.deploysOK++
 		if !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
 			prober.SetStrictHTTP(app, true)
@@ -559,7 +585,8 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 			env.recordFailure(batch, "fault_deploy_succeeded", "faulty deploy (%s) on %s unexpectedly succeeded", fault, app)
 		}
 		if strat == "recreate" && !autoRollback && st.deployed && fault == "healthcheck" {
-			st.stopped = true
+			st.stopped = false
+			st.failed = true
 			prober.SetStrictHTTP(app, false)
 		}
 	}
@@ -597,6 +624,7 @@ func runChaosRollback(ctx context.Context, env *soakEnv, prober *liveProber, bat
 		return
 	}
 	st.stopped = false
+	st.failed = false
 	if !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
 		prober.SetStrictHTTP(app, true)
 	}
@@ -604,7 +632,7 @@ func runChaosRollback(ctx context.Context, env *soakEnv, prober *liveProber, bat
 }
 
 func runChaosMaintenance(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch int, app string, st *chaosAppState) {
-	if !st.deployed || st.stopped {
+	if !st.deployed || st.stopped || st.failed {
 		return
 	}
 	env.metrics.Maintenance.Add(1)
@@ -641,6 +669,17 @@ func runChaosStopStart(ctx context.Context, env *soakEnv, prober *liveProber, rn
 		return
 	}
 	env.metrics.StopStart.Add(1)
+	if st.failed {
+		// Verify `sublet start` rejects a failed recreate (auto_rollback=false) with an actionable error.
+		env.logAction("op: start %s (expect rejected in failed state)", app)
+		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "start", app); err == nil {
+			env.recordFailure(batch, "start_failed_app_succeeded", "start %s unexpectedly succeeded while app was in failed state", app)
+		} else if !strings.Contains(stderr, "failed state") && !strings.Contains(stderr, "no active web unit") {
+			env.recordFailure(batch, "start_err", "start %s on failed app returned unexpected error: %v (%s)", app, err, stderr)
+		}
+		env.checkAppConsistency(ctx, batch, app)
+		return
+	}
 	if !st.stopped {
 		prober.SetStrictHTTP(app, false)
 		env.logAction("op: stop %s", app)
@@ -697,6 +736,7 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 	// After concurrent operations settle, state + Quadlets + Traefik must remain internally consistent.
 	st.deployed = true
 	st.stopped = false
+	st.failed = false
 	st.deploysOK++
 	env.checkAppConsistency(ctx, batch, app)
 	if !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
@@ -740,6 +780,7 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		}
 		st.deployed = true
 		st.stopped = false
+		st.failed = false
 		st.deploysOK++
 		env.checkAppConsistency(ctx, batch, app)
 		if !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
@@ -748,7 +789,7 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 
 	case 1:
 		// SIGKILL a running soak container -> systemd Restart=on-failure should revive it or deploy recovers.
-		if !st.deployed || st.stopped {
+		if !st.deployed || st.stopped || st.failed {
 			return
 		}
 		env.metrics.NemesisKillCtr.Add(1)
@@ -757,12 +798,17 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		_, _, _ = env.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
 			`export XDG_RUNTIME_DIR=/run/user/$(id -u)
 			for c in $(podman ps -q --filter "name=app_%s_web"); do podman kill "$c" 2>/dev/null || true; done`, app))
-		// Wait briefly for systemd Restart=always to bring the container back cleanly.
+		// Always wait for systemd Restart=on-failure to revive the container — via Traefik when live,
+		// or via the direct loopback port when maintenance mode is active (so Traefik serves 503).
 		if !st.maintenance {
 			if err := waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 10*time.Second); err != nil {
 				env.recordFailure(batch, "nemesis_ctr_revive", "container for %s did not revive after podman kill: %v", app, err)
 			} else {
 				prober.SetStrictHTTP(app, true)
+			}
+		} else if meta, ok, err := env.readMeta(ctx, app); err == nil && ok && meta.ActivePort() >= 18000 {
+			if err := waitDirectHealth(ctx, meta.ActivePort(), 10*time.Second); err != nil {
+				env.recordFailure(batch, "nemesis_ctr_revive", "maintenance-mode container for %s did not revive after podman kill: %v", app, err)
 			}
 		}
 
