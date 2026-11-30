@@ -69,17 +69,26 @@ jobs:
             go.sum
             stats/go.sum
 
-      - name: Run golangci-lint (root module)
-        uses: golangci/golangci-lint-action@v7
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@v9
         with:
-          version: latest
+          version: v2
+          install-only: true
 
-      - name: Run golangci-lint (stats module)
-        uses: golangci/golangci-lint-action@v7
-        with:
-          version: latest
-          working-directory: stats
-          args: --config ../.golangci.yml
+      - name: Install cccc
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tmp="$(mktemp -d)"
+          gh release download --repo moznion/cccc --pattern '*x86_64-unknown-linux-musl.tar.gz' -D "$tmp"
+          tar -xzf "$tmp"/*.tar.gz -C "$tmp"
+          bin="$(find "$tmp" -type f -name cccc | head -n 1)"
+          sudo install -m 0755 "$bin" /usr/local/bin/cccc
+          rm -rf "$tmp"
+          cccc --version
+
+      - name: Run make lint
+        run: make lint
 
   vulncheck:
     name: Vulnerability Check
