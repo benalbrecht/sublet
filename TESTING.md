@@ -24,6 +24,7 @@ flowchart TD
 | **Tier 1 (`stats` module)** | macOS + Linux | CGO DuckDB (`cd stats && go test -race ./...`) | `make test-stats` | `< 10s` |
 | **Layer 2: `.deb` Container Matrix** | macOS + Linux | Docker or Podman + `nfpm` (`debian:trixie`, `debian:sid`, `ubuntu:26.04`) | `make test-deb-container` | `< 3m` |
 | **Tier 2: Podman & Quadlet** | Debian 13 VM | `sublet-runtime` user, Podman `5.4+`, `fuse-overlayfs`, Traefik v3 | `make test-podman` | `< 45s` |
+| **Tier 2 (Client -> VM E2E)** | macOS/Linux client -> Debian 13 VM | Native local `sublet` binary + real SSH/rsync to `sublet-builder@` & `sublet-runtime@` (`-tags=client_e2e`) | `make vm-test-client` | `< 30s` |
 | **Tier 3: Isolation & Chaos** | Debian 13 VM | `sublet-runtime` + host `nftables` egress policy | `make test-isolation` | `< 60s` |
 | **Overnight Soak (Tier 2/3 Hegel)** | Debian 13 VM | Full runtime + Traefik + `nftables` (`-tags=podman,soak`) | `make vm-soak` | `1–12h` (opt-in) |
 
@@ -36,6 +37,9 @@ Configure `SUBLET_VM` (defaults to `debian@192.0.2.60`, override via `make vm-te
 ```sh
 # Sync working tree and run build, vet, and all available test tiers on Linux
 make vm-test
+
+# Run real macOS/Linux client -> Debian 13 VM SSH/rsync E2E tests (doctor, deploy, cutover, diagnose)
+make vm-test-client
 ```
 
 ### Debian 13 Test VM Prerequisites
