@@ -71,7 +71,7 @@ func TestSyncSourceAndRun(t *testing.T) {
 	}
 	joined := strings.Join(rr.cmds[1].Args, " ")
 	for _, needle := range []string{
-		"-azs",
+		"-az",
 		"--exclude .git/",
 		"--filter=:- .gitignore",
 		"--exclude-from " + filepath.Join(localDir, ".dockerignore"),

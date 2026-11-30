@@ -69,8 +69,14 @@ func (c *Client) runner() backend.Runner {
 }
 
 func defaultControlDir() string {
-	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
+	// Keep the ControlPath directory short so "<dir>/sublet-ssh-%C.<16-char-tmp>"
+	// stays under macOS's 104-byte Unix domain socket sun_path limit.
+	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" && len(xdg) <= 32 {
 		return xdg
+	}
+	shortDir := filepath.Join("/tmp", fmt.Sprintf("sublet-ssh-%d", os.Getuid()))
+	if os.MkdirAll(shortDir, 0o700) == nil {
+		return shortDir
 	}
 	if cacheDir, err := os.UserCacheDir(); err == nil {
 		sub := filepath.Join(cacheDir, "sublet", "ssh")
@@ -145,7 +151,7 @@ func (c *Client) SyncSource(ctx context.Context, target, localDir, remoteDir str
 	}
 
 	args := []string{
-		"-azs", "--delete",
+		"-az", "--delete",
 		"--exclude", ".git/",
 	}
 	if info, err := os.Stat(filepath.Join(localDir, ".gitignore")); err == nil && !info.IsDir() {
