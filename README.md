@@ -8,13 +8,14 @@ A single-host Linux PaaS engine written in Go — built for fast server-side dep
 - **Safe cutovers and instant rollbacks:** Hitless blue/green switching (Traefik v3 per-app file watch, zero global reloads, WebSocket-safe) and SQLite-safe `recreate` deploys with `auto_rollback`, healthcheck gating, and immutable release snapshots (`sublet rollback`).
 - **Low-control-plane operation:** One static Go binary (`CGO_ENABLED=0`), SSH, and native `systemd` Quadlets — no web UI daemon, metadata database, or cluster orchestrator to maintain.
 - **Agent-native ergonomics:** Declarative `sublet.toml` manifests, immutable versioned `podman secret`s that never print values, structured `sublet history --json` wide events, and a built-in stdio MCP server (`sublet mcp`).
-- **Strict isolation between apps, host, and LAN:** Separate unprivileged users for builds (`sublet-builder`), runtime (`sublet-runtime`), ingress (`sublet-ingress`), and optional telemetry (`sublet-stats`), deterministic 65k `--uidmap` slices per app, isolated per-app networks (`isolate=strict`), loopback blocking (`pasta:--no-map-gw`), and host `nftables` egress filtering.
+- **Strict isolation between apps, host, and LAN:** Separate unprivileged users for builds (`sublet-builder`), runtime (`sublet-runtime`), ingress (`sublet-ingress`), optional per-app egress bridging (`sublet-egress`), and optional telemetry (`sublet-stats`), deterministic 65k `--uidmap` slices per app, isolated per-app networks (`isolate=strict`), loopback blocking (`pasta:--no-map-gw`), and host `nftables` egress filtering.
+- **Zero-hole internal egress allowlisting (`sublet-egress`):** Grant specific apps access to internal services (such as a Sublet-hosted Keycloak or a LAN/Tailscale Postgres) without punching `nftables` holes — using a host-managed `/etc/sublet/egress.toml` (`0640 root:sublet-egress`), kernel `SO_PEERCRED` UID-slice verification, TLS `ClientHello` SNI inspection (no TLS MITM), and Traefik `sublet-internal` anti-domain-fronting (`421 Misdirected Request`).
 
 ## What Failure Classes Sublet Contains
 
 | Bug / Compromise Class | Default Docker PaaS | **Sublet** | KVM MicroVM / gVisor |
 | :--- | :--- | :--- | :--- |
-| **App SSRF / RCE (no escape) → LAN, cloud metadata, host SSH, sibling bridges** | Exposed by default | **Contained** (`pasta:--no-map-gw`, `isolate=strict`, `nftables` `skuid`) | Contained (with net policy) |
+| **App SSRF / RCE (no escape) → LAN, cloud metadata, host SSH, sibling bridges** | Exposed by default | **Contained** (`pasta:--no-map-gw`, `isolate=strict`, `nftables` `skuid`; opt-in services gated by `sublet-egress` `SO_PEERCRED` + SNI) | Contained (with net policy) |
 | **Runtime / mount-namespace escape (e.g. `runc` / `BuildKit` CVE) or bind-mount bug** | **Host root** (UID 0 = host UID 0; reads all apps & host) | **Contained to one app's unprivileged UID slice** (`EACCES` on host root, other apps' `0700` volumes, and `0600` secrets) | Contained (VM / syscall boundary) |
 | **Malicious build (`postinstall`, `Dockerfile`) → live secrets or volumes** | Shared root `dockerd` | **Contained** (separate `sublet-builder` user, zero access to runtime state) | Contained (if separated) |
 | **Reverse-proxy RCE → container takeover or secret theft** | Often holds `/var/run/docker.sock` (host root) | **Contained** (`sublet-ingress` has read-only `0640` route YAML only) | Contained |
@@ -26,6 +27,40 @@ A single-host Linux PaaS engine written in Go — built for fast server-side dep
 - **Target scale:** **1–50 apps on a single Linux host** (VPS, homelab, or dedicated VM). Sublet's `/etc/subuid` allocation reserves 65,536,000 IDs (~1,000 65k slices, with `sublet doctor` accepting custom ranges down to 100 slices), which is an ID-space ceiling — not a recommendation to pack 1,000 apps onto one machine.
 - **Target OS:** Debian 13 (Trixie), Debian Sid, and Ubuntu 26.04+ (`podman >= 5.4`, `passt`, `fuse-overlayfs`, `nftables`, cgroup v2).
 - **Security boundary:** Containers share the Linux host kernel (recommended host hardening: `io_uring_disabled=2`, `unprivileged_bpf_disabled=1`; `nftables` blocks RFC1918/link-local/CGNAT/ULA while leaving UDP/TCP port 53 open for DNS). For actively hostile untrusted multi-tenant workloads, use KVM microVMs or gVisor (see [`COMPARISON.md`](./COMPARISON.md)).
+
+## Per-App Internal Egress (`sublet-egress`)
+
+Apps remain 100% blocked from RFC1918 LAN, CGNAT/Tailscale, link-local, and host loopback via `nftables`. When an app needs to call a specific internal service (e.g., OIDC discovery against Keycloak or a shared LAN Postgres), the host operator declares it in `/etc/sublet/egress.toml` (`0640 root:sublet-egress` — untrusted `sublet.toml` manifests cannot self-authorize LAN egress):
+
+```toml
+# /etc/sublet/egress.toml (0640 root:sublet-egress)
+
+# Local Sublet-hosted app (opt in via `[ingress] internal_egress = true` in that app's sublet.toml)
+[services.keycloak]
+target     = "127.0.0.1:17443"
+sni        = ["auth.example.com"]
+alias      = "auth.example.com"
+port       = 443
+allow_apps = ["myapp"]
+
+# Non-TLS LAN / Tailscale service (omit `sni` for dedicated raw-TCP UDS)
+[services.shared-pg]
+target     = "192.168.10.20:5432"
+alias      = "shared-pg"
+port       = 5432
+allow_apps = ["myapp"]
+```
+
+```sh
+sudo systemctl reload sublet-egress   # Synchronous Type=notify-reload; revokes removed sessions immediately
+sublet deploy                         # Auto-wires read-only app_<app>_egress sidecar on app_<app>_net
+sublet egress ls                      # Inspect configured internal egress services
+sudo sublet doctor                    # Validate permissions, active daemon, and local Traefik entrypoint
+```
+
+- **Defense-in-depth identity:** Only authorized apps get the preserved socket directory (`/run/sublet-egress/sni/` or `/run/sublet-egress/tcp-<svc>/`) bind-mounted into their sidecar, and `sublet-egress` verifies every connection's kernel `SO_PEERCRED` host UID against `state.Store`'s transactional `/srv/sublet/egress/uidmap.json` (checked by inode on every lookup).
+- **No TLS MITM & anti-domain-fronting:** TLS services peek only the wire-level `ClientHello` SNI (`16 KiB` cap, `5s` deadline, strict trailing-dot rejection) and splice raw bytes. Local Sublet targets opting into `[ingress] internal_egress = true` attach to Traefik's loopback `sublet-internal` entrypoint (`127.0.0.1:17443`) with per-app `tls.options`, so Traefik enforces SNI/Host parity with `421 Misdirected Request`.
+- **Restart-safe & zero-drop:** Preserved per-socket directory mounts (`RuntimeDirectoryPreserve=yes`) survive `sublet-egress` restarts/upgrades without restarting running app sidecars, and blue/green deploys leave unchanged egress sidecars running across cutovers.
 
 ## Docs
 
