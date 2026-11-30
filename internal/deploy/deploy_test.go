@@ -416,6 +416,13 @@ healthcheck = "/health"
 	if err := eng.SetMaintenance(t.Context(), "sqliteapp", true); err == nil || !strings.Contains(err.Error(), "failed state") {
 		t.Fatalf("expected SetMaintenance to reject failed app, got: %v", err)
 	}
+	if err := eng.Stop(t.Context(), "sqliteapp"); err == nil || !strings.Contains(err.Error(), "failed state") {
+		t.Fatalf("expected Stop to reject failed app without corrupting status to stopped, got: %v", err)
+	}
+	meta, _ = eng.Store.LoadMeta("sqliteapp")
+	if meta.EffectiveStatus() != state.StatusFailed {
+		t.Fatalf("Stop on failed app mutated status to %q", meta.EffectiveStatus())
+	}
 
 	// Recovery via redeploy works cleanly once healthy.
 	healthy.Store(true)

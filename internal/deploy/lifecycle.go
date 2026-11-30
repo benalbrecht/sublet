@@ -61,14 +61,12 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string) (*Result, 
 func (e *Engine) SetMaintenance(ctx context.Context, app string, on bool) error {
 	return e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
 		meta := tx.Meta()
-		if meta.ActiveImage == "" {
-			return fmt.Errorf("app %q has not been deployed yet", app)
+		ev := state.EventMaintenanceOff
+		if on {
+			ev = state.EventMaintenanceOn
 		}
-		switch meta.EffectiveStatus() {
-		case state.StatusStopped:
-			return fmt.Errorf("app %q is stopped (run `sublet start %s` first)", app, app)
-		case state.StatusFailed:
-			return fmt.Errorf("app %q is in failed state (redeploy a fix or run `sublet rollback %s`)", app, app)
+		if err := meta.CanTransition(ev); err != nil {
+			return err
 		}
 		raw, err := tx.LoadManifest()
 		if err != nil {
@@ -87,12 +85,6 @@ func (e *Engine) SetMaintenance(ctx context.Context, app string, on bool) error 
 			}
 		}
 
-		meta.Maintenance = on
-		if on {
-			meta.Status = state.StatusMaintenance
-		} else {
-			meta.Status = state.StatusRunning
-		}
 		if err := e.Traefik.WriteApp(traefik.RouteConfig{
 			App:          m.App,
 			Slot:         meta.ActiveSlot,
@@ -105,6 +97,9 @@ func (e *Engine) SetMaintenance(ctx context.Context, app string, on bool) error 
 		}); err != nil {
 			return fmt.Errorf("update traefik route for maintenance=%v: %w", on, err)
 		}
+		if err := meta.Apply(ev); err != nil {
+			return err
+		}
 		return tx.SaveMeta(meta)
 	})
 }
@@ -114,6 +109,9 @@ func (e *Engine) SetMaintenance(ctx context.Context, app string, on bool) error 
 func (e *Engine) Stop(ctx context.Context, app string) error {
 	return e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
 		meta := tx.Meta()
+		if err := meta.CanTransition(state.EventStop); err != nil {
+			return err
+		}
 		if e.Traefik != nil {
 			if err := e.Traefik.RemoveApp(app); err != nil {
 				return fmt.Errorf("remove traefik route: %w", err)
@@ -122,11 +120,10 @@ func (e *Engine) Stop(ctx context.Context, app string) error {
 		if err := e.stopExistingAppUnits(ctx, e.Backend.Systemd(), app); err != nil {
 			return err
 		}
-		if meta.ActiveImage != "" {
-			meta.Status = state.StatusStopped
-			return tx.SaveMeta(meta)
+		if err := meta.Apply(state.EventStop); err != nil {
+			return err
 		}
-		return nil
+		return tx.SaveMeta(meta)
 	})
 }
 
@@ -135,8 +132,8 @@ func (e *Engine) Stop(ctx context.Context, app string) error {
 func (e *Engine) Start(ctx context.Context, app string) error {
 	return e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
 		meta := tx.Meta()
-		if meta.ActiveImage == "" {
-			return fmt.Errorf("app %q has not been deployed yet", app)
+		if err := meta.CanTransition(state.EventStart); err != nil {
+			return err
 		}
 		raw, err := tx.LoadManifest()
 		if err != nil {
@@ -148,9 +145,6 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 		}
 
 		sd := e.Backend.Systemd()
-		if meta.EffectiveStatus() == state.StatusFailed {
-			return fmt.Errorf("app %q is in failed state with no active web unit on disk; redeploy a fix or run `sublet rollback %s`", app, app)
-		}
 		if rawUnit, uErr := quadlet.ReadUnit(sd.UnitDir, quadlet.WebUnitFile(m.App, meta.ActiveSlot)); uErr != nil || len(rawUnit) == 0 {
 			return fmt.Errorf("app %q has no active web unit (%s) on disk; redeploy a fix or run `sublet rollback %s`", app, quadlet.WebUnitFile(m.App, meta.ActiveSlot), app)
 		}
@@ -188,10 +182,8 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 			return fmt.Errorf("restore traefik route: %w", err)
 		}
 
-		if meta.Maintenance {
-			meta.Status = state.StatusMaintenance
-		} else {
-			meta.Status = state.StatusRunning
+		if err := meta.Apply(state.EventStart); err != nil {
+			return err
 		}
 		if err := tx.SaveMeta(meta); err != nil {
 			return err
