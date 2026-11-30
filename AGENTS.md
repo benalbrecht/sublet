@@ -14,6 +14,7 @@ make build          # go build ./...
 make build-linux    # CGO_ENABLED=0 GOOS=linux GOARCH=amd64 static binary in bin/sublet-linux-amd64
 make test-unit      # go test -race ./... (Tier 1: pure-Go, macOS & Linux, no root/Podman)
 make vet            # go vet ./...
+make lint           # golangci-lint v2 across root and stats modules (0 issues)
 make vm-test        # rsync to Debian 13 VM and run build, vet, test-unit, test-podman, test-isolation
 ```
 
@@ -25,5 +26,5 @@ make vm-test        # rsync to Debian 13 VM and run build, vet, test-unit, test-
 - **Privilege separation (3-user model):** `sublet-builder` runs builds on native kernel `overlayfs` (zero FUSE, zero access to runtime secrets/volumes); `sublet-runtime` owns Podman runtime containers, secrets, and systemd `--user`; `sublet-ingress` runs Traefik with read-only (`0640`) access to `/srv/sublet/traefik/apps.d/`.
 - **Build invariant:** Builds never run on `fuse-overlayfs` and never require a registry daemon — `sublet-builder` builds on native kernel `overlayfs` (without custom `--uidmap`) and hands off via an ephemeral uncompressed `/srv/sublet/oci-stage/<app>-<sha>` directory (`0 bytes` at rest, cleaned up immediately after runtime pull).
 - **Backend boundary:** Keep rootless/rootful differences isolated behind `internal/backend.Backend`; never leak `XDG_RUNTIME_DIR`, `podman unshare`, or `pasta` assumptions into `internal/deploy` or `internal/quadlet`.
-- **Verification:** Run `make test-unit` and `make vet` after changes. Keep Tier 1 tests pure-Go, deterministic, and runnable on macOS and Linux without Podman or root.
+- **Verification:** Run `make test-unit`, `make vet`, and `make lint` after Go changes (keeping both root and `stats` at 0 lint issues). Keep Tier 1 tests pure-Go, deterministic, and runnable on macOS and Linux without Podman or root.
 - **Linux verification (required for runtime/Quadlet/network changes):** Before reporting completion on Linux-specific behavior, run `make vm-test` on the configured Debian 13 VM. If the VM is unreachable or a tier fails, report that clearly and do not claim Linux verification passed.
