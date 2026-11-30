@@ -325,11 +325,13 @@ func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
 		e.metrics.Prunes.Load(), e.metrics.Removes.Load())
 	fmt.Fprintf(&b, "Contention bursts: %d | Full builder rebuilds: %d | Builder prunes: %d\n",
 		e.metrics.ContentionBursts.Load(), e.metrics.BuilderRebuilds.Load(), e.metrics.BuilderPrunes.Load())
-	fmt.Fprintf(&b, "Nemesis faults:    kill_server=%d kill_ctr=%d kill_prune=%d kill_build=%d daemon_reload=%d traefik_restart=%d drift_check=%d\n",
+	fmt.Fprintf(&b, "Nemesis faults:    kill_server=%d kill_ctr=%d kill_prune=%d kill_build=%d daemon_reload=%d traefik_restart=%d drift_check=%d nftables=%d egress_reload=%d user_mgr=%d\n",
 		e.metrics.NemesisKillSrv.Load(), e.metrics.NemesisKillCtr.Load(),
 		e.metrics.NemesisKillPrune.Load(), e.metrics.NemesisKillBuild.Load(),
 		e.metrics.NemesisReload.Load(), e.metrics.NemesisTraefik.Load(),
-		e.metrics.NemesisDriftCheck.Load())
+		e.metrics.NemesisDriftCheck.Load(),
+		e.metrics.NemesisNFTables.Load(), e.metrics.NemesisEgress.Load(),
+		e.metrics.NemesisUserMgr.Load())
 	fmt.Fprintf(&b, "Checks:            isolation=%d security=%d adversarial=%d zero_leak=%d stats=%d (peak_stats_rss=%d KB)\n",
 		e.metrics.IsolationChecks.Load(), e.metrics.SecurityChecks.Load(), e.metrics.AdversarialChecks.Load(),
 		e.metrics.ZeroLeakSweeps.Load(), e.metrics.StatsChecks.Load(), e.metrics.PeakStatsRSSKB.Load())

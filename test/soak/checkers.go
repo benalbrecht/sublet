@@ -11,6 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/state"
 )
 
 type parsedMeta struct {
@@ -230,7 +233,12 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 		}
 	}
 
-	otherOffset := meta.UIDOffset + 65536
+	// Pick a disjoint UID slice within [1, state.MaxAppID] so the probe never overflows
+	// sublet-runtime's 65,536,000-UID /etc/subuid range when appA occupies the max ID slot.
+	otherOffset := meta.UIDOffset + backend.UIDSliceSize
+	if otherOffset+backend.UIDSliceSize-1 > state.MaxAppID*backend.UIDSliceSize {
+		otherOffset = 1
+	}
 	img := e.fixtures.imageV1
 
 	// 2. Cross-app volume EACCES (even as container root UID 0 in disjoint slice).

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -30,16 +31,23 @@ const (
 	// from being removed before the deploy commits meta.toml.
 	DefaultImageGraceWindow = 10 * time.Minute
 	subletRepoPrefix        = "localhost/sublet-"
+	maxCorruptedImageRepair = 16
 )
+
+// corruptedImageIDRe extracts corrupted local-storage image IDs reported by Podman when a
+// SIGKILLed build leaves an image entry without its manifest/config big-data files.
+var corruptedImageIDRe = regexp.MustCompile(`(?:for image with ID \\?"|Image )([0-9a-f]{12,64})(?:\\?"| exists in local storage but may be corrupted)`)
 
 // Report summarizes resources reclaimed by a builder or runtime prune pass.
 type Report struct {
-	Role             string   `json:"role"`
-	RemovedImages    []string `json:"removed_images"`
-	RemovedStages    []string `json:"removed_stages"`
-	PrunedSecrets    []string `json:"pruned_secrets"`
-	RemovedTempFiles []string `json:"removed_temp_files,omitempty"`
-	DurationMS       int64    `json:"duration_ms"`
+	Role              string   `json:"role"`
+	RemovedImages     []string `json:"removed_images"`
+	RemovedContainers []string `json:"removed_containers,omitempty"`
+	RepairedImages    []string `json:"repaired_images,omitempty"`
+	RemovedStages     []string `json:"removed_stages"`
+	PrunedSecrets     []string `json:"pruned_secrets"`
+	RemovedTempFiles  []string `json:"removed_temp_files,omitempty"`
+	DurationMS        int64    `json:"duration_ms"`
 }
 
 type localImage struct {
@@ -53,10 +61,22 @@ type podmanImageJSON struct {
 	Created int64    `json:"Created"`
 }
 
-// Builder keeps the newest built image tag per app (so --layers cache stays warm),
-// removes older tags, runs `podman image prune -f` for dangling build layers, and deletes
-// orphaned `/srv/sublet/oci-stage/*` directories older than maxStageAge.
+type podmanExternalContainerJSON struct {
+	ID      string   `json:"Id"`
+	Command []string `json:"Command"`
+	State   string   `json:"State"`
+	Created int64    `json:"Created"`
+}
+
+// Builder sweeps orphaned `/srv/sublet/oci-stage/*` directories older than maxStageAge,
+// removes orphaned external Buildah storage containers older than maxStageAge, self-heals
+// corrupted image entries left by SIGKILLed builds, keeps the newest built image tag per app
+// (so --layers cache stays warm), removes older tags, and runs `podman image prune -f`.
 func Builder(ctx context.Context, b backend.Backend, runner backend.Runner, stageRoot string, maxStageAge time.Duration) (*Report, error) {
+	return pruneBuilderAt(ctx, b, runner, stageRoot, maxStageAge, time.Now())
+}
+
+func pruneBuilderAt(ctx context.Context, b backend.Backend, runner backend.Runner, stageRoot string, maxStageAge time.Duration, now time.Time) (*Report, error) {
 	started := time.Now()
 	if runner == nil {
 		runner = backend.ExecRunner{}
@@ -73,16 +93,32 @@ func Builder(ctx context.Context, b backend.Backend, runner backend.Runner, stag
 		PrunedSecrets: []string{},
 	}
 
-	images, err := listSubletImages(ctx, b, runner)
+	// Always sweep orphaned oci-stage dirs first via *os.Root so Podman storage issues
+	// can never prevent /srv/sublet/oci-stage cleanup.
+	removedStages, stageErr := sweepStaleStages(stageRoot, maxStageAge, now)
+	if removedStages != nil {
+		rep.RemovedStages = removedStages
+	}
+
+	env := b.Systemd().Env
+
+	// Reap orphaned external Buildah working containers left by SIGKILLed `podman build`
+	// processes before pruning images, respecting maxStageAge so active builds are untouched.
+	rep.RemovedContainers = sweepOrphanedBuildContainers(ctx, runner, env, maxStageAge, now)
+
+	images, repaired, err := listSubletImagesWithRepair(ctx, b, runner)
+	if len(repaired) > 0 {
+		rep.RepairedImages = append(rep.RepairedImages, repaired...)
+	}
 	if err != nil {
-		return nil, err
+		rep.DurationMS = time.Since(started).Milliseconds()
+		return nil, errors.Join(stageErr, err)
 	}
 	byApp := map[string][]localImage{}
 	for _, img := range images {
 		byApp[img.App] = append(byApp[img.App], img)
 	}
 
-	env := b.Systemd().Env
 	for _, app := range slices.Sorted(maps.Keys(byApp)) {
 		imgs := byApp[app]
 		slices.SortFunc(imgs, func(a, b localImage) int {
@@ -105,22 +141,172 @@ func Builder(ctx context.Context, b backend.Backend, runner backend.Runner, stag
 	slices.Sort(rep.RemovedImages)
 
 	// Prune dangling intermediate build layers while keeping kept tags' layers intact.
-	if _, err := runner.Run(ctx, backend.Cmd{
-		Name: "podman",
-		Args: []string{"image", "prune", "-f"},
-		Env:  env,
-	}); err != nil {
-		return nil, fmt.Errorf("builder image prune: %w", err)
+	// Self-heal any corrupted images or newly orphaned external Buildah containers surfaced by prune.
+	pruneRepaired, pruneRemovedCtrs, pruneErr := pruneBuilderImagesWithRepair(ctx, runner, env, maxStageAge, now)
+	if len(pruneRepaired) > 0 {
+		rep.RepairedImages = append(rep.RepairedImages, pruneRepaired...)
 	}
+	if len(pruneRemovedCtrs) > 0 {
+		rep.RemovedContainers = append(rep.RemovedContainers, pruneRemovedCtrs...)
+	}
+	slices.Sort(rep.RepairedImages)
+	rep.RepairedImages = slices.Compact(rep.RepairedImages)
+	slices.Sort(rep.RemovedContainers)
+	rep.RemovedContainers = slices.Compact(rep.RemovedContainers)
 
-	// Sweep orphaned oci-stage dirs older than maxStageAge via *os.Root.
-	removedStages, err := sweepStaleStages(stageRoot, maxStageAge, time.Now())
-	if err != nil {
+	rep.DurationMS = time.Since(started).Milliseconds()
+	if err := errors.Join(stageErr, pruneErr); err != nil {
 		return nil, err
 	}
-	rep.RemovedStages = removedStages
-	rep.DurationMS = time.Since(started).Milliseconds()
 	return rep, nil
+}
+
+func sweepOrphanedBuildContainers(ctx context.Context, runner backend.Runner, env []string, maxAge time.Duration, now time.Time) []string {
+	res, err := runner.Run(ctx, backend.Cmd{
+		Name: "podman",
+		Args: []string{"ps", "-a", "--external", "--format", "json"},
+		Env:  env,
+	})
+	if err != nil {
+		return nil
+	}
+	raw := strings.TrimSpace(res.Stdout)
+	if raw == "" || raw == "null" {
+		return nil
+	}
+	var entries []podmanExternalContainerJSON
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		return nil
+	}
+	var removed []string
+	for _, ent := range entries {
+		if ent.ID == "" || !strings.EqualFold(ent.State, "storage") {
+			continue
+		}
+		if len(ent.Command) == 0 || ent.Command[0] != "buildah" {
+			continue
+		}
+		if ent.Created <= 0 {
+			continue
+		}
+		// Podman reports Created at 1-second resolution; when maxAge < 1s (e.g. --max-stage-age 1ms),
+		// any storage container created at or before now.Unix() is eligible.
+		eligible := now.Sub(time.Unix(ent.Created, 0)) >= maxAge || (maxAge < time.Second && ent.Created <= now.Unix())
+		if !eligible {
+			continue
+		}
+		if _, err := runner.Run(ctx, backend.Cmd{
+			Name: "podman",
+			Args: []string{"rm", "-f", "--", ent.ID},
+			Env:  env,
+		}); err == nil {
+			removed = append(removed, ent.ID)
+		}
+	}
+	slices.Sort(removed)
+	return removed
+}
+
+func extractCorruptedImageIDs(errText string) []string {
+	matches := corruptedImageIDRe.FindAllStringSubmatch(errText, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	var ids []string
+	for _, m := range matches {
+		if len(m) >= 2 && m[1] != "" {
+			ids = append(ids, m[1])
+		}
+	}
+	// Prefer full 64-char IDs over 12-char prefixes of the same image.
+	slices.SortFunc(ids, func(a, b string) int {
+		if c := cmp.Compare(len(b), len(a)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	var dedup []string
+	for _, id := range ids {
+		covered := false
+		for _, kept := range dedup {
+			if strings.HasPrefix(kept, id) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			dedup = append(dedup, id)
+		}
+	}
+	slices.Sort(dedup)
+	return dedup
+}
+
+func repairCorruptedImages(ctx context.Context, runner backend.Runner, env []string, errText string, attempted map[string]struct{}) []string {
+	ids := extractCorruptedImageIDs(errText)
+	var repaired []string
+	for _, id := range ids {
+		if _, seen := attempted[id]; seen {
+			continue
+		}
+		attempted[id] = struct{}{}
+		if _, err := runner.Run(ctx, backend.Cmd{
+			Name: "podman",
+			Args: []string{"rmi", "-f", "--", id},
+			Env:  env,
+		}); err == nil {
+			repaired = append(repaired, id)
+		}
+	}
+	return repaired
+}
+
+func listSubletImagesWithRepair(ctx context.Context, b backend.Backend, runner backend.Runner) ([]localImage, []string, error) {
+	env := b.Systemd().Env
+	attempted := map[string]struct{}{}
+	var repaired []string
+	for range maxCorruptedImageRepair + 1 {
+		images, err := listSubletImages(ctx, b, runner)
+		if err == nil {
+			return images, repaired, nil
+		}
+		fixed := repairCorruptedImages(ctx, runner, env, err.Error(), attempted)
+		if len(fixed) == 0 {
+			return nil, repaired, err
+		}
+		repaired = append(repaired, fixed...)
+	}
+	images, err := listSubletImages(ctx, b, runner)
+	return images, repaired, err
+}
+
+func pruneBuilderImagesWithRepair(ctx context.Context, runner backend.Runner, env []string, maxAge time.Duration, now time.Time) (repaired, removedCtrs []string, err error) {
+	attempted := map[string]struct{}{}
+	retriedContainers := false
+	for range maxCorruptedImageRepair + 1 {
+		_, err = runner.Run(ctx, backend.Cmd{
+			Name: "podman",
+			Args: []string{"image", "prune", "-f"},
+			Env:  env,
+		})
+		if err == nil {
+			return repaired, removedCtrs, nil
+		}
+		errText := err.Error()
+		if fixed := repairCorruptedImages(ctx, runner, env, errText, attempted); len(fixed) > 0 {
+			repaired = append(repaired, fixed...)
+			continue
+		}
+		if !retriedContainers && (strings.Contains(errText, "external container") || strings.Contains(errText, "in use by a container")) {
+			retriedContainers = true
+			if ctrs := sweepOrphanedBuildContainers(ctx, runner, env, maxAge, now); len(ctrs) > 0 {
+				removedCtrs = append(removedCtrs, ctrs...)
+				continue
+			}
+		}
+		return repaired, removedCtrs, fmt.Errorf("builder image prune: %w", err)
+	}
+	return repaired, removedCtrs, fmt.Errorf("builder image prune: %w", err)
 }
 
 // Runtime keeps each app's active image plus its last keepRollbackN release tags

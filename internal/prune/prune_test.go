@@ -2,6 +2,7 @@ package prune
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,22 +14,46 @@ import (
 )
 
 type fakePruneRunner struct {
-	imagesStdout  string
-	secretsStdout string
-	removedImages []string
-	removedSecs   []string
-	prunedDangle  bool
+	imagesStdout     string
+	imagesErrs       []error
+	psStdout         string
+	secretsStdout    string
+	imagePruneErrs   []error
+	removedImages    []string
+	forceRemovedImgs []string
+	removedCtrs      []string
+	removedSecs      []string
+	prunedDangle     bool
 }
 
 func (f *fakePruneRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, error) {
 	if cmd.Name == "podman" && len(cmd.Args) > 0 {
 		switch cmd.Args[0] {
+		case "ps":
+			return backend.Result{Stdout: f.psStdout}, nil
+		case "rm":
+			f.removedCtrs = append(f.removedCtrs, cmd.Args[len(cmd.Args)-1])
 		case "images":
+			if len(f.imagesErrs) > 0 {
+				err := f.imagesErrs[0]
+				f.imagesErrs = f.imagesErrs[1:]
+				return backend.Result{}, err
+			}
 			return backend.Result{Stdout: f.imagesStdout}, nil
 		case "rmi":
-			f.removedImages = append(f.removedImages, cmd.Args[len(cmd.Args)-1])
+			target := cmd.Args[len(cmd.Args)-1]
+			if slices.Contains(cmd.Args, "-f") {
+				f.forceRemovedImgs = append(f.forceRemovedImgs, target)
+			} else {
+				f.removedImages = append(f.removedImages, target)
+			}
 		case "image":
 			if len(cmd.Args) >= 2 && cmd.Args[1] == "prune" {
+				if len(f.imagePruneErrs) > 0 {
+					err := f.imagePruneErrs[0]
+					f.imagePruneErrs = f.imagePruneErrs[1:]
+					return backend.Result{}, err
+				}
 				f.prunedDangle = true
 			}
 		case "secret":
@@ -184,5 +209,86 @@ func TestPruneRuntimeKeepsRollbackTagsGraceWindowAndPrunesOrphanedSecrets(t *tes
 	fr.imagesStdout = "not-json"
 	if _, err := Runtime(t.Context(), b, fr, store, 2); err == nil {
 		t.Fatal("expected error on invalid podman images JSON")
+	}
+}
+
+func TestPruneBuilderSelfHealsCorruptedImagesAndOrphanedBuildContainers(t *testing.T) {
+	stageRoot := t.TempDir()
+	now := time.Unix(20000, 0)
+	staleDir := filepath.Join(stageRoot, "app1-oldsha")
+	if err := os.Mkdir(staleDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := now.Add(-2 * time.Hour)
+	_ = os.Chtimes(staleDir, oldTime, oldTime)
+
+	const (
+		corruptID1 = "c4ca1b2bbb7072c6ec99d8e37c063a0d39e5b55f5190d420723ec504249939a1"
+		corruptID2 = "74f8973bcb867ed2b891a868f433f0b85da5db507fb645d7e2a46ba81a6945f0"
+		oldCtrID   = "96386c1f381260578811d5043cae7e2f7bc64b7b1596083580af9ebcbda62b0e"
+		freshCtrID = "607b4e56cbc68d7144773d7ff1b5a68dda306dcfd9186b22261947199ed26eac"
+		otherCtrID = "1111111111111111111111111111111111111111111111111111111111111111"
+	)
+
+	fr := &fakePruneRunner{
+		psStdout: `[
+			{"Id":"` + oldCtrID + `","Command":["buildah"],"State":"storage","Created":10000},
+			{"Id":"` + freshCtrID + `","Command":["buildah"],"State":"storage","Created":19900},
+			{"Id":"` + otherCtrID + `","Command":["sleep"],"State":"running","Created":10000}
+		]`,
+		imagesErrs: []error{
+			errors.New(`podman [images --format json] failed: exit status 125 (stderr: level=error msg="Image c4ca1b2bbb70 exists in local storage but may be corrupted: locating item named \"manifest\" for image with ID \"` + corruptID1 + `\" (consider removing the image to resolve the issue): file does not exist"
+Error: locating item named "manifest" for image with ID "` + corruptID2 + `" (consider removing the image to resolve the issue): file does not exist)`),
+		},
+		imagesStdout: `[
+			{"Names":["localhost/sublet-app1:v1"],"Created":1000},
+			{"Names":["localhost/sublet-app1:v2"],"Created":2000}
+		]`,
+	}
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+
+	rep, err := pruneBuilderAt(t.Context(), b, fr, stageRoot, time.Hour, now)
+	if err != nil {
+		t.Fatalf("pruneBuilderAt failed: %v", err)
+	}
+	if !slices.Equal(rep.RemovedStages, []string{"app1-oldsha"}) {
+		t.Fatalf("RemovedStages = %v, want [app1-oldsha]", rep.RemovedStages)
+	}
+	if !slices.Equal(rep.RemovedContainers, []string{oldCtrID}) {
+		t.Fatalf("RemovedContainers = %v, want [%s] (fresh & non-buildah must be untouched)", rep.RemovedContainers, oldCtrID)
+	}
+	wantRepaired := []string{corruptID2, corruptID1}
+	slices.Sort(wantRepaired)
+	if !slices.Equal(rep.RepairedImages, wantRepaired) {
+		t.Fatalf("RepairedImages = %v, want %v", rep.RepairedImages, wantRepaired)
+	}
+	if !slices.Equal(rep.RemovedImages, []string{"localhost/sublet-app1:v1"}) {
+		t.Fatalf("RemovedImages = %v, want [localhost/sublet-app1:v1]", rep.RemovedImages)
+	}
+	if !fr.prunedDangle {
+		t.Fatal("expected podman image prune -f after repair")
+	}
+}
+
+func TestPruneBuilderSweepsStagesEvenWhenPodmanFails(t *testing.T) {
+	stageRoot := t.TempDir()
+	now := time.Unix(20000, 0)
+	staleDir := filepath.Join(stageRoot, "app1-leaked")
+	if err := os.Mkdir(staleDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := now.Add(-2 * time.Hour)
+	_ = os.Chtimes(staleDir, oldTime, oldTime)
+
+	fr := &fakePruneRunner{
+		imagesErrs: []error{errors.New("unrecoverable podman storage error")},
+	}
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+
+	if _, err := pruneBuilderAt(t.Context(), b, fr, stageRoot, time.Hour, now); err == nil {
+		t.Fatal("expected error when podman images fails unrecoverably")
+	}
+	if _, err := os.Stat(staleDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale oci-stage dir should still be swept even when podman fails, stat err=%v", err)
 	}
 }

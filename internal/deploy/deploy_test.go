@@ -567,18 +567,25 @@ func TestRollbackMaintenanceAndStopStart(t *testing.T) {
 		t.Fatalf("rollback did not invoke OnDomainsChanged with v1 domains: %v", lastHookDomains)
 	}
 
-	// Stop removes route & marks status=stopped; Start restores route & status=running.
+	// Stop removes route, strips [Install] WantedBy=default.target, & marks status=stopped;
+	// Start restores route, re-enables [Install] WantedBy=default.target, & marks status=running.
 	if err := eng.Stop(t.Context(), "life"); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(traefikDir, "life.yml")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("expected traefik route removed on Stop")
 	}
+	if rawWeb, err := quadlet.ReadUnit(eng.Backend.Systemd().UnitDir, quadlet.WebUnitFile("life", state.SlotBlue)); err != nil || strings.Contains(string(rawWeb), "WantedBy=default.target") {
+		t.Fatalf("expected Stopped web unit to have [Install] stripped (err=%v):\n%s", err, rawWeb)
+	}
 	if err := eng.SetMaintenance(t.Context(), "life", true); err == nil {
 		t.Fatal("expected SetMaintenance on stopped app to fail")
 	}
 	if err := eng.Start(t.Context(), "life"); err != nil {
 		t.Fatalf("Start: %v", err)
+	}
+	if rawWeb, err := quadlet.ReadUnit(eng.Backend.Systemd().UnitDir, quadlet.WebUnitFile("life", state.SlotBlue)); err != nil || !strings.Contains(string(rawWeb), "WantedBy=default.target") {
+		t.Fatalf("expected Started web unit to restore [Install] WantedBy=default.target (err=%v):\n%s", err, rawWeb)
 	}
 	rawRoute, readErr := os.ReadFile(filepath.Join(traefikDir, "life.yml"))
 	if readErr != nil || !strings.Contains(string(rawRoute), "127.0.0.1:18002") {

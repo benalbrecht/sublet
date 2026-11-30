@@ -105,7 +105,9 @@ func (e *Engine) SetMaintenance(_ context.Context, app string, on bool) error {
 	})
 }
 
-// Stop stops an app's running containers/timers and removes its Traefik route without deleting
+// Stop stops an app's running containers/timers, removes its Traefik route, and strips
+// `[Install] WantedBy=default.target` from its Quadlet `.container` units so a host reboot
+// or `user@<uid>.service` restart cannot resurrect the stopped app, without deleting
 // Quadlet units, volumes, or secrets.
 func (e *Engine) Stop(ctx context.Context, app string) error {
 	return e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
@@ -118,7 +120,17 @@ func (e *Engine) Stop(ctx context.Context, app string) error {
 				return fmt.Errorf("remove traefik route: %w", err)
 			}
 		}
-		if err := e.stopExistingAppUnits(ctx, e.Backend.Systemd(), app); err != nil {
+		sd := e.Backend.Systemd()
+		changed, err := quadlet.SetAppAutostart(sd.UnitDir, app, false)
+		if err != nil {
+			return fmt.Errorf("disable app autostart: %w", err)
+		}
+		if changed {
+			if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+				return fmt.Errorf("systemd daemon-reload: %w", err)
+			}
+		}
+		if err := e.stopExistingAppUnits(ctx, sd, app); err != nil {
 			return err
 		}
 		if err := meta.Apply(state.EventStop); err != nil {
@@ -187,6 +199,18 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 			TLS:          true,
 		}); err != nil {
 			return fmt.Errorf("restore traefik route: %w", err)
+		}
+
+		// Restore `[Install] WantedBy=default.target` once the app is healthy and routed
+		// so a subsequent host reboot or `user@<uid>.service` restart brings it back up.
+		changed, err := quadlet.SetAppAutostart(sd.UnitDir, m.App, true)
+		if err != nil {
+			return fmt.Errorf("enable app autostart: %w", err)
+		}
+		if changed {
+			if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+				return fmt.Errorf("systemd daemon-reload: %w", err)
+			}
 		}
 
 		if err := meta.Apply(state.EventStart); err != nil {
