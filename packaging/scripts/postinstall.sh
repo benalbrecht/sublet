@@ -106,8 +106,15 @@ if [ -d /run/systemd/system ]; then
     install -d -o "$u" -g "$u" -m 0755 "${home_dir}/.config/systemd" "${home_dir}/.config/systemd/user" "$wants"
     ln -sf "/usr/lib/systemd/user/${timer}" "${wants}/${timer}"
     chown -h "${u}:${u}" "${wants}/${timer}"
-    if [ -S "/run/user/${uid}/bus" ]; then
-      su -s /bin/sh "$u" -c "XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user set-environment HOME=${home_dir} XDG_CONFIG_HOME=${home_dir}/.config XDG_DATA_HOME=${home_dir}/.local/share XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus && XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user start ${timer}" || true
+    if systemctl start "user@${uid}.service" >/dev/null 2>&1; then
+      systemctl --user -M "${u}@" set-environment \
+        "HOME=${home_dir}" \
+        "XDG_CONFIG_HOME=${home_dir}/.config" \
+        "XDG_DATA_HOME=${home_dir}/.local/share" \
+        "XDG_RUNTIME_DIR=/run/user/${uid}" \
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus" || true
+      systemctl --user -M "${u}@" daemon-reload || true
+      systemctl --user -M "${u}@" start "${timer}" || true
     fi
   done
 fi
