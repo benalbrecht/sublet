@@ -10,7 +10,7 @@ import (
 
 func TestStoreAppenderQueriesBlueGreenRAMAndDayParquetArchive(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "stats.duckdb")
-	st, err := Open(dbPath)
+	st, err := Open(t.Context(), dbPath)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -50,10 +50,10 @@ func TestStoreAppenderQueriesBlueGreenRAMAndDayParquetArchive(t *testing.T) {
 	}
 
 	// Verify tail offset round-trip.
-	if err := st.SaveTailOffset("/srv/sublet/telemetry/deploys.jsonl", 42, 1024); err != nil {
+	if err := st.SaveTailOffset(t.Context(), "/srv/sublet/telemetry/deploys.jsonl", 42, 1024); err != nil {
 		t.Fatalf("SaveTailOffset: %v", err)
 	}
-	offsets, err := st.LoadTailOffsets()
+	offsets, err := st.LoadTailOffsets(t.Context())
 	if err != nil || offsets["/srv/sublet/telemetry/deploys.jsonl"].Offset != 1024 {
 		t.Fatalf("LoadTailOffsets = (%+v, %v)", offsets, err)
 	}
@@ -76,7 +76,7 @@ func TestStoreAppenderQueriesBlueGreenRAMAndDayParquetArchive(t *testing.T) {
 
 	// Archive closed UTC days older than 48h to YYYY-MM-DD.parquet.
 	archiveDir := filepath.Join(t.TempDir(), "archive")
-	n, err := st.ArchiveBefore(archiveDir, now.Add(-48*time.Hour))
+	n, err := st.ArchiveBefore(t.Context(), archiveDir, now.Add(-48*time.Hour))
 	if err != nil {
 		t.Fatalf("ArchiveBefore: %v", err)
 	}
@@ -94,7 +94,7 @@ func TestStoreAppenderQueriesBlueGreenRAMAndDayParquetArchive(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if n2, err := st.ArchiveBefore(archiveDir, now.Add(-48*time.Hour)); err != nil || n2 != 1 {
+	if n2, err := st.ArchiveBefore(t.Context(), archiveDir, now.Add(-48*time.Hour)); err != nil || n2 != 1 {
 		t.Fatalf("late catch-up ArchiveBefore = (%d, %v), want (1, nil)", n2, err)
 	}
 
@@ -109,7 +109,7 @@ func TestStoreAppenderQueriesBlueGreenRAMAndDayParquetArchive(t *testing.T) {
 	}
 
 	// PruneArchiveBefore removes expired day files and archived_days records.
-	pruned, err := st.PruneArchiveBefore(archiveDir, time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC))
+	pruned, err := st.PruneArchiveBefore(t.Context(), archiveDir, time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC))
 	if err != nil || pruned != 1 {
 		t.Fatalf("PruneArchiveBefore = (%d, %v), want (1, nil)", pruned, err)
 	}
@@ -119,7 +119,7 @@ func TestStoreAppenderQueriesBlueGreenRAMAndDayParquetArchive(t *testing.T) {
 }
 
 func TestDeployMarkersBucketedUnderSoakLoad(t *testing.T) {
-	st, err := Open(":memory:")
+	st, err := Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -130,9 +130,10 @@ func TestDeployMarkersBucketedUnderSoakLoad(t *testing.T) {
 	rows := make([]DeployRow, 0, totalDeploys)
 	for i := range totalDeploys {
 		res := "ok"
-		if i == 100 {
+		switch i {
+		case 100:
 			res = "failed"
-		} else if i == 250 {
+		case 250:
 			res = "warn"
 		}
 		rows = append(rows, DeployRow{

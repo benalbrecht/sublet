@@ -83,13 +83,13 @@ func TestTailerHandlesAllSourcesPartialLinesRotationAndTruncation(t *testing.T) 
 	_ = os.MkdirAll(filepath.Join(telDir, "traefik"), 0o750)
 	_ = os.MkdirAll(filepath.Join(telDir, "apps", "demo"), 0o750)
 
-	st, err := store.Open(":memory:")
+	st, err := store.Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	tailer, err := NewTailer(telDir, st)
+	tailer, err := NewTailer(t.Context(), telDir, st)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestTailerHandlesAllSourcesPartialLinesRotationAndTruncation(t *testing.T) 
 	logFile := filepath.Join(telDir, "apps", "demo", "web-blue.log")
 	_ = os.WriteFile(logFile, []byte("2026-11-29T17:50:00Z stdout F {\"event\":\"first\"}\n2026-11-29T17:50:01Z stdout F {\"event\":\"partial"), 0o640)
 
-	changed, err := tailer.PollOnce()
+	changed, err := tailer.PollOnce(t.Context())
 	if err != nil || !changed {
 		t.Fatalf("first PollOnce = (%v, %v), want (true, nil)", changed, err)
 	}
@@ -121,13 +121,13 @@ func TestTailerHandlesAllSourcesPartialLinesRotationAndTruncation(t *testing.T) 
 	_, _ = f.WriteString("\"}\n")
 	_ = f.Close()
 
-	changed, err = tailer.PollOnce()
+	changed, err = tailer.PollOnce(t.Context())
 	if err != nil || !changed {
 		t.Fatalf("partial-completion PollOnce = (%v, %v), want (true, nil)", changed, err)
 	}
 
 	// Idle poll with no new data reports changed=false.
-	changed, err = tailer.PollOnce()
+	changed, err = tailer.PollOnce(t.Context())
 	if err != nil || changed {
 		t.Fatalf("idle PollOnce = (%v, %v), want (false, nil)", changed, err)
 	}
@@ -140,7 +140,7 @@ func TestTailerHandlesAllSourcesPartialLinesRotationAndTruncation(t *testing.T) 
 		`{"StartUTC":"2026-11-29T17:56:00Z","RouterName":"app-demo@file","ServiceName":"app-demo-blue@file","DownstreamStatus":200,"Duration":6000000,"RequestMethod":"GET","RequestPath":"/v2","ClientHost":"203.0.113.11","request_User-Agent":"Mozilla/5.0"}`+"\n",
 	), 0o640)
 
-	changed, err = tailer.PollOnce()
+	changed, err = tailer.PollOnce(t.Context())
 	if err != nil || !changed {
 		t.Fatalf("post-rollover PollOnce = (%v, %v), want (true, nil)", changed, err)
 	}

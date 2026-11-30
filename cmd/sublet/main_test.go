@@ -105,15 +105,15 @@ func newTestCLI(t *testing.T) (*cli, string, *fakeRunner, *bytes.Buffer, *bytes.
 			}
 			return ""
 		},
-		backendFactory: func() (backend.Backend, error) { return b, nil },
-		runner:         runner,
-		passthrough:    func(_ context.Context, _ backend.Cmd) error { return nil },
-		sshFactory:     func(_ int) sshRunner { return &fakeSSH{} },
+		backendFactory:   func() (backend.Backend, error) { return b, nil },
+		runner:           runner,
+		passthrough:      func(_ context.Context, _ backend.Cmd) error { return nil },
+		sshFactory:       func(_ int) sshRunner { return &fakeSSH{} },
 		onDomainsChanged: func(_ context.Context, _ string, _ []string) {},
 		doctorRunner: func(_ context.Context, _ string) doctor.Report {
 			return doctor.Report{Checks: []doctor.CheckResult{{Name: "test", Status: doctor.StatusOK, Message: "ok"}}}
 		},
-		gitSHADetector: func(string) string { return "abc1234" },
+		gitSHADetector: func(context.Context, string) string { return "abc1234" },
 		homeDir:        func() (string, error) { return homeDir, nil },
 		httpClient:     &http.Client{Transport: okRoundTripper{}},
 		cutoverDelay:   -1,

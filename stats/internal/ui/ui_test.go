@@ -18,7 +18,7 @@ import (
 )
 
 func TestDashboardCQRSCookieTabIDAnd204Commands(t *testing.T) {
-	st, err := store.Open(":memory:")
+	st, err := store.Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -220,7 +220,7 @@ func TestDashboardCQRSCookieTabIDAnd204Commands(t *testing.T) {
 }
 
 func TestHealthzSessionPoolCapAndChartHelpers(t *testing.T) {
-	st, err := store.Open(":memory:")
+	st, err := store.Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,7 +364,7 @@ func TestBuildMarkersClusteringAndSSEDeduplication(t *testing.T) {
 	}
 
 	// SSE stream skips duplicate identical HTML frames on unchanged Notify().
-	st, err := store.Open(":memory:")
+	st, err := store.Open(t.Context(), ":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}

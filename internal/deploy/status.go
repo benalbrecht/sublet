@@ -141,6 +141,8 @@ func reconcileLiveStatus(desired state.AppStatus, unit string, raw rawUnitProps)
 	}
 
 	switch desired {
+	case state.StatusUndeployed:
+		ls.Drifted = ls.Active == "active"
 	case state.StatusRunning, state.StatusMaintenance:
 		ls.Drifted = ls.Active != "active"
 	case state.StatusStopped:

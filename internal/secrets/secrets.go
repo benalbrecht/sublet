@@ -34,9 +34,9 @@ func (s SecretValue) Reveal() string { return s.raw }
 // IsEmpty reports whether the underlying secret value is empty.
 func (s SecretValue) IsEmpty() bool { return s.raw == "" }
 
-func (SecretValue) String() string          { return "[REDACTED]" }
-func (SecretValue) GoString() string        { return "[REDACTED]" }
-func (SecretValue) LogValue() slog.Value    { return slog.StringValue("[REDACTED]") }
+func (SecretValue) String() string       { return "[REDACTED]" }
+func (SecretValue) GoString() string     { return "[REDACTED]" }
+func (SecretValue) LogValue() slog.Value { return slog.StringValue("[REDACTED]") }
 func (SecretValue) MarshalJSON() ([]byte, error) {
 	return nil, errors.New("refusing to marshal SecretValue to JSON")
 }

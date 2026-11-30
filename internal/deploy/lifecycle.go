@@ -58,7 +58,7 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string) (*Result, 
 }
 
 // SetMaintenance toggles 503 maintenance mode in Traefik without stopping running containers.
-func (e *Engine) SetMaintenance(ctx context.Context, app string, on bool) error {
+func (e *Engine) SetMaintenance(_ context.Context, app string, on bool) error {
 	return e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
 		meta := tx.Meta()
 		ev := state.EventMaintenanceOff
@@ -202,7 +202,7 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 			}
 		}
 		for _, name := range slices.Sorted(maps.Keys(m.Cron)) {
-			if _, err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(m.App, name))); err != nil {
+			if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(m.App, name))); err != nil {
 				return fmt.Errorf("enable cron timer %q: %w", name, err)
 			}
 		}

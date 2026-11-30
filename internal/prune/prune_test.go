@@ -63,9 +63,9 @@ func TestPruneBuilderKeepsLatestPerAppAndSweepsStaleStages(t *testing.T) {
 	}
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
 
-	rep, err := PruneBuilder(t.Context(), b, fr, stageRoot, time.Hour)
+	rep, err := Builder(t.Context(), b, fr, stageRoot, time.Hour)
 	if err != nil {
-		t.Fatalf("PruneBuilder failed: %v", err)
+		t.Fatalf("Builder failed: %v", err)
 	}
 	if !slices.Equal(rep.RemovedImages, []string{"localhost/sublet-app1:v1", "localhost/sublet-app1:v2"}) {
 		t.Fatalf("RemovedImages = %v, want v1 & v2 only", rep.RemovedImages)
@@ -182,7 +182,7 @@ func TestPruneRuntimeKeepsRollbackTagsGraceWindowAndPrunesOrphanedSecrets(t *tes
 
 	// Corrupt JSON from podman images must fail loud rather than deleting images blindly.
 	fr.imagesStdout = "not-json"
-	if _, err := PruneRuntime(t.Context(), b, fr, store, 2); err == nil {
+	if _, err := Runtime(t.Context(), b, fr, store, 2); err == nil {
 		t.Fatal("expected error on invalid podman images JSON")
 	}
 }

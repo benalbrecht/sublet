@@ -132,7 +132,7 @@ func (r *Rootless) RemoveNetwork(ctx context.Context, app string) error {
 		Args: []string{"network", "exists", netName},
 		Env:  env,
 	}); err != nil {
-		return nil // network does not exist
+		return nil //nolint:nilerr // idempotent network removal when already absent
 	}
 	if _, err := r.runner.Run(ctx, Cmd{
 		Name: "podman",

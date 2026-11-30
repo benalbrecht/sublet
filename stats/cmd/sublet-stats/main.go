@@ -25,13 +25,18 @@ import (
 var version = "dev"
 
 func main() {
+	os.Exit(runMain())
+}
+
+func runMain() int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		slog.Error("sublet-stats failed", "err", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -69,7 +74,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
-	st, err := store.Open(*dbPath)
+	initCtx, initCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer initCancel()
+
+	st, err := store.Open(initCtx, *dbPath)
 	if err != nil {
 		return fmt.Errorf("open duckdb store %q: %w", *dbPath, err)
 	}
@@ -82,7 +90,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		st.SetArchiveDir(*archiveDir)
 	}
 
-	tailer, err := ingest.NewTailer(*telemetryDir, st)
+	tailer, err := ingest.NewTailer(initCtx, *telemetryDir, st)
 	if err != nil {
 		return fmt.Errorf("init tailer %q: %w", *telemetryDir, err)
 	}
@@ -98,7 +106,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	)
 
 	// Immediate initial ingest + archive sweep before opening the HTTP listener.
-	if _, err := tailer.PollOnce(); err != nil {
+	if _, err := tailer.PollOnce(ctx); err != nil {
 		slog.Warn("initial log poll error", "err", err)
 	}
 	if resolvedCgroup != "" {
@@ -108,26 +116,26 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			}
 		}
 	}
-	runArchivePass := func() {
+	runArchivePass := func(passCtx context.Context) {
 		if *archiveDir == "" || *hotRetention <= 0 {
 			return
 		}
 		now := time.Now().UTC()
 		cutoff := now.Add(-*hotRetention)
-		if n, err := st.ArchiveBefore(*archiveDir, cutoff); err != nil {
+		if n, err := st.ArchiveBefore(passCtx, *archiveDir, cutoff); err != nil {
 			slog.Warn("parquet archive failed", "err", err)
 		} else if n > 0 {
 			slog.Info("archived rows to parquet", "rows", n, "cutoff", cutoff.Format(time.RFC3339))
 		}
 		if *archiveRetention > 0 {
-			if pruned, err := st.PruneArchiveBefore(*archiveDir, now.Add(-*archiveRetention)); err != nil {
+			if pruned, err := st.PruneArchiveBefore(passCtx, *archiveDir, now.Add(-*archiveRetention)); err != nil {
 				slog.Warn("parquet prune failed", "err", err)
 			} else if pruned > 0 {
 				slog.Info("pruned expired parquet day files", "files", pruned)
 			}
 		}
 	}
-	runArchivePass()
+	runArchivePass(ctx)
 
 	uiSrv := ui.NewServer(st)
 	httpSrv := &http.Server{
@@ -150,7 +158,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			case <-loopCtx.Done():
 				return
 			case <-ticker.C:
-				changed, err := tailer.PollOnce()
+				changed, err := tailer.PollOnce(loopCtx)
 				if err != nil {
 					slog.Warn("tailer poll failed", "err", err)
 					continue
@@ -196,7 +204,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 				case <-loopCtx.Done():
 					return
 				case <-ticker.C:
-					runArchivePass()
+					runArchivePass(loopCtx)
 				}
 			}
 		})
@@ -205,7 +213,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	// 4. Graceful HTTP shutdown watcher.
 	wg.Go(func() {
 		<-loopCtx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(loopCtx), 5*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutCtx); err != nil {
 			slog.Warn("http shutdown error", "err", err)

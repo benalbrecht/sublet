@@ -114,22 +114,22 @@ type deployPlan struct {
 
 // runCmd executes cmd with an explicit deadline (respecting any tighter parent deadline)
 // so a wedged subprocess can never hold the per-app .lock indefinitely.
-func (e *Engine) runCmd(ctx context.Context, timeout time.Duration, cmd backend.Cmd) (backend.Result, error) {
+func (e *Engine) runCmd(ctx context.Context, timeout time.Duration, cmd backend.Cmd) error {
 	if timeout <= 0 {
 		timeout = defaultCmdTimeout
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return e.Runner.Run(cmdCtx, cmd)
+	_, err := e.Runner.Run(cmdCtx, cmd)
+	return err
 }
 
 // resetAndStart clears any prior systemd start-limit/failed state before an explicit
 // deploy or lifecycle start/restart so rapid redeploys never trip StartLimitBurst,
 // while still leaving systemd's crash-loop rate limiting intact for runtime crashes.
 func (e *Engine) resetAndStart(ctx context.Context, sd backend.SystemdTarget, action, svc string) error {
-	_, _ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("reset-failed", svc))
-	_, err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd(action, svc))
-	return err
+	_ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("reset-failed", svc))
+	return e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd(action, svc))
 }
 
 // Deploy executes a locked, phased blue/green or recreate deployment.
@@ -224,7 +224,7 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 	}
 
 	// Phase 3: Atomic commit (Traefik live swap + SaveMeta/Manifest/Release together so state never splits).
-	if stage, err := e.commitLiveTraffic(tx, plan); err != nil {
+	if stage, err := e.commitLiveTraffic(ctx, tx, plan); err != nil {
 		return fail(stage, err)
 	}
 
@@ -383,7 +383,7 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 		return "quadlet", fmt.Errorf("write candidate quadlets: %w", err)
 	}
 	reloadStart := time.Now()
-	if _, err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
+	if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
 		ev.DaemonReloadMS = time.Since(reloadStart).Milliseconds()
 		e.rollbackPreStart(ctx, p)
 		return "daemon_reload", fmt.Errorf("systemd daemon-reload: %w", err)
@@ -437,7 +437,7 @@ func (e *Engine) rollbackPreStart(ctx context.Context, p *deployPlan) {
 		_ = quadlet.WriteUnits(p.sd.UnitDir, p.m.App, map[string]string{
 			quadlet.WebUnitFile(p.m.App, p.targetSlot): string(p.prevWebUnit),
 		})
-		_, _ = e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload"))
+		_ = e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload"))
 	}
 }
 
@@ -472,7 +472,7 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 			return "traefik", fmt.Errorf("write traefik route (retry): %w", err)
 		}
 		drainStart := time.Now()
-		if _, err := e.runCmd(ctx, p.m.DrainTimeoutDuration()+15*time.Second, p.sd.SystemctlCmd("stop", svc)); err != nil {
+		if err := e.runCmd(ctx, p.m.DrainTimeoutDuration()+15*time.Second, p.sd.SystemctlCmd("stop", svc)); err != nil {
 			ev.DrainMS = time.Since(drainStart).Milliseconds()
 			if len(p.prevRoute) > 0 {
 				_ = e.Traefik.WriteRaw(p.m.App, p.prevRoute)
@@ -504,18 +504,18 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 
 	case p.m.EffectiveAutoRollback():
 		svc := quadlet.WebServiceName(p.m.App, p.targetSlot)
-		_, _ = e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("stop", svc))
+		_ = e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("stop", svc))
 		if err := quadlet.WriteUnits(p.sd.UnitDir, p.m.App, map[string]string{
 			quadlet.WebUnitFile(p.m.App, p.targetSlot): string(p.prevWebUnit),
 		}); err != nil {
-			return fmt.Errorf("%w (auto-rollback write unit failed: %v)", cause, err)
+			return fmt.Errorf("%w (auto-rollback write unit failed: %w)", cause, err)
 		}
-		if _, err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
-			return fmt.Errorf("%w (auto-rollback daemon-reload failed: %v)", cause, err)
+		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
+			return fmt.Errorf("%w (auto-rollback daemon-reload failed: %w)", cause, err)
 		}
 		if p.prior == priorRunning {
 			if err := e.resetAndStart(ctx, p.sd, "start", svc); err != nil {
-				return fmt.Errorf("%w (auto-rollback start previous slot failed: %v)", cause, err)
+				return fmt.Errorf("%w (auto-rollback start previous slot failed: %w)", cause, err)
 			}
 			if len(p.prevRoute) > 0 {
 				_ = e.Traefik.WriteRaw(p.m.App, p.prevRoute)
@@ -538,10 +538,10 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 	}
 }
 
-func (e *Engine) commitLiveTraffic(tx *state.AppTx, p *deployPlan) (string, error) {
+func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *deployPlan) (string, error) {
 	if err := e.Traefik.WriteApp(p.routeCfg); err != nil {
 		if p.strat == manifest.StrategyBlueGreen || p.prior != priorRunning {
-			_ = e.cleanupFailedSlot(context.Background(), p.sd, p.m.App, p.targetSlot)
+			_ = e.cleanupFailedSlot(context.WithoutCancel(ctx), p.sd, p.m.App, p.targetSlot)
 		}
 		return "traefik", fmt.Errorf("write traefik route: %w", err)
 	}
@@ -581,7 +581,7 @@ func (e *Engine) convergePostCommit(ctx context.Context, p *deployPlan, ev *tele
 		}
 		drainStart := time.Now()
 		oldSvc := quadlet.WebServiceName(p.m.App, p.oldSlot)
-		if _, err := e.runCmd(ctx, p.m.DrainTimeoutDuration()+15*time.Second, p.sd.SystemctlCmd("stop", oldSvc)); err != nil {
+		if err := e.runCmd(ctx, p.m.DrainTimeoutDuration()+15*time.Second, p.sd.SystemctlCmd("stop", oldSvc)); err != nil {
 			ev.DrainMS = time.Since(drainStart).Milliseconds()
 			return "drain", fmt.Errorf("drain/stop old slot %s: %w", oldSvc, err)
 		}
@@ -589,11 +589,11 @@ func (e *Engine) convergePostCommit(ctx context.Context, p *deployPlan, ev *tele
 			ev.DrainMS = time.Since(drainStart).Milliseconds()
 			return "drain", fmt.Errorf("remove old slot unit: %w", err)
 		}
-		if _, err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
+		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
 			ev.DrainMS = time.Since(drainStart).Milliseconds()
 			return "drain", fmt.Errorf("post-drain daemon-reload: %w", err)
 		}
-		_, _ = e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("reset-failed", oldSvc))
+		_ = e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("reset-failed", oldSvc))
 		ev.DrainMS = time.Since(drainStart).Milliseconds()
 	}
 
@@ -612,7 +612,7 @@ func (e *Engine) convergePostCommit(ctx context.Context, p *deployPlan, ev *tele
 		return "quadlet", fmt.Errorf("sync final quadlets: %w", err)
 	}
 	if len(p.m.Workers) > 0 || len(p.m.Cron) > 0 || len(removed) > 0 {
-		if _, err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
+		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
 			return "daemon_reload", fmt.Errorf("post-cutover daemon-reload: %w", err)
 		}
 	}
@@ -630,7 +630,7 @@ func (e *Engine) convergePostCommit(ctx context.Context, p *deployPlan, ev *tele
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(p.m.Cron)) {
-		if _, err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(p.m.App, name))); err != nil {
+		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(p.m.App, name))); err != nil {
 			return "cron", fmt.Errorf("enable cron timer %q: %w", name, err)
 		}
 	}
@@ -753,9 +753,9 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 }
 
 func (e *Engine) cleanupFailedSlot(ctx context.Context, sd backend.SystemdTarget, app string, slot state.Slot) error {
-	_, stopErr := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("stop", quadlet.WebServiceName(app, slot)))
+	stopErr := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("stop", quadlet.WebServiceName(app, slot)))
 	rmErr := quadlet.RemoveUnit(sd.UnitDir, quadlet.WebUnitFile(app, slot))
-	_, reloadErr := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload"))
+	reloadErr := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload"))
 	return errors.Join(stopErr, rmErr, reloadErr)
 }
 
@@ -918,7 +918,7 @@ func (e *Engine) runReleaseHook(ctx context.Context, m *manifest.Manifest, meta 
 	cmd := e.Backend.ReleaseRunCmd(m.App, ctrName, m.IsMultiContainer() || hasEgress, m.Resources.Memory, m.Resources.CPU, args)
 	if _, err := e.Runner.Run(hookCtx, cmd); err != nil {
 		if hookCtx.Err() != nil {
-			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cleanCancel()
 			_, _ = e.Runner.Run(cleanCtx, backend.Cmd{
 				Name: "podman",
@@ -973,7 +973,7 @@ func (e *Engine) waitHealthy(ctx context.Context, port int, healthPath string, t
 
 		select {
 		case <-ctx.Done():
-			return attempts, fmt.Errorf("%w (last probe: %v)", context.Cause(ctx), lastErr)
+			return attempts, fmt.Errorf("%w (last probe: %w)", context.Cause(ctx), lastErr)
 		case <-ticker.C:
 		}
 	}
