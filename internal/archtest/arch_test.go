@@ -179,6 +179,14 @@ func TestCrossModuleNamingContract(t *testing.T) {
 	if !ok || meta.App != "my-web-app" || meta.Role != "web" || meta.Name != "blue" {
 		t.Fatalf("ParseUnitFile(%q) = %+v, %v", unit, meta, ok)
 	}
+	egUnit := quadlet.EgressUnitFile("my-web-app")
+	if egUnit != "app_my-web-app_egress.container" {
+		t.Fatalf("unexpected egress unit name: %q", egUnit)
+	}
+	egMeta, ok := quadlet.ParseUnitFile(egUnit)
+	if !ok || egMeta.App != "my-web-app" || egMeta.Role != "egress" || egMeta.Name != "" {
+		t.Fatalf("ParseUnitFile(%q) = %+v, %v", egUnit, egMeta, ok)
+	}
 
 	// Verify Traefik YAML router/service names match stats Traefik parser contract.
 	yml, err := traefik.RenderYAML(traefik.RouteConfig{

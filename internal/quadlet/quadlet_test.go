@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/state"
 )
@@ -269,5 +270,84 @@ func TestSystemdWriterRejectsTrailingBackslash(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "backslash") {
 		t.Fatalf("expected trailing backslash rejection, got %v", err)
+	}
+}
+
+func TestRenderEgressSidecar(t *testing.T) {
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: "/home/sublet-runtime"})
+	m, err := manifest.Parse([]byte("app = \"sso-app\"\ndomains = [\"sso.example.com\"]\n[web]\nport = 3000\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := egress.ParseConfig([]byte(`
+[services.keycloak]
+target = "127.0.0.1:18443"
+sni = ["auth.example.com"]
+alias = "auth.example.com"
+port = 443
+allow_apps = ["sso-app"]
+
+[services.shared-pg]
+target = "192.168.10.20:5432"
+alias = "shared-pg"
+port = 5432
+allow_apps = ["sso-app"]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := cfg.SpecForApp("sso-app")
+	units, err := RenderApp(RenderOptions{
+		Manifest:   m,
+		Meta:       &state.Meta{App: "sso-app", UIDOffset: 65537},
+		Backend:    b,
+		Image:      "localhost/sublet-sso-app:v1",
+		LocalImage: true,
+		Slot:       state.SlotBlue,
+		HostPort:   18004,
+		EgressSpec: spec,
+	})
+	if err != nil {
+		t.Fatalf("RenderApp with egress failed: %v", err)
+	}
+	if _, ok := units[NetworkUnitFile("sso-app")]; !ok {
+		t.Fatal("expected single-container app with egress to get isolated Podman network unit")
+	}
+	egUnit, ok := units[EgressUnitFile("sso-app")]
+	if !ok {
+		t.Fatal("expected egress sidecar unit")
+	}
+	for _, want := range []string{
+		"Rootfs=/usr/lib/sublet/egress-rootfs",
+		"ReadOnly=true",
+		"NoNewPrivileges=true",
+		"DropCapability=ALL",
+		"AddCapability=NET_BIND_SERVICE",
+		"UIDMap=0:65537:65536",
+		"Network=app_sso-app_net.network",
+		"NetworkAlias=auth.example.com",
+		"NetworkAlias=shared-pg",
+		"Volume=/usr/bin/sublet:/sublet:ro",
+		"Volume=/run/sublet-egress/sni.sock:/run/egress/sni.sock:rw",
+		"Volume=/run/sublet-egress/tcp-shared-pg.sock:/run/egress/tcp-shared-pg.sock:rw",
+		`Entrypoint=["/sublet","_egress-sidecar","--route","443=/run/egress/sni.sock","--route","5432=/run/egress/tcp-shared-pg.sock"]`,
+		"MemoryMax=128M\n",
+		"CPUQuota=50%\n",
+	} {
+		if !strings.Contains(egUnit, want) {
+			t.Errorf("egress unit missing %q:\n%s", want, egUnit)
+		}
+	}
+	webUnit := units[WebUnitFile("sso-app", state.SlotBlue)]
+	if !strings.Contains(webUnit, "After=network-online.target app_sso-app_egress.service") ||
+		!strings.Contains(webUnit, "Wants=app_sso-app_egress.service") ||
+		!strings.Contains(webUnit, "Network=app_sso-app_net.network") {
+		t.Errorf("web unit did not wire egress dependency/network:\n%s", webUnit)
+	}
+	if !BelongsToApp(EgressUnitFile("sso-app"), "sso-app") {
+		t.Fatal("expected BelongsToApp true for egress unit")
+	}
+	if svc, isTimer, ok := SystemdUnitFromFile(EgressUnitFile("sso-app")); !ok || isTimer || svc != EgressServiceName("sso-app") {
+		t.Fatalf("SystemdUnitFromFile = (%q, %v, %v)", svc, isTimer, ok)
 	}
 }

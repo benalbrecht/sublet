@@ -936,3 +936,70 @@ func TestTraefikAPICutoverConfirmationAndFallback(t *testing.T) {
 		t.Fatalf("v3 deploy with API fallback failed: %v", err)
 	}
 }
+
+func TestDeployWithEgressSidecarAndInternalIngress(t *testing.T) {
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, unitDir, traefikDir := newTestEngine(t, fr, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	}))
+
+	egCfg := filepath.Join(t.TempDir(), "egress.toml")
+	if err := os.WriteFile(egCfg, []byte(`
+[services.keycloak]
+target     = "127.0.0.1:18443"
+sni        = ["auth.example.com"]
+alias      = "auth.example.com"
+port       = 443
+allow_apps = ["client"]
+`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	eng.EgressConfigPath = egCfg
+
+	// 1. Deploy keycloak with [ingress] internal_egress = true.
+	kcRaw := []byte("app = \"keycloak\"\ndomains = [\"auth.example.com\"]\n[web]\nport = 8080\n[ingress]\ninternal_egress = true\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: kcRaw, Image: "localhost/sublet-keycloak:v1", LocalImage: true}); err != nil {
+		t.Fatalf("deploy keycloak: %v", err)
+	}
+	kcRoute, err := os.ReadFile(filepath.Join(traefikDir, "keycloak.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(kcRoute), "- sublet-internal") {
+		t.Fatalf("expected keycloak route to include sublet-internal:\n%s", kcRoute)
+	}
+
+	// 2. Deploy client app authorized in egress.toml -> renders sidecar + network + uidmap.json.
+	clRaw := []byte("app = \"client\"\ndomains = [\"client.example.com\"]\n[web]\nport = 3000\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: clRaw, Image: "localhost/sublet-client:v1", LocalImage: true}); err != nil {
+		t.Fatalf("deploy client: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(unitDir, quadlet.EgressUnitFile("client"))); err != nil {
+		t.Fatalf("expected egress sidecar unit on disk: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(unitDir, quadlet.NetworkUnitFile("client"))); err != nil {
+		t.Fatalf("expected isolated network unit for client: %v", err)
+	}
+	uidMapRaw, err := os.ReadFile(filepath.Join(eng.Store.BaseDir(), "egress", "uidmap.json"))
+	if err != nil {
+		t.Fatalf("expected uidmap.json written: %v", err)
+	}
+	if !strings.Contains(string(uidMapRaw), `"client"`) || !strings.Contains(string(uidMapRaw), `"keycloak"`) {
+		t.Fatalf("uidmap.json missing apps:\n%s", uidMapRaw)
+	}
+
+	// 3. Remove client -> egress unit removed and client purged from uidmap.json.
+	if err := eng.Remove(t.Context(), "client", true); err != nil {
+		t.Fatalf("remove client: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(unitDir, quadlet.EgressUnitFile("client"))); !os.IsNotExist(err) {
+		t.Fatalf("expected egress unit removed, stat err=%v", err)
+	}
+	uidMapAfter, err := os.ReadFile(filepath.Join(eng.Store.BaseDir(), "egress", "uidmap.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(uidMapAfter), `"client"`) {
+		t.Fatalf("removed app still in uidmap.json:\n%s", uidMapAfter)
+	}
+}

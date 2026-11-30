@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/user"
@@ -58,15 +59,21 @@ type SubIDRange struct {
 
 // Doctor validates Linux host prerequisites for Sublet's 3-user rootless runtime.
 type Doctor struct {
-	BaseDir     string
-	RuntimeUser string
-	BuilderUser string
-	Runner      backend.Runner
-	LookPath    func(file string) (string, error)
-	ReadFile    func(name string) ([]byte, error)
-	Stat        func(name string) (fs.FileInfo, error)
-	ReadDir     func(name string) ([]os.DirEntry, error)
-	HomeDirOf   func(username string) string
+	BaseDir           string
+	RuntimeUser       string
+	BuilderUser       string
+	EgressConfigPath  string
+	TraefikConfigPath string
+	EgressGroup       string
+	Runner            backend.Runner
+	LookPath          func(file string) (string, error)
+	ReadFile          func(name string) ([]byte, error)
+	Stat              func(name string) (fs.FileInfo, error)
+	ReadDir           func(name string) ([]os.DirEntry, error)
+	HomeDirOf         func(username string) string
+	FileOwner         func(fi fs.FileInfo) (uid, gid uint32, ok bool)
+	LookupGroupGID    func(name string) (uint32, error)
+	LocalAddrs        func() ([]netip.Addr, error)
 }
 
 func (d *Doctor) initDefaults() {
@@ -96,6 +103,15 @@ func (d *Doctor) initDefaults() {
 			return filepath.Join("/home", username)
 		}
 	}
+	if d.FileOwner == nil {
+		d.FileOwner = defaultFileOwner
+	}
+	if d.LookupGroupGID == nil {
+		d.LookupGroupGID = defaultLookupGroupGID
+	}
+	if d.LocalAddrs == nil {
+		d.LocalAddrs = defaultLocalAddrs
+	}
 }
 
 // Run executes all host preflight checks and returns a structured Report.
@@ -112,6 +128,7 @@ func (d *Doctor) Run(ctx context.Context) Report {
 		d.checkRuntimeStorage(),
 		d.checkNFTables(ctx),
 		d.checkTraefik(ctx),
+		d.checkEgress(ctx),
 	}
 	return Report{Checks: checks}
 }

@@ -110,6 +110,7 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 	if e.OnDomainsChanged != nil {
 		e.OnDomainsChanged(ctx, app, nil)
 	}
+	_ = e.syncEgressUIDMap(false)
 	return nil
 }
 

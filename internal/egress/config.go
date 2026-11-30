@@ -1,0 +1,331 @@
+package egress
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"net"
+	"net/netip"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+
+	"github.com/benalbrecht/sublet/internal/validate"
+)
+
+const (
+	// DefaultConfigPath is the root-owned (0640 root:sublet-egress) host egress policy file.
+	DefaultConfigPath = "/etc/sublet/egress.toml"
+	// DefaultSocketDir holds host-side UDS listeners for sublet-egress (mode 0711).
+	DefaultSocketDir = "/run/sublet-egress"
+	// DefaultUIDMapDir holds uidmap.json written by sublet-runtime and read by sublet-egress (2750).
+	DefaultUIDMapDir = "/srv/sublet/egress"
+	// UIDMapFileName is the JSON filename inside DefaultUIDMapDir mapping app -> uid_offset.
+	UIDMapFileName = "uidmap.json"
+	// SNISocketName is the multiplexed UDS listener filename for TLS SNI-routed services.
+	SNISocketName = "sni.sock"
+	// TCPSocketPrefix prefixes dedicated per-service UDS listeners for non-TLS raw TCP services.
+	TCPSocketPrefix = "tcp-"
+	// DefaultRootfsDir is the packaged read-only empty rootfs directory for egress sidecars.
+	DefaultRootfsDir = "/usr/lib/sublet/egress-rootfs"
+	// DefaultSubletBin is the host path to the static sublet binary bind-mounted into sidecars.
+	DefaultSubletBin = "/usr/bin/sublet"
+	// ContainerSocketDir is the mount point inside egress sidecar containers for host UDS sockets.
+	ContainerSocketDir = "/run/egress"
+	// DefaultInternalEntryPointName is Traefik's dedicated loopback-only internal egress entrypoint.
+	DefaultInternalEntryPointName = "sublet-internal"
+	// DefaultInternalEntryPointAddr is the default loopback address for DefaultInternalEntryPointName.
+	DefaultInternalEntryPointAddr = "127.0.0.1:18443"
+)
+
+var singleLabelAliasRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// Config represents the host-managed /etc/sublet/egress.toml allowlist file.
+type Config struct {
+	Services map[string]ServiceConfig `toml:"services"`
+}
+
+// ServiceConfig declares one operator-approved internal egress service.
+type ServiceConfig struct {
+	Target    string   `toml:"target"`
+	SNI       []string `toml:"sni"`
+	Alias     string   `toml:"alias"`
+	Port      int      `toml:"port"`
+	AllowApps []string `toml:"allow_apps"`
+}
+
+// ResolvedService is a validated, normalized service entry with its map key name.
+type ResolvedService struct {
+	Name      string
+	Target    string
+	SNI       []string // normalized lowercase FQDNs; empty means raw TCP
+	Alias     string
+	Port      int
+	AllowApps []string
+}
+
+// IsTLS reports whether the service enforces TLS ClientHello SNI matching.
+func (s ResolvedService) IsTLS() bool { return len(s.SNI) > 0 }
+
+// SocketName returns the UDS filename under DefaultSocketDir that serves this service.
+func (s ResolvedService) SocketName() string {
+	if s.IsTLS() {
+		return SNISocketName
+	}
+	return TCPSocketPrefix + s.Name + ".sock"
+}
+
+// SidecarRoute maps a TCP listen port inside an app's private network to a mounted UDS filename.
+type SidecarRoute struct {
+	Port       int
+	SocketName string
+}
+
+// AppSidecarSpec is the deterministic set of aliases, sockets, and TCP->UDS routes
+// required by one app's egress sidecar container.
+type AppSidecarSpec struct {
+	Aliases  []string
+	Sockets  []string
+	Routes   []SidecarRoute
+	Services []ResolvedService
+}
+
+// LoadConfig reads, parses, and validates an egress.toml file.
+// If the file does not exist, the returned error wraps os.ErrNotExist.
+func LoadConfig(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read egress config %q: %w", path, err)
+	}
+	return ParseConfig(data)
+}
+
+// ParseConfig decodes, normalizes, and strictly validates raw egress.toml bytes.
+func ParseConfig(data []byte) (*Config, error) {
+	var cfg Config
+	md, err := toml.Decode(string(data), &cfg)
+	if err != nil {
+		return nil, fmt.Errorf("parse egress.toml: %w", err)
+	}
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		return nil, fmt.Errorf("unknown field(s) in egress.toml: %v", undecoded)
+	}
+	if err := cfg.normalizeAndValidate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func (c *Config) normalizeAndValidate() error {
+	if len(c.Services) == 0 {
+		return nil
+	}
+
+	// Track per-app conflicts across services:
+	// - same app cannot have two services claiming the same SNI
+	// - same app cannot map the same listen port to two different UDS sockets
+	type appSNI struct{ app, sni string }
+	seenAppSNI := make(map[appSNI]string)
+	type appPort struct {
+		app  string
+		port int
+	}
+	seenAppPortSock := make(map[appPort]string)
+
+	for _, name := range slices.Sorted(maps.Keys(c.Services)) {
+		if err := validate.ServiceName(name); err != nil {
+			return fmt.Errorf("services.%s: %w", name, err)
+		}
+		svc := c.Services[name]
+
+		svc.Target = strings.TrimSpace(svc.Target)
+		if err := validateTarget(svc.Target); err != nil {
+			return fmt.Errorf("services.%s.target: %w", name, err)
+		}
+
+		if svc.Port < 1 || svc.Port > 65535 {
+			return fmt.Errorf("services.%s.port: must be between 1 and 65535, got %d", name, svc.Port)
+		}
+
+		svc.Alias = strings.ToLower(strings.TrimSpace(svc.Alias))
+		if err := validateAlias(svc.Alias); err != nil {
+			return fmt.Errorf("services.%s.alias: %w", name, err)
+		}
+
+		if len(svc.AllowApps) == 0 {
+			return fmt.Errorf("services.%s.allow_apps: at least one app is required", name)
+		}
+		seenApps := make(map[string]struct{}, len(svc.AllowApps))
+		normApps := make([]string, 0, len(svc.AllowApps))
+		for _, a := range svc.AllowApps {
+			a = strings.TrimSpace(a)
+			if err := validate.AppName(a); err != nil {
+				return fmt.Errorf("services.%s.allow_apps: %w", name, err)
+			}
+			if _, dup := seenApps[a]; dup {
+				return fmt.Errorf("services.%s.allow_apps: duplicate app %q", name, a)
+			}
+			seenApps[a] = struct{}{}
+			normApps = append(normApps, a)
+		}
+		slices.Sort(normApps)
+		svc.AllowApps = normApps
+
+		seenSNI := make(map[string]struct{}, len(svc.SNI))
+		normSNI := make([]string, 0, len(svc.SNI))
+		for _, s := range svc.SNI {
+			s = strings.ToLower(strings.TrimSpace(s))
+			if err := validateSNI(s); err != nil {
+				return fmt.Errorf("services.%s.sni: %w", name, err)
+			}
+			if _, dup := seenSNI[s]; dup {
+				return fmt.Errorf("services.%s.sni: duplicate SNI %q", name, s)
+			}
+			seenSNI[s] = struct{}{}
+			normSNI = append(normSNI, s)
+		}
+		slices.Sort(normSNI)
+		svc.SNI = normSNI
+
+		c.Services[name] = svc
+
+		sockName := SNISocketName
+		if len(svc.SNI) == 0 {
+			sockName = TCPSocketPrefix + name + ".sock"
+		}
+		for _, app := range svc.AllowApps {
+			for _, sni := range svc.SNI {
+				key := appSNI{app: app, sni: sni}
+				if prev, exists := seenAppSNI[key]; exists {
+					return fmt.Errorf("app %q has conflicting services %q and %q for SNI %q", app, prev, name, sni)
+				}
+				seenAppSNI[key] = name
+			}
+			pk := appPort{app: app, port: svc.Port}
+			if prevSock, exists := seenAppPortSock[pk]; exists && prevSock != sockName {
+				return fmt.Errorf("app %q has conflicting socket mappings on port %d (%q vs %q)", app, svc.Port, prevSock, sockName)
+			}
+			seenAppPortSock[pk] = sockName
+		}
+	}
+
+	return nil
+}
+
+func validateTarget(target string) error {
+	if target == "" {
+		return fmt.Errorf("required (host:port)")
+	}
+	if err := validate.NoControlChars(target); err != nil {
+		return err
+	}
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		return fmt.Errorf("invalid target %q: %w", target, err)
+	}
+	if host == "" {
+		return fmt.Errorf("invalid target %q: empty host", target)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid target %q: port must be 1..65535", target)
+	}
+	return nil
+}
+
+func validateSNI(s string) error {
+	if s == "" {
+		return fmt.Errorf("empty SNI hostname")
+	}
+	if strings.HasSuffix(s, ".") {
+		return fmt.Errorf("invalid SNI %q: trailing dot disallowed", s)
+	}
+	if _, err := netip.ParseAddr(s); err == nil {
+		return fmt.Errorf("invalid SNI %q: IP literals are not valid TLS SNI hostnames", s)
+	}
+	return validate.Domain(s)
+}
+
+func validateAlias(s string) error {
+	if s == "" {
+		return fmt.Errorf("required")
+	}
+	if err := validate.NoControlChars(s); err != nil {
+		return err
+	}
+	if _, err := netip.ParseAddr(s); err == nil {
+		return fmt.Errorf("invalid alias %q: IP literals are not allowed", s)
+	}
+	if strings.Contains(s, ".") {
+		return validate.Domain(s)
+	}
+	if !singleLabelAliasRe.MatchString(s) {
+		return fmt.Errorf("invalid alias %q: must be a lowercase DNS hostname", s)
+	}
+	return nil
+}
+
+// ResolvedServices returns all configured services sorted by service name.
+func (c *Config) ResolvedServices() []ResolvedService {
+	if c == nil || len(c.Services) == 0 {
+		return nil
+	}
+	out := make([]ResolvedService, 0, len(c.Services))
+	for _, name := range slices.Sorted(maps.Keys(c.Services)) {
+		s := c.Services[name]
+		out = append(out, ResolvedService{
+			Name:      name,
+			Target:    s.Target,
+			SNI:       slices.Clone(s.SNI),
+			Alias:     s.Alias,
+			Port:      s.Port,
+			AllowApps: slices.Clone(s.AllowApps),
+		})
+	}
+	return out
+}
+
+// SpecForApp builds the deterministic sidecar spec (aliases, sockets, routes) for app.
+// Returns nil when app has no authorized egress services.
+func (c *Config) SpecForApp(app string) *AppSidecarSpec {
+	if c == nil || len(c.Services) == 0 {
+		return nil
+	}
+	var svcs []ResolvedService
+	aliasSet := make(map[string]struct{})
+	socketSet := make(map[string]struct{})
+	routeByPort := make(map[int]string)
+
+	for _, svc := range c.ResolvedServices() {
+		if !slices.Contains(svc.AllowApps, app) {
+			continue
+		}
+		svcs = append(svcs, svc)
+		aliasSet[svc.Alias] = struct{}{}
+		sock := svc.SocketName()
+		socketSet[sock] = struct{}{}
+		routeByPort[svc.Port] = sock
+	}
+	if len(svcs) == 0 {
+		return nil
+	}
+
+	routes := make([]SidecarRoute, 0, len(routeByPort))
+	for _, port := range slices.Sorted(maps.Keys(routeByPort)) {
+		routes = append(routes, SidecarRoute{Port: port, SocketName: routeByPort[port]})
+	}
+	slices.SortFunc(routes, func(a, b SidecarRoute) int {
+		return cmp.Compare(a.Port, b.Port)
+	})
+
+	return &AppSidecarSpec{
+		Aliases:  slices.Sorted(maps.Keys(aliasSet)),
+		Sockets:  slices.Sorted(maps.Keys(socketSet)),
+		Routes:   routes,
+		Services: svcs,
+	}
+}

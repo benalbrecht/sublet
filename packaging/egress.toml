@@ -1,0 +1,48 @@
+# Host-managed per-app egress allowlist for Sublet (0640 root:sublet-egress).
+#
+# Sublet containers remain 100% blocked from RFC1918 LAN, CGNAT/Tailscale,
+# link-local, and host loopback via nftables. Services declared here are
+# bridged to authorized apps over kernel-verified (SO_PEERCRED) Unix sockets.
+#
+# Reload daemon after edits:
+#   sudo systemctl reload sublet-egress
+# Redeploy affected apps so their egress sidecar picks up new aliases/routes.
+#
+# Domain-fronting note for external multi-vhost proxies (e.g. Caddy):
+# When `target` points at a Caddy server sharing a wildcard TLS certificate
+# across multiple vhosts, enable strict SNI/Host matching in your Caddyfile
+# so a compromised app cannot send SNI=auth... with Host=other-internal-app...:
+#
+#   {
+#       servers {
+#           strict_sni_host on
+#       }
+#   }
+#
+# Domain-fronting note for services hosted on this Sublet host:
+# Set `internal_egress = true` under `[ingress]` in the target app's
+# `sublet.toml`, and point `target` at `127.0.0.1:18443` (Traefik's dedicated
+# `sublet-internal` entrypoint) rather than `:443`.
+
+# Example 1: Keycloak hosted on this Sublet host
+# [services.keycloak]
+# target     = "127.0.0.1:18443"
+# sni        = ["auth.example.com"]
+# alias      = "auth.example.com"
+# port       = 443
+# allow_apps = ["myapp"]
+
+# Example 2: Keycloak hosted on another LAN / Tailscale host
+# [services.keycloak-lan]
+# target     = "192.168.10.50:443"
+# sni        = ["auth.example.com"]
+# alias      = "auth.example.com"
+# port       = 443
+# allow_apps = ["myapp"]
+
+# Example 3: Non-TLS LAN service (raw TCP, omit `sni`)
+# [services.shared-pg]
+# target     = "192.168.10.20:5432"
+# alias      = "shared-pg"
+# port       = 5432
+# allow_apps = ["myapp"]

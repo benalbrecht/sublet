@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,8 +45,8 @@ func (r *fakeDoctorRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Resu
 
 func healthyDoctor() *Doctor {
 	files := map[string]string{
-		"/etc/subuid":                                                  "debian:100000:65536\nsublet-builder:200000:65536\nsublet-runtime:1000000:65536000\n",
-		"/etc/subgid":                                                  "debian:100000:65536\nsublet-builder:200000:65536\nsublet-runtime:1000000:65536000\n",
+		"/etc/subuid": "debian:100000:65536\nsublet-builder:200000:65536\nsublet-runtime:1000000:65536000\n",
+		"/etc/subgid": "debian:100000:65536\nsublet-builder:200000:65536\nsublet-runtime:1000000:65536000\n",
 		"/usr/lib/systemd/system/user@.service.d/sublet-delegate.conf": "[Service]\nDelegate=cpu cpuset io memory pids\n",
 		"/home/sublet-builder/.config/containers/storage.conf":         "[storage]\ndriver = \"overlay\"\n# mount_program = \"/usr/bin/fuse-overlayfs\"\n",
 		"/home/sublet-runtime/.config/containers/storage.conf":         "[storage]\ndriver = \"overlay\"\n[storage.options.overlay]\nmount_program = \"/usr/bin/fuse-overlayfs\"\n",
@@ -199,5 +200,78 @@ func TestDoctorWarnsOnUnprivilegedNFTCheckAndDetectsMissingBinariesAndDirs(t *te
 		if !failed[want] {
 			t.Errorf("expected %q to fail", want)
 		}
+	}
+}
+
+func TestDoctorEgressChecks(t *testing.T) {
+	base := func(mode fs.FileMode, uid, gid uint32, body string, active bool) CheckResult {
+		d := healthyDoctor()
+		origStat := d.Stat
+		d.Stat = func(p string) (fs.FileInfo, error) {
+			if p == "/etc/sublet/egress.toml" {
+				return fakeFileInfo{name: "egress.toml", mode: mode}, nil
+			}
+			return origStat(p)
+		}
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			switch p {
+			case "/etc/sublet/egress.toml":
+				return []byte(body), nil
+			case "/etc/sublet/traefik.yml":
+				return []byte("entryPoints:\n  websecure:\n    address: \":443\"\n  sublet-internal:\n    address: \"127.0.0.1:18443\"\n"), nil
+			}
+			return origRead(p)
+		}
+		d.FileOwner = func(fs.FileInfo) (uint32, uint32, bool) { return uid, gid, true }
+		d.LookupGroupGID = func(name string) (uint32, error) {
+			if name == "sublet-egress" {
+				return 991, nil
+			}
+			return 0, os.ErrNotExist
+		}
+		d.LocalAddrs = func() ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("192.168.10.10")}, nil
+		}
+		if active {
+			if fr, ok := d.Runner.(*fakeDoctorRunner); ok {
+				fr.results["systemctl is-active sublet-egress.service"] = backend.Result{Stdout: "active\n"}
+			}
+		}
+		d.initDefaults()
+		return d.checkEgress(t.Context())
+	}
+
+	validLocal := "[services.kc]\ntarget='127.0.0.1:18443'\nsni=['auth.example.com']\nalias='auth.example.com'\nport=443\nallow_apps=['myapp']\n"
+	validRemote := "[services.kc]\ntarget='192.168.10.50:443'\nsni=['auth.example.com']\nalias='auth.example.com'\nport=443\nallow_apps=['myapp']\n"
+	frontingLocalLoop := "[services.kc]\ntarget='127.0.0.1:443'\nsni=['auth.example.com']\nalias='auth.example.com'\nport=443\nallow_apps=['myapp']\n"
+	frontingLocalLAN := "[services.kc]\ntarget='192.168.10.10:443'\nsni=['auth.example.com']\nalias='auth.example.com'\nport=443\nallow_apps=['myapp']\n"
+
+	if r := base(0o640, 0, 991, validLocal, true); r.Status != StatusOK {
+		t.Errorf("valid 0640 local 18443 = %+v, want ok", r)
+	}
+	if r := base(0o640, 0, 991, validRemote, true); r.Status != StatusOK {
+		t.Errorf("valid remote LAN target = %+v, want ok", r)
+	}
+	if r := base(0o644, 0, 991, validLocal, true); r.Status != StatusFail || !strings.Contains(r.Message, "0644") {
+		t.Errorf("0644 world-readable = %+v, want fail", r)
+	}
+	if r := base(0o660, 0, 991, validLocal, true); r.Status != StatusFail {
+		t.Errorf("0660 group-writable = %+v, want fail", r)
+	}
+	if r := base(0o640, 1001, 991, validLocal, true); r.Status != StatusFail || !strings.Contains(r.Message, "owned by root") {
+		t.Errorf("non-root owner = %+v, want fail", r)
+	}
+	if r := base(0o640, 0, 1001, validLocal, true); r.Status != StatusFail || !strings.Contains(r.Message, "group gid") {
+		t.Errorf("wrong group = %+v, want fail", r)
+	}
+	if r := base(0o640, 0, 991, validLocal, false); r.Status != StatusFail || !strings.Contains(r.Message, "not active") {
+		t.Errorf("inactive daemon = %+v, want fail", r)
+	}
+	if r := base(0o640, 0, 991, frontingLocalLoop, true); r.Status != StatusWarn || !strings.Contains(r.Message, "domain-fronting") {
+		t.Errorf("local 127.0.0.1:443 = %+v, want warn", r)
+	}
+	if r := base(0o640, 0, 991, frontingLocalLAN, true); r.Status != StatusWarn || !strings.Contains(r.Message, "domain-fronting") {
+		t.Errorf("local LAN IP :443 = %+v, want warn", r)
 	}
 }

@@ -18,7 +18,18 @@ const (
 	DefaultAPIAddr = "127.0.0.1:18000"
 	// DefaultAPIURL is the base URL for querying Traefik's loopback router status endpoint.
 	DefaultAPIURL = "http://" + DefaultAPIAddr
+	// InternalEntryPoint is the loopback-only Traefik entryPoint (127.0.0.1:18443) for
+	// apps that opt in via [ingress] internal_egress = true.
+	InternalEntryPoint = "sublet-internal"
 )
+
+// EntryPointsForIngress returns the Traefik entrypoints for an app route.
+func EntryPointsForIngress(internalEgress bool) []string {
+	if internalEgress {
+		return []string{"websecure", InternalEntryPoint}
+	}
+	return []string{"websecure"}
+}
 
 // RouteConfig defines the dynamic Traefik v3 file-provider route for one app.
 type RouteConfig struct {

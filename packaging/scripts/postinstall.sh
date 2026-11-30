@@ -22,8 +22,15 @@ id -u sublet-runtime >/dev/null 2>&1 || \
     -K SUB_UID_MAX=4294967294 -K SUB_GID_MAX=4294967294 \
     sublet-runtime
 
+# Grant sublet-runtime read-only group access to 0640 root:sublet-egress /etc/sublet/egress.toml.
+usermod -aG sublet-egress sublet-runtime || true
+
 # 2. Create /srv/sublet layout with exact privilege boundaries.
 systemd-tmpfiles --create /usr/lib/tmpfiles.d/sublet.conf
+if [ -f /etc/sublet/egress.toml ]; then
+  chown root:sublet-egress /etc/sublet/egress.toml
+  chmod 0640 /etc/sublet/egress.toml
+fi
 
 # 3. Configure Podman storage drivers:
 #    - sublet-builder: native kernel overlayfs (zero FUSE, no custom uidmap)
@@ -57,6 +64,8 @@ chown -R sublet-runtime:sublet-runtime /home/sublet-runtime/.config
 # 4. Reload systemd for cgroup v2 delegation, enable linger, and enable daily user prune timers.
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
+  systemctl enable sublet-egress.service >/dev/null 2>&1 || true
+  systemctl reload-or-restart sublet-egress.service >/dev/null 2>&1 || true
   loginctl enable-linger sublet-builder || true
   loginctl enable-linger sublet-runtime || true
 
