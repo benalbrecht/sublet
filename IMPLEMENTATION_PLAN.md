@@ -257,8 +257,9 @@ test/
 - [x] `cmd/sublet` — CLI (`deploy [--host]`, `_build`, `_server`, `status`, `history`, `logs`, `rm [--purge-data]`, `secret`, `doctor`, `on_domains_changed` hook, `version`)
 - [x] Tier 2 (`-tags=podman`, `test/podman`) & Tier 3 (`-tags=isolation`, `test/isolation`) Linux integration suites passing via `make vm-test` on Debian 13 VM
 
-**Remaining for v0.1 completion:**
-- [ ] Optional Ansible role (`sublet_runtime`): install `sublet` + `sublet-traefik` `.deb` packages, drop site-specific internal CA wildcard TLS config & `on_domains_changed` hook for external reverse proxy & DNS
+**Completed v0.1 host-bootstrap & hardening:**
+- [x] Tool-agnostic host provisioning, dual-account SSH bootstrap, Traefik TLS (ACME & Internal CA wildcard), and day-2 recovery guide ([`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md))
+- [x] Host support-surface hardening: fail-fast crash-loop/OOM healthchecks with secret-safe telemetry summaries, Phase 3 Traefik cutover confirmation before `SaveMeta`, context-gated domain error classifier, app-isolated Quadlet dry-run gate, `.alloc.state` `subuid` drift guard, `oci-stage` disk/inode preflight, `sublet-nftables.service` (`PartOf=` + `ReloadPropagatedFrom=`) with separate rate-limited log + unconditional `counter reject`, `sublet doctor --probe`/`--fix`/`--host`, and hop-by-hop `sublet diagnose` (+ `sublet_diagnose` MCP tool)
 
 ### v0.2 — Production Ergonomics & Built-in Observability
 - [x] `sublet rollback [--release ID] <app>` (monotonic release snapshots under `apps/<app>/releases/`, blue/green or recreate cutover, `sublet.rollback` wide event)

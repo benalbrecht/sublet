@@ -64,6 +64,7 @@ sudo sublet doctor                    # Validate permissions, active daemon, and
 
 ## Docs
 
+- [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md) — Day-0 host setup, dual-account SSH bootstrap, Traefik TLS (ACME & Internal CA), and day-2 recovery cheat sheet
 - [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md) — Architecture, threat model, manifest spec, and roadmap
 - [`TESTING.md`](./TESTING.md) — Three-tier + packaging + overnight soak test strategy
 - [`COMPARISON.md`](./COMPARISON.md) — Candid comparison against Dokku, Kamal, Coolify, Incus, and Nomad

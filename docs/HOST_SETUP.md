@@ -1,0 +1,217 @@
+# Sublet Host Setup, SSH, TLS & Day-2 Operations Guide
+
+This guide walks through provisioning a fresh Linux host for Sublet from package install to verified HTTPS deploys — using plain commands and config files that work identically whether you configure servers manually, via `cloud-init`, shell scripts, or any configuration management tool.
+
+---
+
+## 1. Supported Operating Matrix
+
+| Component | Supported Requirement |
+| :--- | :--- |
+| **OS** | Debian 13 (Trixie), Debian Sid, or Ubuntu 26.04 LTS |
+| **Kernel / Cgroups** | Linux cgroup v2 (`systemd` unified hierarchy) |
+| **Container Runtime** | `podman >= 5.4`, `netavark`, `passt`, `fuse-overlayfs`, `uidmap` |
+| **Firewall** | `nftables` (avoid overlapping `ufw` / `firewalld` / `dockerd` rules; `sublet-nftables.service` automatically re-applies `inet sublet_egress` on `nftables.service` restart/reload) |
+
+### Ubuntu AppArmor Note
+Ubuntu enables `kernel.apparmor_restrict_unprivileged_userns=1` by default, which can block rootless `podman unshare` unless permitted. After installing Sublet, verify with `sudo sublet doctor --probe`. If `probe-podman` fails with an AppArmor `EPERM`, either add an AppArmor profile for Podman/newuidmap or disable the restriction:
+
+```sh
+echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/99-sublet-userns.conf
+sudo sysctl --system
+```
+
+---
+
+## 2. Package Installation
+
+Install the core `sublet` package and companion `sublet-traefik` ingress package (and optional `sublet-stats` telemetry service):
+
+```sh
+sudo apt-get update
+sudo apt-get install -y ./sublet_*.deb ./sublet-traefik_*.deb
+# Optional DuckDB + Parquet telemetry dashboard:
+# sudo apt-get install -y ./sublet-stats_*.deb
+```
+
+What `sublet.deb` configures automatically:
+- **5 isolated Linux accounts:** `sublet-builder` (native `overlayfs` builds), `sublet-runtime` (`fuse-overlayfs` + 65,536,000 subordinate IDs), `sublet-ingress` (Traefik v3), `sublet-egress` (UDS egress bridge), and `sublet-stats` (optional telemetry).
+- **Lingered `systemd --user` sessions** + cgroup v2 delegation (`Delegate=cpu cpuset io memory pids`) + per-UID restart drop-ins (`/etc/systemd/system/user@<uid>.service.d/sublet-restart.conf`) strictly for `sublet-builder` and `sublet-runtime`.
+- **`sublet-nftables.service`** (`PartOf=nftables.service`, `ReloadPropagatedFrom=nftables.service`): dynamically resolves the live numeric UIDs of `sublet-runtime` and `sublet-builder` and loads `table inet sublet_egress` with rate-limited drop logging (`sublet-egress-drop:`) and unconditional `counter reject` rules.
+- **Daily prune timers:** `sublet-prune-builder.timer` and `sublet-prune-runtime.timer`.
+
+Verify the fresh host immediately:
+
+```sh
+sudo sublet doctor --probe
+```
+
+---
+
+## 3. Dual-Account SSH Bootstrap
+
+Remote `sublet deploy --host <host>` connects over passwordless `BatchMode=yes` SSH (`ControlMaster=auto`) to **two** unprivileged accounts:
+- `sublet-builder@<host>` — uploads source via `rsync` and runs native-`overlayfs` builds.
+- `sublet-runtime@<host>` — pulls staged OCI layers and reconciles Quadlets, secrets, and Traefik routes.
+
+Install your operator/CI SSH public key identically on both accounts:
+
+```sh
+PUBKEY="ssh-ed25519 AAAA... dev@workstation"
+
+for u in sublet-builder sublet-runtime; do
+  sudo install -d -o "$u" -g "$u" -m 0700 "/home/${u}/.ssh"
+  printf '%s\n' "$PUBKEY" | sudo tee -a "/home/${u}/.ssh/authorized_keys" >/dev/null
+  sudo chown "${u}:${u}" "/home/${u}/.ssh/authorized_keys"
+  sudo chmod 0600 "/home/${u}/.ssh/authorized_keys"
+done
+```
+
+Add a small `sshd` drop-in so multiplexed `ControlMaster` deploys and parallel checks never hit low session caps:
+
+```sh
+sudo tee /etc/ssh/sshd_config.d/90-sublet.conf >/dev/null <<'EOF'
+Match User sublet-builder,sublet-runtime
+  PasswordAuthentication no
+  PubkeyAuthentication yes
+  MaxSessions 20
+EOF
+sudo sshd -t && sudo systemctl reload ssh
+```
+
+From your workstation (where `sublet` is installed), verify both accounts, `rsync`, version parity, and live host probes in one command:
+
+```sh
+sublet doctor --host paas.example.com --probe
+```
+
+---
+
+## 4. Traefik TLS Configuration
+
+`sublet-traefik.service` runs as unprivileged `sublet-ingress` inside a strict systemd filesystem sandbox:
+- **Read-only:** `/etc/sublet`, `/srv/sublet/traefik` (including `/srv/sublet/traefik/apps.d/`)
+- **Read-write:** `/srv/sublet/traefik/certs` and `/srv/sublet/telemetry/traefik`
+
+> [!IMPORTANT]
+> When editing `/etc/sublet/traefik.yml`, **always preserve** the `sublet-api` (`127.0.0.1:18000`), `sublet-internal` (`127.0.0.1:17443`), `providers.file` (`/srv/sublet/traefik/apps.d`), and JSON `accessLog` sections. Never place dynamic TLS files at `/srv/sublet/traefik/apps.d/<name>.yml` where they could collide with app routes — put internal Traefik dynamic configs under `/srv/sublet/traefik/apps.d/_internal/`.
+
+Choose one of the two TLS setups below.
+
+### Option A: Let's Encrypt ACME (Direct Public Host)
+
+Store `acme.json` strictly inside `/srv/sublet/traefik/certs/` (the writable sandbox path):
+
+```sh
+sudo install -o sublet-ingress -g sublet-ingress -m 0600 /dev/null /srv/sublet/traefik/certs/acme.json
+```
+
+Update `/etc/sublet/traefik.yml`:
+
+```yaml
+api:
+  dashboard: false
+  debug: false
+  insecure: false
+
+entryPoints:
+  web:
+    address: ":80"
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+          scheme: https
+  websecure:
+    address: ":443"
+    http:
+      tls:
+        certResolver: letsencrypt
+  sublet-internal:
+    address: "127.0.0.1:17443"
+  sublet-api:
+    address: "127.0.0.1:18000"
+
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      email: ops@example.com
+      storage: /srv/sublet/traefik/certs/acme.json
+      httpChallenge:
+        entryPoint: web
+
+providers:
+  providersThrottleDuration: 100ms
+  file:
+    directory: /srv/sublet/traefik/apps.d
+    watch: true
+
+accessLog:
+  filePath: /srv/sublet/telemetry/traefik/access.log
+  format: json
+```
+
+Restart and verify:
+
+```sh
+sudo systemctl restart sublet-traefik.service
+sudo sublet doctor --probe
+```
+
+### Option B: Internal CA Wildcard Cert + External Reverse Proxy
+
+For hosts behind an external reverse proxy (Caddy/Cloudflare/Tailscale/etc.) or using an internal CA wildcard certificate (`*.paas.example.com`):
+
+1. Install the wildcard certificate and private key under `/srv/sublet/traefik/certs/`:
+   ```sh
+   sudo install -o sublet-ingress -g sublet-ingress -m 0644 wildcard.crt /srv/sublet/traefik/certs/wildcard.crt
+   sudo install -o sublet-ingress -g sublet-ingress -m 0600 wildcard.key /srv/sublet/traefik/certs/wildcard.key
+   ```
+2. Declare the default TLS store under `/srv/sublet/traefik/apps.d/_internal/tls.yml` (safe from app-route collisions):
+   ```sh
+   sudo tee /srv/sublet/traefik/apps.d/_internal/tls.yml >/dev/null <<'EOF'
+   tls:
+     stores:
+       default:
+         defaultCertificate:
+           certFile: /srv/sublet/traefik/certs/wildcard.crt
+           keyFile: /srv/sublet/traefik/certs/wildcard.key
+     certificates:
+       - certFile: /srv/sublet/traefik/certs/wildcard.crt
+         keyFile: /srv/sublet/traefik/certs/wildcard.key
+   EOF
+   sudo chown root:sublet-ingress /srv/sublet/traefik/apps.d/_internal/tls.yml
+   sudo chmod 0640 /srv/sublet/traefik/apps.d/_internal/tls.yml
+   ```
+3. *(Optional)* Install an `/etc/sublet/hooks/on_domains_changed` executable script to notify external DNS or edge proxies whenever an app's domains change on deploy/remove:
+   ```sh
+   sudo install -d -m 0755 /etc/sublet/hooks
+   sudo tee /etc/sublet/hooks/on_domains_changed >/dev/null <<'EOF'
+   #!/bin/sh
+   # Invoked as: on_domains_changed <app> <domain1> [domain2 ...]
+   set -eu
+   app="$1"
+   shift
+   logger -t sublet-domains "updated domains for ${app}: $*"
+   EOF
+   sudo chmod 0755 /etc/sublet/hooks/on_domains_changed
+   ```
+4. Verify certificate readability, expiry (> 14 days), and Traefik API health:
+   ```sh
+   sudo systemctl restart sublet-traefik.service
+   sudo sublet doctor --probe
+   ```
+
+---
+
+## 5. Day-2 Operations & Troubleshooting Cheat Sheet
+
+| Symptom / Task | Command | What It Checks / Does |
+| :--- | :--- | :--- |
+| **Full host health + live synthetic probes** | `sudo sublet doctor --probe` | Verifies OS, AppArmor/userns, subuid/subgid, disk/inodes, linger buses, `podman unshare`, Quadlet dry-run, Traefik API (`127.0.0.1:18000`), live `nftables` UIDs, and live `169.254.1.2:22` egress block. |
+| **Client-side SSH + remote preflight** | `sublet doctor --host <host> --probe` | Verifies passwordless SSH + `rsync` + CLI version parity on both `sublet-builder` and `sublet-runtime`, plus remote probes. |
+| **Safe idempotent host repair** | `sudo sublet doctor --fix [--dry-run]` | Reconciles `tmpfiles.d`, linger & `user@<uid>.service`, `sublet-nftables.service`, `egress.toml` `0640` permissions/group, and prune timers. Never mutates `/etc/subuid`, `storage.conf`, `traefik.yml`, or foreign firewalls. |
+| **Pinpoint a broken app / 502 / crash** | `sublet diagnose [--host <host>] <app>` | Inspects every hop: `meta.toml` + `subuid` offset, systemd unit states/restarts/OOM, Quadlet dry-run, volume host UID/GID vs `Config.User`, `127.0.0.1:<port>` probe, Traefik router API, egress sidecar + `nft` counters, and recent logs. |
+| **Check if an app hit the LAN egress firewall** | `sudo nft list table inet sublet_egress` and `sudo journalctl -k -g sublet-egress-drop` | Shows unconditional reject packet/byte counters and rate-limited blocked destination logs. Authorize legitimate internal targets in `/etc/sublet/egress.toml` and run `sudo systemctl reload sublet-egress`. |
+| **Volume `EACCES` after changing `Dockerfile` `USER`** | `sublet diagnose <app>` | Reports exact actual vs expected host UID/GID (`subuidStart + (uidOffset - 1) + containerUID`) and the `:uid=U,gid=G` spec to add in `sublet.toml`. |
+| **Firewall reload wiped custom rules** | `sudo systemctl restart sublet-nftables.service` | Re-renders live numeric UIDs for `sublet-runtime`/`sublet-builder` and reloads `inet sublet_egress`. Also triggered automatically on `systemctl restart/reload nftables`. |
