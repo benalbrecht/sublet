@@ -115,17 +115,58 @@ func (e *soakEnv) checkAppConsistency(ctx context.Context, batch int, app string
 }
 
 // checkNoSecretLeaks scans deploys.jsonl, Quadlets, Traefik routes, and app logs for any sentinel secret plaintext.
+// Uses fixed-string grep on soakSentinelPrefix so cost stays O(1) even over thousands of secret rotations.
 func (e *soakEnv) checkNoSecretLeaks(ctx context.Context, batch int) {
-	sentinels := e.currentSentinels()
-	if len(sentinels) == 0 {
+	if !e.hasSentinels.Load() {
 		return
 	}
-	pattern := strings.Join(sentinels, "|")
-	checkCmd := fmt.Sprintf(`grep -rnE %q /home/sublet-runtime/.config/containers/systemd/app_soak-* /srv/sublet/traefik/apps.d/soak-*.yml /srv/sublet/telemetry/deploys.jsonl /srv/sublet/telemetry/apps/soak-* 2>/dev/null || true`, pattern)
+	checkCmd := fmt.Sprintf(`grep -rnF %q /home/sublet-runtime/.config/containers/systemd/app_soak-* /srv/sublet/traefik/apps.d/soak-*.yml /srv/sublet/telemetry/deploys.jsonl /srv/sublet/telemetry/apps/soak-* 2>/dev/null || true`, soakSentinelPrefix)
 	out, _, _ := e.runAs(ctx, "root", "", "bash", "-c", checkCmd)
 	if strings.TrimSpace(out) != "" {
 		e.recordFailure(batch, "secret_leak_disk",
 			"sentinel secret plaintext found on disk (redacted match list): %d lines", len(strings.Split(strings.TrimSpace(out), "\n")))
+	}
+}
+
+// checkStatusNoDrift runs `sublet status` and verifies desired-vs-live reconciliation
+// matches meta.toml with zero drift (`!`) for every managed app.
+func (e *soakEnv) checkStatusNoDrift(ctx context.Context, batch int, apps []string) {
+	out, stderr, err := e.runAs(ctx, "sublet-runtime", "", e.subletBin, "status")
+	if err != nil {
+		e.recordFailure(batch, "status_err", "sublet status failed: %v (%s)", err, stderr)
+		return
+	}
+	rows := map[string]string{}
+	for line := range strings.SplitSeq(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && fields[0] != "APP" && fields[0] != "No" {
+			rows[fields[0]] = line
+		}
+	}
+	for _, app := range apps {
+		meta, exists, _ := e.readMeta(ctx, app)
+		row, shown := rows[app]
+		if !exists {
+			if shown {
+				e.recordFailure(batch, "status_ghost_app", "sublet status listed nonexistent app %s: %q", app, row)
+			}
+			continue
+		}
+		if !shown {
+			e.recordFailure(batch, "status_missing_app", "sublet status omitted existing app %s", app)
+			continue
+		}
+		fields := strings.Fields(row)
+		wantDesired := meta.Status
+		if wantDesired == "" {
+			wantDesired = "undeployed"
+		}
+		if len(fields) < 4 || fields[2] != wantDesired {
+			e.recordFailure(batch, "status_desired_mismatch", "sublet status for %s: row=%q want desired=%q", app, row, wantDesired)
+		}
+		if strings.Contains(row, " !") || strings.Contains(row, "unknown") {
+			e.recordFailure(batch, "status_live_drift", "sublet status reported live drift/unknown for %s: %q", app, row)
+		}
 	}
 }
 

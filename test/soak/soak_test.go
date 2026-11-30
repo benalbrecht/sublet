@@ -169,6 +169,7 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 	}
 	withVol := hegel.Draw(tc, hegel.Booleans())
 	withWorker := hegel.Draw(tc, hegel.Booleans())
+	withCron := hegel.Draw(tc, hegel.Booleans())
 	fault := hegel.Draw(tc, hegel.SampledFrom([]string{"none", "none", "none", "healthcheck", "release"}))
 
 	m.seq++
@@ -188,6 +189,7 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 		AutoRollback: autoRollback,
 		WithVolume:   withVol,
 		WithWorker:   withWorker,
+		WithCron:     withCron,
 		FailHealth:   fault == "healthcheck",
 		ReleaseHook:  rel,
 	})
@@ -257,6 +259,7 @@ func (m *liveHegelSM) InvariantLiveSafety(tc hegel.TestCase) {
 	for _, app := range m.apps {
 		m.env.checkAppConsistency(m.ctx, 0, app)
 	}
+	m.env.checkStatusNoDrift(m.ctx, 0, m.apps)
 	m.env.checkNoSecretLeaks(m.ctx, 0)
 	if len(m.env.failures) > before {
 		last := m.env.failures[len(m.env.failures)-1]
@@ -304,6 +307,9 @@ func TestSoakHegelLifecycle(t *testing.T) {
 		if len(env.failures) > before {
 			last := env.failures[len(env.failures)-1]
 			ht.Errorf("zero-leak sweep failed [%s]: %s", last.Category, last.Message)
+		}
+		for _, app := range apps {
+			_, _, _ = env.runAs(t.Context(), "root", "", "rm", "-rf", "/srv/sublet/telemetry/apps/"+app)
 		}
 	}, hegel.WithTestCases(cases), hegel.SuppressHealthCheck(hegel.AllHealthChecks()...))
 }
