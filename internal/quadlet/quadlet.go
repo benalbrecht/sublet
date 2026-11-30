@@ -772,6 +772,43 @@ func ListTargetUnits(sd backend.SystemdTarget, app string) ([]string, error) {
 	return names, nil
 }
 
+// ReferencedSecrets returns all unique podman secret names referenced by `Secret=<name>,...`
+// directives in on-disk `.container` Quadlet units belonging to app. Used by runtime pruning
+// so a secret version still required by a running, stopped, or reboot-bootable unit is never
+// deleted between `sublet secret set` and the next `sublet deploy`.
+func ReferencedSecrets(unitDir, app string) ([]string, error) {
+	names, err := ListAppUnits(unitDir, app)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{})
+	for _, name := range names {
+		if !strings.HasSuffix(name, ".container") {
+			continue
+		}
+		raw, err := ReadUnit(unitDir, name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("read unit %q: %w", name, err)
+		}
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			val, ok := strings.CutPrefix(strings.TrimSpace(line), "Secret=")
+			if !ok {
+				continue
+			}
+			secName, _, _ := strings.Cut(val, ",")
+			secName = strings.TrimSpace(secName)
+			if secName != "" {
+				seen[secName] = struct{}{}
+			}
+		}
+	}
+	out := slices.Sorted(maps.Keys(seen))
+	return out, nil
+}
+
 // ReadUnit reads a single Quadlet unit file inside unitDir via *os.Root.
 func ReadUnit(unitDir, filename string) ([]byte, error) {
 	if _, ok := ParseUnitFile(filename); !ok {

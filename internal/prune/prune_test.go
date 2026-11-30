@@ -117,9 +117,20 @@ func TestPruneRuntimeKeepsRollbackTagsGraceWindowAndPrunesOrphanedSecrets(t *tes
 			{"Names":["localhost/sublet-myapp:inflight"],"Created":9950},
 			{"Names":["localhost/sublet-deleted:v1"],"Created":500}
 		]`,
-		secretsStdout: "myapp_API_KEY_old11111\nmyapp_API_KEY_new22222\nother_KEY_33333333\n",
+		secretsStdout: "myapp_API_KEY_inuse000\nmyapp_API_KEY_old11111\nmyapp_API_KEY_new22222\nother_KEY_33333333\n",
 	}
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir()})
+	// Simulate a secret rotated via `sublet secret set` before the next deploy:
+	// the on-disk Quadlet unit still references myapp_API_KEY_inuse000, so PruneRuntime
+	// must keep BOTH myapp_API_KEY_inuse000 and myapp_API_KEY_new22222 while pruning old11111.
+	unitDir := b.Systemd().UnitDir
+	if err := os.MkdirAll(unitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unitDir, "app_myapp_web-blue.container"),
+		[]byte("[Container]\nSecret=myapp_API_KEY_inuse000,type=env,target=API_KEY\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	// keepRollbackN=2 -> keeps v4 and v3, protects inflight (inside 10m grace window), removes v2, v1, and deleted app image.
 	rep, err := pruneRuntimeAt(t.Context(), b, fr, store, 2, now, DefaultImageGraceWindow)

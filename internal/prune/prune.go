@@ -14,6 +14,7 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/build"
+	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
 )
@@ -167,8 +168,10 @@ func pruneRuntimeAt(ctx context.Context, b backend.Backend, runner backend.Runne
 					}
 				}
 			}
-			if pruned, pErr := secMgr.PruneUnused(ctx, latest); pErr == nil {
-				rep.PrunedSecrets = append(rep.PrunedSecrets, pruned...)
+			if unitSecs, uErr := quadlet.ReferencedSecrets(b.Systemd().UnitDir, latest.App); uErr == nil {
+				if pruned, pErr := secMgr.PruneUnused(ctx, latest, unitSecs...); pErr == nil {
+					rep.PrunedSecrets = append(rep.PrunedSecrets, pruned...)
+				}
 			}
 			return nil
 		})
