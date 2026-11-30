@@ -142,8 +142,9 @@ func (m *Manager) List(meta *state.Meta) []Metadata {
 }
 
 // PruneUnused deletes any podman secret belonging to meta.App that is not referenced
-// in meta.ActiveSecrets. Safe to invoke after draining old blue/green slots.
-func (m *Manager) PruneUnused(ctx context.Context, meta *state.Meta) ([]string, error) {
+// in meta.ActiveSecrets or extraKeep (e.g. secret versions still referenced by on-disk
+// Quadlet units between `sublet secret set` and the next `sublet deploy`).
+func (m *Manager) PruneUnused(ctx context.Context, meta *state.Meta, extraKeep ...string) ([]string, error) {
 	if err := validate.AppName(meta.App); err != nil {
 		return nil, err
 	}
@@ -156,9 +157,14 @@ func (m *Manager) PruneUnused(ctx context.Context, meta *state.Meta) ([]string, 
 	if err != nil {
 		return nil, fmt.Errorf("list podman secrets: %w", err)
 	}
-	activeSet := make(map[string]struct{}, len(meta.ActiveSecrets))
+	activeSet := make(map[string]struct{}, len(meta.ActiveSecrets)+len(extraKeep))
 	for _, name := range meta.ActiveSecrets {
 		activeSet[name] = struct{}{}
+	}
+	for _, name := range extraKeep {
+		if name != "" {
+			activeSet[name] = struct{}{}
+		}
 	}
 
 	prefix := meta.App + "_"
