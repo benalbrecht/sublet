@@ -1,0 +1,14 @@
+# Cognitive & cyclomatic complexity configuration for cccc.
+# Run via `make lint` or `cccc .`
+
+languages = ["go"]
+format = "simple"
+max-cognitive = 35
+violations = true
+cache = false
+
+exclude = [
+  "**/*_test.go",
+  "**/*_templ.go",
+  "test/**",
+]

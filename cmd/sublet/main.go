@@ -1168,6 +1168,13 @@ func (c *cli) runMCP(ctx context.Context, args []string) error {
 	return srv.ServeStdio(ctx, c.stdin, c.stdout)
 }
 
+type registryRemoteOpts struct {
+	host        string
+	builderUser string
+	runtimeUser string
+	sshPort     int
+}
+
 func (c *cli) runRegistry(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: sublet registry {login|logout} [flags] <registry>")
@@ -1189,77 +1196,97 @@ func (c *cli) runRegistry(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	remote := registryRemoteOpts{
+		host:        *host,
+		builderUser: *builderUser,
+		runtimeUser: *runtimeUser,
+		sshPort:     *sshPort,
+	}
 
 	switch sub {
 	case "login":
-		if *username == "" {
-			return fmt.Errorf("--username is required (pipe password on stdin)")
-		}
-		userName, err := registry.ParseUsername(*username)
-		if err != nil {
-			return err
-		}
-		pwBytes, err := io.ReadAll(c.stdin)
-		if err != nil {
-			return fmt.Errorf("read registry password from stdin: %w", err)
-		}
-		password := secrets.NewSecretValue(strings.TrimRight(string(pwBytes), "\r\n"))
-		if password.IsEmpty() {
-			return fmt.Errorf("registry password must be provided via stdin (e.g. echo \"$TOKEN\" | sublet registry login --username USER %s)", reg)
-		}
-		if *host != "" {
-			client := c.sshFactory(*sshPort)
-			for _, u := range []string{*builderUser, *runtimeUser} {
-				target, err := sshclient.Target(u, *host)
-				if err != nil {
-					return err
-				}
-				if _, err := client.Run(ctx, target, strings.NewReader(password.Reveal()+"\n"),
-					"sublet", "registry", "login", "--host=", "--username", string(userName), string(reg)); err != nil {
-					return fmt.Errorf("remote registry login for %s: %w", u, err)
-				}
-			}
-			fmt.Fprintf(c.stdout, "Logged in to %s on %s (builder + runtime)\n", reg, *host)
-			return nil
-		}
-		b, err := c.backendFactory()
-		if err != nil {
-			return err
-		}
-		if err := registry.Login(ctx, b, c.runner, string(reg), string(userName), password); err != nil {
-			return err
-		}
-		fmt.Fprintf(c.stdout, "Logged in to %s as %s\n", reg, userName)
-		return nil
-
+		return c.runRegistryLogin(ctx, reg, *username, remote)
 	case "logout":
-		if *host != "" {
-			client := c.sshFactory(*sshPort)
-			for _, u := range []string{*builderUser, *runtimeUser} {
-				target, err := sshclient.Target(u, *host)
-				if err != nil {
-					return err
-				}
-				if _, err := client.Run(ctx, target, nil,
-					"sublet", "registry", "logout", "--host=", string(reg)); err != nil {
-					return fmt.Errorf("remote registry logout for %s: %w", u, err)
-				}
-			}
-			fmt.Fprintf(c.stdout, "Logged out of %s on %s (builder + runtime)\n", reg, *host)
-			return nil
-		}
-		b, err := c.backendFactory()
-		if err != nil {
-			return err
-		}
-		if err := registry.Logout(ctx, b, c.runner, string(reg)); err != nil {
-			return err
-		}
-		fmt.Fprintf(c.stdout, "Logged out of %s\n", reg)
-		return nil
+		return c.runRegistryLogout(ctx, reg, remote)
 	default:
 		return fmt.Errorf("unknown registry subcommand %q (expected login or logout)", sub)
 	}
+}
+
+func (c *cli) runRegistryRemote(ctx context.Context, remote registryRemoteOpts, op string, stdinPayload func() io.Reader, remoteArgs ...string) error {
+	client := c.sshFactory(remote.sshPort)
+	for _, u := range []string{remote.builderUser, remote.runtimeUser} {
+		target, err := sshclient.Target(u, remote.host)
+		if err != nil {
+			return err
+		}
+		var stdin io.Reader
+		if stdinPayload != nil {
+			stdin = stdinPayload()
+		}
+		if _, err := client.Run(ctx, target, stdin, remoteArgs...); err != nil {
+			return fmt.Errorf("remote registry %s for %s: %w", op, u, err)
+		}
+	}
+	return nil
+}
+
+func (c *cli) runRegistryLogin(ctx context.Context, reg registry.Registry, rawUsername string, remote registryRemoteOpts) error {
+	if rawUsername == "" {
+		return fmt.Errorf("--username is required (pipe password on stdin)")
+	}
+	userName, err := registry.ParseUsername(rawUsername)
+	if err != nil {
+		return err
+	}
+	pwBytes, err := io.ReadAll(c.stdin)
+	if err != nil {
+		return fmt.Errorf("read registry password from stdin: %w", err)
+	}
+	password := secrets.NewSecretValue(strings.TrimRight(string(pwBytes), "\r\n"))
+	if password.IsEmpty() {
+		return fmt.Errorf("registry password must be provided via stdin (e.g. echo \"$TOKEN\" | sublet registry login --username USER %s)", reg)
+	}
+	if remote.host != "" {
+		if err := c.runRegistryRemote(ctx, remote, "login",
+			func() io.Reader { return strings.NewReader(password.Reveal() + "\n") },
+			"sublet", "registry", "login", "--host=", "--username", string(userName), string(reg),
+		); err != nil {
+			return err
+		}
+		fmt.Fprintf(c.stdout, "Logged in to %s on %s (builder + runtime)\n", reg, remote.host)
+		return nil
+	}
+	b, err := c.backendFactory()
+	if err != nil {
+		return err
+	}
+	if err := registry.Login(ctx, b, c.runner, string(reg), string(userName), password); err != nil {
+		return err
+	}
+	fmt.Fprintf(c.stdout, "Logged in to %s as %s\n", reg, userName)
+	return nil
+}
+
+func (c *cli) runRegistryLogout(ctx context.Context, reg registry.Registry, remote registryRemoteOpts) error {
+	if remote.host != "" {
+		if err := c.runRegistryRemote(ctx, remote, "logout", nil,
+			"sublet", "registry", "logout", "--host=", string(reg),
+		); err != nil {
+			return err
+		}
+		fmt.Fprintf(c.stdout, "Logged out of %s on %s (builder + runtime)\n", reg, remote.host)
+		return nil
+	}
+	b, err := c.backendFactory()
+	if err != nil {
+		return err
+	}
+	if err := registry.Logout(ctx, b, c.runner, string(reg)); err != nil {
+		return err
+	}
+	fmt.Fprintf(c.stdout, "Logged out of %s\n", reg)
+	return nil
 }
 
 func (c *cli) runInternalPrune(ctx context.Context, args []string) error {
