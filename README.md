@@ -58,7 +58,7 @@ sublet egress ls                      # Inspect configured internal egress servi
 sudo sublet doctor                    # Validate permissions, active daemon, and local Traefik entrypoint
 ```
 
-- **Defense-in-depth identity:** Only authorized apps get the preserved socket directory (`/run/sublet-egress/sni/` or `/run/sublet-egress/tcp-<svc>/`) bind-mounted into their sidecar, and `sublet-egress` verifies every connection's kernel `SO_PEERCRED` host UID against `state.Store`'s transactional `/srv/sublet/egress/uidmap.json` (checked by inode on every lookup).
+- **Defense-in-depth identity:** Only authorized apps get the preserved socket directory (`/run/sublet-egress/sni/` or `/run/sublet-egress/tcp-<svc>/`) bind-mounted into their sidecar, and `sublet-egress` verifies every connection's kernel `SO_PEERCRED` host UID against `state.Store`'s transactional `/var/lib/sublet/egress/uidmap.json` (checked by inode on every lookup).
 - **No TLS MITM & anti-domain-fronting:** TLS services peek only the wire-level `ClientHello` SNI (`16 KiB` cap, `5s` deadline, strict trailing-dot rejection) and splice raw bytes. Local Sublet targets opting into `[ingress] internal_egress = true` attach to Traefik's loopback `sublet-internal` entrypoint (`127.0.0.1:17443`) with per-app `tls.options`, so Traefik enforces SNI/Host parity with `421 Misdirected Request`.
 - **Restart-safe & zero-drop:** Preserved per-socket directory mounts (`RuntimeDirectoryPreserve=yes`) survive `sublet-egress` restarts/upgrades without restarting running app sidecars, and blue/green deploys leave unchanged egress sidecars running across cutovers.
 

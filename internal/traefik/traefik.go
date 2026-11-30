@@ -45,7 +45,7 @@ type RouteConfig struct {
 	TLS          bool     // enable TLS on router (defaults to true)
 }
 
-// Writer manages atomic 0640 route YAML files under /srv/sublet/traefik/apps.d via *os.Root.
+// Writer manages atomic 0640 route YAML files under /var/lib/sublet/traefik/apps.d via *os.Root.
 type Writer struct {
 	dir  string
 	root *os.Root

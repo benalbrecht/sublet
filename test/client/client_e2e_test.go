@@ -366,9 +366,9 @@ echo "sync-ok"
 
 	// Verify builder cleaned up the ephemeral oci-stage handoff directory.
 	stageLeftovers := strings.TrimSpace(vm.runSSH(t, "sublet-builder", "sh", "-c",
-		fmt.Sprintf(`ls -1 /srv/sublet/oci-stage 2>/dev/null | grep '^%s-' || true`, testAppName)))
+		fmt.Sprintf(`ls -1 /var/lib/sublet/oci-stage 2>/dev/null | grep '^%s-' || true`, testAppName)))
 	if stageLeftovers != "" {
-		t.Errorf("expected /srv/sublet/oci-stage cleanup, found leftovers:\n%s", stageLeftovers)
+		t.Errorf("expected /var/lib/sublet/oci-stage cleanup, found leftovers:\n%s", stageLeftovers)
 	}
 
 	// Verify live HTTPS routing from the local client directly to the VM's Traefik :443.

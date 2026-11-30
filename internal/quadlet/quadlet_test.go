@@ -132,8 +132,8 @@ image = "docker.io/library/redis:7-alpine"
 		LocalImage: true,
 		Slot:       state.SlotGreen,
 		HostPort:   meta.PortB,
-		VolumeDir:  "/srv/sublet/apps/api/volumes",
-		LogDir:     "/srv/sublet/telemetry/apps/api",
+		VolumeDir:  "/var/lib/sublet/apps/api/volumes",
+		LogDir:     "/var/lib/sublet/telemetry/apps/api",
 	}
 	units, err := RenderApp(opts)
 	if err != nil {
@@ -167,14 +167,14 @@ image = "docker.io/library/redis:7-alpine"
 		"Network=app_api_net.network",
 		"PublishPort=127.0.0.1:18005:3000",
 		"LogDriver=k8s-file",
-		"LogOpt=path=/srv/sublet/telemetry/apps/api/web-green.log",
+		"LogOpt=path=/var/lib/sublet/telemetry/apps/api/web-green.log",
 		"LogOpt=max-size=10mb",
 		"RestartSec=1s",
 		"UMask=0027",
 		"NoNewPrivileges=true",
 		"Environment=NODE_ENV=production",
 		"Secret=api_DB_PASS_deadbeef,type=env,target=DB_PASS",
-		"Volume=/srv/sublet/apps/api/volumes/uploads:/app/uploads",
+		"Volume=/var/lib/sublet/apps/api/volumes/uploads:/app/uploads",
 		"Wants=app_api_addon-redis.service app_api_worker-default.service",
 		"MemoryMax=1G",
 		"CPUQuota=200%",

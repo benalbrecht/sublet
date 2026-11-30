@@ -19,7 +19,7 @@ CapabilityBoundingSet=
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadOnlyPaths=/etc/sublet /etc/subuid /srv/sublet/egress
+ReadOnlyPaths=/etc/sublet /etc/subuid /var/lib/sublet/egress
 
 [Install]
 WantedBy=multi-user.target

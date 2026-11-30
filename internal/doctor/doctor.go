@@ -89,7 +89,7 @@ type Doctor struct {
 }
 
 func (d *Doctor) initDefaults() {
-	d.BaseDir = cmp.Or(d.BaseDir, "/srv/sublet")
+	d.BaseDir = cmp.Or(d.BaseDir, "/var/lib/sublet")
 	d.RuntimeUser = cmp.Or(d.RuntimeUser, "sublet-runtime")
 	d.BuilderUser = cmp.Or(d.BuilderUser, "sublet-builder")
 	if d.Runner == nil {
@@ -115,7 +115,7 @@ func (d *Doctor) initDefaults() {
 			if u, err := user.Lookup(username); err == nil && u.HomeDir != "" {
 				return u.HomeDir
 			}
-			return filepath.Join("/home", username)
+			return filepath.Join("/var/lib/sublet", strings.TrimPrefix(username, "sublet-"))
 		}
 	}
 	if d.FileOwner == nil {

@@ -10,9 +10,9 @@ if ! id -u sublet-stats >/dev/null 2>&1; then
   useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin --comment "Sublet telemetry collector" sublet-stats
 fi
 
-# 2. Prepare writable hot DuckDB + Parquet archive directory inside /srv/sublet/telemetry/stats.
-install -d -m 0750 -o sublet-stats -g sublet-stats /srv/sublet/telemetry/stats
-install -d -m 0750 -o sublet-stats -g sublet-stats /srv/sublet/telemetry/stats/archive
+# 2. Prepare writable hot DuckDB + Parquet archive directory inside /var/lib/sublet/telemetry/stats.
+install -d -m 0750 -o sublet-stats -g sublet-stats /var/lib/sublet/telemetry/stats
+install -d -m 0750 -o sublet-stats -g sublet-stats /var/lib/sublet/telemetry/stats/archive
 
 # 3. Scope the cgroup v2 bind mount strictly to sublet-runtime's user slice via a systemd drop-in.
 if id -u sublet-runtime >/dev/null 2>&1; then

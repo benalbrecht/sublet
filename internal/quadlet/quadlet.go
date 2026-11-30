@@ -125,8 +125,8 @@ type RenderOptions struct {
 	LocalImage      bool                   // emits Pull=never when true
 	Slot            state.Slot             // SlotBlue or SlotGreen
 	HostPort        int                    // 127.0.0.1:<HostPort> -> web.port
-	VolumeDir       string                 // host directory containing <volName>/ dirs (e.g. /srv/sublet/apps/<app>/volumes)
-	LogDir          string                 // optional host directory for k8s-file logs (e.g. /srv/sublet/telemetry/apps/<app>)
+	VolumeDir       string                 // host directory containing <volName>/ dirs (e.g. /var/lib/sublet/apps/<app>/volumes)
+	LogDir          string                 // optional host directory for k8s-file logs (e.g. /var/lib/sublet/telemetry/apps/<app>)
 	LogMaxSize      string                 // optional max-size for k8s-file logs (defaults to "10mb")
 	EgressSpec      *egress.AppSidecarSpec // optional host-authorized egress sidecar spec
 	EgressSocketDir string                 // optional override for host UDS directory (defaults to egress.DefaultSocketDir)

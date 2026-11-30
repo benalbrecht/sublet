@@ -68,7 +68,7 @@ type podmanExternalContainerJSON struct {
 	Created int64    `json:"Created"`
 }
 
-// Builder sweeps orphaned `/srv/sublet/oci-stage/*` directories older than maxStageAge,
+// Builder sweeps orphaned `/var/lib/sublet/oci-stage/*` directories older than maxStageAge,
 // removes orphaned external Buildah storage containers older than maxStageAge, self-heals
 // corrupted image entries left by SIGKILLed builds, keeps the newest built image tag per app
 // (so --layers cache stays warm), removes older tags, and runs `podman image prune -f`.
@@ -94,7 +94,7 @@ func pruneBuilderAt(ctx context.Context, b backend.Backend, runner backend.Runne
 	}
 
 	// Always sweep orphaned oci-stage dirs first via *os.Root so Podman storage issues
-	// can never prevent /srv/sublet/oci-stage cleanup.
+	// can never prevent /var/lib/sublet/oci-stage cleanup.
 	removedStages, stageErr := sweepStaleStages(stageRoot, maxStageAge, now)
 	if removedStages != nil {
 		rep.RemovedStages = removedStages

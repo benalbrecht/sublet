@@ -88,7 +88,7 @@ type uidRange struct {
 }
 
 // UIDResolver maps a kernel SO_PEERCRED host UID to its owning Sublet app name
-// using sublet-runtime's /etc/subuid range and /srv/sublet/egress/uidmap.json.
+// using sublet-runtime's /etc/subuid range and /var/lib/sublet/egress/uidmap.json.
 // Every Lookup validates uidmap.json freshness (inode + mtime + size) so recycled
 // UID slices can never impersonate a previously cached app.
 type UIDResolver struct {

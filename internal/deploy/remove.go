@@ -15,7 +15,7 @@ import (
 )
 
 // Remove stops and removes an app's Quadlet units, Traefik route, and versioned secrets.
-// When purgeData is true, /srv/sublet/apps/<app> (including persistent volumes) is also deleted.
+// When purgeData is true, /var/lib/sublet/apps/<app> (including persistent volumes) is also deleted.
 func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 	started := time.Now()
 	if err := validate.AppName(app); err != nil {

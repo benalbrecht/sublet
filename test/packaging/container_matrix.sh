@@ -128,14 +128,14 @@ assert_base_install() {
   assert_subids_disjoint "$min_rt"
 
   # Verify directory layout & permissions created by tmpfiles.d.
-  test -d /srv/sublet/apps
-  test -d /srv/sublet/oci-stage
-  test -d /srv/sublet/traefik/apps.d
-  test -d /srv/sublet/traefik/certs
-  test -d /srv/sublet/telemetry/traefik
-  test -d /srv/sublet/telemetry/apps
-  test -f /srv/sublet/telemetry/deploys.jsonl
-  test -d /srv/sublet/egress
+  test -d /var/lib/sublet/apps
+  test -d /var/lib/sublet/oci-stage
+  test -d /var/lib/sublet/traefik/apps.d
+  test -d /var/lib/sublet/traefik/certs
+  test -d /var/lib/sublet/telemetry/traefik
+  test -d /var/lib/sublet/telemetry/apps
+  test -f /var/lib/sublet/telemetry/deploys.jsonl
+  test -d /var/lib/sublet/egress
   test -d /run/sublet-egress/sni
   test -f /usr/lib/sublet/egress-rootfs/sublet
   test -f /etc/sublet/egress.toml
@@ -153,12 +153,12 @@ assert_base_install() {
   fi
 
   # Verify storage driver invariant: builder=native overlay (no fuse), runtime=fuse-overlayfs.
-  grep -q 'driver = "overlay"' /home/sublet-builder/.config/containers/storage.conf
-  if grep -q 'fuse-overlayfs' /home/sublet-builder/.config/containers/storage.conf; then
+  grep -q 'driver = "overlay"' /var/lib/sublet/builder/.config/containers/storage.conf
+  if grep -q 'fuse-overlayfs' /var/lib/sublet/builder/.config/containers/storage.conf; then
     echo "FAIL: sublet-builder storage.conf must not use fuse-overlayfs" >&2
     exit 1
   fi
-  grep -q 'fuse-overlayfs' /home/sublet-runtime/.config/containers/storage.conf
+  grep -q 'fuse-overlayfs' /var/lib/sublet/runtime/.config/containers/storage.conf
 
   # Verify nftables ruleset exists, is readable (0644), has separate log/reject rules, and passes nft syntax check.
   test -f /etc/nftables.d/sublet-egress.nft
@@ -229,8 +229,8 @@ case "$scenario" in
     printf 'debian:100000:65536\nsublet-runtime:1000000:6553600\nother:8000000:65536\n' > /etc/subuid
     printf 'debian:100000:65536\nsublet-runtime:1000000:6553600\nother:8000000:65536\n' > /etc/subgid
     printf '#!/usr/sbin/nft -f\nflush ruleset\n' > /etc/nftables.conf
-    mkdir -p /srv/sublet/apps/keepme/volumes
-    printf 'important-db-data\n' > /srv/sublet/apps/keepme/volumes/db.sqlite
+    mkdir -p /var/lib/sublet/apps/keepme/volumes
+    printf 'important-db-data\n' > /var/lib/sublet/apps/keepme/volumes/db.sqlite
 
     apt_install_debs /debs/sublet_0.1.0_*.deb
     assert_base_install 0.1.0 6553600
@@ -238,17 +238,17 @@ case "$scenario" in
     # Operator edits conffiles and storage.conf before upgrading to v0.1.1.
     printf '# custom operator logrotate edit\n' >> /etc/logrotate.d/sublet-deploys
     printf '# custom operator egress edit\n' >> /etc/sublet/egress.toml
-    printf '# custom operator storage edit\n' >> /home/sublet-runtime/.config/containers/storage.conf
+    printf '# custom operator storage edit\n' >> /var/lib/sublet/runtime/.config/containers/storage.conf
 
     apt_install_debs /debs/sublet_0.1.1_*.deb
     assert_base_install 0.1.1 6553600
 
     grep -Fxq 'sublet-runtime:1000000:6553600' /etc/subuid
     grep -Fxq 'sublet-runtime:1000000:6553600' /etc/subgid
-    grep -Fxq 'important-db-data' /srv/sublet/apps/keepme/volumes/db.sqlite
+    grep -Fxq 'important-db-data' /var/lib/sublet/apps/keepme/volumes/db.sqlite
     grep -Fq '# custom operator logrotate edit' /etc/logrotate.d/sublet-deploys
     grep -Fq '# custom operator egress edit' /etc/sublet/egress.toml
-    grep -Fq '# custom operator storage edit' /home/sublet-runtime/.config/containers/storage.conf
+    grep -Fq '# custom operator storage edit' /var/lib/sublet/runtime/.config/containers/storage.conf
     count="$(grep -Fc 'include "/etc/nftables.d/sublet-egress.nft"' /etc/nftables.conf)"
     if [ "$count" -ne 1 ]; then
       echo "FAIL: duplicate nftables include after upgrade (count=${count})" >&2
@@ -259,11 +259,11 @@ case "$scenario" in
   remove-purge-reinstall)
     printf '#!/usr/sbin/nft -f\nflush ruleset\n' > /etc/nftables.conf
     apt_install_debs /debs/sublet_0.1.0_*.deb
-    mkdir -p /srv/sublet/apps/keepme
-    printf 'keep\n' > /srv/sublet/apps/keepme/marker
+    mkdir -p /var/lib/sublet/apps/keepme
+    printf 'keep\n' > /var/lib/sublet/apps/keepme/marker
 
     DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq sublet
-    test -f /srv/sublet/apps/keepme/marker
+    test -f /var/lib/sublet/apps/keepme/marker
     grep -q '^sublet-runtime:' /etc/subuid
 
     DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq sublet
@@ -279,7 +279,7 @@ case "$scenario" in
       echo "FAIL: nftables include should be removed on purge" >&2
       exit 1
     fi
-    test -f /srv/sublet/apps/keepme/marker
+    test -f /var/lib/sublet/apps/keepme/marker
     grep -q '^sublet-runtime:' /etc/subuid
 
     # Reinstall after purge must restore rules cleanly.

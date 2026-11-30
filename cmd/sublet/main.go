@@ -122,7 +122,7 @@ func (c *cli) newFlagSet(name string) *flag.FlagSet {
 }
 
 func (c *cli) defaultBaseDir() string {
-	return cmp.Or(c.getenv("SUBLET_DIR"), "/srv/sublet")
+	return cmp.Or(c.getenv("SUBLET_DIR"), "/var/lib/sublet")
 }
 
 func (c *cli) run(ctx context.Context, args []string) error {
@@ -791,7 +791,7 @@ func (c *cli) runInternalServerDeploy(ctx context.Context, args []string) error 
 func (c *cli) runRemove(ctx context.Context, args []string) error {
 	fs := c.newFlagSet("rm")
 	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
-	purgeData := fs.Bool("purge-data", false, "permanently delete /srv/sublet/apps/<app> including persistent volumes")
+	purgeData := fs.Bool("purge-data", false, "permanently delete /var/lib/sublet/apps/<app> including persistent volumes")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

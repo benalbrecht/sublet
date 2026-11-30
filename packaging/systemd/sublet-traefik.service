@@ -16,8 +16,8 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadOnlyPaths=/etc/sublet /srv/sublet/traefik
-ReadWritePaths=/srv/sublet/telemetry/traefik /srv/sublet/traefik/certs
+ReadOnlyPaths=/etc/sublet /var/lib/sublet/traefik
+ReadWritePaths=/var/lib/sublet/telemetry/traefik /var/lib/sublet/traefik/certs
 
 [Install]
 WantedBy=multi-user.target

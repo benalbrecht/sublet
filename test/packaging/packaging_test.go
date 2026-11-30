@@ -167,7 +167,7 @@ func TestNFPMConfigsContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	unitText := string(traefikUnit)
-	for _, want := range []string{"/srv/sublet/telemetry/traefik", "/srv/sublet/traefik/certs"} {
+	for _, want := range []string{"/var/lib/sublet/telemetry/traefik", "/var/lib/sublet/traefik/certs"} {
 		if !strings.Contains(unitText, want) {
 			t.Errorf("sublet-traefik.service missing %s", want)
 		}
@@ -185,7 +185,7 @@ func TestNFPMConfigsContract(t *testing.T) {
 		"RuntimeDirectory=sublet-egress",
 		"RuntimeDirectoryMode=0711",
 		"RuntimeDirectoryPreserve=yes",
-		"ReadOnlyPaths=/etc/sublet /etc/subuid /srv/sublet/egress",
+		"ReadOnlyPaths=/etc/sublet /etc/subuid /var/lib/sublet/egress",
 		"LimitNOFILE=",
 	} {
 		if !strings.Contains(egText, want) {
@@ -226,7 +226,7 @@ func TestNFPMConfigsContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"d /srv/sublet/egress",
+		"d /var/lib/sublet/egress",
 		"d /run/sublet-egress ",
 		"d /run/sublet-egress/sni ",
 		"d /usr/lib/sublet/egress-rootfs ",

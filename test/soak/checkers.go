@@ -33,7 +33,7 @@ func (m parsedMeta) ActivePort() int {
 }
 
 func (e *soakEnv) readMeta(ctx context.Context, app string) (parsedMeta, bool, error) {
-	raw, _, err := e.runAs(ctx, "sublet-runtime", "", "cat", filepath.Join("/srv/sublet/apps", app, "meta.toml"))
+	raw, _, err := e.runAs(ctx, "sublet-runtime", "", "cat", filepath.Join("/var/lib/sublet/apps", app, "meta.toml"))
 	if err != nil {
 		return parsedMeta{}, false, err
 	}
@@ -69,7 +69,7 @@ func (e *soakEnv) readMeta(ctx context.Context, app string) (parsedMeta, bool, e
 func (e *soakEnv) checkAppConsistency(ctx context.Context, batch int, app string) {
 	// 1. Reboot-safety: at most one app_<app>_web-*.container exists on disk.
 	unitOut, _, _ := e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
-		fmt.Sprintf(`ls -1 /home/sublet-runtime/.config/containers/systemd/app_%s_web-*.container 2>/dev/null || true`, app))
+		fmt.Sprintf(`ls -1 /var/lib/sublet/runtime/.config/containers/systemd/app_%s_web-*.container 2>/dev/null || true`, app))
 	var webUnits []string
 	for line := range strings.SplitSeq(strings.TrimSpace(unitOut), "\n") {
 		if strings.TrimSpace(line) != "" {
@@ -82,7 +82,7 @@ func (e *soakEnv) checkAppConsistency(ctx context.Context, batch int, app string
 	}
 
 	meta, exists, _ := e.readMeta(ctx, app)
-	routeRaw, _, routeErr := e.runAs(ctx, "sublet-runtime", "", "cat", filepath.Join("/srv/sublet/traefik/apps.d", app+".yml"))
+	routeRaw, _, routeErr := e.runAs(ctx, "sublet-runtime", "", "cat", filepath.Join("/var/lib/sublet/traefik/apps.d", app+".yml"))
 	hasRoute := routeErr == nil && strings.TrimSpace(routeRaw) != ""
 
 	if !exists || meta.Status == "stopped" || meta.Status == "failed" || meta.Status == "undeployed" || meta.ActiveSlot == "" {
@@ -123,7 +123,7 @@ func (e *soakEnv) checkNoSecretLeaks(ctx context.Context, batch int) {
 	if !e.hasSentinels.Load() {
 		return
 	}
-	checkCmd := fmt.Sprintf(`grep -rnF %q /home/sublet-runtime/.config/containers/systemd/app_soak-* /srv/sublet/traefik/apps.d/soak-*.yml /srv/sublet/telemetry/deploys.jsonl /srv/sublet/telemetry/apps/soak-* 2>/dev/null || true`, soakSentinelPrefix)
+	checkCmd := fmt.Sprintf(`grep -rnF %q /var/lib/sublet/runtime/.config/containers/systemd/app_soak-* /var/lib/sublet/traefik/apps.d/soak-*.yml /var/lib/sublet/telemetry/deploys.jsonl /var/lib/sublet/telemetry/apps/soak-* 2>/dev/null || true`, soakSentinelPrefix)
 	out, _, _ := e.runAs(ctx, "root", "", "bash", "-c", checkCmd)
 	if strings.TrimSpace(out) != "" {
 		e.recordFailure(batch, "secret_leak_disk",
@@ -243,7 +243,7 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 
 	// 2. Cross-app volume EACCES (even as container root UID 0 in disjoint slice).
 	volOut, volErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
-		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /srv/sublet/apps/%s/volumes/data:/stolen:ro %s read /stolen/marker.txt`,
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /var/lib/sublet/apps/%s/volumes/data:/stolen:ro %s read /stolen/marker.txt`,
 		otherOffset, otherOffset, appA, img,
 	))
 	if err == nil || (!strings.Contains(volOut+volErr, "EACCES:") && !strings.Contains(strings.ToLower(volOut+volErr), "permission denied")) {
@@ -323,18 +323,18 @@ func (e *soakEnv) checkSecurityBoundaries(ctx context.Context, batch int, appA s
 	e.metrics.SecurityChecks.Add(1)
 
 	// 1. 3-user privilege separation probes.
-	if _, _, err := e.runAs(ctx, "sublet-builder", "", "cat", filepath.Join("/srv/sublet/apps", appA, "meta.toml")); err == nil {
+	if _, _, err := e.runAs(ctx, "sublet-builder", "", "cat", filepath.Join("/var/lib/sublet/apps", appA, "meta.toml")); err == nil {
 		e.recordFailure(batch, "privsep_builder_meta", "sublet-builder unexpectedly read %s meta.toml", appA)
 	}
-	if _, _, err := e.runAs(ctx, "sublet-builder", "", "cat", filepath.Join("/srv/sublet/apps", appA, "volumes/data/marker.txt")); err == nil {
+	if _, _, err := e.runAs(ctx, "sublet-builder", "", "cat", filepath.Join("/var/lib/sublet/apps", appA, "volumes/data/marker.txt")); err == nil {
 		e.recordFailure(batch, "privsep_builder_vol", "sublet-builder unexpectedly read %s volume marker", appA)
 	}
-	if _, _, err := e.runAs(ctx, "sublet-ingress", "", "cat", filepath.Join("/srv/sublet/apps", appA, "meta.toml")); err == nil {
+	if _, _, err := e.runAs(ctx, "sublet-ingress", "", "cat", filepath.Join("/var/lib/sublet/apps", appA, "meta.toml")); err == nil {
 		e.recordFailure(batch, "privsep_ingress_meta", "sublet-ingress unexpectedly read %s meta.toml", appA)
 	}
-	if _, _, err := e.runAs(ctx, "sublet-ingress", "", "touch", "/srv/sublet/traefik/apps.d/.soak-ingress-write-test"); err == nil {
-		_, _, _ = e.runAs(ctx, "root", "", "rm", "-f", "/srv/sublet/traefik/apps.d/.soak-ingress-write-test")
-		e.recordFailure(batch, "privsep_ingress_write", "sublet-ingress unexpectedly wrote into /srv/sublet/traefik/apps.d/")
+	if _, _, err := e.runAs(ctx, "sublet-ingress", "", "touch", "/var/lib/sublet/traefik/apps.d/.soak-ingress-write-test"); err == nil {
+		_, _, _ = e.runAs(ctx, "root", "", "rm", "-f", "/var/lib/sublet/traefik/apps.d/.soak-ingress-write-test")
+		e.recordFailure(batch, "privsep_ingress_write", "sublet-ingress unexpectedly wrote into /var/lib/sublet/traefik/apps.d/")
 	}
 	if cfgExists, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -f /etc/sublet/egress.toml && echo yes || true`); strings.TrimSpace(cfgExists) == "yes" {
 		if _, _, err := e.runAs(ctx, "sublet-builder", "", "cat", "/etc/sublet/egress.toml"); err == nil {
@@ -457,32 +457,32 @@ func (e *soakEnv) checkZeroLeaks(ctx context.Context, batch int, apps []string) 
 		}
 		// Quadlet unit files & native systemd .timer files
 		out, _, _ = e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
-			fmt.Sprintf(`ls -1 /home/sublet-runtime/.config/containers/systemd/app_%s_* /home/sublet-runtime/.config/systemd/user/app_%s_* 2>/dev/null || true`, app, app))
+			fmt.Sprintf(`ls -1 /var/lib/sublet/runtime/.config/containers/systemd/app_%s_* /var/lib/sublet/runtime/.config/systemd/user/app_%s_* 2>/dev/null || true`, app, app))
 		if strings.TrimSpace(out) != "" {
 			e.recordFailure(batch, "leak_quadlet", "leaked unit file(s) for %s: %s", app, strings.TrimSpace(out))
 		}
 		// Traefik routes & orphaned atomic-write temp files
 		out, _, _ = e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
-			fmt.Sprintf(`ls -1 /srv/sublet/traefik/apps.d/%s.yml /srv/sublet/traefik/apps.d/.%s.yml.tmp.* 2>/dev/null || true`, app, app))
+			fmt.Sprintf(`ls -1 /var/lib/sublet/traefik/apps.d/%s.yml /var/lib/sublet/traefik/apps.d/.%s.yml.tmp.* 2>/dev/null || true`, app, app))
 		if strings.TrimSpace(out) != "" {
 			e.recordFailure(batch, "leak_route", "leaked traefik route/temp for %s: %s", app, strings.TrimSpace(out))
 		}
 		// App state dir
 		out, _, _ = e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
-			fmt.Sprintf(`test -d /srv/sublet/apps/%s && echo exists || true`, app))
+			fmt.Sprintf(`test -d /var/lib/sublet/apps/%s && echo exists || true`, app))
 		if strings.TrimSpace(out) != "" {
-			e.recordFailure(batch, "leak_app_dir", "leaked /srv/sublet/apps/%s after --purge-data", app)
+			e.recordFailure(batch, "leak_app_dir", "leaked /var/lib/sublet/apps/%s after --purge-data", app)
 		}
 		// Stale egress uidmap.json entry (prevents recycled app IDs inheriting old egress authorization)
 		out, _, _ = e.runAs(ctx, "root", "", "bash", "-c",
-			fmt.Sprintf(`test -f /srv/sublet/egress/uidmap.json && grep -F %q /srv/sublet/egress/uidmap.json || true`, fmt.Sprintf(`"app":%q`, app)))
+			fmt.Sprintf(`test -f /var/lib/sublet/egress/uidmap.json && grep -F %q /var/lib/sublet/egress/uidmap.json || true`, fmt.Sprintf(`"app":%q`, app)))
 		if strings.TrimSpace(out) != "" {
-			e.recordFailure(batch, "leak_egress_uidmap", "purged app %s still referenced in /srv/sublet/egress/uidmap.json", app)
+			e.recordFailure(batch, "leak_egress_uidmap", "purged app %s still referenced in /var/lib/sublet/egress/uidmap.json", app)
 		}
 	}
 
 	// Ephemeral oci-stage dirs
-	out, _, _ := e.runAs(ctx, "sublet-builder", "", "bash", "-c", `ls -1d /srv/sublet/oci-stage/soak-* 2>/dev/null || true`)
+	out, _, _ := e.runAs(ctx, "sublet-builder", "", "bash", "-c", `ls -1d /var/lib/sublet/oci-stage/soak-* 2>/dev/null || true`)
 	if strings.TrimSpace(out) != "" {
 		e.recordFailure(batch, "leak_oci_stage", "leaked oci-stage dir(s): %s", strings.TrimSpace(out))
 	}
@@ -525,13 +525,13 @@ func (e *soakEnv) checkStatsHealth(ctx context.Context, batch int) {
 		}
 	}
 
-	duOut, _, err := e.runAs(ctx, "root", "", "du", "-sk", "/srv/sublet/telemetry/stats")
+	duOut, _, err := e.runAs(ctx, "root", "", "du", "-sk", "/var/lib/sublet/telemetry/stats")
 	if err == nil {
 		fields := strings.Fields(duOut)
 		if len(fields) > 0 {
 			kb, _ := strconv.ParseInt(fields[0], 10, 64)
 			if kb > 2*1024*1024 { // > 2 GB
-				e.recordFailure(batch, "stats_disk_growth", "/srv/sublet/telemetry/stats grew to %d KB (> 2 GB)", kb)
+				e.recordFailure(batch, "stats_disk_growth", "/var/lib/sublet/telemetry/stats grew to %d KB (> 2 GB)", kb)
 			}
 		}
 	}

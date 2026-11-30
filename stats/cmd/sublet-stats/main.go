@@ -44,9 +44,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	var (
 		listenAddr       = fs.String("listen", "127.0.0.1:9090", "HTTP listen address")
-		dbPath           = fs.String("db", "/srv/sublet/telemetry/stats/stats.duckdb", "hot DuckDB database path")
-		archiveDir       = fs.String("archive-dir", "/srv/sublet/telemetry/stats/archive", "Parquet archive directory")
-		telemetryDir     = fs.String("telemetry-dir", "/srv/sublet/telemetry", "Sublet telemetry root directory")
+		dbPath           = fs.String("db", "/var/lib/sublet/telemetry/stats/stats.duckdb", "hot DuckDB database path")
+		archiveDir       = fs.String("archive-dir", "/var/lib/sublet/telemetry/stats/archive", "Parquet archive directory")
+		telemetryDir     = fs.String("telemetry-dir", "/var/lib/sublet/telemetry", "Sublet telemetry root directory")
 		cgroupDir        = fs.String("cgroup-dir", "", "rootless systemd app.slice cgroup v2 directory (auto-detected if empty)")
 		runtimeUID       = fs.Int("runtime-uid", envInt("SUBLET_RUNTIME_UID", -1), "sublet-runtime UID for cgroup v2 discovery")
 		pollInterval     = fs.Duration("poll", 5*time.Second, "log tailer micro-batch interval")

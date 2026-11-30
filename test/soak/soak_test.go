@@ -388,7 +388,7 @@ func TestSoakHegelLifecycle(t *testing.T) {
 					ht.Errorf("zero-leak sweep failed [%s]: %s", last.Category, last.Message)
 				}
 				for _, app := range apps {
-					_, _, _ = env.runAs(t.Context(), "root", "", "rm", "-rf", "/srv/sublet/telemetry/apps/"+app)
+					_, _, _ = env.runAs(t.Context(), "root", "", "rm", "-rf", "/var/lib/sublet/telemetry/apps/"+app)
 				}
 
 				completed = true
@@ -604,7 +604,7 @@ func TestSoakChaosDuration(t *testing.T) {
 		}
 		// Keep telemetry app log dirs from growing unbounded over 8–12 hours.
 		for _, app := range soakApps {
-			_, _, _ = env.runAs(t.Context(), "root", "", "rm", "-rf", "/srv/sublet/telemetry/apps/"+app)
+			_, _, _ = env.runAs(t.Context(), "root", "", "rm", "-rf", "/var/lib/sublet/telemetry/apps/"+app)
 		}
 	}
 
@@ -632,7 +632,7 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 	if seq%2 == 0 {
 		img = env.fixtures.imageV2
 	}
-	// ~5% of deploys exercise the full sublet-builder -> /srv/sublet/oci-stage -> sublet-runtime pipeline.
+	// ~5% of deploys exercise the full sublet-builder -> /var/lib/sublet/oci-stage -> sublet-runtime pipeline.
 	var stageName string
 	if fault == "none" && rng.IntN(20) == 0 {
 		env.metrics.BuilderRebuilds.Add(1)
