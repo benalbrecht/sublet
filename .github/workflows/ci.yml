@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            stats/go.sum
+
+      - name: Install nfpm for Layer 1 .deb inspection tests
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+
+      - name: Build and vet
+        run: |
+          make build
+          make vet
+
+      - name: Run Tier 1 unit tests
+        run: make test-unit
+
+      - name: Run stats module tests
+        run: make test-stats
+
+      - name: Verify Linux static and CGO builds
+        if: runner.os == 'Linux'
+        run: |
+          make build-linux
+          make build-stats-linux
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            stats/go.sum
+
+      - name: Run golangci-lint (root module)
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: latest
+
+      - name: Run golangci-lint (stats module)
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: latest
+          working-directory: stats
+          args: --config ../.golangci.yml
+
+  vulncheck:
+    name: Vulnerability Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            stats/go.sum
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      - name: Run govulncheck
+        run: make vulncheck
+
+  packaging-matrix:
+    name: Packaging (${{ matrix.distro }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - debian:trixie
+          - debian:sid
+          - ubuntu:26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            stats/go.sum
+
+      - name: Install nfpm
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+
+      - name: Build companion binaries for matrix
+        run: |
+          make build-stats-linux
+          make bin/traefik-linux-amd64 bin/traefik-LICENSE.md
+
+      - name: Run Layer 2 .deb lifecycle tests
+        env:
+          DISTROS: ${{ matrix.distro }}
+        run: ./test/packaging/container_matrix.sh
