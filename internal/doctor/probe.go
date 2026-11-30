@@ -41,7 +41,7 @@ func (d *Doctor) runAsUser(ctx context.Context, username string, cmdName string,
 
 	curUID := d.CurrentUID()
 	if curUID == int(uid) {
-		return d.Runner.Run(ctx, backend.Cmd{Name: cmdName, Args: args, Env: env})
+		return d.Runner.Run(ctx, backend.Cmd{Name: cmdName, Args: args, Env: env, Dir: "/"})
 	}
 	if curUID != 0 {
 		return backend.Result{}, errCrossUserUnavailable
@@ -55,7 +55,7 @@ func (d *Doctor) runAsUser(ctx context.Context, username string, cmdName string,
 		cmdName,
 	}
 	runArgs = append(runArgs, args...)
-	return d.Runner.Run(ctx, backend.Cmd{Name: "runuser", Args: runArgs})
+	return d.Runner.Run(ctx, backend.Cmd{Name: "runuser", Args: runArgs, Dir: "/"})
 }
 
 func (d *Doctor) probeLingeredSystemd(ctx context.Context) CheckResult {
@@ -319,7 +319,7 @@ func (d *Doctor) probeLiveEgressBlock(ctx context.Context) CheckResult {
 	return CheckResult{
 		Name:    "probe-egress-block",
 		Status:  StatusOK,
-		Message: "live egress probe from sublet-runtime to 169.254.1.2:22 rejected by nftables",
+		Message: "live egress probe from sublet-runtime to 169.254.1.2 rejected by nftables",
 	}
 }
 
@@ -332,7 +332,7 @@ func classifyEgressProbeErr(err error) CheckResult {
 		return CheckResult{
 			Name:    "probe-egress-block",
 			Status:  StatusOK,
-			Message: "live egress probe from sublet-runtime to 169.254.1.2:22 rejected by nftables",
+			Message: "live egress probe from sublet-runtime to 169.254.1.2 rejected by nftables",
 		}
 	}
 	return CheckResult{

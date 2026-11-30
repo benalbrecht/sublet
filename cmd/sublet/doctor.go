@@ -219,10 +219,13 @@ func probeRemoteBuilderOverSSH(ctx context.Context, ssh sshRunner, bldTarget str
 }
 
 // runInternalEgressProbe runs strictly as an unprivileged runtime/builder user (never uid 0)
-// and verifies that outbound connections to 169.254.1.2:22 are immediately rejected by nftables.
+// and verifies that outbound packets to 169.254.1.2 are actively rejected by nftables.
+// It uses a connected UDP socket because Linux TCP treats local-output ICMP admin-prohibited
+// on SYN as a soft error (retrying until timeout), whereas connected UDP immediately surfaces
+// ICMP admin-prohibited as EHOSTUNREACH/EACCES/EPERM on Write/Read.
 func (c *cli) runInternalEgressProbe(ctx context.Context, args []string) error {
 	fs := c.newFlagSet("_egress-probe")
-	target := fs.String("target", "169.254.1.2:22", "blocked link-local address to probe")
+	target := fs.String("target", "169.254.1.2:9", "blocked link-local UDP address to probe")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -233,21 +236,40 @@ func (c *cli) runInternalEgressProbe(ctx context.Context, args []string) error {
 	defer cancel()
 
 	var d net.Dialer
-	conn, err := d.DialContext(dialCtx, "tcp", *target)
-	if err == nil {
-		_ = conn.Close()
-		return fmt.Errorf("egress probe connected to %s (nftables inet sublet_egress did not block it)", *target)
+	conn, err := d.DialContext(dialCtx, "udp4", *target)
+	if err != nil {
+		if isFastEgressReject(err) {
+			return nil
+		}
+		return fmt.Errorf("egress probe dial %s failed unexpectedly: %w", *target, err)
 	}
+	defer func() { _ = conn.Close() }()
+
+	_ = conn.SetDeadline(time.Now().Add(750 * time.Millisecond))
+	if _, err := conn.Write([]byte("p")); err != nil {
+		if isFastEgressReject(err) {
+			return nil
+		}
+		return fmt.Errorf("egress probe write %s failed unexpectedly: %w", *target, err)
+	}
+	var buf [1]byte
+	if _, err := conn.Read(buf[:]); err != nil {
+		if isFastEgressReject(err) {
+			return nil
+		}
+		return fmt.Errorf("egress probe to %s did not receive nftables ICMP reject: %w", *target, err)
+	}
+	return fmt.Errorf("egress probe unexpectedly received a reply from %s (nftables inet sublet_egress did not block it)", *target)
+}
+
+func isFastEgressReject(err error) bool {
 	if errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.EACCES) ||
 		errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENETUNREACH) {
-		return nil
+		return true
 	}
 	lower := strings.ToLower(err.Error())
-	if strings.Contains(lower, "no route to host") ||
+	return strings.Contains(lower, "no route to host") ||
 		strings.Contains(lower, "permission denied") ||
 		strings.Contains(lower, "operation not permitted") ||
-		strings.Contains(lower, "network is unreachable") {
-		return nil
-	}
-	return fmt.Errorf("egress probe to %s did not receive fast nftables reject: %w", *target, err)
+		strings.Contains(lower, "network is unreachable")
 }

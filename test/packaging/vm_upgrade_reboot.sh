@@ -43,13 +43,14 @@ echo "==> [1/7] Building v0.1.0 and v0.1.1 linux/amd64 .deb packages..."
 echo "==> [2/7] Installing v0.1.0 .deb on ${SUBLET_VM} and verifying doctor --probe..."
 scp -q "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" "${WORK_DIR}/debs/sublet_0.1.1_amd64.deb" "${SUBLET_VM}:/tmp/"
 ssh "$SUBLET_VM" 'set -eu
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-downgrades /tmp/sublet_0.1.0_amd64.deb
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --allow-downgrades /tmp/sublet_0.1.0_amd64.deb
   sudo sublet doctor --probe --json >/dev/null
   echo "    [OK] v0.1.0 installed and doctor --probe passed"
 '
 
 echo "==> [3/7] Deploying persistent-volume app (${APP_NAME}) and verifying diagnose..."
 ssh "$SUBLET_VM" "set -eu
+  cd /tmp
   sudo -u sublet-runtime -- sublet rm --purge-data '${APP_NAME}' >/dev/null 2>&1 || true
   SRC=\"\$(mktemp -d /tmp/sublet-e2e-src.XXXXXX)\"
   trap 'rm -rf \"\$SRC\"' EXIT
@@ -93,10 +94,17 @@ volumes = [\"data:/data\"]
 EOF
 )\"
   printf '%s' \"\$MANIFEST\" | sudo -u sublet-runtime -- sublet _server deploy --stage \"\$STAGE_NAME\" --image 'localhost/sublet-${APP_NAME}:v1' --git-sha v1 >/dev/null
-  sudo -u sublet-runtime -- sublet diagnose --json '${APP_NAME}' >/dev/null
-  BODY=\"\$(curl -sk --resolve '${APP_DOMAIN}:443:127.0.0.1' 'https://${APP_DOMAIN}/')\"
+  BODY=\"\"
+  for i in \$(seq 1 20); do
+    BODY=\"\$(curl -sk --resolve '${APP_DOMAIN}:443:127.0.0.1' 'https://${APP_DOMAIN}/' || true)\"
+    if [ \"\$BODY\" = \"v1:persisted-ok\" ]; then
+      break
+    fi
+    sleep 0.25
+  done
   test \"\$BODY\" = \"v1:persisted-ok\"
-  echo \"    [OK] deployed v1 and verified response: \$BODY\"
+  sudo -u sublet-runtime -- sublet diagnose --json '${APP_NAME}' >/dev/null
+  echo \"    [OK] deployed v1 and verified diagnose + response: \$BODY\"
 "
 
 echo "==> [4/7] Restarting & reloading nftables.service -> verifying sublet-nftables keeps egress blocked..."
@@ -110,7 +118,7 @@ ssh "$SUBLET_VM" 'set -eu
 
 echo "==> [5/7] Upgrading sublet .deb v0.1.0 -> v0.1.1..."
 ssh "$SUBLET_VM" "set -eu
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/sublet_0.1.1_amd64.deb
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall /tmp/sublet_0.1.1_amd64.deb
   test \"\$(sublet version)\" = \"sublet 0.1.1\"
   BODY=\"\$(curl -sk --resolve '${APP_DOMAIN}:443:127.0.0.1' 'https://${APP_DOMAIN}/')\"
   test \"\$BODY\" = \"v1:persisted-ok\"
@@ -134,6 +142,7 @@ echo "    [OK] VM back online after reboot"
 
 echo "==> [7/7] Verifying post-reboot linger auto-boot, doctor --probe, diagnose, egress block, and blue/green v2 deploy..."
 ssh "$SUBLET_VM" "set -eu
+  cd /tmp
   for i in \$(seq 1 20); do
     BODY=\"\$(curl -sk --resolve '${APP_DOMAIN}:443:127.0.0.1' 'https://${APP_DOMAIN}/' || true)\"
     if [ \"\$BODY\" = \"v1:persisted-ok\" ]; then
