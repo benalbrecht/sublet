@@ -384,3 +384,34 @@ func (d *Doctor) checkAllocSubIDDrift(fails *[]string) {
 		))
 	}
 }
+
+func (d *Doctor) checkStoragePOSIXACL() CheckResult {
+	home := d.HomeDirOf(d.RuntimeUser)
+	paths := []string{
+		home,
+		filepath.Join(home, ".local", "share", "containers", "storage"),
+	}
+	var flagged []string
+	for _, p := range paths {
+		hasACL, err := d.HasDefaultACL(p)
+		if err != nil {
+			continue
+		}
+		if hasACL {
+			flagged = append(flagged, p)
+		}
+	}
+	if len(flagged) > 0 {
+		return CheckResult{
+			Name:    "runtime-storage-acl",
+			Status:  StatusFail,
+			Message: fmt.Sprintf("POSIX default ACL detected on %s (causes fuse-overlayfs mkdir EINVAL inside rootless user namespaces)", strings.Join(flagged, ", ")),
+			Hint:    fmt.Sprintf("strip inherited default ACLs with `sudo setfacl -b -R %s`", home),
+		}
+	}
+	return CheckResult{
+		Name:    "runtime-storage-acl",
+		Status:  StatusOK,
+		Message: "no POSIX default ACLs on runtime storage paths",
+	}
+}

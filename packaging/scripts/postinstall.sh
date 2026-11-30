@@ -12,21 +12,27 @@ fi
 systemd-sysusers /usr/lib/sysusers.d/sublet.conf
 touch /etc/subuid /etc/subgid
 chmod 0644 /etc/subuid /etc/subgid
-id -u sublet-builder >/dev/null 2>&1 || \
+if ! id -u sublet-builder >/dev/null 2>&1; then
   useradd -m -s /bin/bash \
     -K SUB_UID_COUNT=65536 -K SUB_GID_COUNT=65536 \
     sublet-builder
-id -u sublet-runtime >/dev/null 2>&1 || \
+  # Strip any inherited POSIX default ACLs from /home on fresh creation only
+  # (avoids slow recursive walks or wiping admin-added ACLs on upgrades).
+  if command -v setfacl >/dev/null 2>&1; then
+    setfacl -b -R /home/sublet-builder 2>/dev/null || true
+  fi
+fi
+if ! id -u sublet-runtime >/dev/null 2>&1; then
   useradd -m -s /bin/bash \
     -K SUB_UID_COUNT=65536000 -K SUB_GID_COUNT=65536000 \
     -K SUB_UID_MAX=4294967294 -K SUB_GID_MAX=4294967294 \
     sublet-runtime
-
-# Strip any inherited POSIX default ACLs from /home (e.g. default:user:<other>:rwx on
-# cloud/CI images): fuse-overlayfs inside a rootless user namespace returns EINVAL on
-# mkdir when the backing storage directory inherits an ACL referencing an unmapped UID.
-if command -v setfacl >/dev/null 2>&1; then
-  setfacl -b -R /home/sublet-builder /home/sublet-runtime 2>/dev/null || true
+  # Strip any inherited POSIX default ACLs from /home (e.g. default:user:<other>:rwx on
+  # cloud/CI images): fuse-overlayfs inside a rootless user namespace returns EINVAL on
+  # mkdir when the backing storage directory inherits an ACL referencing an unmapped UID.
+  if command -v setfacl >/dev/null 2>&1; then
+    setfacl -b -R /home/sublet-runtime 2>/dev/null || true
+  fi
 fi
 
 # Grant sublet-runtime read-only group access to 0640 root:sublet-egress /etc/sublet/egress.toml.

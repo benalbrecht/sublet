@@ -82,6 +82,7 @@ type Doctor struct {
 	UserGroups        func(username string) ([]string, error)
 	CurrentUID        func() int
 	DiskStat          func(path string) (DiskUsage, error)
+	HasDefaultACL     func(path string) (bool, error)
 	DialProbe         func(ctx context.Context, network, addr string) error
 	LocalAddrs        func() ([]netip.Addr, error)
 	Now               func() time.Time
@@ -134,6 +135,9 @@ func (d *Doctor) initDefaults() {
 	}
 	if d.DiskStat == nil {
 		d.DiskStat = defaultDiskStat
+	}
+	if d.HasDefaultACL == nil {
+		d.HasDefaultACL = defaultHasDefaultACL
 	}
 	if d.LocalAddrs == nil {
 		d.LocalAddrs = defaultLocalAddrs
@@ -197,6 +201,7 @@ func (d *Doctor) Run(ctx context.Context) Report {
 		d.checkDiskSpace(),
 		d.checkBuilderStorage(),
 		d.checkRuntimeStorage(),
+		d.checkStoragePOSIXACL(),
 		d.checkNFTables(ctx),
 		d.checkFirewallConflicts(ctx),
 		d.checkTraefik(ctx),
