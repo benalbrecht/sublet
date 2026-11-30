@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json/v2"
@@ -292,15 +294,32 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	sse := datastar.NewSSE(w, r.WithContext(streamCtx))
 
+	var (
+		renderBuf bytes.Buffer
+		lastHash  [sha256.Size]byte
+		hasSent   bool
+	)
+
 	render := func() bool {
 		view, err := s.store.QueryDashboard(streamCtx, sess.getFilter(), s.now())
 		if err != nil {
 			slog.Error("stream query failed", "err", err)
 			return false
 		}
-		if err := sse.PatchElementTempl(DashboardMain(view)); err != nil {
+		renderBuf.Reset()
+		if err := DashboardMain(view).Render(streamCtx, &renderBuf); err != nil {
+			slog.Error("stream render failed", "err", err)
 			return false
 		}
+		sum := sha256.Sum256(renderBuf.Bytes())
+		if hasSent && sum == lastHash {
+			return true
+		}
+		if err := sse.PatchElements(renderBuf.String()); err != nil {
+			return false
+		}
+		lastHash = sum
+		hasSent = true
 		return true
 	}
 

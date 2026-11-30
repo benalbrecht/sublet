@@ -287,7 +287,7 @@ templ Page(tabID string, view *store.DashboardView) {
 				}
 			</style>
 		</head>
-		<body data-signals:tab-id__ifmissing={ fmt.Sprintf("'%s'", tabID) }>
+		<body data-signals:tab-id__ifmissing={ fmt.Sprintf("'%s'", tabID) } data-1p-ignore>
 			<div class="wrap" data-init="@get('/stream')">
 				<header class="topbar">
 					<div class="brand">
@@ -593,7 +593,7 @@ templ DashboardMain(view *store.DashboardView) {
 }
 
 templ trafficSVG(spec TrafficChartSpec) {
-	<svg class="chart" viewBox="0 0 760 200" role="img" aria-label="Traffic and 5xx errors chart">
+	<svg class="chart" viewBox="0 0 760 200" role="img" aria-label="Traffic and 5xx errors chart" data-ignore>
 		for _, g := range spec.GridLines {
 			<line x1="48" y1={ g.Y } x2="746" y2={ g.Y } stroke="var(--grid)" stroke-width="1"></line>
 			<text x="42" y={ g.Y } text-anchor="end" dominant-baseline="middle">{ g.Label }</text>
@@ -610,12 +610,9 @@ templ trafficSVG(spec TrafficChartSpec) {
 		}
 		for _, m := range spec.Markers {
 			<g>
-				<line x1={ m.X } y1="18" x2={ m.X } y2="172" stroke={ m.Color } stroke-width="1.5" stroke-dasharray="3 3">
-					<title>{ m.Tooltip }</title>
-				</line>
-				<circle cx={ m.X } cy="18" r="3" fill={ m.Color }>
-					<title>{ m.Tooltip }</title>
-				</circle>
+				<title>{ m.Tooltip }</title>
+				<line x1={ m.X } y1="18" x2={ m.X } y2="172" stroke={ m.Color } stroke-width="1.5" stroke-dasharray="3 3"></line>
+				<circle cx={ m.X } cy="18" r="3" fill={ m.Color }></circle>
 			</g>
 		}
 		for _, xl := range spec.XLabels {
@@ -628,7 +625,7 @@ templ trafficSVG(spec TrafficChartSpec) {
 }
 
 templ latencySVG(spec LatencyChartSpec) {
-	<svg class="chart" viewBox="0 0 760 200" role="img" aria-label="p95 latency chart">
+	<svg class="chart" viewBox="0 0 760 200" role="img" aria-label="p95 latency chart" data-ignore>
 		for _, g := range spec.GridLines {
 			<line x1="48" y1={ g.Y } x2="746" y2={ g.Y } stroke="var(--grid)" stroke-width="1"></line>
 			<text x="42" y={ g.Y } text-anchor="end" dominant-baseline="middle">{ g.Label }</text>
@@ -644,12 +641,9 @@ templ latencySVG(spec LatencyChartSpec) {
 		}
 		for _, m := range spec.Markers {
 			<g>
-				<line x1={ m.X } y1="18" x2={ m.X } y2="172" stroke={ m.Color } stroke-width="1.5" stroke-dasharray="3 3">
-					<title>{ m.Tooltip }</title>
-				</line>
-				<circle cx={ m.X } cy="18" r="3" fill={ m.Color }>
-					<title>{ m.Tooltip }</title>
-				</circle>
+				<title>{ m.Tooltip }</title>
+				<line x1={ m.X } y1="18" x2={ m.X } y2="172" stroke={ m.Color } stroke-width="1.5" stroke-dasharray="3 3"></line>
+				<circle cx={ m.X } cy="18" r="3" fill={ m.Color }></circle>
 			</g>
 		}
 		for _, xl := range spec.XLabels {
