@@ -631,6 +631,22 @@ allow_apps = ["app-a"]
 		t.Fatalf("raw TCP echo = %q, err=%v; want hello-pg", echoed, err)
 	}
 
+	// Wait for prior app-a handler goroutines to run their deferred releaseConn before
+	// exercising the strict MaxConnsPerApp=2 boundary.
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for {
+		d.mu.Lock()
+		active := d.appConnCounts["app-a"]
+		d.mu.Unlock()
+		if active == 0 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for app-a active connections to drain (still %d)", active)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	// 5. Per-app connection limit (MaxConnsPerApp=2): hold 2 open raw TCP connections, 3rd denied.
 	held1, err := net.Dial("unix", rawSockPath)
 	if err != nil {

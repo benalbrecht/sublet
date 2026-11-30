@@ -191,6 +191,12 @@ jobs:
       - name: Prepare Ubuntu 26.04 host for Sublet
         run: |
           sudo systemctl stop docker.service docker.socket ufw.service || true
+          # GitHub Actions runners set XDG_CONFIG_HOME=/home/runner/.config in /etc/environment,
+          # which leaks via PAM into lingered systemd --user instances (sublet-runtime/builder).
+          if [ -f /etc/environment ]; then
+            grep -E '^XDG_(CONFIG|DATA|CACHE)_HOME=' /etc/environment || true
+            sudo sed -i '/^XDG_CONFIG_HOME=/d; /^XDG_DATA_HOME=/d; /^XDG_CACHE_HOME=/d' /etc/environment
+          fi
 
       - name: Build and install .deb packages
         run: |
@@ -248,6 +254,11 @@ jobs:
         if: failure()
         run: |
           sudo sublet doctor --probe || true
+          rt_uid="$(id -u sublet-runtime 2>/dev/null || true)"
+          if [ -n "$rt_uid" ]; then
+            sudo -H -u sublet-runtime -- env XDG_RUNTIME_DIR="/run/user/${rt_uid}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${rt_uid}/bus" systemctl --user show-environment || true
+            sudo journalctl _UID="$rt_uid" -n 50 --no-pager || true
+          fi
           sudo dmesg | grep -i apparmor | tail -n 50 || true
           sudo systemctl status sublet-traefik.service sublet-egress.service sublet-stats.service sublet-nftables.service --no-pager || true
           sudo journalctl -u sublet-traefik.service -u sublet-egress.service -u sublet-stats.service -n 50 --no-pager || true
