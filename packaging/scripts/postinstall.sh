@@ -92,7 +92,7 @@ if [ -d /run/systemd/system ]; then
     ln -sf "/usr/lib/systemd/user/${timer}" "${wants}/${timer}"
     chown -h "${u}:${u}" "${wants}/${timer}"
     if [ -S "/run/user/${uid}/bus" ]; then
-      su -s /bin/sh "$u" -c "XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user set-environment HOME=/home/${u} XDG_CONFIG_HOME=/home/${u}/.config XDG_DATA_HOME=/home/${u}/.local/share && XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user start ${timer}" || true
+      su -s /bin/sh "$u" -c "XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user set-environment HOME=/home/${u} XDG_CONFIG_HOME=/home/${u}/.config XDG_DATA_HOME=/home/${u}/.local/share XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus && XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/${uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus systemctl --user start ${timer}" || true
     fi
   done
 fi
