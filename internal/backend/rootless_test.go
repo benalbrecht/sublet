@@ -40,8 +40,15 @@ func TestRootlessBackend(t *testing.T) {
 	if sd.TimerDir() != "/home/sublet-runtime/.config/systemd/user" {
 		t.Fatalf("unexpected TimerDir: %q", sd.TimerDir())
 	}
-	if !slices.Contains(sd.Env, "XDG_RUNTIME_DIR=/run/user/1002") {
-		t.Fatalf("missing XDG_RUNTIME_DIR in %v", sd.Env)
+	for _, want := range []string{
+		"XDG_RUNTIME_DIR=/run/user/1002",
+		"HOME=/home/sublet-runtime",
+		"XDG_CONFIG_HOME=/home/sublet-runtime/.config",
+		"XDG_DATA_HOME=/home/sublet-runtime/.local/share",
+	} {
+		if !slices.Contains(sd.Env, want) {
+			t.Fatalf("missing %s in %v", want, sd.Env)
+		}
 	}
 	if !slices.Contains(sd.Env, "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1002/bus") {
 		t.Fatalf("missing DBUS_SESSION_BUS_ADDRESS in %v", sd.Env)

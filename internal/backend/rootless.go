@@ -76,14 +76,22 @@ func (r *Rootless) Mode() string { return "rootless" }
 
 func (r *Rootless) Systemd() SystemdTarget {
 	xdg := fmt.Sprintf("/run/user/%d", r.uid)
+	env := []string{
+		"XDG_RUNTIME_DIR=" + xdg,
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + xdg + "/bus",
+	}
+	if r.homeDir != "" {
+		env = append(env,
+			"HOME="+r.homeDir,
+			"XDG_CONFIG_HOME="+filepath.Join(r.homeDir, ".config"),
+			"XDG_DATA_HOME="+filepath.Join(r.homeDir, ".local", "share"),
+		)
+	}
 	return SystemdTarget{
 		UserMode:   true,
 		UnitDir:    filepath.Join(r.homeDir, ".config", "containers", "systemd"),
 		SystemdDir: filepath.Join(r.homeDir, ".config", "systemd", "user"),
-		Env: []string{
-			"XDG_RUNTIME_DIR=" + xdg,
-			"DBUS_SESSION_BUS_ADDRESS=unix:path=" + xdg + "/bus",
-		},
+		Env:        env,
 	}
 }
 
