@@ -19,7 +19,10 @@ import (
 	"time"
 )
 
-const maxFailureBundles = 20
+const (
+	maxFailureBundles  = 20
+	soakSentinelPrefix = "SOAK_SENTINEL_"
+)
 
 type failureRecord struct {
 	Time      time.Time
@@ -64,7 +67,7 @@ type soakEnv struct {
 
 	mu            sync.Mutex
 	actions       []string
-	sentinels     []string // secret plaintext sentinels that must never appear anywhere
+	hasSentinels  atomic.Bool // true once any SOAK_SENTINEL_* secret has been set
 	failures      []failureRecord
 	bundleCount   int
 	baselineMount int
@@ -119,17 +122,9 @@ func (e *soakEnv) logAction(format string, args ...any) {
 }
 
 func (e *soakEnv) trackSentinel(val string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if !slices.Contains(e.sentinels, val) {
-		e.sentinels = append(e.sentinels, val)
+	if strings.HasPrefix(val, soakSentinelPrefix) {
+		e.hasSentinels.Store(true)
 	}
-}
-
-func (e *soakEnv) currentSentinels() []string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return slices.Clone(e.sentinels)
 }
 
 // recordFailure logs an invariant violation without aborting the soak run,
@@ -231,12 +226,10 @@ func (e *soakEnv) runAs(ctx context.Context, user, stdin string, args ...string)
 	err := cmd.Run()
 	outStr, errStr := stdout.String(), stderr.String()
 
-	// Check every CLI output immediately for accidental secret plaintext leakage.
-	for _, s := range e.currentSentinels() {
-		if strings.Contains(outStr, s) || strings.Contains(errStr, s) {
-			e.recordFailure(int(e.metrics.Batches.Load()), "secret_leak_cli",
-				"sentinel secret leaked in output of `sudo -u %s %v`", user, args)
-		}
+	// Check every CLI output immediately for accidental secret plaintext leakage (O(1) fixed-prefix check).
+	if e.hasSentinels.Load() && (strings.Contains(outStr, soakSentinelPrefix) || strings.Contains(errStr, soakSentinelPrefix)) {
+		e.recordFailure(int(e.metrics.Batches.Load()), "secret_leak_cli",
+			"sentinel secret leaked in output of `sudo -u %s %v`", user, args)
 	}
 	return outStr, errStr, err
 }
