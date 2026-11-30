@@ -17,7 +17,43 @@ if [[ ! -x "$NFPM" ]]; then
 fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sublet-vm-lifecycle.XXXXXX")"
+DEPLOYED_APP=0
+MODIFIED_EGRESS=0
+HAD_EGRESS_BACKUP=0
+UPGRADED_V011=0
+
+restore_egress() {
+  if [[ "$MODIFIED_EGRESS" -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "$HAD_EGRESS_BACKUP" -eq 1 && -f "${WORK_DIR}/egress.toml.bak" ]]; then
+    ssh "$SUBLET_VM" 'set -eu
+      sudo tee /etc/sublet/egress.toml >/dev/null
+      sudo chown root:sublet-egress /etc/sublet/egress.toml
+      sudo chmod 0640 /etc/sublet/egress.toml
+      sudo systemctl reload-or-restart sublet-egress.service
+    ' < "${WORK_DIR}/egress.toml.bak"
+  else
+    ssh "$SUBLET_VM" 'set -eu
+      sudo rm -f /etc/sublet/egress.toml
+      sudo systemctl reload-or-restart sublet-egress.service || true
+    '
+  fi
+  MODIFIED_EGRESS=0
+}
+
 cleanup() {
+  set +e
+  if [[ "$DEPLOYED_APP" -eq 1 ]]; then
+    ssh -o ConnectTimeout=5 "$SUBLET_VM" "sudo -u sublet-runtime -- sublet rm --purge-data '${APP_NAME}' >/dev/null 2>&1 || true" >/dev/null 2>&1
+  fi
+  if [[ "$MODIFIED_EGRESS" -eq 1 ]]; then
+    restore_egress >/dev/null 2>&1
+  fi
+  if [[ "$UPGRADED_V011" -eq 1 && -f "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" ]]; then
+    scp -q -o ConnectTimeout=5 "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" "${SUBLET_VM}:/tmp/" >/dev/null 2>&1 && \
+      ssh -o ConnectTimeout=5 "$SUBLET_VM" 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --allow-downgrades /tmp/sublet_0.1.0_amd64.deb >/dev/null 2>&1; rm -f /tmp/sublet_0.1.0_amd64.deb /tmp/sublet_0.1.1_amd64.deb' >/dev/null 2>&1
+  fi
   rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
@@ -49,17 +85,19 @@ ssh "$SUBLET_VM" 'set -eu
 '
 
 echo "==> [3/8] Deploying multi-container + egress-enabled app (${APP_NAME}) and verifying diagnose..."
+# Back up /etc/sublet/egress.toml locally so it survives Debian 13's tmpfs /tmp across reboot.
+if ssh "$SUBLET_VM" 'sudo test -f /etc/sublet/egress.toml'; then
+  ssh "$SUBLET_VM" 'sudo cat /etc/sublet/egress.toml' > "${WORK_DIR}/egress.toml.bak"
+  HAD_EGRESS_BACKUP=1
+fi
+MODIFIED_EGRESS=1
+DEPLOYED_APP=1
 ssh "$SUBLET_VM" "set -eu
   cd /tmp
   sudo -u sublet-runtime -- sublet rm --purge-data '${APP_NAME}' >/dev/null 2>&1 || true
 
-  # Back up /etc/sublet/egress.toml and configure an egress rule for ${APP_NAME} so the
-  # app_vm-reboot-e2e_egress.container sidecar + uidmap.json are exercised across upgrade & reboot.
-  if [ -f /etc/sublet/egress.toml ]; then
-    sudo cp -a /etc/sublet/egress.toml /tmp/sublet-e2e-egress.toml.bak
-  else
-    sudo rm -f /tmp/sublet-e2e-egress.toml.bak
-  fi
+  # Configure an egress rule for ${APP_NAME} so the app_vm-reboot-e2e_egress.container
+  # sidecar + uidmap.json are exercised across upgrade & reboot.
   sudo tee /etc/sublet/egress.toml >/dev/null <<'EOF'
 [services.e2e-egress]
 target = \"192.168.0.1:443\"
@@ -142,6 +180,7 @@ ssh "$SUBLET_VM" 'set -eu
 '
 
 echo "==> [5/8] Upgrading sublet .deb v0.1.0 -> v0.1.1..."
+UPGRADED_V011=1
 ssh "$SUBLET_VM" "set -eu
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall /tmp/sublet_0.1.1_amd64.deb
   test \"\$(sublet version)\" = \"sublet 0.1.1\"
@@ -204,17 +243,13 @@ EOF
   printf '%s' \"\$DIAG_V2\" | grep -Fq '\"egress\":'
   printf '%s' \"\$DIAG_V2\" | grep -Fq 'app_${APP_NAME}_worker-bg.service'
 
-  # Clean up temporary test app, egress backup, & debs.
+  # Clean up temporary test app & debs.
   sudo -u sublet-runtime -- sublet rm --purge-data '${APP_NAME}' >/dev/null
-  if [ -f /tmp/sublet-e2e-egress.toml.bak ]; then
-    sudo mv /tmp/sublet-e2e-egress.toml.bak /etc/sublet/egress.toml
-    sudo chown root:sublet-egress /etc/sublet/egress.toml
-    sudo chmod 0640 /etc/sublet/egress.toml
-    sudo systemctl reload-or-restart sublet-egress.service
-  fi
   rm -f /tmp/sublet_0.1.0_amd64.deb /tmp/sublet_0.1.1_amd64.deb
   echo \"    [OK] post-reboot recovery, doctor --probe, multi-container + egress diagnose, and v2 blue/green deploy PASSED\"
 "
+DEPLOYED_APP=0
+restore_egress
 
 echo "==> [8/8] Downgrading sublet .deb back to v0.1.0 on ${SUBLET_VM}..."
 scp -q "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" "${SUBLET_VM}:/tmp/"
@@ -224,6 +259,7 @@ ssh "$SUBLET_VM" 'set -eu
   rm -f /tmp/sublet_0.1.0_amd64.deb
   echo "    [OK] downgraded back to 0.1.0"
 '
+UPGRADED_V011=0
 
 echo ""
 echo "VM lifecycle upgrade + firewall-restart + reboot E2E test PASSED!"

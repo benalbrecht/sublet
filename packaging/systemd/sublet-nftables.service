@@ -1,6 +1,11 @@
 [Unit]
 Description=Sublet LAN/Host Egress nftables Policy
+DefaultDependencies=no
+Wants=network-pre.target local-fs.target
+After=local-fs.target
 After=nftables.service
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
 PartOf=nftables.service
 ReloadPropagatedFrom=nftables.service
 

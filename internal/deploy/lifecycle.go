@@ -121,14 +121,11 @@ func (e *Engine) Stop(ctx context.Context, app string) error {
 			}
 		}
 		sd := e.Backend.Systemd()
-		changed, err := quadlet.SetAppAutostart(sd.UnitDir, app, false)
-		if err != nil {
+		if _, err := quadlet.SetAppAutostart(sd.UnitDir, app, false); err != nil {
 			return fmt.Errorf("disable app autostart: %w", err)
 		}
-		if changed {
-			if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
-				return fmt.Errorf("systemd daemon-reload: %w", err)
-			}
+		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+			return fmt.Errorf("systemd daemon-reload: %w", err)
 		}
 		if err := e.stopExistingAppUnits(ctx, sd, app); err != nil {
 			return err
@@ -203,14 +200,11 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 
 		// Restore `[Install] WantedBy=default.target` once the app is healthy and routed
 		// so a subsequent host reboot or `user@<uid>.service` restart brings it back up.
-		changed, err := quadlet.SetAppAutostart(sd.UnitDir, m.App, true)
-		if err != nil {
+		if _, err := quadlet.SetAppAutostart(sd.UnitDir, m.App, true); err != nil {
 			return fmt.Errorf("enable app autostart: %w", err)
 		}
-		if changed {
-			if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
-				return fmt.Errorf("systemd daemon-reload: %w", err)
-			}
+		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+			return fmt.Errorf("systemd daemon-reload: %w", err)
 		}
 
 		if err := meta.Apply(state.EventStart); err != nil {

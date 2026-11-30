@@ -568,9 +568,26 @@ func TestRollbackMaintenanceAndStopStart(t *testing.T) {
 	}
 
 	// Stop removes route, strips [Install] WantedBy=default.target, & marks status=stopped;
-	// Start restores route, re-enables [Install] WantedBy=default.target, & marks status=running.
+	// retrying Stop after a transient daemon-reload failure still runs daemon-reload even
+	// though [Install] was already stripped on disk.
+	failNextReload := true
+	fr.failWhen = func(cmd backend.Cmd) error {
+		if failNextReload && cmd.Name == "systemctl" && slices.Contains(cmd.Args, "daemon-reload") {
+			failNextReload = false
+			return errors.New("transient dbus timeout")
+		}
+		return nil
+	}
+	if err := eng.Stop(t.Context(), "life"); err == nil {
+		t.Fatal("expected first Stop to fail on transient daemon-reload error")
+	}
+	fr.failWhen = nil
+	cmdCountBeforeRetry := len(fr.cmds)
 	if err := eng.Stop(t.Context(), "life"); err != nil {
-		t.Fatalf("Stop: %v", err)
+		t.Fatalf("Stop retry: %v", err)
+	}
+	if !slices.ContainsFunc(fr.cmds[cmdCountBeforeRetry:], func(c string) bool { return strings.Contains(c, "daemon-reload") }) {
+		t.Fatalf("expected Stop retry to still run daemon-reload, got cmds: %v", fr.cmds[cmdCountBeforeRetry:])
 	}
 	if _, err := os.Stat(filepath.Join(traefikDir, "life.yml")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("expected traefik route removed on Stop")

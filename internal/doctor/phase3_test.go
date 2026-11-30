@@ -363,4 +363,74 @@ func TestCheckStoragePOSIXACL(t *testing.T) {
 	if !strings.Contains(got.Hint, "setfacl -b -R /home/sublet-runtime") {
 		t.Fatalf("expected setfacl hint, got %q", got.Hint)
 	}
+
+	d.HasDefaultACL = func(string) (bool, error) {
+		return false, os.ErrPermission
+	}
+	gotWarn := d.checkStoragePOSIXACL()
+	if gotWarn.Status != StatusWarn || !strings.Contains(gotWarn.Message, "cannot inspect POSIX default ACLs") {
+		t.Fatalf("expected StatusWarn on getxattr permission error, got %+v", gotWarn)
+	}
+}
+
+func TestDoctorFirewallConflictsUFWAndNFTables(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ufw enabled without nftables.service is OK", func(t *testing.T) {
+		d := healthyDoctor()
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			if p == "/etc/ufw/ufw.conf" {
+				return []byte("ENABLED=yes\n"), nil
+			}
+			return origRead(p)
+		}
+		got := d.checkFirewallConflicts(t.Context())
+		if got.Status != StatusOK {
+			t.Fatalf("expected StatusOK when ufw enabled and nftables.service disabled, got %+v", got)
+		}
+	})
+
+	t.Run("ufw disabled in conf with nftables.service enabled is OK", func(t *testing.T) {
+		d := healthyDoctor()
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			if p == "/etc/ufw/ufw.conf" {
+				return []byte("ENABLED=no\n"), nil
+			}
+			return origRead(p)
+		}
+		d.Runner = &fakeDoctorRunner{
+			results: map[string]backend.Result{
+				"systemctl is-enabled nftables.service": {Stdout: "enabled\n"},
+				"systemctl is-active nftables.service":  {Stdout: "active\n"},
+			},
+			errs: map[string]error{},
+		}
+		got := d.checkFirewallConflicts(t.Context())
+		if got.Status != StatusOK {
+			t.Fatalf("expected StatusOK when ufw is disabled in ufw.conf, got %+v", got)
+		}
+	})
+
+	t.Run("ufw enabled alongside enabled nftables.service warns", func(t *testing.T) {
+		d := healthyDoctor()
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			if p == "/etc/ufw/ufw.conf" {
+				return []byte("# comment\nENABLED=yes\n"), nil
+			}
+			return origRead(p)
+		}
+		d.Runner = &fakeDoctorRunner{
+			results: map[string]backend.Result{
+				"systemctl is-enabled nftables.service": {Stdout: "enabled\n"},
+			},
+			errs: map[string]error{},
+		}
+		got := d.checkFirewallConflicts(t.Context())
+		if got.Status != StatusWarn || !strings.Contains(got.Message, "flush ruleset") || !strings.Contains(got.Hint, "disable --now nftables.service") {
+			t.Fatalf("expected ufw+nftables.service warning, got %+v", got)
+		}
+	})
 }

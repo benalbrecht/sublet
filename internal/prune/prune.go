@@ -73,13 +73,20 @@ type podmanExternalContainerJSON struct {
 // corrupted image entries left by SIGKILLed builds, keeps the newest built image tag per app
 // (so --layers cache stays warm), removes older tags, and runs `podman image prune -f`.
 func Builder(ctx context.Context, b backend.Backend, runner backend.Runner, stageRoot string, maxStageAge time.Duration) (*Report, error) {
-	return pruneBuilderAt(ctx, b, runner, stageRoot, maxStageAge, time.Now())
+	return pruneBuilderWithClock(ctx, b, runner, stageRoot, maxStageAge, time.Now)
 }
 
 func pruneBuilderAt(ctx context.Context, b backend.Backend, runner backend.Runner, stageRoot string, maxStageAge time.Duration, now time.Time) (*Report, error) {
+	return pruneBuilderWithClock(ctx, b, runner, stageRoot, maxStageAge, func() time.Time { return now })
+}
+
+func pruneBuilderWithClock(ctx context.Context, b backend.Backend, runner backend.Runner, stageRoot string, maxStageAge time.Duration, nowFn func() time.Time) (*Report, error) {
 	started := time.Now()
 	if runner == nil {
 		runner = backend.ExecRunner{}
+	}
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 	stageRoot = cmp.Or(stageRoot, build.DefaultStageRoot)
 	if maxStageAge <= 0 {
@@ -95,7 +102,7 @@ func pruneBuilderAt(ctx context.Context, b backend.Backend, runner backend.Runne
 
 	// Always sweep orphaned oci-stage dirs first via *os.Root so Podman storage issues
 	// can never prevent /var/lib/sublet/oci-stage cleanup.
-	removedStages, stageErr := sweepStaleStages(stageRoot, maxStageAge, now)
+	removedStages, stageErr := sweepStaleStages(stageRoot, maxStageAge, nowFn())
 	if removedStages != nil {
 		rep.RemovedStages = removedStages
 	}
@@ -104,14 +111,13 @@ func pruneBuilderAt(ctx context.Context, b backend.Backend, runner backend.Runne
 
 	// Reap orphaned external Buildah working containers left by SIGKILLed `podman build`
 	// processes before pruning images, respecting maxStageAge so active builds are untouched.
-	rep.RemovedContainers = sweepOrphanedBuildContainers(ctx, runner, env, maxStageAge, now)
+	rep.RemovedContainers = sweepOrphanedBuildContainers(ctx, runner, env, maxStageAge, nowFn())
 
 	images, repaired, err := listSubletImagesWithRepair(ctx, b, runner)
 	if len(repaired) > 0 {
 		rep.RepairedImages = append(rep.RepairedImages, repaired...)
 	}
 	if err != nil {
-		rep.DurationMS = time.Since(started).Milliseconds()
 		return nil, errors.Join(stageErr, err)
 	}
 	byApp := map[string][]localImage{}
@@ -142,7 +148,7 @@ func pruneBuilderAt(ctx context.Context, b backend.Backend, runner backend.Runne
 
 	// Prune dangling intermediate build layers while keeping kept tags' layers intact.
 	// Self-heal any corrupted images or newly orphaned external Buildah containers surfaced by prune.
-	pruneRepaired, pruneRemovedCtrs, pruneErr := pruneBuilderImagesWithRepair(ctx, runner, env, maxStageAge, now)
+	pruneRepaired, pruneRemovedCtrs, pruneErr := pruneBuilderImagesWithRepair(ctx, runner, env, maxStageAge, nowFn)
 	if len(pruneRepaired) > 0 {
 		rep.RepairedImages = append(rep.RepairedImages, pruneRepaired...)
 	}
@@ -280,7 +286,7 @@ func listSubletImagesWithRepair(ctx context.Context, b backend.Backend, runner b
 	return images, repaired, err
 }
 
-func pruneBuilderImagesWithRepair(ctx context.Context, runner backend.Runner, env []string, maxAge time.Duration, now time.Time) (repaired, removedCtrs []string, err error) {
+func pruneBuilderImagesWithRepair(ctx context.Context, runner backend.Runner, env []string, maxAge time.Duration, nowFn func() time.Time) (repaired, removedCtrs []string, err error) {
 	attempted := map[string]struct{}{}
 	retriedContainers := false
 	for range maxCorruptedImageRepair + 1 {
@@ -299,7 +305,7 @@ func pruneBuilderImagesWithRepair(ctx context.Context, runner backend.Runner, en
 		}
 		if !retriedContainers && (strings.Contains(errText, "external container") || strings.Contains(errText, "in use by a container")) {
 			retriedContainers = true
-			if ctrs := sweepOrphanedBuildContainers(ctx, runner, env, maxAge, now); len(ctrs) > 0 {
+			if ctrs := sweepOrphanedBuildContainers(ctx, runner, env, maxAge, nowFn()); len(ctrs) > 0 {
 				removedCtrs = append(removedCtrs, ctrs...)
 				continue
 			}

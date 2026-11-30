@@ -17,6 +17,7 @@ type fakePruneRunner struct {
 	imagesStdout     string
 	imagesErrs       []error
 	psStdout         string
+	psStdouts        []string
 	secretsStdout    string
 	imagePruneErrs   []error
 	removedImages    []string
@@ -30,6 +31,11 @@ func (f *fakePruneRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Resul
 	if cmd.Name == "podman" && len(cmd.Args) > 0 {
 		switch cmd.Args[0] {
 		case "ps":
+			if len(f.psStdouts) > 0 {
+				out := f.psStdouts[0]
+				f.psStdouts = f.psStdouts[1:]
+				return backend.Result{Stdout: out}, nil
+			}
 			return backend.Result{Stdout: f.psStdout}, nil
 		case "rm":
 			f.removedCtrs = append(f.removedCtrs, cmd.Args[len(cmd.Args)-1])
@@ -290,5 +296,45 @@ func TestPruneBuilderSweepsStagesEvenWhenPodmanFails(t *testing.T) {
 	}
 	if _, err := os.Stat(staleDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stale oci-stage dir should still be swept even when podman fails, stat err=%v", err)
+	}
+}
+
+func TestPruneBuilderImagePruneRetryUsesFreshClock(t *testing.T) {
+	stageRoot := t.TempDir()
+	const lateCtrID = "2222222222222222222222222222222222222222222222222222222222222222"
+
+	// Clock starts at 20000 for initial stage & container sweeps, then advances to 20001
+	// by the time `podman image prune -f` hits an external container created at 20001.
+	now := time.Unix(20000, 0)
+	calls := 0
+	nowFn := func() time.Time {
+		calls++
+		if calls >= 3 {
+			return now.Add(time.Second)
+		}
+		return now
+	}
+
+	fr := &fakePruneRunner{
+		psStdouts: []string{
+			`[]`,
+			`[{"Id":"` + lateCtrID + `","Command":["buildah"],"State":"storage","Created":20001}]`,
+		},
+		imagesStdout: `[]`,
+		imagePruneErrs: []error{
+			errors.New("image is in use by a container: external container"),
+		},
+	}
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+
+	rep, err := pruneBuilderWithClock(t.Context(), b, fr, stageRoot, time.Millisecond, nowFn)
+	if err != nil {
+		t.Fatalf("pruneBuilderWithClock failed: %v", err)
+	}
+	if !slices.Equal(rep.RemovedContainers, []string{lateCtrID}) {
+		t.Fatalf("RemovedContainers = %v, want [%s]", rep.RemovedContainers, lateCtrID)
+	}
+	if !fr.prunedDangle {
+		t.Fatal("expected podman image prune -f to succeed after container retry")
 	}
 }

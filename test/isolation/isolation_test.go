@@ -15,7 +15,18 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/state"
 )
+
+func disjointUIDOffset(offset int) int {
+	other := offset + backend.UIDSliceSize
+	if other+backend.UIDSliceSize-1 > state.MaxAppID*backend.UIDSliceSize {
+		return 1
+	}
+	return other
+}
 
 func worldReadableTempDir(t *testing.T, prefix string) string {
 	t.Helper()
@@ -213,9 +224,10 @@ volumes = ["vault:/vault"]
 		t.Fatalf("positive control status = %d, want 200", resp.StatusCode)
 	}
 
-	// Derive a strictly disjoint 65k UID slice from iso-a's actual allocated offset.
+	// Derive a strictly disjoint 65k UID slice from iso-a's actual allocated offset,
+	// wrapping within [1, state.MaxAppID*backend.UIDSliceSize].
 	isoOffset := readAppUIDOffset(t, appA)
-	otherOffset := isoOffset + 65536
+	otherOffset := disjointUIDOffset(isoOffset)
 
 	// 1. Cross-app volume UID-slice isolation:
 	// Container running under a strictly disjoint 65k UID slice EVEN AS CONTAINER ROOT (UID 0)

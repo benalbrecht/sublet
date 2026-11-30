@@ -200,11 +200,16 @@ func TestNFPMConfigsContract(t *testing.T) {
 	}
 	nftText := string(nftUnit)
 	for _, want := range []string{
-		"Type=oneshot",
-		"RemainAfterExit=yes",
+		"DefaultDependencies=no",
+		"Wants=network-pre.target local-fs.target",
+		"After=local-fs.target",
 		"After=nftables.service",
+		"Before=network-pre.target shutdown.target",
+		"Conflicts=shutdown.target",
 		"PartOf=nftables.service",
 		"ReloadPropagatedFrom=nftables.service",
+		"Type=oneshot",
+		"RemainAfterExit=yes",
 		"ExecStart=/usr/bin/sublet _nftables-sync",
 		"ExecReload=/usr/bin/sublet _nftables-sync",
 	} {

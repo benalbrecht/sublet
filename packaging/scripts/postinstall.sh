@@ -131,7 +131,10 @@ if [ -f /etc/nftables.conf ] && ! grep -Fq 'include "/etc/nftables.d/sublet-egre
 fi
 
 if [ -d /run/systemd/system ]; then
-  systemctl enable nftables >/dev/null 2>&1 || true
+  # Leave distro nftables.service in its operator-chosen state (disabled by default
+  # on Debian/Ubuntu) so /etc/nftables.conf's `flush ruleset` never races with or
+  # wipes UFW rules. sublet-nftables.service loads inet sublet_egress independently
+  # before network-pre.target and still tracks nftables.service when enabled.
   systemctl enable --now sublet-nftables.service >/dev/null 2>&1 || true
 fi
 
