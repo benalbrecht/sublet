@@ -245,39 +245,38 @@ func buildXLabels(buckets []store.TimeBucket, window string) []XLabel {
 
 const minMarkerGapPx = 8.0
 
+type markerCluster struct {
+	anchorX     float64
+	latestX     float64
+	latest      store.DeployMarker
+	count       int64
+	failedCount int64
+	warnCount   int64
+}
+
 func buildMarkers(markers []store.DeployMarker, winStart, winEnd time.Time) []MarkerLine {
 	span := winEnd.Sub(winStart).Seconds()
 	if span <= 0 || len(markers) == 0 {
 		return nil
 	}
-	type cluster struct {
-		anchorX     float64
-		latestX     float64
-		latest      store.DeployMarker
-		count       int64
-		failedCount int64
-		warnCount   int64
+	clusters := clusterMarkers(markers, winStart, span)
+	out := make([]MarkerLine, 0, len(clusters))
+	for _, c := range clusters {
+		out = append(out, formatMarkerLine(c))
 	}
+	return out
+}
+
+func clusterMarkers(markers []store.DeployMarker, winStart time.Time, span float64) []markerCluster {
 	maxClusters := int(math.Ceil(chartPlotW/minMarkerGapPx)) + 2
-	clusters := make([]cluster, 0, min(len(markers), maxClusters))
+	clusters := make([]markerCluster, 0, min(len(markers), maxClusters))
 	for _, m := range markers {
 		frac := m.Timestamp.Sub(winStart).Seconds() / span
 		if frac < 0 || frac > 1 {
 			continue
 		}
 		x := chartPadL + frac*chartPlotW
-		cnt := max(m.Count, 1)
-		failed := m.FailedCount
-		warn := m.WarnCount
-		if m.Count <= 0 {
-			switch m.Result {
-			case "failed", "error":
-				failed = 1
-			case "ok", "":
-			default:
-				warn = 1
-			}
-		}
+		cnt, failed, warn := markerOutcomeCounts(m)
 		if n := len(clusters); n > 0 && math.Abs(x-clusters[n-1].anchorX) < minMarkerGapPx {
 			c := &clusters[n-1]
 			c.count += cnt
@@ -289,7 +288,7 @@ func buildMarkers(markers []store.DeployMarker, winStart, winEnd time.Time) []Ma
 			}
 			continue
 		}
-		clusters = append(clusters, cluster{
+		clusters = append(clusters, markerCluster{
 			anchorX:     x,
 			latestX:     x,
 			latest:      m,
@@ -298,49 +297,65 @@ func buildMarkers(markers []store.DeployMarker, winStart, winEnd time.Time) []Ma
 			warnCount:   warn,
 		})
 	}
+	return clusters
+}
 
-	out := make([]MarkerLine, 0, len(clusters))
-	for _, c := range clusters {
-		color := "#10b981" // emerald for ok
-		if c.failedCount > 0 {
-			color = "#ef4444"
-		} else if c.warnCount > 0 {
-			color = "#f59e0b"
+func markerOutcomeCounts(m store.DeployMarker) (cnt, failed, warn int64) {
+	cnt = max(m.Count, 1)
+	failed = m.FailedCount
+	warn = m.WarnCount
+	if m.Count <= 0 {
+		switch m.Result {
+		case "failed", "error":
+			failed = 1
+		case "ok", "":
+		default:
+			warn = 1
 		}
-		m := c.latest
-		short := m.App
-		if m.GitSHA != "" {
-			short += "@" + shortSHA(m.GitSHA)
-		}
-		var tooltip string
-		if c.count == 1 {
-			slotInfo := m.SlotTo
-			if m.SlotFrom != "" && m.SlotTo != "" {
-				slotInfo = m.SlotFrom + "→" + m.SlotTo
-			}
-			tooltip = fmt.Sprintf("%s UTC deploy %s (%s) %s", m.Timestamp.UTC().Format("15:04:05"), short, slotInfo, m.Result)
-		} else {
-			okCount := max(c.count-c.failedCount-c.warnCount, 0)
-			var breakdown []string
-			if okCount > 0 {
-				breakdown = append(breakdown, fmt.Sprintf("%d ok", okCount))
-			}
-			if c.failedCount > 0 {
-				breakdown = append(breakdown, fmt.Sprintf("%d failed", c.failedCount))
-			}
-			if c.warnCount > 0 {
-				breakdown = append(breakdown, fmt.Sprintf("%d warn", c.warnCount))
-			}
-			tooltip = fmt.Sprintf("%s UTC: %d deploys (%s) · latest %s", m.Timestamp.UTC().Format("15:04"), c.count, strings.Join(breakdown, ", "), short)
-		}
-		out = append(out, MarkerLine{
-			X:       f1(c.latestX),
-			Color:   color,
-			Short:   short,
-			Tooltip: tooltip,
-		})
 	}
-	return out
+	return cnt, failed, warn
+}
+
+func formatMarkerLine(c markerCluster) MarkerLine {
+	color := "#10b981" // emerald for ok
+	switch {
+	case c.failedCount > 0:
+		color = "#ef4444"
+	case c.warnCount > 0:
+		color = "#f59e0b"
+	}
+	m := c.latest
+	short := m.App
+	if m.GitSHA != "" {
+		short += "@" + shortSHA(m.GitSHA)
+	}
+	var tooltip string
+	if c.count == 1 {
+		slotInfo := m.SlotTo
+		if m.SlotFrom != "" && m.SlotTo != "" {
+			slotInfo = m.SlotFrom + "→" + m.SlotTo
+		}
+		tooltip = fmt.Sprintf("%s UTC deploy %s (%s) %s", m.Timestamp.UTC().Format("15:04:05"), short, slotInfo, m.Result)
+	} else {
+		okCount := max(c.count-c.failedCount-c.warnCount, 0)
+		var breakdown []string
+		if okCount > 0 {
+			breakdown = append(breakdown, fmt.Sprintf("%d ok", okCount))
+		}
+		if c.failedCount > 0 {
+			breakdown = append(breakdown, fmt.Sprintf("%d failed", c.failedCount))
+		}
+		if c.warnCount > 0 {
+			breakdown = append(breakdown, fmt.Sprintf("%d warn", c.warnCount))
+		}
+		tooltip = fmt.Sprintf("%s UTC: %d deploys (%s) · latest %s", m.Timestamp.UTC().Format("15:04"), c.count, strings.Join(breakdown, ", "), short)
+	}
+	return MarkerLine{
+		X:       f1(c.latestX),
+		Color:   color,
+		Short:   short,
+		Tooltip: tooltip,
+	}
 }
 
 func niceCeil(maxVal, minStep float64) float64 {

@@ -107,43 +107,52 @@ func (t *Tailer) readPending() pendingBatch {
 	}
 
 	// 3. Per-app k8s-file container logs (telemetry/apps/<app>/<role>.log).
+	t.readPendingAppLogs(&batch)
+	return batch
+}
+
+func (t *Tailer) readPendingAppLogs(batch *pendingBatch) {
 	appsRoot := filepath.Join(t.TelemetryDir, "apps")
 	appDirs, err := os.ReadDir(appsRoot)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			slog.Warn("read telemetry apps dir failed", "dir", appsRoot, "err", err)
 		}
-		return batch
+		return
 	}
 	for _, appEnt := range appDirs {
 		if !appEnt.IsDir() {
 			continue
 		}
-		appName := appEnt.Name()
-		logFiles, err := os.ReadDir(filepath.Join(appsRoot, appName))
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				slog.Warn("read telemetry app log dir failed", "app", appName, "err", err)
-			}
+		t.readAppLogDir(appsRoot, appEnt.Name(), batch)
+	}
+}
+
+func (t *Tailer) readAppLogDir(appsRoot, appName string, batch *pendingBatch) {
+	logFiles, err := os.ReadDir(filepath.Join(appsRoot, appName))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("read telemetry app log dir failed", "app", appName, "err", err)
+		}
+		return
+	}
+	for _, lf := range logFiles {
+		if lf.IsDir() || !strings.HasSuffix(lf.Name(), ".log") {
 			continue
 		}
-		for _, lf := range logFiles {
-			if lf.IsDir() || !strings.HasSuffix(lf.Name(), ".log") {
-				continue
-			}
-			role := strings.TrimSuffix(lf.Name(), ".log")
-			fullPath := filepath.Join(appsRoot, appName, lf.Name())
-			if lines, off, ok := t.readBoundedLines(fullPath); ok {
-				for _, line := range lines {
-					if row, valid := ParseK8sLogLine(appName, role, line); valid {
-						batch.appRows = append(batch.appRows, row)
-					}
-				}
-				batch.offsets = append(batch.offsets, off)
+		role := strings.TrimSuffix(lf.Name(), ".log")
+		fullPath := filepath.Join(appsRoot, appName, lf.Name())
+		lines, off, ok := t.readBoundedLines(fullPath)
+		if !ok {
+			continue
+		}
+		for _, line := range lines {
+			if row, valid := ParseK8sLogLine(appName, role, line); valid {
+				batch.appRows = append(batch.appRows, row)
 			}
 		}
+		batch.offsets = append(batch.offsets, off)
 	}
-	return batch
 }
 
 // readBoundedLines reads up to maxTailBytesPerFileRun bytes of newline-terminated lines from path,

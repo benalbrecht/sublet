@@ -161,60 +161,10 @@ func (c *Config) normalizeAndValidate() error {
 	seenAppPortSock := make(map[appPort]string)
 
 	for _, name := range slices.Sorted(maps.Keys(c.Services)) {
-		if err := validate.ServiceName(name); err != nil {
-			return fmt.Errorf("services.%s: %w", name, err)
+		svc, err := normalizeServiceConfig(name, c.Services[name])
+		if err != nil {
+			return err
 		}
-		svc := c.Services[name]
-
-		svc.Target = strings.TrimSpace(svc.Target)
-		if err := validateTarget(svc.Target); err != nil {
-			return fmt.Errorf("services.%s.target: %w", name, err)
-		}
-
-		if svc.Port < 1 || svc.Port > 65535 {
-			return fmt.Errorf("services.%s.port: must be between 1 and 65535, got %d", name, svc.Port)
-		}
-
-		svc.Alias = strings.ToLower(strings.TrimSpace(svc.Alias))
-		if err := validateAlias(svc.Alias); err != nil {
-			return fmt.Errorf("services.%s.alias: %w", name, err)
-		}
-
-		if len(svc.AllowApps) == 0 {
-			return fmt.Errorf("services.%s.allow_apps: at least one app is required", name)
-		}
-		seenApps := make(map[string]struct{}, len(svc.AllowApps))
-		normApps := make([]string, 0, len(svc.AllowApps))
-		for _, a := range svc.AllowApps {
-			a = strings.TrimSpace(a)
-			if err := validate.AppName(a); err != nil {
-				return fmt.Errorf("services.%s.allow_apps: %w", name, err)
-			}
-			if _, dup := seenApps[a]; dup {
-				return fmt.Errorf("services.%s.allow_apps: duplicate app %q", name, a)
-			}
-			seenApps[a] = struct{}{}
-			normApps = append(normApps, a)
-		}
-		slices.Sort(normApps)
-		svc.AllowApps = normApps
-
-		seenSNI := make(map[string]struct{}, len(svc.SNI))
-		normSNI := make([]string, 0, len(svc.SNI))
-		for _, s := range svc.SNI {
-			s = strings.ToLower(strings.TrimSpace(s))
-			if err := validateSNI(s); err != nil {
-				return fmt.Errorf("services.%s.sni: %w", name, err)
-			}
-			if _, dup := seenSNI[s]; dup {
-				return fmt.Errorf("services.%s.sni: duplicate SNI %q", name, s)
-			}
-			seenSNI[s] = struct{}{}
-			normSNI = append(normSNI, s)
-		}
-		slices.Sort(normSNI)
-		svc.SNI = normSNI
-
 		c.Services[name] = svc
 
 		sockRel := SNISocketDirName + "/" + SNISocketName
@@ -240,6 +190,71 @@ func (c *Config) normalizeAndValidate() error {
 	return nil
 }
 
+func normalizeServiceConfig(name string, svc ServiceConfig) (ServiceConfig, error) {
+	if err := validate.ServiceName(name); err != nil {
+		return ServiceConfig{}, fmt.Errorf("services.%s: %w", name, err)
+	}
+	svc.Target = strings.TrimSpace(svc.Target)
+	if err := validateTarget(svc.Target); err != nil {
+		return ServiceConfig{}, fmt.Errorf("services.%s.target: %w", name, err)
+	}
+	if svc.Port < 1 || svc.Port > 65535 {
+		return ServiceConfig{}, fmt.Errorf("services.%s.port: must be between 1 and 65535, got %d", name, svc.Port)
+	}
+	svc.Alias = strings.ToLower(strings.TrimSpace(svc.Alias))
+	if err := validateAlias(svc.Alias); err != nil {
+		return ServiceConfig{}, fmt.Errorf("services.%s.alias: %w", name, err)
+	}
+
+	normApps, err := normalizeUniqueStrings(svc.AllowApps, false, "app", validate.AppName)
+	if err != nil {
+		return ServiceConfig{}, fmt.Errorf("services.%s.allow_apps: %w", name, err)
+	}
+	if len(normApps) == 0 {
+		return ServiceConfig{}, fmt.Errorf("services.%s.allow_apps: at least one app is required", name)
+	}
+	svc.AllowApps = normApps
+
+	normSNI, err := normalizeUniqueStrings(svc.SNI, true, "SNI", validateSNI)
+	if err != nil {
+		return ServiceConfig{}, fmt.Errorf("services.%s.sni: %w", name, err)
+	}
+	svc.SNI = normSNI
+	return svc, nil
+}
+
+func normalizeUniqueStrings(items []string, lower bool, kind string, check func(string) error) ([]string, error) {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if lower {
+			item = strings.ToLower(item)
+		}
+		if err := check(item); err != nil {
+			return nil, err
+		}
+		if _, dup := seen[item]; dup {
+			return nil, fmt.Errorf("duplicate %s %q", kind, item)
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func checkAllowedDialAddr(ap netip.AddrPort) error {
+	addr := ap.Addr().Unmap()
+	if addr == metadataIPv4 || addr == metadataIPv6 {
+		return fmt.Errorf("cloud metadata address %s is disallowed", addr)
+	}
+	if (addr.IsLoopback() || addr.IsUnspecified()) && ap.Port() == traefikAdminAPIPort {
+		return fmt.Errorf("Traefik admin API port %d is disallowed", traefikAdminAPIPort)
+	}
+	return nil
+}
+
 func validateTarget(target string) error {
 	if target == "" {
 		return fmt.Errorf("required (host:port)")
@@ -259,12 +274,8 @@ func validateTarget(target string) error {
 		return fmt.Errorf("invalid target %q: port must be 1..65535", target)
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		addr = addr.Unmap()
-		if addr == metadataIPv4 || addr == metadataIPv6 {
-			return fmt.Errorf("invalid target %q: cloud metadata address is disallowed", target)
-		}
-		if (addr.IsLoopback() || addr.IsUnspecified()) && port == traefikAdminAPIPort {
-			return fmt.Errorf("invalid target %q: Traefik admin API port %d is disallowed", target, traefikAdminAPIPort)
+		if err := checkAllowedDialAddr(netip.AddrPortFrom(addr, uint16(port))); err != nil {
+			return fmt.Errorf("invalid target %q: %w", target, err)
 		}
 		return nil
 	}

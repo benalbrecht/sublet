@@ -7,6 +7,7 @@ TRAEFIK_SHA256 ?= 266f4b02a3c9d16880c6d913053c6358df8163e296b6f0899ed4544d0a742b
 NFPM ?= $(shell command -v nfpm 2>/dev/null || echo $(HOME)/go/bin/nfpm)
 GOLANGCI_LINT ?= $(shell command -v golangci-lint 2>/dev/null || echo $(HOME)/go/bin/golangci-lint)
 GOVULNCHECK ?= $(shell command -v govulncheck 2>/dev/null || echo $(HOME)/go/bin/govulncheck)
+CCCC ?= $(shell command -v cccc 2>/dev/null || echo $(HOME)/.cargo/bin/cccc)
 
 SUBLET_VM        ?= debian@192.0.2.60
 VM_DIR           ?= ~/sublet
@@ -76,10 +77,11 @@ debs: deb deb-traefik
 vet:
 	$(GO) vet ./...
 
-## Run golangci-lint across root and stats modules.
+## Run golangci-lint and cccc complexity checks across root and stats modules.
 lint:
 	$(GOLANGCI_LINT) run ./...
 	cd stats && $(GOLANGCI_LINT) run --config ../.golangci.yml ./...
+	$(CCCC) .
 
 ## Run govulncheck vulnerability scan across root and stats modules.
 vulncheck:

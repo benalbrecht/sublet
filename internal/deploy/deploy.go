@@ -395,14 +395,6 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 	ev.DaemonReloadMS = time.Since(reloadStart).Milliseconds()
 
 	if p.egressSpec != nil {
-		// Ensure uidmap.json is present under .alloc.lock (backfills upgraded hosts whose
-		// apps were allocated before state.Store maintained uidmap.json).
-		if e.Store != nil {
-			if err := e.Store.SyncEgressUIDMap(); err != nil {
-				e.rollbackPreStart(ctx, p)
-				return "egress", fmt.Errorf("sync egress uidmap: %w", err)
-			}
-		}
 		// Only restart an already-existing egress sidecar when its rendered unit actually changed;
 		// unchanged sidecars use idempotent "start" so blue/green deploys never sever live egress connections.
 		egAction := "start"
@@ -787,9 +779,11 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, meta *state.Meta, imgUID, imgGID int) error {
-	// Identify volumes used by web/workers/cron vs addon-only volumes so addon volumes
-	// never inherit the web image's UID/GID.
+type imageUIDGID struct{ uid, gid int }
+
+// addonOnlyVolumeImages maps volume names used exclusively by addons (never web/workers/cron)
+// to their owning addon's image so addon volumes never inherit the web image's UID/GID.
+func addonOnlyVolumeImages(m *manifest.Manifest) map[string]string {
 	appVols := make(map[string]struct{})
 	for _, vm := range m.Web.ParsedVolumes {
 		appVols[vm.Name] = struct{}{}
@@ -808,48 +802,55 @@ func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest
 	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
 		addon := m.Addons[name]
 		for _, vm := range addon.ParsedVolumes {
-			if _, sharedWithApp := appVols[vm.Name]; !sharedWithApp {
-				if _, seen := addonVolImage[vm.Name]; !seen {
-					addonVolImage[vm.Name] = addon.Image
-				}
+			if _, sharedWithApp := appVols[vm.Name]; sharedWithApp {
+				continue
+			}
+			if _, seen := addonVolImage[vm.Name]; !seen {
+				addonVolImage[vm.Name] = addon.Image
 			}
 		}
 	}
+	return addonVolImage
+}
 
-	type uidgid struct{ uid, gid int }
-	inspectedAddons := make(map[string]uidgid)
+func (e *Engine) resolveVolumeOwner(ctx context.Context, vm manifest.VolumeMount, imgUID, imgGID int, addonVolImage map[string]string, inspectedAddons map[string]imageUIDGID) (int, int) {
+	uid, gid := imgUID, imgGID
+	if addonImg, isAddonOnly := addonVolImage[vm.Name]; isAddonOnly {
+		if vm.UID == nil || vm.GID == nil {
+			cached, ok := inspectedAddons[addonImg]
+			if !ok {
+				if u, g, err := build.InspectImageUser(ctx, e.Backend, e.Runner, addonImg); err == nil {
+					cached = imageUIDGID{uid: u, gid: g}
+				}
+				inspectedAddons[addonImg] = cached
+			}
+			uid, gid = cached.uid, cached.gid
+		} else {
+			uid, gid = 0, 0
+		}
+	}
+	if vm.UID != nil {
+		uid = *vm.UID
+	}
+	if vm.GID != nil {
+		gid = *vm.GID
+	}
+	return uid, gid
+}
+
+func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, meta *state.Meta, imgUID, imgGID int) error {
+	addonVolImage := addonOnlyVolumeImages(m)
+	inspectedAddons := make(map[string]imageUIDGID)
 
 	for _, vm := range m.AllUniqueVolumes() {
 		hostPath, created, err := tx.EnsureVolumeDir(vm.Name)
 		if err != nil {
 			return err
 		}
-		explicitOwner := vm.UID != nil || vm.GID != nil
-		if !created && !explicitOwner {
+		if !created && vm.UID == nil && vm.GID == nil {
 			continue
 		}
-
-		uid, gid := imgUID, imgGID
-		if addonImg, isAddonOnly := addonVolImage[vm.Name]; isAddonOnly {
-			if vm.UID == nil || vm.GID == nil {
-				cached, ok := inspectedAddons[addonImg]
-				if !ok {
-					if u, g, err := build.InspectImageUser(ctx, e.Backend, e.Runner, addonImg); err == nil {
-						cached = uidgid{uid: u, gid: g}
-					}
-					inspectedAddons[addonImg] = cached
-				}
-				uid, gid = cached.uid, cached.gid
-			} else {
-				uid, gid = 0, 0
-			}
-		}
-		if vm.UID != nil {
-			uid = *vm.UID
-		}
-		if vm.GID != nil {
-			gid = *vm.GID
-		}
+		uid, gid := e.resolveVolumeOwner(ctx, vm, imgUID, imgGID, addonVolImage, inspectedAddons)
 		if err := e.Backend.ChownVolume(ctx, hostPath, uid, gid, meta.UIDOffset); err != nil {
 			return err
 		}

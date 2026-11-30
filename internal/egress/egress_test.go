@@ -270,11 +270,8 @@ func TestPeekClientHelloSNI(t *testing.T) {
 			t.Fatalf("valid synthetic ClientHello = (%q, %v), want (auth.example.com, nil)", got, err)
 		}
 
-		// Verify raw wire parser sees the exact trailing dot before any library normalization.
+		// Verify crypto/tls Server rejects a wire-level trailing dot SNI fail-closed.
 		rawDotHello := buildMinimalClientHello("auth.example.com.")
-		if rawSNI, ok := extractRawClientHelloSNI(rawDotHello); !ok || rawSNI != "auth.example.com." {
-			t.Fatalf("extractRawClientHelloSNI = (%q, %v), want (auth.example.com., true)", rawSNI, ok)
-		}
 
 		server, client := net.Pipe()
 		defer server.Close()
@@ -749,4 +746,79 @@ allow_apps = ["app-b"]
 	if inoAfter, ok := fileInode(dirAfter); hasIno && ok && inoBefore != inoAfter {
 		t.Fatalf("sni subdir inode changed across Shutdown: %d != %d", inoBefore, inoAfter)
 	}
+}
+
+func TestDefaultDialerControlBlocksMetadataAndTraefikAPI(t *testing.T) {
+	blocked := []string{
+		"169.254.169.254:80",
+		"[::ffff:169.254.169.254]:80",
+		"[fd00:ec2::254]:80",
+		"127.0.0.1:18000",
+		"[::1]:18000",
+		"0.0.0.0:18000",
+		"[::]:18000",
+	}
+	for _, addr := range blocked {
+		if err := defaultDialerControl("tcp", addr, nil); err == nil {
+			t.Errorf("defaultDialerControl(%q) = nil, want error", addr)
+		}
+	}
+	allowed := []string{
+		"127.0.0.1:17443",
+		"192.168.10.50:443",
+		"192.168.10.20:5432",
+		"[fd12:3456::1]:443",
+	}
+	for _, addr := range allowed {
+		if err := defaultDialerControl("tcp", addr, nil); err != nil {
+			t.Errorf("defaultDialerControl(%q) = %v, want nil", addr, err)
+		}
+	}
+}
+
+func TestRevokeDisallowedSessionsConcurrentAttachRace(t *testing.T) {
+	d := &Daemon{}
+	d.initDefaultsLocked()
+	d.state = stateRunning
+
+	allowCfg, err := ParseConfig([]byte(`
+[services.pg]
+target     = "192.168.10.20:5432"
+alias      = "pg"
+port       = 5432
+allow_apps = ["app-a"]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowSnap := compilePolicy(allowCfg)
+	denySnap := compilePolicy(&Config{})
+	d.policy.Store(allowSnap)
+
+	var wg sync.WaitGroup
+	for range 32 {
+		c1, c2 := net.Pipe()
+		u1, u2 := net.Pipe()
+		sess, ok, _ := d.registerSession(TCPSocketPrefix+"pg", c1)
+		if !ok {
+			t.Fatal("registerSession failed")
+		}
+		if ok, _ := d.authorizeSession(sess, "app-a", "pg", "", "192.168.10.20:5432"); !ok {
+			t.Fatal("authorizeSession failed")
+		}
+		wg.Go(func() {
+			defer func() {
+				d.unregisterSession(sess)
+				_ = c1.Close()
+				_ = c2.Close()
+				_ = u1.Close()
+				_ = u2.Close()
+			}()
+			_ = d.attachUpstream(sess, u1)
+		})
+		wg.Go(func() {
+			d.revokeDisallowedSessions(denySnap)
+		})
+	}
+	wg.Wait()
 }

@@ -457,77 +457,98 @@ func (s *Store) ArchiveBefore(ctx context.Context, archiveDir string, cutoff tim
 			if err != nil {
 				continue
 			}
-			dayEnd := dayStart.Add(24 * time.Hour)
-
-			var count int
-			if err := s.db.QueryRowContext(
-				ctx,
-				fmt.Sprintf(`SELECT count(*) FROM %s WHERE ts >= ? AND ts < ?`, tbl),
-				dayStart, dayEnd,
-			).Scan(&count); err != nil {
+			n, err := s.archiveTableDay(ctx, tbl, tblDir, dayStr, dayStart)
+			if err != nil {
 				return archived, err
 			}
-			if count == 0 {
-				continue
-			}
-
-			outFile := filepath.Join(tblDir, dayStr+".parquet")
-			tmpFile := outFile + ".tmp"
-			escTmp := strings.ReplaceAll(tmpFile, "'", "''")
-			startLit := dayStart.Format("2006-01-02 15:04:05")
-			endLit := dayEnd.Format("2006-01-02 15:04:05")
-
-			// Check if this day was already committed (late catch-up logs): merge to prevent data loss.
-			var alreadyRegistered int
-			_ = s.db.QueryRowContext(ctx, `SELECT count(*) FROM archived_days WHERE tbl = ? AND day = ?`, tbl, dayStr).Scan(&alreadyRegistered)
-
-			var copySQL string
-			if alreadyRegistered > 0 {
-				if _, statErr := os.Stat(outFile); statErr == nil {
-					escOut := strings.ReplaceAll(outFile, "'", "''")
-					copySQL = fmt.Sprintf(
-						`COPY (SELECT * FROM %s WHERE ts >= TIMESTAMP '%s' AND ts < TIMESTAMP '%s' UNION ALL SELECT * FROM read_parquet('%s', union_by_name = true)) TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD)`,
-						tbl, startLit, endLit, escOut, escTmp,
-					)
-				}
-			}
-			if copySQL == "" {
-				copySQL = fmt.Sprintf(
-					`COPY (SELECT * FROM %s WHERE ts >= TIMESTAMP '%s' AND ts < TIMESTAMP '%s') TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD)`,
-					tbl, startLit, endLit, escTmp,
-				)
-			}
-			if _, err := s.db.ExecContext(ctx, copySQL); err != nil {
-				_ = os.Remove(tmpFile)
-				return archived, fmt.Errorf("archive %s/%s to parquet: %w", tbl, dayStr, err)
-			}
-			if err := os.Rename(tmpFile, outFile); err != nil {
-				_ = os.Remove(tmpFile)
-				return archived, fmt.Errorf("rename archived %s/%s parquet: %w", tbl, dayStr, err)
-			}
-
-			tx, err := s.db.BeginTx(ctx, nil)
-			if err != nil {
-				return archived, fmt.Errorf("begin archive commit tx for %s/%s: %w", tbl, dayStr, err)
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO archived_days (tbl, day) VALUES (?, ?)`, tbl, dayStr); err != nil {
-				_ = tx.Rollback()
-				return archived, fmt.Errorf("register archived_days %s/%s: %w", tbl, dayStr, err)
-			}
-			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE ts >= ? AND ts < ?`, tbl), dayStart, dayEnd); err != nil {
-				_ = tx.Rollback()
-				return archived, fmt.Errorf("trim archived %s/%s: %w", tbl, dayStr, err)
-			}
-			if err := tx.Commit(); err != nil {
-				return archived, fmt.Errorf("commit archive tx %s/%s: %w", tbl, dayStr, err)
-			}
-			archived += count
+			archived += n
 		}
 	}
 	if archived > 0 {
 		_, _ = s.db.ExecContext(ctx, `CHECKPOINT`)
 	}
 	return archived, nil
+}
+
+func (s *Store) archiveTableDay(ctx context.Context, tbl, tblDir, dayStr string, dayStart time.Time) (int, error) {
+	dayEnd := dayStart.Add(24 * time.Hour)
+
+	var count int
+	if err := s.db.QueryRowContext(
+		ctx,
+		fmt.Sprintf(`SELECT count(*) FROM %s WHERE ts >= ? AND ts < ?`, tbl),
+		dayStart, dayEnd,
+	).Scan(&count); err != nil {
+		return 0, err
+	}
+	if count == 0 {
+		return 0, nil
+	}
+
+	outFile := filepath.Join(tblDir, dayStr+".parquet")
+	tmpFile := outFile + ".tmp"
+	if err := s.exportDayParquet(ctx, tbl, dayStr, dayStart, dayEnd, outFile, tmpFile); err != nil {
+		return 0, err
+	}
+	if err := s.commitArchivedDay(ctx, tbl, dayStr, dayStart, dayEnd); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func (s *Store) exportDayParquet(ctx context.Context, tbl, dayStr string, dayStart, dayEnd time.Time, outFile, tmpFile string) error {
+	escTmp := strings.ReplaceAll(tmpFile, "'", "''")
+	startLit := dayStart.Format("2006-01-02 15:04:05")
+	endLit := dayEnd.Format("2006-01-02 15:04:05")
+
+	// Check if this day was already committed (late catch-up logs): merge to prevent data loss.
+	var alreadyRegistered int
+	_ = s.db.QueryRowContext(ctx, `SELECT count(*) FROM archived_days WHERE tbl = ? AND day = ?`, tbl, dayStr).Scan(&alreadyRegistered)
+
+	var copySQL string
+	if alreadyRegistered > 0 {
+		if _, statErr := os.Stat(outFile); statErr == nil {
+			escOut := strings.ReplaceAll(outFile, "'", "''")
+			copySQL = fmt.Sprintf(
+				`COPY (SELECT * FROM %s WHERE ts >= TIMESTAMP '%s' AND ts < TIMESTAMP '%s' UNION ALL SELECT * FROM read_parquet('%s', union_by_name = true)) TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD)`,
+				tbl, startLit, endLit, escOut, escTmp,
+			)
+		}
+	}
+	if copySQL == "" {
+		copySQL = fmt.Sprintf(
+			`COPY (SELECT * FROM %s WHERE ts >= TIMESTAMP '%s' AND ts < TIMESTAMP '%s') TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD)`,
+			tbl, startLit, endLit, escTmp,
+		)
+	}
+	if _, err := s.db.ExecContext(ctx, copySQL); err != nil {
+		_ = os.Remove(tmpFile)
+		return fmt.Errorf("archive %s/%s to parquet: %w", tbl, dayStr, err)
+	}
+	if err := os.Rename(tmpFile, outFile); err != nil {
+		_ = os.Remove(tmpFile)
+		return fmt.Errorf("rename archived %s/%s parquet: %w", tbl, dayStr, err)
+	}
+	return nil
+}
+
+func (s *Store) commitArchivedDay(ctx context.Context, tbl, dayStr string, dayStart, dayEnd time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin archive commit tx for %s/%s: %w", tbl, dayStr, err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO archived_days (tbl, day) VALUES (?, ?)`, tbl, dayStr); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("register archived_days %s/%s: %w", tbl, dayStr, err)
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE ts >= ? AND ts < ?`, tbl), dayStart, dayEnd); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("trim archived %s/%s: %w", tbl, dayStr, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit archive tx %s/%s: %w", tbl, dayStr, err)
+	}
+	return nil
 }
 
 type expiredDay struct{ tbl, day string }

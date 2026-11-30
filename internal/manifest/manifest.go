@@ -134,6 +134,42 @@ func Parse(data []byte) (*Manifest, error) {
 }
 
 func (m *Manifest) applyDefaultsAndValidate() error {
+	if err := m.validateIdentity(); err != nil {
+		return err
+	}
+	if err := m.validateBuild(); err != nil {
+		return err
+	}
+	if err := validateEnvMap("env", m.Env); err != nil {
+		return err
+	}
+	if err := m.validateDeploy(); err != nil {
+		return err
+	}
+	if err := m.validateResources(); err != nil {
+		return err
+	}
+	if err := m.validateWeb(); err != nil {
+		return err
+	}
+	if err := m.validateWorkers(); err != nil {
+		return err
+	}
+	if err := m.validateCron(); err != nil {
+		return err
+	}
+	if err := m.validateAddons(); err != nil {
+		return err
+	}
+	if m.Ingress.MaxBodySize != "" {
+		if _, err := ParseByteSize(m.Ingress.MaxBodySize); err != nil {
+			return fmt.Errorf("ingress.max_body_size: %w", err)
+		}
+	}
+	return nil
+}
+
+func (m *Manifest) validateIdentity() error {
 	if err := validate.AppName(m.App); err != nil {
 		return err
 	}
@@ -150,30 +186,29 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 		}
 		seenDomains[d] = struct{}{}
 	}
+	return nil
+}
 
+func (m *Manifest) validateBuild() error {
 	if m.Build.Dockerfile != "" && m.Build.Image != "" {
 		return fmt.Errorf("build: specify either dockerfile or image, not both")
 	}
 	if m.Build.Image != "" {
-		if err := validateImageRef("build.image", m.Build.Image); err != nil {
-			return err
-		}
-	} else {
-		m.Build.Dockerfile = cmp.Or(m.Build.Dockerfile, "Dockerfile")
-		if err := validate.RelativePath(m.Build.Dockerfile); err != nil {
-			return fmt.Errorf("build.dockerfile: %w", err)
-		}
-		if m.Build.Target != "" {
-			if err := validate.ServiceName(m.Build.Target); err != nil {
-				return fmt.Errorf("build.target: %w", err)
-			}
+		return validateImageRef("build.image", m.Build.Image)
+	}
+	m.Build.Dockerfile = cmp.Or(m.Build.Dockerfile, "Dockerfile")
+	if err := validate.RelativePath(m.Build.Dockerfile); err != nil {
+		return fmt.Errorf("build.dockerfile: %w", err)
+	}
+	if m.Build.Target != "" {
+		if err := validate.ServiceName(m.Build.Target); err != nil {
+			return fmt.Errorf("build.target: %w", err)
 		}
 	}
+	return nil
+}
 
-	if err := validateEnvMap("env", m.Env); err != nil {
-		return err
-	}
-
+func (m *Manifest) validateDeploy() error {
 	m.Deploy.DeployTimeout = cmp.Or(m.Deploy.DeployTimeout, "30s")
 	if d, err := time.ParseDuration(m.Deploy.DeployTimeout); err != nil || d <= 0 {
 		return fmt.Errorf("deploy.deploy_timeout %q: must be a positive duration", m.Deploy.DeployTimeout)
@@ -182,7 +217,6 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 	if d, err := time.ParseDuration(m.Deploy.DrainTimeout); err != nil || d <= 0 {
 		return fmt.Errorf("deploy.drain_timeout %q: must be a positive duration", m.Deploy.DrainTimeout)
 	}
-
 	if m.Deploy.Strategy != "" && m.Deploy.Strategy != StrategyBlueGreen && m.Deploy.Strategy != StrategyRecreate {
 		return fmt.Errorf("invalid deploy.strategy %q: must be %q or %q", m.Deploy.Strategy, StrategyBlueGreen, StrategyRecreate)
 	}
@@ -198,7 +232,10 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 	if m.Deploy.AutoRollback != nil && !*m.Deploy.AutoRollback && strat == StrategyBlueGreen {
 		return fmt.Errorf("deploy.auto_rollback=false is only applicable to %q strategy (blue-green never stops the live slot before cutover)", StrategyRecreate)
 	}
+	return nil
+}
 
+func (m *Manifest) validateResources() error {
 	if m.Resources.Memory != "" {
 		norm, err := ParseMemoryLimit(m.Resources.Memory)
 		if err != nil {
@@ -214,7 +251,10 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 			return fmt.Errorf("resources.cpu %q: invalid systemd CPUQuota (e.g. 50%%, 200%%)", m.Resources.CPU)
 		}
 	}
+	return nil
+}
 
+func (m *Manifest) validateWeb() error {
 	if m.Web.Port < 1 || m.Web.Port > 65535 {
 		return fmt.Errorf("web.port: must be between 1 and 65535, got %d", m.Web.Port)
 	}
@@ -225,11 +265,15 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 	if err := validate.NoControlChars(m.Web.Healthcheck); err != nil {
 		return fmt.Errorf("web.healthcheck: %w", err)
 	}
-	var err error
-	if m.Web.ParsedVolumes, err = parseVolumes(m.Web.Volumes); err != nil {
+	vols, err := parseVolumes(m.Web.Volumes)
+	if err != nil {
 		return fmt.Errorf("web.volumes: %w", err)
 	}
+	m.Web.ParsedVolumes = vols
+	return nil
+}
 
+func (m *Manifest) validateWorkers() error {
 	for _, name := range slices.Sorted(maps.Keys(m.Workers)) {
 		if err := validate.ServiceName(name); err != nil {
 			return fmt.Errorf("workers.%s: %w", name, err)
@@ -238,12 +282,17 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 		if w.Command.IsZero() {
 			return fmt.Errorf("workers.%s.command: required", name)
 		}
-		if w.ParsedVolumes, err = parseVolumes(w.Volumes); err != nil {
+		vols, err := parseVolumes(w.Volumes)
+		if err != nil {
 			return fmt.Errorf("workers.%s.volumes: %w", name, err)
 		}
+		w.ParsedVolumes = vols
 		m.Workers[name] = w
 	}
+	return nil
+}
 
+func (m *Manifest) validateCron() error {
 	for _, name := range slices.Sorted(maps.Keys(m.Cron)) {
 		if err := validate.ServiceName(name); err != nil {
 			return fmt.Errorf("cron.%s: %w", name, err)
@@ -261,6 +310,7 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 			if err := validate.NoControlChars(c.Schedule); err != nil {
 				return fmt.Errorf("cron.%s.schedule: %w", name, err)
 			}
+			var err error
 			c.OnCalendar, err = CronToOnCalendar(c.Schedule)
 			if err != nil {
 				return fmt.Errorf("cron.%s.schedule: %w", name, err)
@@ -271,12 +321,17 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 		if c.Command.IsZero() {
 			return fmt.Errorf("cron.%s.command: required", name)
 		}
-		if c.ParsedVolumes, err = parseVolumes(c.Volumes); err != nil {
+		vols, err := parseVolumes(c.Volumes)
+		if err != nil {
 			return fmt.Errorf("cron.%s.volumes: %w", name, err)
 		}
+		c.ParsedVolumes = vols
 		m.Cron[name] = c
 	}
+	return nil
+}
 
+func (m *Manifest) validateAddons() error {
 	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
 		if err := validate.ServiceName(name); err != nil {
 			return fmt.Errorf("addons.%s: %w", name, err)
@@ -296,18 +351,13 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 		if err := validateEnvMap("addons."+name+".env", a.Env); err != nil {
 			return err
 		}
-		if a.ParsedVolumes, err = parseVolumes(a.Volumes); err != nil {
+		vols, err := parseVolumes(a.Volumes)
+		if err != nil {
 			return fmt.Errorf("addons.%s.volumes: %w", name, err)
 		}
+		a.ParsedVolumes = vols
 		m.Addons[name] = a
 	}
-
-	if m.Ingress.MaxBodySize != "" {
-		if _, err := ParseByteSize(m.Ingress.MaxBodySize); err != nil {
-			return fmt.Errorf("ingress.max_body_size: %w", err)
-		}
-	}
-
 	return nil
 }
 

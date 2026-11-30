@@ -238,214 +238,232 @@ func (s *Server) tools() []toolSpec {
 	}
 }
 
-func (s *Server) callTool(ctx context.Context, name string, rawArgs jsontext.Value) toolCallResult {
-	okJSON := func(v any) toolCallResult {
-		b, err := json.Marshal(v)
-		if err != nil {
-			return toolCallResult{Content: []textContent{{Type: "text", Text: err.Error()}}, IsError: true}
-		}
-		return toolCallResult{Content: []textContent{{Type: "text", Text: string(b)}}}
-	}
-	errRes := func(err error) toolCallResult {
+func okJSONResult(v any) toolCallResult {
+	b, err := json.Marshal(v)
+	if err != nil {
 		return toolCallResult{Content: []textContent{{Type: "text", Text: err.Error()}}, IsError: true}
 	}
+	return toolCallResult{Content: []textContent{{Type: "text", Text: string(b)}}}
+}
 
+func errToolResult(err error) toolCallResult {
+	return toolCallResult{Content: []textContent{{Type: "text", Text: err.Error()}}, IsError: true}
+}
+
+func (s *Server) callTool(ctx context.Context, name string, rawArgs jsontext.Value) toolCallResult {
 	if name == "sublet_doctor" {
-		doc := s.Doctor
-		if doc == nil {
-			baseDir := s.BaseDir
-			if baseDir == "" && s.Engine != nil && s.Engine.Store != nil {
-				baseDir = s.Engine.Store.BaseDir()
-			}
-			doc = &doctor.Doctor{BaseDir: baseDir}
-		}
-		return okJSON(doc.Run(ctx))
+		return s.callDoctor(ctx)
 	}
-
 	if s.Engine == nil || s.Engine.Store == nil {
-		return errRes(fmt.Errorf("mcp server engine is not configured"))
+		return errToolResult(fmt.Errorf("mcp server engine is not configured"))
 	}
 
 	switch name {
 	case "sublet_status":
-		apps, err := s.Engine.Store.ListApps()
-		if err != nil {
-			return errRes(err)
-		}
-		live := deploy.QueryLiveStatus(ctx, s.Engine.Backend.Systemd(), s.Engine.Runner, apps)
-		type appStatus struct {
-			App          string          `json:"app"`
-			ID           int             `json:"id"`
-			Status       state.AppStatus `json:"status"`
-			LiveState    string          `json:"live_state"`
-			LiveSubState string          `json:"live_sub_state,omitempty"`
-			LiveDisplay  string          `json:"live_display"`
-			Drifted      bool            `json:"drifted"`
-			ActiveSlot   state.Slot      `json:"active_slot"`
-			ActivePort   int             `json:"active_port"`
-			ActiveImage  string          `json:"active_image,omitempty"`
-			Maintenance  bool            `json:"maintenance"`
-			SecretKeys   []string        `json:"secret_keys"`
-		}
-		out := make([]appStatus, 0, len(apps))
-		for _, a := range apps {
-			keys := slices.Sorted(maps.Keys(a.ActiveSecrets))
-			if keys == nil {
-				keys = []string{}
-			}
-			ls := live[a.App]
-			out = append(out, appStatus{
-				App:          a.App,
-				ID:           a.ID,
-				Status:       a.EffectiveStatus(),
-				LiveState:    cmp.Or(ls.Active, "unknown"),
-				LiveSubState: ls.Sub,
-				LiveDisplay:  cmp.Or(ls.Display, "unknown"),
-				Drifted:      ls.Drifted,
-				ActiveSlot:   a.ActiveSlot,
-				ActivePort:   a.ActivePort(),
-				ActiveImage:  a.ActiveImage,
-				Maintenance:  a.Maintenance,
-				SecretKeys:   keys,
-			})
-		}
-		return okJSON(out)
-
+		return s.callStatus(ctx)
 	case "sublet_history":
-		var args struct {
-			App   string `json:"app"`
-			Limit int    `json:"limit"`
-		}
-		if len(rawArgs) > 0 {
-			if err := json.Unmarshal(rawArgs, &args); err != nil {
-				return errRes(err)
-			}
-		}
-		limit := cmp.Or(args.Limit, 20)
-		if s.Engine.Telemetry == nil {
-			return okJSON([]telemetry.DeployEvent{})
-		}
-		events, err := s.Engine.Telemetry.ReadDeploys(args.App, limit)
-		if err != nil {
-			return errRes(err)
-		}
-		if events == nil {
-			events = []telemetry.DeployEvent{}
-		}
-		return okJSON(events)
-
+		return s.callHistory(rawArgs)
 	case "sublet_logs":
-		var args struct {
-			App     string `json:"app"`
-			Service string `json:"service"`
-			Lines   int    `json:"lines"`
-		}
-		if len(rawArgs) == 0 {
-			return errRes(fmt.Errorf("app is required"))
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return errRes(err)
-		}
-		if err := validate.AppName(args.App); err != nil {
-			return errRes(err)
-		}
-		svc := args.Service
-		if svc == "" {
-			meta, err := s.Engine.Store.LoadMeta(args.App)
-			if err != nil {
-				return errRes(err)
-			}
-			svc = "web-" + string(cmp.Or(meta.ActiveSlot, state.SlotBlue))
-		}
-		lines := min(max(cmp.Or(args.Lines, 100), 1), 500)
-
-		tel := s.Engine.Telemetry
-		var closeTel func()
-		if tel == nil {
-			baseDir := cmp.Or(s.BaseDir, s.Engine.Store.BaseDir())
-			opened, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
-			if err != nil {
-				return errRes(err)
-			}
-			tel = opened
-			closeTel = func() { _ = opened.Close() }
-		}
-		if closeTel != nil {
-			defer closeTel()
-		}
-		outLines, err := tel.ReadAppLogs(args.App, svc, lines)
-		if err != nil {
-			return errRes(err)
-		}
-		return toolCallResult{Content: []textContent{{Type: "text", Text: strings.Join(outLines, "\n")}}}
-
+		return s.callLogs(rawArgs)
 	case "sublet_secret_ls":
-		var args struct {
-			App string `json:"app"`
+		return s.callSecretLs(rawArgs)
+	case "sublet_rollback":
+		return s.callRollback(ctx, rawArgs)
+	case "sublet_maintenance":
+		return s.callMaintenance(ctx, rawArgs)
+	default:
+		return errToolResult(fmt.Errorf("unknown tool %q", name))
+	}
+}
+
+func (s *Server) callDoctor(ctx context.Context) toolCallResult {
+	doc := s.Doctor
+	if doc == nil {
+		baseDir := s.BaseDir
+		if baseDir == "" && s.Engine != nil && s.Engine.Store != nil {
+			baseDir = s.Engine.Store.BaseDir()
 		}
-		if len(rawArgs) == 0 {
-			return errRes(fmt.Errorf("app is required"))
+		doc = &doctor.Doctor{BaseDir: baseDir}
+	}
+	return okJSONResult(doc.Run(ctx))
+}
+
+func (s *Server) callStatus(ctx context.Context) toolCallResult {
+	apps, err := s.Engine.Store.ListApps()
+	if err != nil {
+		return errToolResult(err)
+	}
+	live := deploy.QueryLiveStatus(ctx, s.Engine.Backend.Systemd(), s.Engine.Runner, apps)
+	type appStatus struct {
+		App          string          `json:"app"`
+		ID           int             `json:"id"`
+		Status       state.AppStatus `json:"status"`
+		LiveState    string          `json:"live_state"`
+		LiveSubState string          `json:"live_sub_state,omitempty"`
+		LiveDisplay  string          `json:"live_display"`
+		Drifted      bool            `json:"drifted"`
+		ActiveSlot   state.Slot      `json:"active_slot"`
+		ActivePort   int             `json:"active_port"`
+		ActiveImage  string          `json:"active_image,omitempty"`
+		Maintenance  bool            `json:"maintenance"`
+		SecretKeys   []string        `json:"secret_keys"`
+	}
+	out := make([]appStatus, 0, len(apps))
+	for _, a := range apps {
+		keys := slices.Sorted(maps.Keys(a.ActiveSecrets))
+		if keys == nil {
+			keys = []string{}
 		}
+		ls := live[a.App]
+		out = append(out, appStatus{
+			App:          a.App,
+			ID:           a.ID,
+			Status:       a.EffectiveStatus(),
+			LiveState:    cmp.Or(ls.Active, "unknown"),
+			LiveSubState: ls.Sub,
+			LiveDisplay:  cmp.Or(ls.Display, "unknown"),
+			Drifted:      ls.Drifted,
+			ActiveSlot:   a.ActiveSlot,
+			ActivePort:   a.ActivePort(),
+			ActiveImage:  a.ActiveImage,
+			Maintenance:  a.Maintenance,
+			SecretKeys:   keys,
+		})
+	}
+	return okJSONResult(out)
+}
+
+func (s *Server) callHistory(rawArgs jsontext.Value) toolCallResult {
+	var args struct {
+		App   string `json:"app"`
+		Limit int    `json:"limit"`
+	}
+	if len(rawArgs) > 0 {
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return errRes(err)
+			return errToolResult(err)
 		}
+	}
+	limit := cmp.Or(args.Limit, 20)
+	if s.Engine.Telemetry == nil {
+		return okJSONResult([]telemetry.DeployEvent{})
+	}
+	events, err := s.Engine.Telemetry.ReadDeploys(args.App, limit)
+	if err != nil {
+		return errToolResult(err)
+	}
+	if events == nil {
+		events = []telemetry.DeployEvent{}
+	}
+	return okJSONResult(events)
+}
+
+func (s *Server) callLogs(rawArgs jsontext.Value) toolCallResult {
+	var args struct {
+		App     string `json:"app"`
+		Service string `json:"service"`
+		Lines   int    `json:"lines"`
+	}
+	if len(rawArgs) == 0 {
+		return errToolResult(fmt.Errorf("app is required"))
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return errToolResult(err)
+	}
+	if err := validate.AppName(args.App); err != nil {
+		return errToolResult(err)
+	}
+	svc := args.Service
+	if svc == "" {
 		meta, err := s.Engine.Store.LoadMeta(args.App)
 		if err != nil {
-			return errRes(err)
+			return errToolResult(err)
 		}
-		type safeSecret struct {
-			Key       string `json:"key"`
-			UpdatedAt string `json:"updated_at,omitempty"`
-		}
-		out := make([]safeSecret, 0, len(meta.ActiveSecrets))
-		if s.Engine.Secrets != nil {
-			for _, item := range s.Engine.Secrets.List(meta) {
-				out = append(out, safeSecret{Key: item.Key, UpdatedAt: item.UpdatedAt})
-			}
-		} else {
-			for _, k := range slices.Sorted(maps.Keys(meta.ActiveSecrets)) {
-				out = append(out, safeSecret{Key: k, UpdatedAt: meta.SecretUpdated[k]})
-			}
-		}
-		return okJSON(out)
-
-	case "sublet_rollback":
-		var args struct {
-			App     string `json:"app"`
-			Release string `json:"release"`
-		}
-		if len(rawArgs) == 0 {
-			return errRes(fmt.Errorf("app is required"))
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return errRes(err)
-		}
-		res, err := s.Engine.Rollback(ctx, args.App, args.Release)
-		if err != nil {
-			return errRes(err)
-		}
-		return okJSON(res)
-
-	case "sublet_maintenance":
-		var args struct {
-			App string `json:"app"`
-			On  *bool  `json:"on"`
-		}
-		if len(rawArgs) == 0 {
-			return errRes(fmt.Errorf("app and on are required"))
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return errRes(err)
-		}
-		if args.On == nil {
-			return errRes(fmt.Errorf("required boolean field \"on\" is missing"))
-		}
-		if err := s.Engine.SetMaintenance(ctx, args.App, *args.On); err != nil {
-			return errRes(err)
-		}
-		return okJSON(map[string]any{"app": args.App, "maintenance": *args.On})
-
-	default:
-		return errRes(fmt.Errorf("unknown tool %q", name))
+		svc = "web-" + string(cmp.Or(meta.ActiveSlot, state.SlotBlue))
 	}
+	lines := min(max(cmp.Or(args.Lines, 100), 1), 500)
+
+	tel := s.Engine.Telemetry
+	if tel == nil {
+		baseDir := cmp.Or(s.BaseDir, s.Engine.Store.BaseDir())
+		opened, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
+		if err != nil {
+			return errToolResult(err)
+		}
+		defer func() { _ = opened.Close() }()
+		tel = opened
+	}
+	outLines, err := tel.ReadAppLogs(args.App, svc, lines)
+	if err != nil {
+		return errToolResult(err)
+	}
+	return toolCallResult{Content: []textContent{{Type: "text", Text: strings.Join(outLines, "\n")}}}
+}
+
+func (s *Server) callSecretLs(rawArgs jsontext.Value) toolCallResult {
+	var args struct {
+		App string `json:"app"`
+	}
+	if len(rawArgs) == 0 {
+		return errToolResult(fmt.Errorf("app is required"))
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return errToolResult(err)
+	}
+	meta, err := s.Engine.Store.LoadMeta(args.App)
+	if err != nil {
+		return errToolResult(err)
+	}
+	type safeSecret struct {
+		Key       string `json:"key"`
+		UpdatedAt string `json:"updated_at,omitempty"`
+	}
+	out := make([]safeSecret, 0, len(meta.ActiveSecrets))
+	if s.Engine.Secrets != nil {
+		for _, item := range s.Engine.Secrets.List(meta) {
+			out = append(out, safeSecret{Key: item.Key, UpdatedAt: item.UpdatedAt})
+		}
+	} else {
+		for _, k := range slices.Sorted(maps.Keys(meta.ActiveSecrets)) {
+			out = append(out, safeSecret{Key: k, UpdatedAt: meta.SecretUpdated[k]})
+		}
+	}
+	return okJSONResult(out)
+}
+
+func (s *Server) callRollback(ctx context.Context, rawArgs jsontext.Value) toolCallResult {
+	var args struct {
+		App     string `json:"app"`
+		Release string `json:"release"`
+	}
+	if len(rawArgs) == 0 {
+		return errToolResult(fmt.Errorf("app is required"))
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return errToolResult(err)
+	}
+	res, err := s.Engine.Rollback(ctx, args.App, args.Release)
+	if err != nil {
+		return errToolResult(err)
+	}
+	return okJSONResult(res)
+}
+
+func (s *Server) callMaintenance(ctx context.Context, rawArgs jsontext.Value) toolCallResult {
+	var args struct {
+		App string `json:"app"`
+		On  *bool  `json:"on"`
+	}
+	if len(rawArgs) == 0 {
+		return errToolResult(fmt.Errorf("app and on are required"))
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return errToolResult(err)
+	}
+	if args.On == nil {
+		return errToolResult(fmt.Errorf("required boolean field \"on\" is missing"))
+	}
+	if err := s.Engine.SetMaintenance(ctx, args.App, *args.On); err != nil {
+		return errToolResult(err)
+	}
+	return okJSONResult(map[string]any{"app": args.App, "maintenance": *args.On})
 }
