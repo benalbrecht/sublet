@@ -320,6 +320,12 @@ volumes = ["data:/data"]
 	if got != "written-by-v1" {
 		t.Fatalf("persisted volume marker = %q, want %q", got, "written-by-v1")
 	}
+
+	// Explicitly verify `sublet rm --purge-data` cleanly deletes UID-shifted 0700 volumes.
+	runAs(t, "sublet-runtime", "", subletBin, "rm", "--purge-data", app)
+	if out := runAs(t, "sublet-runtime", "", "bash", "-c", fmt.Sprintf("test -e /srv/sublet/apps/%s && echo exists || echo gone", app)); strings.TrimSpace(out) != "gone" {
+		t.Fatalf("expected /srv/sublet/apps/%s purged after rm --purge-data, got %q", app, strings.TrimSpace(out))
+	}
 }
 
 func TestBlueGreenSecretRotationAndPruning(t *testing.T) {

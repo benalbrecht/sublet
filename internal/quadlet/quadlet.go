@@ -2,6 +2,7 @@ package quadlet
 
 import (
 	"cmp"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
@@ -413,12 +414,11 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames, workerNa
 	w.kv("PublishPort", fmt.Sprintf("127.0.0.1:%d:%d", opts.HostPort, m.Web.Port))
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("web-%s.log", opts.Slot))
 	writeHardeningAndCommon(&w, m.Env, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, opts.VolumeDir)
-	if m.Web.Command != "" {
-		w.kv("Exec", m.Web.Command)
-	}
+	writeCommand(&w, m.Web.Command)
 
 	w.section("Service")
 	w.kv("Restart", "always")
+	w.kv("RestartSec", "1s")
 	w.kv("SuccessExitStatus", "143")
 	if opts.LogDir != "" {
 		w.kv("UMask", "0027")
@@ -453,6 +453,7 @@ func renderAddon(m *manifest.Manifest, name string, addon manifest.AddonConfig, 
 
 	w.section("Service")
 	w.kv("Restart", "always")
+	w.kv("RestartSec", "1s")
 	w.kv("SuccessExitStatus", "143")
 	if logDir != "" {
 		w.kv("UMask", "0027")
@@ -494,10 +495,11 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 	}
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("worker-%s.log", name))
 	writeHardeningAndCommon(&w, m.Env, opts.Meta.ActiveSecrets, wk.ParsedVolumes, opts.VolumeDir)
-	w.kv("Exec", wk.Command)
+	writeCommand(&w, wk.Command)
 
 	w.section("Service")
 	w.kv("Restart", "always")
+	w.kv("RestartSec", "1s")
 	w.kv("SuccessExitStatus", "143")
 	if opts.LogDir != "" {
 		w.kv("UMask", "0027")
@@ -535,7 +537,7 @@ func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig,
 	}
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("cron-%s.log", name))
 	writeHardeningAndCommon(&w, m.Env, opts.Meta.ActiveSecrets, c.ParsedVolumes, opts.VolumeDir)
-	w.kv("Exec", c.Command)
+	writeCommand(&w, c.Command)
 
 	w.section("Service")
 	w.kv("Type", "oneshot")
@@ -552,7 +554,8 @@ func writeLogOpts(w *systemdWriter, logDir, logMaxSize, filename string) {
 	}
 	maxSize := cmp.Or(logMaxSize, DefaultLogMaxSize)
 	w.kv("LogDriver", "k8s-file")
-	w.kv("PodmanArgs", fmt.Sprintf("--log-opt=path=%s --log-opt=max-size=%s", filepath.Join(logDir, filename), maxSize))
+	w.kv("LogOpt", "path="+filepath.Join(logDir, filename))
+	w.kv("LogOpt", "max-size="+maxSize)
 }
 
 func renderCronTimer(app, name string, c manifest.CronConfig) (string, error) {
@@ -581,6 +584,20 @@ func writeHardeningAndCommon(w *systemdWriter, env, secrets map[string]string, v
 	for _, v := range vols {
 		w.kv("Volume", fmt.Sprintf("%s:%s", filepath.Join(volumeDir, v.Name), v.Target))
 	}
+}
+
+func writeCommand(w *systemdWriter, cmd manifest.Command) {
+	if cmd.IsZero() {
+		return
+	}
+	raw, err := json.Marshal(cmd.ExecArgv())
+	if err != nil {
+		if w.err == nil {
+			w.err = fmt.Errorf("encode command entrypoint: %w", err)
+		}
+		return
+	}
+	w.kv("Entrypoint", string(raw))
 }
 
 func writeResources(w *systemdWriter, res manifest.ResourceConfig) {
@@ -621,6 +638,14 @@ func WriteUnits(unitDir, app string, desired map[string]string) error {
 // SyncUnits atomically writes desired Quadlet unit files into unitDir via *os.Root and deletes
 // any stale units strictly belonging to app (via BelongsToApp) not in desired and not in preserve.
 func SyncUnits(unitDir, app string, desired map[string]string, preserve map[string]struct{}) ([]string, error) {
+	if err := validate.AppName(app); err != nil {
+		return nil, err
+	}
+	if len(desired) == 0 {
+		if _, err := os.Stat(unitDir); errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+	}
 	if err := WriteUnits(unitDir, app, desired); err != nil {
 		return nil, err
 	}
@@ -691,6 +716,58 @@ func ListAppUnits(unitDir, app string) ([]string, error) {
 			names = append(names, ent.Name())
 		}
 	}
+	slices.Sort(names)
+	return names, nil
+}
+
+// SplitUnits separates Quadlet unit files (.container, .network) from native systemd
+// unit files (.timer), which systemd discovers in SystemdDir (~/.config/systemd/user)
+// rather than UnitDir (~/.config/containers/systemd).
+func SplitUnits(units map[string]string) (quadlets, timers map[string]string) {
+	quadlets = make(map[string]string, len(units))
+	timers = make(map[string]string)
+	for name, content := range units {
+		if strings.HasSuffix(name, ".timer") {
+			timers[name] = content
+		} else {
+			quadlets[name] = content
+		}
+	}
+	return quadlets, timers
+}
+
+// SyncTargetUnits syncs Quadlet files (.container, .network) into sd.UnitDir and native
+// systemd .timer files into sd.TimerDir(), returning all removed unit filenames.
+func SyncTargetUnits(sd backend.SystemdTarget, app string, desired map[string]string, preserve map[string]struct{}) ([]string, error) {
+	if sd.TimerDir() == sd.UnitDir {
+		return SyncUnits(sd.UnitDir, app, desired, preserve)
+	}
+	quadlets, timers := SplitUnits(desired)
+	removedQ, err := SyncUnits(sd.UnitDir, app, quadlets, preserve)
+	if err != nil {
+		return removedQ, err
+	}
+	removedT, err := SyncUnits(sd.TimerDir(), app, timers, preserve)
+	removed := append(removedQ, removedT...)
+	slices.Sort(removed)
+	return removed, err
+}
+
+// ListTargetUnits returns all existing unit files belonging strictly to app across both
+// sd.UnitDir (Quadlet files) and sd.TimerDir() (native systemd .timer files).
+func ListTargetUnits(sd backend.SystemdTarget, app string) ([]string, error) {
+	names, err := ListAppUnits(sd.UnitDir, app)
+	if err != nil {
+		return nil, err
+	}
+	if sd.TimerDir() == sd.UnitDir {
+		return names, nil
+	}
+	timerNames, err := ListAppUnits(sd.TimerDir(), app)
+	if err != nil {
+		return nil, err
+	}
+	names = append(names, timerNames...)
 	slices.Sort(names)
 	return names, nil
 }

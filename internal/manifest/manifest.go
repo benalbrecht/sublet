@@ -52,7 +52,7 @@ type BuildConfig struct {
 }
 
 type DeployConfig struct {
-	Release       string   `toml:"release"`
+	Release       Command  `toml:"release"`
 	Strategy      Strategy `toml:"strategy"`
 	AutoRollback  *bool    `toml:"auto_rollback"`
 	DeployTimeout string   `toml:"deploy_timeout"`
@@ -68,13 +68,13 @@ type WebConfig struct {
 	Port          int           `toml:"port"`
 	Healthcheck   string        `toml:"healthcheck"`
 	Strategy      Strategy      `toml:"strategy"`
-	Command       string        `toml:"command"`
+	Command       Command       `toml:"command"`
 	Volumes       []string      `toml:"volumes"`
 	ParsedVolumes []VolumeMount `toml:"-"`
 }
 
 type WorkerConfig struct {
-	Command       string        `toml:"command"`
+	Command       Command       `toml:"command"`
 	Volumes       []string      `toml:"volumes"`
 	ParsedVolumes []VolumeMount `toml:"-"`
 }
@@ -82,7 +82,7 @@ type WorkerConfig struct {
 type CronConfig struct {
 	OnCalendar    string        `toml:"on_calendar"`
 	Schedule      string        `toml:"schedule"`
-	Command       string        `toml:"command"`
+	Command       Command       `toml:"command"`
 	Volumes       []string      `toml:"volumes"`
 	ParsedVolumes []VolumeMount `toml:"-"`
 }
@@ -173,11 +173,6 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 		return err
 	}
 
-	if m.Deploy.Release != "" {
-		if err := validate.NoControlChars(m.Deploy.Release); err != nil {
-			return fmt.Errorf("deploy.release: %w", err)
-		}
-	}
 	m.Deploy.DeployTimeout = cmp.Or(m.Deploy.DeployTimeout, "30s")
 	if d, err := time.ParseDuration(m.Deploy.DeployTimeout); err != nil || d <= 0 {
 		return fmt.Errorf("deploy.deploy_timeout %q: must be a positive duration", m.Deploy.DeployTimeout)
@@ -229,11 +224,6 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 	if err := validate.NoControlChars(m.Web.Healthcheck); err != nil {
 		return fmt.Errorf("web.healthcheck: %w", err)
 	}
-	if m.Web.Command != "" {
-		if err := validate.NoControlChars(m.Web.Command); err != nil {
-			return fmt.Errorf("web.command: %w", err)
-		}
-	}
 	var err error
 	if m.Web.ParsedVolumes, err = parseVolumes(m.Web.Volumes); err != nil {
 		return fmt.Errorf("web.volumes: %w", err)
@@ -244,11 +234,8 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 			return fmt.Errorf("workers.%s: %w", name, err)
 		}
 		w := m.Workers[name]
-		if strings.TrimSpace(w.Command) == "" {
+		if w.Command.IsZero() {
 			return fmt.Errorf("workers.%s.command: required", name)
-		}
-		if err := validate.NoControlChars(w.Command); err != nil {
-			return fmt.Errorf("workers.%s.command: %w", name, err)
 		}
 		if w.ParsedVolumes, err = parseVolumes(w.Volumes); err != nil {
 			return fmt.Errorf("workers.%s.volumes: %w", name, err)
@@ -280,11 +267,8 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 		} else if err := validate.NoControlChars(c.OnCalendar); err != nil {
 			return fmt.Errorf("cron.%s.on_calendar: %w", name, err)
 		}
-		if strings.TrimSpace(c.Command) == "" {
+		if c.Command.IsZero() {
 			return fmt.Errorf("cron.%s.command: required", name)
-		}
-		if err := validate.NoControlChars(c.Command); err != nil {
-			return fmt.Errorf("cron.%s.command: %w", name, err)
 		}
 		if c.ParsedVolumes, err = parseVolumes(c.Volumes); err != nil {
 			return fmt.Errorf("cron.%s.volumes: %w", name, err)
@@ -462,7 +446,7 @@ func validateImageRef(field, img string) error {
 
 // IsMultiContainer reports whether the app requires a dedicated Podman network.
 func (m *Manifest) IsMultiContainer() bool {
-	return len(m.Addons) > 0 || len(m.Workers) > 0 || len(m.Cron) > 0 || m.Deploy.Release != ""
+	return len(m.Addons) > 0 || len(m.Workers) > 0 || len(m.Cron) > 0
 }
 
 // EffectiveStrategy returns the resolved deploy strategy.

@@ -116,7 +116,7 @@ func (e *Engine) Stop(ctx context.Context, app string) error {
 				return fmt.Errorf("remove traefik route: %w", err)
 			}
 		}
-		if err := e.stopExistingAppUnits(ctx, e.Backend.Systemd().UnitDir, app); err != nil {
+		if err := e.stopExistingAppUnits(ctx, e.Backend.Systemd(), app); err != nil {
 			return err
 		}
 		if meta.ActiveImage != "" {
@@ -146,13 +146,13 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 
 		sd := e.Backend.Systemd()
 		for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
-			if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("start", quadlet.AddonServiceName(m.App, name))); err != nil {
+			if err := e.resetAndStart(ctx, sd, "start", quadlet.AddonServiceName(m.App, name)); err != nil {
 				return fmt.Errorf("start addon %q: %w", name, err)
 			}
 		}
 
 		webSvc := quadlet.WebServiceName(m.App, meta.ActiveSlot)
-		if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("start", webSvc)); err != nil {
+		if err := e.resetAndStart(ctx, sd, "start", webSvc); err != nil {
 			return fmt.Errorf("start %s: %w", webSvc, err)
 		}
 		if _, err := e.waitHealthy(ctx, meta.ActivePort(), m.Web.Healthcheck, m.DeployTimeoutDuration()); err != nil {
@@ -189,12 +189,12 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 		}
 
 		for _, name := range slices.Sorted(maps.Keys(m.Workers)) {
-			if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("restart", quadlet.WorkerServiceName(m.App, name))); err != nil {
+			if err := e.resetAndStart(ctx, sd, "restart", quadlet.WorkerServiceName(m.App, name)); err != nil {
 				return fmt.Errorf("start worker %q: %w", name, err)
 			}
 		}
 		for _, name := range slices.Sorted(maps.Keys(m.Cron)) {
-			if _, err := e.Runner.Run(ctx, sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(m.App, name))); err != nil {
+			if _, err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(m.App, name))); err != nil {
 				return fmt.Errorf("enable cron timer %q: %w", name, err)
 			}
 		}

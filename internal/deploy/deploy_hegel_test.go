@@ -62,7 +62,8 @@ func (r *statefulRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result
 			return backend.Result{}, nil
 		}
 	}
-	if cmd.Name == "podman" && len(cmd.Args) > 0 && cmd.Args[0] == "run" && r.failRelease {
+	if (cmd.Name == "podman" && len(cmd.Args) > 0 && cmd.Args[0] == "run" ||
+		cmd.Name == "systemd-run" && slices.Contains(cmd.Args, "podman") && slices.Contains(cmd.Args, "run")) && r.failRelease {
 		return backend.Result{}, errors.New("injected release hook failure")
 	}
 	if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "start") {
@@ -416,9 +417,10 @@ func (m *deployStateMachine) InvariantDeploySafety(tc hegel.TestCase) {
 		}
 
 		// 2. Reboot-safety & unit content parity (web + worker + cron) strictly isolated per app!
-		units, err := quadlet.ListAppUnits(m.unitDir, app)
+		sd := m.eng.Backend.Systemd()
+		units, err := quadlet.ListTargetUnits(sd, app)
 		if err != nil {
-			tc.Errorf("ListAppUnits(%q) failed: %v", app, err)
+			tc.Errorf("ListTargetUnits(%q) failed: %v", app, err)
 		}
 		var webUnits []string
 		for _, name := range units {
@@ -426,7 +428,11 @@ func (m *deployStateMachine) InvariantDeploySafety(tc hegel.TestCase) {
 			if u.Role == "web" && u.Ext == ".container" {
 				webUnits = append(webUnits, name)
 			}
-			raw, readErr := os.ReadFile(filepath.Join(m.unitDir, name))
+			dir := sd.UnitDir
+			if u.Ext == ".timer" {
+				dir = sd.TimerDir()
+			}
+			raw, readErr := os.ReadFile(filepath.Join(dir, name))
 			if readErr == nil {
 				content := string(raw)
 				for secretVal := range m.allRawSecretVals {

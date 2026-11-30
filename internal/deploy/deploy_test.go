@@ -653,3 +653,138 @@ volumes = ["redis-data:/data"]
 		t.Fatalf("existing addon volume without explicit :uid/:gid should not be re-chowned:\n%s", joined2)
 	}
 }
+
+// Regression test for multi-step Hegel counterexample:
+// blue-green -> stop -> recreate (auto_rollback=true) healthcheck failure
+// must NOT leave a dangling Traefik route or restart the stopped app.
+func TestRecreateStoppedAppHealthcheckFailureLeavesNoDanglingRoute(t *testing.T) {
+	healthy := true
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		if healthy {
+			return httpResp(http.StatusOK), nil
+		}
+		return httpResp(http.StatusInternalServerError), nil
+	})
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, _, traefikDir := newTestEngine(t, fr, rt)
+
+	mBG := []byte("app = \"stoprec\"\ndomains = [\"stoprec.example.com\"]\n[deploy]\nstrategy = \"blue-green\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mBG, Image: "localhost/sublet-stoprec:v1", LocalImage: true}); err != nil {
+		t.Fatalf("initial deploy: %v", err)
+	}
+	if err := eng.Stop(t.Context(), "stoprec"); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+
+	healthy = false
+	mRec := []byte("app = \"stoprec\"\ndomains = [\"stoprec.example.com\"]\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = true\ndeploy_timeout = \"20ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mRec, Image: "localhost/sublet-stoprec:v2", LocalImage: true}); err == nil {
+		t.Fatal("expected unhealthy recreate deploy to fail")
+	}
+
+	if _, err := os.Stat(filepath.Join(traefikDir, "stoprec.yml")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no dangling Traefik route for stopped app after failed recreate, stat err=%v", err)
+	}
+	meta, err := eng.Store.LoadMeta("stoprec")
+	if err != nil {
+		t.Fatalf("LoadMeta: %v", err)
+	}
+	if meta.EffectiveStatus() != state.StatusStopped {
+		t.Fatalf("status = %q, want stopped", meta.EffectiveStatus())
+	}
+}
+
+// Regression test for multi-step Hegel counterexample:
+// blue-green -> recreate (auto_rollback=false) healthcheck fail (deletes web unit)
+// -> recreate release-hook failure must clean up the newly staged web unit (len(prevWebUnit) == 0).
+func TestRecreateReleaseFailAfterAutoRollbackFalseCleansUpUnit(t *testing.T) {
+	healthy := true
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		if healthy {
+			return httpResp(http.StatusOK), nil
+		}
+		return httpResp(http.StatusInternalServerError), nil
+	})
+	failRelease := false
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, unitDir, _ := newTestEngine(t, fr, rt)
+	eng.Runner = runnerFunc(func(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
+		if failRelease && cmd.Name == "systemd-run" && slices.Contains(cmd.Args, "podman") && slices.Contains(cmd.Args, "run") {
+			return backend.Result{}, errors.New("injected release hook failure")
+		}
+		return fr.Run(ctx, cmd)
+	})
+
+	mBG := []byte("app = \"relrec\"\ndomains = [\"relrec.example.com\"]\n[deploy]\nstrategy = \"blue-green\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mBG, Image: "localhost/sublet-relrec:v1", LocalImage: true}); err != nil {
+		t.Fatalf("initial deploy: %v", err)
+	}
+
+	// Step 2: recreate with auto_rollback=false fails healthcheck -> web unit deleted.
+	healthy = false
+	mRecNoRB := []byte("app = \"relrec\"\ndomains = [\"relrec.example.com\"]\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\ndeploy_timeout = \"20ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mRecNoRB, Image: "localhost/sublet-relrec:v2", LocalImage: true}); err == nil {
+		t.Fatal("expected unhealthy recreate deploy to fail")
+	}
+
+	// Step 3: recreate with release hook fails during release_hook -> must clean up newly staged web unit.
+	failRelease = true
+	mRecRel := []byte("app = \"relrec\"\ndomains = [\"relrec.example.com\"]\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\nrelease = \"/app migrate\"\ndeploy_timeout = \"20ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mRecRel, Image: "localhost/sublet-relrec:v3", LocalImage: true}); err == nil {
+		t.Fatal("expected release-hook failure")
+	}
+
+	units, err := quadlet.ListAppUnits(unitDir, "relrec")
+	if err != nil {
+		t.Fatalf("ListAppUnits: %v", err)
+	}
+	for _, u := range units {
+		if strings.Contains(u, "_web-") {
+			t.Fatalf("stale web unit left on disk after pre-start release failure: %v", units)
+		}
+	}
+}
+
+// Regression test for live soak finding:
+// runReleaseHook must override image ENTRYPOINT (--entrypoint "") and bound execution
+// with deploy_timeout + force-remove the container on timeout.
+func TestReleaseHookEntrypointOverrideAndTimeoutCleanup(t *testing.T) {
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	var runArgs []string
+	var rmCtr string
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, _, _ := newTestEngine(t, fr, rt)
+	// Override Runner so systemd-run podman run blocks until hookCtx expires, proving deploy_timeout is enforced.
+	eng.Runner = runnerFunc(func(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
+		if cmd.Name == "systemd-run" && slices.Contains(cmd.Args, "podman") && slices.Contains(cmd.Args, "run") {
+			runArgs = slices.Clone(cmd.Args)
+			<-ctx.Done()
+			return backend.Result{}, ctx.Err()
+		}
+		if cmd.Name == "podman" && len(cmd.Args) >= 3 && cmd.Args[0] == "rm" && cmd.Args[1] == "-f" {
+			rmCtr = cmd.Args[2]
+		}
+		return fr.Run(ctx, cmd)
+	})
+
+	m := []byte("app = \"hookto\"\ndomains = [\"hookto.example.com\"]\n[deploy]\nrelease = \"sleep 999\"\ndeploy_timeout = \"30ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	_, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-hookto:v1", LocalImage: true})
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected deploy.release timeout error, got: %v", err)
+	}
+	joined := strings.Join(runArgs, " ")
+	if !strings.Contains(joined, "--wait --collect --pipe") || !strings.Contains(joined, "--entrypoint ") || !strings.Contains(joined, "--name app_hookto_release_") {
+		t.Fatalf("expected systemd-run + --entrypoint + --name in release hook args, got: %v", runArgs)
+	}
+	if !strings.HasPrefix(rmCtr, "app_hookto_release_") {
+		t.Fatalf("expected timed-out release container force-removed via podman rm -f, got %q", rmCtr)
+	}
+}
+
+type runnerFunc func(ctx context.Context, cmd backend.Cmd) (backend.Result, error)
+
+func (f runnerFunc) Run(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
+	return f(ctx, cmd)
+}

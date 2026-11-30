@@ -37,6 +37,9 @@ func TestRootlessBackend(t *testing.T) {
 	if sd.UnitDir != "/home/sublet-runtime/.config/containers/systemd" {
 		t.Fatalf("unexpected UnitDir: %q", sd.UnitDir)
 	}
+	if sd.TimerDir() != "/home/sublet-runtime/.config/systemd/user" {
+		t.Fatalf("unexpected TimerDir: %q", sd.TimerDir())
+	}
 	if !slices.Contains(sd.Env, "XDG_RUNTIME_DIR=/run/user/1002") {
 		t.Fatalf("missing XDG_RUNTIME_DIR in %v", sd.Env)
 	}
@@ -143,5 +146,81 @@ func TestExecRunner(t *testing.T) {
 
 	if _, err := r.Run(t.Context(), Cmd{Name: "sh", Args: []string{"-c", "echo fail >&2; exit 2"}}); err == nil || !strings.Contains(err.Error(), "fail") {
 		t.Fatalf("expected stderr in error, got %v", err)
+	}
+}
+
+func TestPurgeVolumeDir(t *testing.T) {
+	rec := &recordingRunner{}
+	b := NewRootless(RootlessConfig{RuntimeUID: 1002, HomeDir: "/home/sublet-runtime", Runner: rec})
+
+	for _, bad := range []string{"", "/", "relative/path"} {
+		if err := b.PurgeVolumeDir(t.Context(), bad); err == nil {
+			t.Fatalf("expected error for invalid path %q", bad)
+		}
+	}
+	if err := b.PurgeVolumeDir(t.Context(), "/srv/sublet/apps/myapp/volumes"); err != nil {
+		t.Fatalf("PurgeVolumeDir failed: %v", err)
+	}
+	if len(rec.cmds) != 1 || rec.cmds[0].Name != "podman" || !slices.Equal(rec.cmds[0].Args, []string{"unshare", "rm", "-rf", "--", "/srv/sublet/apps/myapp/volumes"}) {
+		t.Fatalf("unexpected PurgeVolumeDir cmd: %+v", rec.cmds)
+	}
+}
+
+func TestRemoveNetwork(t *testing.T) {
+	rec := &recordingRunner{}
+	b := NewRootless(RootlessConfig{RuntimeUID: 1002, HomeDir: "/home/sublet-runtime", Runner: rec})
+
+	if err := b.RemoveNetwork(t.Context(), "../bad"); err == nil {
+		t.Fatal("expected error for invalid app name")
+	}
+
+	// When network exists, RemoveNetwork runs `podman network rm -f -- app_myapp_net`.
+	if err := b.RemoveNetwork(t.Context(), "myapp"); err != nil {
+		t.Fatalf("RemoveNetwork failed: %v", err)
+	}
+	if len(rec.cmds) != 2 ||
+		!slices.Equal(rec.cmds[0].Args, []string{"network", "exists", "app_myapp_net"}) ||
+		!slices.Equal(rec.cmds[1].Args, []string{"network", "rm", "-f", "--", "app_myapp_net"}) {
+		t.Fatalf("unexpected RemoveNetwork cmds: %+v", rec.cmds)
+	}
+
+	// When `podman network exists` returns non-zero (network absent), RemoveNetwork is a clean no-op.
+	rec.cmds = nil
+	rec.err = errors.New("not found")
+	if err := b.RemoveNetwork(t.Context(), "myapp"); err != nil {
+		t.Fatalf("expected no-op when network absent, got: %v", err)
+	}
+	if len(rec.cmds) != 1 {
+		t.Fatalf("expected only exists check when network absent, got %+v", rec.cmds)
+	}
+}
+
+func TestReleaseRunCmd(t *testing.T) {
+	b := NewRootless(RootlessConfig{RuntimeUID: 1002, HomeDir: "/home/sublet-runtime"})
+
+	// Single-container app omits Requires=/After= on a .network service.
+	single := b.ReleaseRunCmd("solo", "app_solo_release_abcd", false, "", "", []string{"run", "--rm", "img"})
+	if single.Name != "systemd-run" {
+		t.Fatalf("single Name = %q, want systemd-run", single.Name)
+	}
+	joinedSingle := strings.Join(single.Args, " ")
+	if strings.Contains(joinedSingle, "-network.service") || !strings.Contains(joinedSingle, "--user --quiet --wait --collect --pipe --unit app_solo_release_abcd -- podman run --rm img") {
+		t.Fatalf("unexpected single ReleaseRunCmd args: %v", single.Args)
+	}
+
+	// Multi-container app binds Requires=/After= to app_<app>_net-network.service + resource caps.
+	multi := b.ReleaseRunCmd("api", "app_api_release_1234", true, "512M", "100%", []string{"run", "--rm", "img"})
+	joinedMulti := strings.Join(multi.Args, " ")
+	for _, want := range []string{
+		"--unit app_api_release_1234",
+		"Requires=app_api_net-network.service",
+		"After=app_api_net-network.service",
+		"MemoryMax=512M",
+		"CPUQuota=100%",
+		"-- podman run --rm img",
+	} {
+		if !strings.Contains(joinedMulti, want) {
+			t.Errorf("multi ReleaseRunCmd missing %q: %v", want, multi.Args)
+		}
 	}
 }
