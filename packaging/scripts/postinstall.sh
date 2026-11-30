@@ -22,6 +22,13 @@ id -u sublet-runtime >/dev/null 2>&1 || \
     -K SUB_UID_MAX=4294967294 -K SUB_GID_MAX=4294967294 \
     sublet-runtime
 
+# Strip any inherited POSIX default ACLs from /home (e.g. default:user:<other>:rwx on
+# cloud/CI images): fuse-overlayfs inside a rootless user namespace returns EINVAL on
+# mkdir when the backing storage directory inherits an ACL referencing an unmapped UID.
+if command -v setfacl >/dev/null 2>&1; then
+  setfacl -b -R /home/sublet-builder /home/sublet-runtime 2>/dev/null || true
+fi
+
 # Grant sublet-runtime read-only group access to 0640 root:sublet-egress /etc/sublet/egress.toml.
 usermod -aG sublet-egress sublet-runtime || true
 
