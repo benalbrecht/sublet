@@ -7,7 +7,7 @@ priority: optional
 maintainer: "Sublet Maintainers"
 description: "Sublet DuckDB telemetry collector and Datastar live observability dashboard"
 homepage: "https://github.com/benalbrecht/sublet"
-license: "MIT"
+license: "Apache-2.0"
 
 depends:
   - sublet
