@@ -86,8 +86,12 @@ func (e *Engine) RunCommand(app string, interactive bool, cmdArgs []string) (bac
 		return backend.Cmd{}, err
 	}
 
+	egSpec, err := e.loadEgressSpec(m.App)
+	if err != nil {
+		return backend.Cmd{}, err
+	}
 	volDir := filepath.Join(e.Store.BaseDir(), "apps", m.App, "volumes")
-	args := e.oneOffContainerArgs(m, meta, meta.ActiveImage, volDir, interactive, cmdArgs)
+	args := e.oneOffContainerArgs(m, meta, meta.ActiveImage, volDir, interactive, egSpec != nil, cmdArgs)
 	return backend.Cmd{
 		Name: "podman",
 		Args: args,

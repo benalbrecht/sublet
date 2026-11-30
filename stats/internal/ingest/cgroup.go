@@ -76,6 +76,7 @@ func extractAppFromUnit(unitName string) string {
 	}
 	switch {
 	case rolePart == "web-blue", rolePart == "web-green",
+		rolePart == "egress",
 		strings.HasPrefix(rolePart, "addon-"),
 		strings.HasPrefix(rolePart, "worker-"),
 		strings.HasPrefix(rolePart, "cron-"):

@@ -90,6 +90,7 @@ volumes = ["redis-data:/data"]
 
 [ingress]
 max_body_size = "100MB"
+internal_egress = true
 `
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "sublet.toml"), []byte(raw), 0o600); err != nil {
@@ -107,6 +108,9 @@ max_body_size = "100MB"
 	}
 	if !m.IsMultiContainer() {
 		t.Fatalf("expected multi-container app")
+	}
+	if !m.Ingress.InternalEgress {
+		t.Fatalf("expected ingress.internal_egress = true")
 	}
 	if m.DeployTimeoutDuration() != 45*time.Second {
 		t.Fatalf("unexpected deploy timeout: %v", m.DeployTimeoutDuration())

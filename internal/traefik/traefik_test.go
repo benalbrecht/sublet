@@ -112,4 +112,20 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 			t.Errorf("expected RenderYAML error for %+v", cfg)
 		}
 	}
+
+	// Verify internal_egress attaches sublet-internal alongside websecure.
+	intYAML, err := RenderYAML(RouteConfig{
+		App:          "keycloak",
+		Slot:         state.SlotBlue,
+		Domains:      []string{"auth.example.com"},
+		UpstreamPort: 18001,
+		EntryPoints:  EntryPointsForIngress(true),
+		TLS:          true,
+	})
+	if err != nil {
+		t.Fatalf("RenderYAML internal_egress failed: %v", err)
+	}
+	if !strings.Contains(string(intYAML), "- websecure") || !strings.Contains(string(intYAML), "- sublet-internal") {
+		t.Fatalf("expected both websecure and sublet-internal entrypoints:\n%s", intYAML)
+	}
 }

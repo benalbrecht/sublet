@@ -55,6 +55,15 @@ contents:
     dst: /usr/lib/systemd/user/sublet-prune-runtime.timer
     file_info:
       mode: 0644
+  - src: ./packaging/systemd/sublet-egress.service
+    dst: /usr/lib/systemd/system/sublet-egress.service
+    file_info:
+      mode: 0644
+  - src: ./packaging/egress.toml
+    dst: /etc/sublet/egress.toml
+    type: config|noreplace
+    file_info:
+      mode: 0640
   - src: ./packaging/logrotate-deploys.conf
     dst: /etc/logrotate.d/sublet-deploys
     type: config|noreplace

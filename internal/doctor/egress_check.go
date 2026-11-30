@@ -1,0 +1,241 @@
+package doctor
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/netip"
+	"os"
+	"os/user"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/egress"
+)
+
+func defaultFileOwner(fi fs.FileInfo) (uid, gid uint32, ok bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, false
+	}
+	return st.Uid, st.Gid, true
+}
+
+func defaultLookupGroupGID(name string) (uint32, error) {
+	grp, err := user.LookupGroup(name)
+	if err != nil {
+		return 0, err
+	}
+	gid, err := strconv.ParseUint(grp.Gid, 10, 32)
+	if err != nil {
+		return 0, err
+	}
+	return uint32(gid), nil
+}
+
+func defaultLocalAddrs() ([]netip.Addr, error) {
+	ifAddrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netip.Addr, 0, len(ifAddrs))
+	for _, a := range ifAddrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			out = append(out, addr.Unmap())
+		}
+	}
+	return out, nil
+}
+
+type traefikStaticConfig struct {
+	EntryPoints map[string]struct {
+		Address string `yaml:"address"`
+	} `yaml:"entryPoints"`
+}
+
+func (d *Doctor) localTraefikWebsecurePort() int {
+	path := cmp.Or(d.TraefikConfigPath, "/etc/sublet/traefik.yml")
+	raw, err := d.ReadFile(path)
+	if err != nil {
+		return 443
+	}
+	var cfg traefikStaticConfig
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return 443
+	}
+	ep, ok := cfg.EntryPoints["websecure"]
+	if !ok || strings.TrimSpace(ep.Address) == "" {
+		return 443
+	}
+	_, portStr, err := net.SplitHostPort(strings.TrimSpace(ep.Address))
+	if err != nil {
+		return 443
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 1 || p > 65535 {
+		return 443
+	}
+	return p
+}
+
+func (d *Doctor) isLocalHost(host string, localIPs []netip.Addr) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() {
+		return true
+	}
+	return slices.Contains(localIPs, addr)
+}
+
+// checkEgress performs strictly local checks on /etc/sublet/egress.toml and sublet-egress.service.
+// It never dials remote LAN hosts.
+func (d *Doctor) checkEgress(ctx context.Context) CheckResult {
+	cfgPath := cmp.Or(d.EgressConfigPath, egress.DefaultConfigPath)
+	egGroup := cmp.Or(d.EgressGroup, "sublet-egress")
+
+	fi, err := d.Stat(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return CheckResult{
+				Name:    "egress-allowlist",
+				Status:  StatusOK,
+				Message: "no " + cfgPath + " configured (all LAN egress blocked)",
+			}
+		}
+		return CheckResult{
+			Name:    "egress-allowlist",
+			Status:  StatusFail,
+			Message: fmt.Sprintf("cannot stat %s: %v", cfgPath, err),
+		}
+	}
+
+	perm := fi.Mode().Perm()
+	if perm&0o027 != 0 {
+		return CheckResult{
+			Name:    "egress-allowlist",
+			Status:  StatusFail,
+			Message: fmt.Sprintf("%s has mode %04o (must be 0640 or 0600; no group write or world access)", cfgPath, perm),
+			Hint:    fmt.Sprintf("run `sudo chown root:%s %s && sudo chmod 0640 %s`", egGroup, cfgPath, cfgPath),
+		}
+	}
+
+	if uid, gid, ok := d.FileOwner(fi); ok {
+		if uid != 0 {
+			return CheckResult{
+				Name:    "egress-allowlist",
+				Status:  StatusFail,
+				Message: fmt.Sprintf("%s is owned by uid %d (must be owned by root)", cfgPath, uid),
+				Hint:    fmt.Sprintf("run `sudo chown root:%s %s && sudo chmod 0640 %s`", egGroup, cfgPath, cfgPath),
+			}
+		}
+		if perm&0o040 != 0 && gid != 0 {
+			wantGID, gErr := d.LookupGroupGID(egGroup)
+			if gErr == nil && gid != wantGID {
+				return CheckResult{
+					Name:    "egress-allowlist",
+					Status:  StatusFail,
+					Message: fmt.Sprintf("%s group gid %d does not match %s (%d) or root (0)", cfgPath, gid, egGroup, wantGID),
+					Hint:    fmt.Sprintf("run `sudo chown root:%s %s && sudo chmod 0640 %s`", egGroup, cfgPath, cfgPath),
+				}
+			}
+		}
+	}
+
+	raw, err := d.ReadFile(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return CheckResult{
+				Name:    "egress-allowlist",
+				Status:  StatusWarn,
+				Message: fmt.Sprintf("cannot inspect %s (mode %04o; run as root)", cfgPath, perm),
+				Hint:    "run `sudo sublet doctor` to validate " + cfgPath,
+			}
+		}
+		return CheckResult{
+			Name:    "egress-allowlist",
+			Status:  StatusFail,
+			Message: fmt.Sprintf("cannot read %s: %v", cfgPath, err),
+		}
+	}
+
+	cfg, err := egress.ParseConfig(raw)
+	if err != nil {
+		return CheckResult{
+			Name:    "egress-allowlist",
+			Status:  StatusFail,
+			Message: fmt.Sprintf("invalid %s: %v", cfgPath, err),
+		}
+	}
+
+	if len(cfg.Services) == 0 {
+		return CheckResult{
+			Name:    "egress-allowlist",
+			Status:  StatusOK,
+			Message: cfgPath + " valid (0 services configured)",
+		}
+	}
+
+	res, err := d.Runner.Run(ctx, backend.Cmd{Name: "systemctl", Args: []string{"is-active", "sublet-egress.service"}})
+	if err != nil || strings.TrimSpace(res.Stdout) != "active" {
+		return CheckResult{
+			Name:    "egress-allowlist",
+			Status:  StatusFail,
+			Message: fmt.Sprintf("sublet-egress.service is not active (%d service(s) configured in %s)", len(cfg.Services), cfgPath),
+			Hint:    "run `sudo systemctl enable --now sublet-egress.service`",
+		}
+	}
+
+	// Strictly local domain-fronting check: warn if any service points at local Traefik's
+	// general websecure entrypoint (:443) instead of sublet-internal (127.0.0.1:18443).
+	websecurePort := d.localTraefikWebsecurePort()
+	localIPs, _ := d.LocalAddrs()
+	var frontingWarnings []string
+	for _, svc := range cfg.ResolvedServices() {
+		host, portStr, splitErr := net.SplitHostPort(svc.Target)
+		if splitErr != nil {
+			continue
+		}
+		port, convErr := strconv.Atoi(portStr)
+		if convErr != nil || port != websecurePort {
+			continue
+		}
+		if d.isLocalHost(host, localIPs) {
+			frontingWarnings = append(frontingWarnings, fmt.Sprintf("%s (%s)", svc.Name, svc.Target))
+		}
+	}
+	if len(frontingWarnings) > 0 {
+		return CheckResult{
+			Name:    "egress-allowlist",
+			Status:  StatusWarn,
+			Message: fmt.Sprintf("service(s) %s target local Traefik general :%d entrypoint (wildcard-cert domain-fronting risk)", strings.Join(frontingWarnings, ", "), websecurePort),
+			Hint:    fmt.Sprintf("set `[ingress] internal_egress = true` on the target app and point target at %s (%s)", egress.DefaultInternalEntryPointAddr, egress.DefaultInternalEntryPointName),
+		}
+	}
+
+	return CheckResult{
+		Name:    "egress-allowlist",
+		Status:  StatusOK,
+		Message: fmt.Sprintf("sublet-egress.service active (%d service(s) configured)", len(cfg.Services)),
+	}
+}

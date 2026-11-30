@@ -11,6 +11,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/build"
+	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
@@ -53,12 +55,12 @@ type Result struct {
 
 // Engine reconciles Quadlets, Traefik routes, secrets, and systemd lifecycle for deploys.
 type Engine struct {
-	Store            *state.Store
-	Traefik          *traefik.Writer
-	Telemetry        *telemetry.Store
-	Backend          backend.Backend
-	Runner           backend.Runner
-	Secrets          *secrets.Manager
+	Store              *state.Store
+	Traefik            *traefik.Writer
+	Telemetry          *telemetry.Store
+	Backend            backend.Backend
+	Runner             backend.Runner
+	Secrets            *secrets.Manager
 	HTTPClient         *http.Client
 	PollInterval       time.Duration
 	CutoverDelay       time.Duration // fallback wait after writing Traefik YAML if Traefik API is unavailable (default 1s; negative disables unless TraefikAPIURL is explicitly set)
@@ -66,6 +68,11 @@ type Engine struct {
 	CutoverSettleDelay time.Duration // short floor wait after Traefik API confirms target slot (default 100ms; negative disables)
 	HealthURLFunc      func(port int, healthPath string) string
 	OnDomainsChanged   func(ctx context.Context, app string, domains []string)
+	EgressConfigPath   string // optional host egress.toml path (empty disables; CLI sets egress.DefaultConfigPath)
+	EgressSocketDir    string // optional override for host UDS directory
+	EgressRootfsDir    string // optional override for sidecar empty rootfs
+	EgressSubletBin    string // optional override for static sublet binary
+	EgressUIDMapDir    string // optional override for uidmap.json dir (defaults to <Store.BaseDir>/egress)
 }
 
 const (
@@ -98,6 +105,7 @@ type deployPlan struct {
 	targetPort     int
 	volDir         string
 	routeCfg       traefik.RouteConfig
+	egressSpec     *egress.AppSidecarSpec
 	candidateUnits map[string]string
 	fullUnits      map[string]string
 	prevWebUnit    []byte // saved before overwriting in recreate mode for auto_rollback
@@ -264,6 +272,11 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 	}
 	ev.SlotTo = string(targetSlot)
 
+	egressSpec, err := e.loadEgressSpec(m.App)
+	if err != nil {
+		return nil, "egress", err
+	}
+
 	var logDir string
 	if e.Telemetry != nil {
 		var err error
@@ -271,7 +284,11 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		if err != nil {
 			return nil, "telemetry", err
 		}
-		for _, logFile := range quadlet.LogFiles(m, targetSlot) {
+		logFiles := quadlet.LogFiles(m, targetSlot)
+		if egressSpec != nil {
+			logFiles = append(logFiles, quadlet.EgressLogFile)
+		}
+		for _, logFile := range logFiles {
 			if _, err := e.Telemetry.EnsureAppLogFile(m.App, logFile); err != nil {
 				return nil, "telemetry", err
 			}
@@ -289,15 +306,19 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 
 	volDir := filepath.Join(e.Store.BaseDir(), "apps", m.App, "volumes")
 	renderOpts := quadlet.RenderOptions{
-		Manifest:   m,
-		Meta:       meta,
-		Backend:    e.Backend,
-		Image:      req.Image,
-		LocalImage: req.LocalImage,
-		Slot:       targetSlot,
-		HostPort:   targetPort,
-		VolumeDir:  volDir,
-		LogDir:     logDir,
+		Manifest:        m,
+		Meta:            meta,
+		Backend:         e.Backend,
+		Image:           req.Image,
+		LocalImage:      req.LocalImage,
+		Slot:            targetSlot,
+		HostPort:        targetPort,
+		VolumeDir:       volDir,
+		LogDir:          logDir,
+		EgressSpec:      egressSpec,
+		EgressSocketDir: e.EgressSocketDir,
+		EgressRootfsDir: e.EgressRootfsDir,
+		EgressSubletBin: e.EgressSubletBin,
 	}
 	candUnits, err := quadlet.RenderCandidate(renderOpts)
 	if err != nil {
@@ -329,6 +350,7 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		Slot:         targetSlot,
 		Domains:      m.Domains,
 		UpstreamPort: targetPort,
+		EntryPoints:  traefik.EntryPointsForIngress(m.Ingress.InternalEgress),
 		Retry:        strat == manifest.StrategyRecreate,
 		MaxBodyBytes: maxBody,
 		Maintenance:  meta.Maintenance,
@@ -347,6 +369,7 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		targetPort:     targetPort,
 		volDir:         volDir,
 		routeCfg:       routeCfg,
+		egressSpec:     egressSpec,
 		candidateUnits: candUnits,
 		fullUnits:      fullUnits,
 		prevWebUnit:    prevWebUnit,
@@ -367,6 +390,18 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 	}
 	ev.DaemonReloadMS = time.Since(reloadStart).Milliseconds()
 
+	if err := e.syncEgressUIDMap(p.egressSpec != nil); err != nil {
+		e.rollbackPreStart(ctx, p)
+		return "egress", fmt.Errorf("sync egress uidmap: %w", err)
+	}
+
+	if p.egressSpec != nil {
+		if err := e.resetAndStart(ctx, p.sd, "restart", quadlet.EgressServiceName(p.m.App)); err != nil {
+			e.rollbackPreStart(ctx, p)
+			return "egress", fmt.Errorf("start egress sidecar: %w", err)
+		}
+	}
+
 	for _, name := range slices.Sorted(maps.Keys(p.m.Addons)) {
 		if err := e.resetAndStart(ctx, p.sd, "start", quadlet.AddonServiceName(p.m.App, name)); err != nil {
 			e.rollbackPreStart(ctx, p)
@@ -376,7 +411,7 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 
 	if !p.m.Deploy.Release.IsZero() {
 		relStart := time.Now()
-		if err := e.runReleaseHook(ctx, p.m, p.meta, p.req.Image, p.volDir); err != nil {
+		if err := e.runReleaseHook(ctx, p.m, p.meta, p.req.Image, p.volDir, p.egressSpec != nil); err != nil {
 			ev.ReleaseHookMS = time.Since(relStart).Milliseconds()
 			e.rollbackPreStart(ctx, p)
 			return "release_hook", err
@@ -794,9 +829,50 @@ func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest
 	return nil
 }
 
-func (e *Engine) oneOffContainerArgs(m *manifest.Manifest, meta *state.Meta, image, volDir string, interactive bool, cmdArgs []string) []string {
+func (e *Engine) loadEgressSpec(app string) (*egress.AppSidecarSpec, error) {
+	if strings.TrimSpace(e.EgressConfigPath) == "" {
+		return nil, nil
+	}
+	cfg, err := egress.LoadConfig(e.EgressConfigPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return cfg.SpecForApp(app), nil
+}
+
+func (e *Engine) syncEgressUIDMap(required bool) error {
+	if e.Store == nil {
+		return nil
+	}
+	apps, err := e.Store.ListApps()
+	if err != nil {
+		if required {
+			return err
+		}
+		return nil
+	}
+	offsets := make(map[string]int, len(apps))
+	for _, a := range apps {
+		if a.UIDOffset >= 1 {
+			offsets[a.App] = a.UIDOffset
+		}
+	}
+	dir := cmp.Or(e.EgressUIDMapDir, filepath.Join(e.Store.BaseDir(), "egress"))
+	if err := egress.WriteUIDMap(dir, offsets); err != nil {
+		if required {
+			return err
+		}
+		return nil
+	}
+	return nil
+}
+
+func (e *Engine) oneOffContainerArgs(m *manifest.Manifest, meta *state.Meta, image, volDir string, interactive, hasEgress bool, cmdArgs []string) []string {
 	uidMap := fmt.Sprintf("0:%d:%d", meta.UIDOffset, backend.UIDSliceSize)
-	networkArg := e.Backend.PodmanNetworkArg(m.App, m.IsMultiContainer())
+	networkArg := e.Backend.PodmanNetworkArg(m.App, m.IsMultiContainer() || hasEgress)
 
 	args := []string{"run", "--rm"}
 	if interactive {
@@ -822,7 +898,7 @@ func (e *Engine) oneOffContainerArgs(m *manifest.Manifest, meta *state.Meta, ima
 	return args
 }
 
-func (e *Engine) runReleaseHook(ctx context.Context, m *manifest.Manifest, meta *state.Meta, image, volDir string) error {
+func (e *Engine) runReleaseHook(ctx context.Context, m *manifest.Manifest, meta *state.Meta, image, volDir string, hasEgress bool) error {
 	timeout := m.DeployTimeoutDuration()
 	hookCtx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("deploy.release timed out after %s", timeout))
 	defer cancel()
@@ -831,7 +907,7 @@ func (e *Engine) runReleaseHook(ctx context.Context, m *manifest.Manifest, meta 
 	_, _ = rand.Read(nonce[:])
 	ctrName := fmt.Sprintf("app_%s_release_%s", m.App, hex.EncodeToString(nonce[:]))
 
-	baseArgs := e.oneOffContainerArgs(m, meta, image, volDir, false, m.Deploy.Release.ExecArgv())
+	baseArgs := e.oneOffContainerArgs(m, meta, image, volDir, false, hasEgress, m.Deploy.Release.ExecArgv())
 	// Insert --name and --entrypoint "" right after `run --rm` so ENTRYPOINT images don't
 	// swallow `sh -c` and timed-out hooks can be force-removed cleanly.
 	args := make([]string, 0, len(baseArgs)+4)
@@ -839,7 +915,7 @@ func (e *Engine) runReleaseHook(ctx context.Context, m *manifest.Manifest, meta 
 	args = append(args, "--name", ctrName, "--entrypoint", "")
 	args = append(args, baseArgs[2:]...)
 
-	cmd := e.Backend.ReleaseRunCmd(m.App, ctrName, m.IsMultiContainer(), m.Resources.Memory, m.Resources.CPU, args)
+	cmd := e.Backend.ReleaseRunCmd(m.App, ctrName, m.IsMultiContainer() || hasEgress, m.Resources.Memory, m.Resources.CPU, args)
 	if _, err := e.Runner.Run(hookCtx, cmd); err != nil {
 		if hookCtx.Err() != nil {
 			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)

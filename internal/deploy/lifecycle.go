@@ -90,6 +90,7 @@ func (e *Engine) SetMaintenance(ctx context.Context, app string, on bool) error 
 			Slot:         meta.ActiveSlot,
 			Domains:      m.Domains,
 			UpstreamPort: meta.ActivePort(),
+			EntryPoints:  traefik.EntryPointsForIngress(m.Ingress.InternalEgress),
 			Retry:        m.EffectiveStrategy() == manifest.StrategyRecreate,
 			MaxBodyBytes: maxBody,
 			Maintenance:  on,
@@ -148,6 +149,11 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 		if rawUnit, uErr := quadlet.ReadUnit(sd.UnitDir, quadlet.WebUnitFile(m.App, meta.ActiveSlot)); uErr != nil || len(rawUnit) == 0 {
 			return fmt.Errorf("app %q has no active web unit (%s) on disk; redeploy a fix or run `sublet rollback %s`", app, quadlet.WebUnitFile(m.App, meta.ActiveSlot), app)
 		}
+		if egUnit, egErr := quadlet.ReadUnit(sd.UnitDir, quadlet.EgressUnitFile(m.App)); egErr == nil && len(egUnit) > 0 {
+			if err := e.resetAndStart(ctx, sd, "start", quadlet.EgressServiceName(m.App)); err != nil {
+				return fmt.Errorf("start egress sidecar: %w", err)
+			}
+		}
 		for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
 			if err := e.resetAndStart(ctx, sd, "start", quadlet.AddonServiceName(m.App, name)); err != nil {
 				return fmt.Errorf("start addon %q: %w", name, err)
@@ -174,6 +180,7 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 			Slot:         meta.ActiveSlot,
 			Domains:      m.Domains,
 			UpstreamPort: meta.ActivePort(),
+			EntryPoints:  traefik.EntryPointsForIngress(m.Ingress.InternalEgress),
 			Retry:        m.EffectiveStrategy() == manifest.StrategyRecreate,
 			MaxBodyBytes: maxBody,
 			Maintenance:  meta.Maintenance,

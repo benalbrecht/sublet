@@ -1,0 +1,24 @@
+[Unit]
+Description=Sublet Per-App Egress Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sublet-egress
+Group=sublet-egress
+RuntimeDirectory=sublet-egress
+RuntimeDirectoryMode=0711
+ExecStart=/usr/bin/sublet _egress-daemon --config /etc/sublet/egress.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/sublet /etc/subuid /srv/sublet/egress
+
+[Install]
+WantedBy=multi-user.target

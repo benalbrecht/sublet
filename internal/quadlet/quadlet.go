@@ -13,6 +13,7 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/validate"
@@ -60,6 +61,8 @@ func ParseUnitFile(filename string) (UnitMeta, bool) {
 		return UnitMeta{App: app, Role: "net", Ext: ext}, true
 	case tail == "net-network" && ext == ".service":
 		return UnitMeta{App: app, Role: "net", Ext: ext}, true
+	case tail == "egress" && (ext == ".container" || ext == ".service"):
+		return UnitMeta{App: app, Role: "egress", Ext: ext}, true
 	case strings.HasPrefix(tail, "web-"):
 		slot := state.Slot(strings.TrimPrefix(tail, "web-"))
 		if !slot.Valid() || (ext != ".container" && ext != ".service") {
@@ -114,17 +117,29 @@ func SystemdUnitFromFile(filename string) (unitName string, isTimer bool, ok boo
 
 // RenderOptions supplies all inputs needed to deterministically generate Quadlet units for an app.
 type RenderOptions struct {
-	Manifest   *manifest.Manifest
-	Meta       *state.Meta
-	Backend    backend.Backend
-	Image      string     // e.g. "localhost/sublet-myapp:<sha>" or "ghcr.io/..."
-	LocalImage bool       // emits Pull=never when true
-	Slot       state.Slot // SlotBlue or SlotGreen
-	HostPort   int        // 127.0.0.1:<HostPort> -> web.port
-	VolumeDir  string     // host directory containing <volName>/ dirs (e.g. /srv/sublet/apps/<app>/volumes)
-	LogDir     string     // optional host directory for k8s-file logs (e.g. /srv/sublet/telemetry/apps/<app>)
-	LogMaxSize string     // optional max-size for k8s-file logs (defaults to "10mb")
+	Manifest        *manifest.Manifest
+	Meta            *state.Meta
+	Backend         backend.Backend
+	Image           string                 // e.g. "localhost/sublet-myapp:<sha>" or "ghcr.io/..."
+	LocalImage      bool                   // emits Pull=never when true
+	Slot            state.Slot             // SlotBlue or SlotGreen
+	HostPort        int                    // 127.0.0.1:<HostPort> -> web.port
+	VolumeDir       string                 // host directory containing <volName>/ dirs (e.g. /srv/sublet/apps/<app>/volumes)
+	LogDir          string                 // optional host directory for k8s-file logs (e.g. /srv/sublet/telemetry/apps/<app>)
+	LogMaxSize      string                 // optional max-size for k8s-file logs (defaults to "10mb")
+	EgressSpec      *egress.AppSidecarSpec // optional host-authorized egress sidecar spec
+	EgressSocketDir string                 // optional override for host UDS directory (defaults to egress.DefaultSocketDir)
+	EgressRootfsDir string                 // optional override for sidecar empty rootfs (defaults to egress.DefaultRootfsDir)
+	EgressSubletBin string                 // optional override for static sublet binary (defaults to egress.DefaultSubletBin)
 }
+
+// HasEgress reports whether RenderOptions includes a host-authorized egress sidecar.
+func (o RenderOptions) HasEgress() bool {
+	return o.EgressSpec != nil && len(o.EgressSpec.Routes) > 0
+}
+
+// EgressLogFile is the deterministic k8s-file log filename for an app's egress sidecar.
+const EgressLogFile = "egress.log"
 
 // LogFiles returns all deterministic k8s-file log filenames rendered for m and slot.
 func LogFiles(m *manifest.Manifest, slot state.Slot) []string {
@@ -143,6 +158,12 @@ func LogFiles(m *manifest.Manifest, slot state.Slot) []string {
 
 // NetworkUnitFile returns the Quadlet filename for a multi-container app's network.
 func NetworkUnitFile(app string) string { return fmt.Sprintf("app_%s_net.network", app) }
+
+// EgressUnitFile returns the Quadlet filename for an app's egress sidecar container.
+func EgressUnitFile(app string) string { return fmt.Sprintf("app_%s_egress.container", app) }
+
+// EgressServiceName returns the generated systemd service name for an app's egress sidecar.
+func EgressServiceName(app string) string { return fmt.Sprintf("app_%s_egress.service", app) }
 
 // WebUnitFile returns the Quadlet filename for a web slot.
 func WebUnitFile(app string, slot state.Slot) string {
@@ -184,7 +205,7 @@ func CronTimerName(app, name string) string {
 	return fmt.Sprintf("app_%s_cron-%s.timer", app, name)
 }
 
-// RenderCandidate generates only the pre-cutover units (network, addons, candidate web slot)
+// RenderCandidate generates only the pre-cutover units (network, egress sidecar, addons, candidate web slot)
 // so a failing blue/green candidate never overwrites running workers or cron units on disk.
 func RenderCandidate(opts RenderOptions) (map[string]string, error) {
 	if err := validateRenderOptions(opts); err != nil {
@@ -192,7 +213,8 @@ func RenderCandidate(opts RenderOptions) (map[string]string, error) {
 	}
 	m := opts.Manifest
 	units := make(map[string]string)
-	multi := m.IsMultiContainer()
+	hasEgress := opts.HasEgress()
+	multi := m.IsMultiContainer() || hasEgress
 	if multi {
 		units[NetworkUnitFile(m.App)] = renderNetwork(m.App)
 	}
@@ -201,6 +223,14 @@ func RenderCandidate(opts RenderOptions) (map[string]string, error) {
 	netLines := opts.Backend.NetworkDirectives(m.App, multi)
 	addonNames := slices.Sorted(maps.Keys(m.Addons))
 	workerNames := slices.Sorted(maps.Keys(m.Workers))
+
+	if hasEgress {
+		egUnit, err := renderEgress(opts, uidMap, netLines)
+		if err != nil {
+			return nil, err
+		}
+		units[EgressUnitFile(m.App)] = egUnit
+	}
 
 	for _, name := range addonNames {
 		addon := m.Addons[name]
@@ -226,7 +256,7 @@ func RenderSupporting(opts RenderOptions) (map[string]string, error) {
 	}
 	m := opts.Manifest
 	units := make(map[string]string)
-	multi := m.IsMultiContainer()
+	multi := m.IsMultiContainer() || opts.HasEgress()
 	uidMap := fmt.Sprintf("0:%d:%d", opts.Meta.UIDOffset, backend.UIDSliceSize)
 	netLines := opts.Backend.NetworkDirectives(m.App, multi)
 	addonNames := slices.Sorted(maps.Keys(m.Addons))
@@ -328,6 +358,23 @@ func (w *systemdWriter) kv(key, val string) {
 	fmt.Fprintf(&w.b, "%s=%s\n", key, escapePercent(val))
 }
 
+// kvNoSpecifier writes a validated systemd directive whose value does not undergo
+// systemd '%' specifier expansion (such as CPUQuota=50% or MemoryMax=50%).
+func (w *systemdWriter) kvNoSpecifier(key, val string) {
+	if w.err != nil {
+		return
+	}
+	if err := validate.NoControlChars(val); err != nil {
+		w.err = fmt.Errorf("systemd %s: %w", key, err)
+		return
+	}
+	if strings.HasSuffix(val, `\`) {
+		w.err = fmt.Errorf("systemd %s: trailing backslash disallowed (line continuation)", key)
+		return
+	}
+	fmt.Fprintf(&w.b, "%s=%s\n", key, val)
+}
+
 func (w *systemdWriter) env(key, val string) {
 	if w.err != nil {
 		return
@@ -381,6 +428,64 @@ func renderNetwork(app string) string {
 	return out
 }
 
+func renderEgress(opts RenderOptions, uidMap string, netLines []string) (string, error) {
+	m := opts.Manifest
+	spec := opts.EgressSpec
+	sockDir := cmp.Or(opts.EgressSocketDir, egress.DefaultSocketDir)
+	rootfsDir := cmp.Or(opts.EgressRootfsDir, egress.DefaultRootfsDir)
+	subletBin := cmp.Or(opts.EgressSubletBin, egress.DefaultSubletBin)
+
+	argv := make([]string, 0, 2+len(spec.Routes)*2)
+	argv = append(argv, "/sublet", "_egress-sidecar")
+	for _, r := range spec.Routes {
+		argv = append(argv, "--route", fmt.Sprintf("%d=%s", r.Port, filepath.Join(egress.ContainerSocketDir, r.SocketName)))
+	}
+	epRaw, err := json.Marshal(argv)
+	if err != nil {
+		return "", fmt.Errorf("encode egress entrypoint: %w", err)
+	}
+
+	var w systemdWriter
+	w.section("Unit")
+	w.kv("Description", fmt.Sprintf("Sublet egress sidecar (%s)", m.App))
+	w.kv("After", "network-online.target")
+
+	w.section("Container")
+	w.kv("Rootfs", rootfsDir)
+	w.kv("ReadOnly", "true")
+	w.kv("NoNewPrivileges", "true")
+	w.kv("DropCapability", "ALL")
+	w.kv("AddCapability", "NET_BIND_SERVICE")
+	w.kv("UIDMap", uidMap)
+	w.kv("GIDMap", uidMap)
+	for _, nl := range netLines {
+		w.raw(nl)
+	}
+	for _, alias := range spec.Aliases {
+		w.kv("NetworkAlias", alias)
+	}
+	w.kv("Volume", subletBin+":/sublet:ro")
+	for _, sock := range spec.Sockets {
+		w.kv("Volume", fmt.Sprintf("%s:%s:rw", filepath.Join(sockDir, sock), filepath.Join(egress.ContainerSocketDir, sock)))
+	}
+	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, EgressLogFile)
+	w.kv("Entrypoint", string(epRaw))
+
+	w.section("Service")
+	w.kv("Restart", "always")
+	w.kv("RestartSec", "1s")
+	w.kv("SuccessExitStatus", "143")
+	if opts.LogDir != "" {
+		w.kv("UMask", "0027")
+	}
+	w.kvNoSpecifier("MemoryMax", "128M")
+	w.kvNoSpecifier("CPUQuota", "50%")
+
+	w.section("Install")
+	w.kv("WantedBy", "default.target")
+	return w.result()
+}
+
 func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames, workerNames []string) (string, error) {
 	m := opts.Manifest
 	var w systemdWriter
@@ -388,6 +493,11 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames, workerNa
 	w.kv("Description", fmt.Sprintf("Sublet web (%s/%s)", m.App, opts.Slot))
 	after := []string{"network-online.target"}
 	var wants []string
+	if opts.HasEgress() {
+		egSvc := EgressServiceName(m.App)
+		after = append(after, egSvc)
+		wants = append(wants, egSvc)
+	}
 	for _, a := range addonNames {
 		svc := AddonServiceName(m.App, a)
 		after = append(after, svc)
@@ -473,6 +583,11 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 	w.kv("PartOf", WebServiceName(m.App, opts.Slot))
 	after := []string{"network-online.target"}
 	var wants []string
+	if opts.HasEgress() {
+		egSvc := EgressServiceName(m.App)
+		after = append(after, egSvc)
+		wants = append(wants, egSvc)
+	}
 	for _, a := range addonNames {
 		svc := AddonServiceName(m.App, a)
 		after = append(after, svc)
@@ -515,6 +630,11 @@ func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig,
 	w.kv("Description", fmt.Sprintf("Sublet cron (%s/%s)", m.App, name))
 	after := []string{"network-online.target"}
 	var wants []string
+	if opts.HasEgress() {
+		egSvc := EgressServiceName(m.App)
+		after = append(after, egSvc)
+		wants = append(wants, egSvc)
+	}
 	for _, a := range addonNames {
 		svc := AddonServiceName(m.App, a)
 		after = append(after, svc)
@@ -602,10 +722,10 @@ func writeCommand(w *systemdWriter, cmd manifest.Command) {
 
 func writeResources(w *systemdWriter, res manifest.ResourceConfig) {
 	if res.Memory != "" {
-		w.kv("MemoryMax", res.Memory)
+		w.kvNoSpecifier("MemoryMax", res.Memory)
 	}
 	if res.CPU != "" {
-		w.kv("CPUQuota", res.CPU)
+		w.kvNoSpecifier("CPUQuota", res.CPU)
 	}
 }
 

@@ -96,7 +96,8 @@ type AddonConfig struct {
 }
 
 type IngressConfig struct {
-	MaxBodySize string `toml:"max_body_size"`
+	MaxBodySize    string `toml:"max_body_size"`
+	InternalEgress bool   `toml:"internal_egress"`
 }
 
 // VolumeMount is a parsed "<name>:<container_path>[:uid=U,gid=G]" specification.

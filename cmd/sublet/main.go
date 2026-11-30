@@ -5,9 +5,11 @@ import (
 	"cmp"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -24,6 +26,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/build"
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/doctor"
+	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/mcp"
 	"github.com/benalbrecht/sublet/internal/prune"
@@ -61,6 +64,7 @@ type cli struct {
 	httpClient       *http.Client
 	healthURLFunc    func(port int, healthPath string) string
 	cutoverDelay     time.Duration
+	egressConfigPath string
 }
 
 func defaultCLI() *cli {
@@ -80,8 +84,9 @@ func defaultCLI() *cli {
 			doc := &doctor.Doctor{BaseDir: baseDir}
 			return doc.Run(ctx)
 		},
-		gitSHADetector: detectGitSHA,
-		homeDir:        os.UserHomeDir,
+		gitSHADetector:   detectGitSHA,
+		homeDir:          os.UserHomeDir,
+		egressConfigPath: cmp.Or(os.Getenv("SUBLET_EGRESS_CONFIG"), egress.DefaultConfigPath),
 	}
 	c.passthrough = c.runPassthrough
 	c.onDomainsChanged = c.runDomainHookIfPresent
@@ -155,6 +160,12 @@ func (c *cli) run(ctx context.Context, args []string) error {
 		return c.runInternalPrune(ctx, args[1:])
 	case "_server":
 		return c.runInternalServer(ctx, args[1:])
+	case "_egress-daemon":
+		return c.runInternalEgressDaemon(ctx, args[1:])
+	case "_egress-sidecar":
+		return c.runInternalEgressSidecar(ctx, args[1:])
+	case "egress":
+		return c.runEgress(args[1:])
 	case "doctor":
 		return c.runDoctor(ctx, args[1:])
 	default:
@@ -213,6 +224,7 @@ func (c *cli) openEngine(baseDir string) (*deploy.Engine, func(), error) {
 		HealthURLFunc:    c.healthURLFunc,
 		CutoverDelay:     c.cutoverDelay,
 		OnDomainsChanged: c.onDomainsChanged,
+		EgressConfigPath: c.egressConfigPath,
 	}
 	cleanup := func() {
 		_ = tel.Close()
@@ -1288,6 +1300,115 @@ func (c *cli) runDoctor(ctx context.Context, args []string) error {
 	return nil
 }
 
+func (c *cli) runEgress(args []string) error {
+	if len(args) == 0 || args[0] != "ls" {
+		return fmt.Errorf("usage: sublet egress ls [--config <path>]")
+	}
+	fs := c.newFlagSet("egress ls")
+	defaultCfg := cmp.Or(c.egressConfigPath, egress.DefaultConfigPath)
+	cfgPath := fs.String("config", defaultCfg, "path to egress.toml")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	cfg, err := egress.LoadConfig(*cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintln(c.stdout, "No egress services configured.")
+			return nil
+		}
+		return err
+	}
+	svcs := cfg.ResolvedServices()
+	if len(svcs) == 0 {
+		fmt.Fprintln(c.stdout, "No egress services configured.")
+		return nil
+	}
+	fmt.Fprintf(c.stdout, "%-16s %-5s %-24s %-6s %-22s %-24s %s\n", "SERVICE", "MODE", "ALIAS", "PORT", "TARGET", "SNI", "ALLOW_APPS")
+	for _, s := range svcs {
+		mode := "tcp"
+		sni := "-"
+		if s.IsTLS() {
+			mode = "tls"
+			sni = strings.Join(s.SNI, ",")
+		}
+		fmt.Fprintf(c.stdout, "%-16s %-5s %-24s %-6d %-22s %-24s %s\n",
+			s.Name, mode, s.Alias, s.Port, s.Target, sni, strings.Join(s.AllowApps, ","))
+	}
+	return nil
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+func (c *cli) runInternalEgressDaemon(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("_egress-daemon")
+	cfgPath := fs.String("config", egress.DefaultConfigPath, "path to egress.toml")
+	sockDir := fs.String("socket-dir", egress.DefaultSocketDir, "directory for host UDS listeners")
+	uidMapDir := fs.String("uidmap-dir", egress.DefaultUIDMapDir, "directory containing uidmap.json")
+	subuidPath := fs.String("subuid", "/etc/subuid", "path to /etc/subuid")
+	runtimeUser := fs.String("runtime-user", "sublet-runtime", "runtime account name in /etc/subuid")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	subuidStart, err := egress.ParseRuntimeSubUIDStart(*subuidPath, *runtimeUser)
+	if err != nil {
+		return err
+	}
+	resolver := egress.NewUIDResolver(subuidStart, *uidMapDir)
+	_ = resolver.Refresh()
+
+	logger := slog.New(slog.NewTextHandler(c.stderr, nil))
+	d := &egress.Daemon{
+		ConfigPath: *cfgPath,
+		SocketDir:  *sockDir,
+		ResolveUID: resolver.Lookup,
+		Logger:     logger,
+	}
+
+	sighup := make(chan os.Signal, 1)
+	signal.Notify(sighup, syscall.SIGHUP)
+	defer signal.Stop(sighup)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sighup:
+				if err := d.Reload(ctx); err != nil {
+					logger.Error("egress reload failed (keeping previous policy)", "err", err)
+				}
+			}
+		}
+	}()
+
+	return d.Run(ctx)
+}
+
+func (c *cli) runInternalEgressSidecar(ctx context.Context, args []string) error {
+	fs := c.newFlagSet("_egress-sidecar")
+	var rawRoutes stringSliceFlag
+	fs.Var(&rawRoutes, "route", "TCP-to-UDS route mapping (<port>=<socket_path>), repeatable")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	bindings := make([]egress.SidecarBinding, 0, len(rawRoutes))
+	for _, r := range rawRoutes {
+		b, err := egress.ParseSidecarBinding(r)
+		if err != nil {
+			return err
+		}
+		bindings = append(bindings, b)
+	}
+	logger := slog.New(slog.NewTextHandler(c.stderr, nil))
+	return egress.RunSidecar(ctx, bindings, logger)
+}
+
 func (c *cli) printUsage() {
 	fmt.Fprintln(c.stdout, `sublet — rootless-first Podman PaaS engine
 
@@ -1303,6 +1424,7 @@ Commands:
   exec         Execute a command inside a running app container
   run          Run an isolated one-off command in an app's image/env/volumes
   status       Show deployed apps, active slots, and ports
+  egress       Inspect host-authorized internal egress services (ls)
   history      Show canonical deploy wide events (--json for agents)
   logs         Read container k8s-file logs for an app
   rm           Stop and remove an app (--purge-data to delete volumes)
