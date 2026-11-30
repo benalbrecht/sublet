@@ -406,9 +406,9 @@ func expectedQuadletServices(units map[string]string) []string {
 }
 
 func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
-	// Pre-validate all rendered Quadlets for this app in an isolated QUADLET_UNIT_DIRS
-	// dry-run before writing anything to disk or reloading systemd.
-	if err := e.Backend.ValidateQuadlets(ctx, p.candidateUnits, expectedQuadletServices(p.candidateUnits)); err != nil {
+	// Pre-validate the complete target unit set (web, egress, addons, workers, cron) in an
+	// isolated QUADLET_UNIT_DIRS dry-run before writing anything to disk or cutting over traffic.
+	if err := e.Backend.ValidateQuadlets(ctx, p.fullUnits, expectedQuadletServices(p.fullUnits)); err != nil {
 		return "quadlet", err
 	}
 
@@ -915,38 +915,6 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 
 type imageUIDGID struct{ uid, gid int }
 
-// addonOnlyVolumeImages maps volume names used exclusively by addons (never web/workers/cron)
-// to their owning addon's image so addon volumes never inherit the web image's UID/GID.
-func addonOnlyVolumeImages(m *manifest.Manifest) map[string]string {
-	appVols := make(map[string]struct{})
-	for _, vm := range m.Web.ParsedVolumes {
-		appVols[vm.Name] = struct{}{}
-	}
-	for _, wk := range m.Workers {
-		for _, vm := range wk.ParsedVolumes {
-			appVols[vm.Name] = struct{}{}
-		}
-	}
-	for _, c := range m.Cron {
-		for _, vm := range c.ParsedVolumes {
-			appVols[vm.Name] = struct{}{}
-		}
-	}
-	addonVolImage := make(map[string]string)
-	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
-		addon := m.Addons[name]
-		for _, vm := range addon.ParsedVolumes {
-			if _, sharedWithApp := appVols[vm.Name]; sharedWithApp {
-				continue
-			}
-			if _, seen := addonVolImage[vm.Name]; !seen {
-				addonVolImage[vm.Name] = addon.Image
-			}
-		}
-	}
-	return addonVolImage
-}
-
 func (e *Engine) resolveVolumeOwner(ctx context.Context, vm manifest.VolumeMount, imgUID, imgGID int, addonVolImage map[string]string, inspectedAddons map[string]imageUIDGID) (int, int) {
 	uid, gid := imgUID, imgGID
 	if addonImg, isAddonOnly := addonVolImage[vm.Name]; isAddonOnly {
@@ -973,7 +941,7 @@ func (e *Engine) resolveVolumeOwner(ctx context.Context, vm manifest.VolumeMount
 }
 
 func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, meta *state.Meta, imgUID, imgGID int) error {
-	addonVolImage := addonOnlyVolumeImages(m)
+	addonVolImage := m.AddonOnlyVolumeImages()
 	inspectedAddons := make(map[string]imageUIDGID)
 
 	for _, vm := range m.AllUniqueVolumes() {

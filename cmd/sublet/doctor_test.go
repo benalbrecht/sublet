@@ -24,10 +24,21 @@ func (f *doctorFakeSSH) Run(_ context.Context, target string, _ io.Reader, args 
 
 func TestDoctorRemoteHostAndFixCLI(t *testing.T) {
 	c, baseDir, _, stdout, _ := newTestCLI(t)
-	remoteReport, err := json.Marshal(doctor.Report{
+	runtimeReport, err := json.Marshal(doctor.Report{
 		Checks: []doctor.CheckResult{
 			{Name: "nftables-egress", Status: doctor.StatusWarn, Message: "run as root"},
+			{Name: "probe-linger", Status: doctor.StatusOK, Message: "runtime bus ok"},
 			{Name: "probe-egress-block", Status: doctor.StatusOK, Message: "rejected"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	builderReport, err := json.Marshal(doctor.Report{
+		Checks: []doctor.CheckResult{
+			{Name: "storage-builder", Status: doctor.StatusOK, Message: "native overlayfs"},
+			{Name: "probe-linger-builder", Status: doctor.StatusOK, Message: "builder bus ok"},
+			{Name: "probe-podman-builder", Status: doctor.StatusOK, Message: "builder unshare ok"},
 		},
 	})
 	if err != nil {
@@ -36,12 +47,12 @@ func TestDoctorRemoteHostAndFixCLI(t *testing.T) {
 	c.sshFactory = func(_ int) sshRunner {
 		return &doctorFakeSSH{
 			responses: map[string]backend.Result{
-				"sublet-builder@paas.example.com sublet version":                                     {Stdout: "sublet " + version + "\n"},
-				"sublet-builder@paas.example.com rsync --version":                                    {Stdout: "rsync 3.4\n"},
-				"sublet-runtime@paas.example.com sublet version":                                     {Stdout: "sublet " + version + "\n"},
-				"sublet-runtime@paas.example.com rsync --version":                                    {Stdout: "rsync 3.4\n"},
-				"sublet-runtime@paas.example.com sublet doctor --dir " + baseDir + " --json --probe": {Stdout: string(remoteReport) + "\n"},
-				"sublet-builder@paas.example.com podman unshare true":                                {},
+				"sublet-builder@paas.example.com sublet version":                                                     {Stdout: "sublet " + version + "\n"},
+				"sublet-builder@paas.example.com rsync --version":                                                    {Stdout: "rsync 3.4\n"},
+				"sublet-runtime@paas.example.com sublet version":                                                     {Stdout: "sublet " + version + "\n"},
+				"sublet-runtime@paas.example.com rsync --version":                                                    {Stdout: "rsync 3.4\n"},
+				"sublet-runtime@paas.example.com sublet doctor --dir " + baseDir + " --scope runtime --json --probe": {Stdout: string(runtimeReport) + "\n"},
+				"sublet-builder@paas.example.com sublet doctor --dir " + baseDir + " --scope builder --json --probe": {Stdout: string(builderReport) + "\n"},
 			},
 			errs: map[string]error{},
 		}
@@ -58,7 +69,7 @@ func TestDoctorRemoteHostAndFixCLI(t *testing.T) {
 	for _, chk := range got.Checks {
 		seen[chk.Name] = chk.Status
 	}
-	for _, want := range []string{"ssh-builder", "ssh-runtime", "version-parity", "probe-egress-block", "remote-probe-builder"} {
+	for _, want := range []string{"ssh-builder", "ssh-runtime", "version-parity", "probe-linger", "probe-egress-block", "probe-linger-builder", "probe-podman-builder"} {
 		if seen[want] != doctor.StatusOK {
 			t.Errorf("check %q = %q, want ok (all: %+v)", want, seen[want], got.Checks)
 		}

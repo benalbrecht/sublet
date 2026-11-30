@@ -194,6 +194,38 @@ func TestDoctorLiveProbesRootAndUnprivileged(t *testing.T) {
 	if c, _ := checkByName(repUnpriv, "probe-podman"); c.Status != StatusWarn {
 		t.Errorf("expected cross-user builder podman probe to warn when unprivileged, got %+v", c)
 	}
+
+	// Scope=runtime as sublet-runtime (1001): zero cross-user builder warnings!
+	d.Scope = "runtime"
+	repRT := d.Run(t.Context())
+	if c, _ := checkByName(repRT, "probe-linger"); c.Status != StatusOK {
+		t.Errorf("scope=runtime probe-linger = %+v, want ok", c)
+	}
+	if c, _ := checkByName(repRT, "probe-podman"); c.Status != StatusOK {
+		t.Errorf("scope=runtime probe-podman = %+v, want ok", c)
+	}
+
+	// Scope=builder as sublet-builder (1002): verifies builder storage + linger + podman natively.
+	d.Scope = "builder"
+	d.CurrentUID = func() int { return 1002 }
+	d.Runner = &fakeDoctorRunner{
+		results: map[string]backend.Result{
+			"systemctl is-active user@1002.service": {Stdout: "active\n"},
+			"systemctl --user is-system-running":    {Stdout: "running\n"},
+			"podman unshare true":                   {},
+			"podman info --format json":             {Stdout: `{"store":{"graphDriverName":"overlay","graphStatus":{"Native Overlay Diff":"true"}}}`},
+		},
+		errs: map[string]error{},
+	}
+	repBld := d.Run(t.Context())
+	if !repBld.OK() {
+		t.Fatalf("scope=builder failed: %+v", repBld.Checks)
+	}
+	for _, want := range []string{"storage-builder", "probe-linger-builder", "probe-podman-builder"} {
+		if c, ok := checkByName(repBld, want); !ok || c.Status != StatusOK {
+			t.Errorf("scope=builder %q = %+v, want ok", want, c)
+		}
+	}
 }
 
 func TestDoctorFixGuardsRootSymlinkAndGroupNote(t *testing.T) {
