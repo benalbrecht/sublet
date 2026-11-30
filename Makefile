@@ -16,7 +16,7 @@ SOAK_DURATION    ?= 2m
 SOAK_HEGEL_CASES ?= 3
 SOAK_HEGEL_STEPS ?= 6
 
-.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak vm-sync vm-install-deb vm-test vm-test-lifecycle vm-soak clean
+.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak vm-sync vm-install-deb vm-test vm-test-client vm-test-lifecycle vm-soak clean
 
 ## Compile all Go packages for the current host.
 build:
@@ -131,6 +131,10 @@ vm-install-deb: debs
 ## Run build, vet, and all test tiers on the Debian 13 test VM.
 vm-test: vm-sync
 	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && cd $(VM_DIR) && make build vet test-unit test-podman test-isolation'
+
+## Run local client (macOS/Linux) -> Debian 13 VM real SSH/rsync E2E tests (`--host` doctor, deploy, cutover, diagnose).
+vm-test-client:
+	SUBLET_VM=$(SUBLET_VM) $(GO) test -count=1 -v -race -tags=client_e2e ./test/client/...
 
 ## Run v1->v2 .deb upgrade, nftables restart/reload, and full reboot lifecycle E2E test on the Debian 13 VM.
 vm-test-lifecycle:
