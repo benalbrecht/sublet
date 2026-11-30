@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1100,5 +1101,69 @@ allow_apps = ["client", "keycloak"]
 	}
 	if strings.Contains(string(uidMapAfter), `"client"`) {
 		t.Fatalf("removed app still in uidmap.json:\n%s", uidMapAfter)
+	}
+}
+
+func TestConcurrentEgressDeployAndPurgeNoLockDeadlock(t *testing.T) {
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, _, _ := newTestEngine(t, fr, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	}))
+	egCfg := filepath.Join(t.TempDir(), "egress.toml")
+	if err := os.WriteFile(egCfg, []byte(`
+[services.keycloak]
+target     = "127.0.0.1:17443"
+sni        = ["auth.example.com"]
+alias      = "auth.example.com"
+port       = 443
+allow_apps = ["raceapp"]
+`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	eng.EgressConfigPath = egCfg
+
+	raw := []byte("app = \"raceapp\"\ndomains = [\"race.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	// Initial deploy, then remove uidmap.json to exercise upgraded-host backfill before app.lock.
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "localhost/sublet-raceapp:v0", LocalImage: true}); err != nil {
+		t.Fatalf("initial deploy: %v", err)
+	}
+	uidMapPath := filepath.Join(eng.Store.BaseDir(), "egress", "uidmap.json")
+	if err := os.Remove(uidMapPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "localhost/sublet-raceapp:v1", LocalImage: true}); err != nil {
+		t.Fatalf("backfill deploy: %v", err)
+	}
+	if _, err := os.Stat(uidMapPath); err != nil {
+		t.Fatalf("expected uidmap.json backfilled before app.lock: %v", err)
+	}
+
+	// Hammer concurrent Deploy (with egress) and Remove(purgeData=true) on the same app.
+	// Any AB-BA lock inversion between .alloc.lock and app.lock will deadlock this test.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		for range 3 {
+			wg.Go(func() {
+				for range 8 {
+					_, _ = eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "localhost/sublet-raceapp:v2", LocalImage: true})
+				}
+			})
+		}
+		for range 2 {
+			wg.Go(func() {
+				for range 8 {
+					_ = eng.Remove(t.Context(), "raceapp", true)
+				}
+			})
+		}
+		wg.Wait()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("deadlock detected between concurrent egress Deploy and Remove --purge-data")
 	}
 }
