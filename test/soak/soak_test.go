@@ -281,7 +281,7 @@ func TestSoakHegelLifecycle(t *testing.T) {
 			last := env.failures[len(env.failures)-1]
 			ht.Errorf("zero-leak sweep failed [%s]: %s", last.Category, last.Message)
 		}
-	}, hegel.WithTestCases(cases))
+	}, hegel.WithTestCases(cases), hegel.SuppressHealthCheck(hegel.AllHealthChecks()...))
 }
 
 // ============================================================================

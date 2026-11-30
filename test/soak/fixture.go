@@ -283,11 +283,13 @@ func (e *soakEnv) buildFixtures(ctx context.Context) (*soakFixtures, error) {
 
 	fx := &soakFixtures{srcDir: srcDir}
 	var err1 error
-	fx.imageV1, err1 = e.buildAndPullImage(ctx, "soak-base", "v1", srcDir)
+	// Tag the shared pre-baked fixture images outside `localhost/sublet-*` so `sublet _prune --role runtime`
+	// never reclaims them after the 10-minute grace window (full `_build` chaos ops still exercise `localhost/sublet-*` pruning).
+	fx.imageV1, err1 = e.buildAndPullImage(ctx, "soak-base", "v1", "localhost/soak-fixture:v1", srcDir)
 	if err1 != nil {
 		return nil, fmt.Errorf("bake fixture v1: %w", err1)
 	}
-	fx.imageV2, err1 = e.buildAndPullImage(ctx, "soak-base", "v2", srcDir)
+	fx.imageV2, err1 = e.buildAndPullImage(ctx, "soak-base", "v2", "localhost/soak-fixture:v2", srcDir)
 	if err1 != nil {
 		return nil, fmt.Errorf("bake fixture v2: %w", err1)
 	}
@@ -296,7 +298,7 @@ func (e *soakEnv) buildFixtures(ctx context.Context) (*soakFixtures, error) {
 
 // buildAndPullImage runs the full sublet-builder -> /srv/sublet/oci-stage -> sublet-runtime handoff
 // and cleans up the ephemeral stage dir immediately.
-func (e *soakEnv) buildAndPullImage(ctx context.Context, app, tag, srcDir string) (string, error) {
+func (e *soakEnv) buildAndPullImage(ctx context.Context, app, tag, runtimeTag, srcDir string) (string, error) {
 	out, _, err := e.runAs(ctx, "sublet-builder", "", e.subletBin, "_build", "--app", app, "--tag", tag, "--src", srcDir)
 	if err != nil {
 		return "", fmt.Errorf("_build %s:%s: %w", app, tag, err)
@@ -318,10 +320,13 @@ func (e *soakEnv) buildAndPullImage(ctx context.Context, app, tag, srcDir string
 	}()
 
 	// Pull staged image into sublet-runtime's local store so pre-baked images deploy with --local.
+	if runtimeTag == "" {
+		runtimeTag = bres.Image
+	}
 	stageDir := filepath.Join("/srv/sublet/oci-stage", bres.StageName)
-	pullScript := fmt.Sprintf(`set -eu; export XDG_RUNTIME_DIR=/run/user/$(id -u); id="$(podman pull -q "dir:%s" | tail -n 1)"; podman tag "$id" %q`, stageDir, bres.Image)
+	pullScript := fmt.Sprintf(`set -eu; export XDG_RUNTIME_DIR=/run/user/$(id -u); id="$(podman pull -q "dir:%s" | tail -n 1)"; podman tag "$id" %q`, stageDir, runtimeTag)
 	if _, stderr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", pullScript); err != nil {
 		return "", fmt.Errorf("pull staged %s into runtime: %w (%s)", bres.StageName, err, stderr)
 	}
-	return bres.Image, nil
+	return runtimeTag, nil
 }
