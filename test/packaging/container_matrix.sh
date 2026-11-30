@@ -139,6 +139,12 @@ assert_base_install() {
   test -d /run/sublet-egress/sni
   test -f /usr/lib/sublet/egress-rootfs/sublet
   test -f /etc/sublet/egress.toml
+  test -f /etc/apparmor.d/abstractions/base.d/sublet-podman-signal
+  aa_mode="$(stat -c '%a' /etc/apparmor.d/abstractions/base.d/sublet-podman-signal)"
+  if [ "$aa_mode" != "644" ]; then
+    echo "FAIL: /etc/apparmor.d/abstractions/base.d/sublet-podman-signal mode=${aa_mode}, want 644" >&2
+    exit 1
+  fi
   eg_mode="$(stat -c '%a' /etc/sublet/egress.toml)"
   eg_owner="$(stat -c '%U:%G' /etc/sublet/egress.toml)"
   if [ "$eg_mode" != "640" ] || [ "$eg_owner" != "root:sublet-egress" ]; then

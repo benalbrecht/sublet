@@ -24,10 +24,16 @@ case "${1:-}" in
       fi
     done
     rm -rf /usr/lib/sublet/egress-rootfs /run/sublet-egress
+    if [ -d /sys/kernel/security/apparmor ] && [ -f /etc/apparmor.d/usr.bin.pasta ] && command -v apparmor_parser >/dev/null 2>&1; then
+      apparmor_parser -r /etc/apparmor.d/usr.bin.pasta >/dev/null 2>&1 || true
+    fi
     ;;
   remove)
     if [ -d /run/systemd/system ]; then
       systemctl daemon-reload || true
+    fi
+    if [ -d /sys/kernel/security/apparmor ] && [ -f /etc/apparmor.d/usr.bin.pasta ] && command -v apparmor_parser >/dev/null 2>&1; then
+      apparmor_parser -r /etc/apparmor.d/usr.bin.pasta >/dev/null 2>&1 || true
     fi
     ;;
 esac

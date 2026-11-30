@@ -1,0 +1,4 @@
+# Allow Ubuntu's named-unconfined podman profile to terminate confined
+# network helpers such as pasta (whose upstream AppArmor profile permits
+# signal receive from peer=unconfined but not peer=podman).
+signal (receive) set=(term, kill) peer=podman,

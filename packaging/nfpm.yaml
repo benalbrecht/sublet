@@ -75,6 +75,11 @@ contents:
     type: config|noreplace
     file_info:
       mode: 0644
+  - src: ./packaging/apparmor/sublet-podman-signal
+    dst: /etc/apparmor.d/abstractions/base.d/sublet-podman-signal
+    type: config|noreplace
+    file_info:
+      mode: 0644
 
 scripts:
   postinstall: ./packaging/scripts/postinstall.sh

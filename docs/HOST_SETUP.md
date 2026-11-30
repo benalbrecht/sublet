@@ -14,12 +14,7 @@ This guide walks through provisioning a fresh Linux host for Sublet from package
 | **Firewall** | `nftables` (avoid overlapping `ufw` / `firewalld` / `dockerd` rules; `sublet-nftables.service` automatically re-applies `inet sublet_egress` on `nftables.service` restart/reload) |
 
 ### Ubuntu AppArmor Note
-Ubuntu enables `kernel.apparmor_restrict_unprivileged_userns=1` by default, which can block rootless `podman unshare` unless permitted. After installing Sublet, verify with `sudo sublet doctor --probe`. If `probe-podman` fails with an AppArmor `EPERM`, either add an AppArmor profile for Podman/newuidmap or disable the restriction:
-
-```sh
-echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/99-sublet-userns.conf
-sudo sysctl --system
-```
+Ubuntu 26.04 enables `kernel.apparmor_restrict_unprivileged_userns=1` by default and ships built-in AppArmor `userns` profiles for `podman`, `crun`, and `pasta`. Keep this hardening enabled — `sublet.deb` automatically installs a narrow AppArmor drop-in (`/etc/apparmor.d/abstractions/base.d/sublet-podman-signal`) so `podman` can cleanly `SIGTERM`/`SIGKILL` `pasta` during container teardown without weakening AppArmor globally. Verify after install with `sudo sublet doctor --probe`; if a custom host ever reports an AppArmor `userns` denial (`sudo dmesg | grep -i apparmor`), add a targeted per-binary AppArmor `userns` profile rather than setting `kernel.apparmor_restrict_unprivileged_userns=0`.
 
 ---
 
