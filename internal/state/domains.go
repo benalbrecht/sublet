@@ -133,6 +133,10 @@ func (s *Store) commitDomains(app, claimID, releaseID string, finalDomains []str
 	return s.saveAllocStateLocked(st)
 }
 
+// ErrAppLockBusy is returned by non-blocking fenced domain operations when another
+// operation currently holds the per-app flock. Callers outside .alloc.lock may retry.
+var ErrAppLockBusy = errors.New("app lock is busy")
+
 func (s *Store) commitDomainsFencedLocked(st *allocState, app, claimID, releaseID string) (handled bool, err error) {
 	appLock, busy, lockErr := s.tryAcquireAppLock(app)
 	if lockErr != nil {
@@ -141,7 +145,7 @@ func (s *Store) commitDomainsFencedLocked(st *allocState, app, claimID, releaseI
 	if busy {
 		// Retain claimID while another operation holds app.lock so domains stay reserved
 		// until replacement ownership is persisted or this claim is proven obsolete.
-		return false, fmt.Errorf("commit domains for %q: app lock is busy; retaining pending claim", app)
+		return false, fmt.Errorf("commit domains for %q: %w; retaining pending claim", app, ErrAppLockBusy)
 	}
 	defer func() { _ = appLock.unlock() }()
 

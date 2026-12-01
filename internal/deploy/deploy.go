@@ -215,13 +215,35 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 	}
 
 	committed = true
-	if cErr := e.Store.CommitDomainsForRelease(m.App, claimID, out.ReleaseID, m.Domains); cErr != nil {
+	if cErr := commitDomainsForReleaseWithRetry(ctx, e.Store, m.App, claimID, out.ReleaseID, m.Domains); cErr != nil {
 		depErr = attachDomainCommitWarning(out, depErr, cErr)
 	}
 	if e.OnDomainsChanged != nil {
 		e.OnDomainsChanged(ctx, m.App, m.Domains)
 	}
 	return out, depErr
+}
+
+// commitDomainsForReleaseWithRetry retries CommitDomainsForRelease outside .alloc.lock when a
+// contending deploy/rollback immediately acquires app.lock after our WithEnsuredApp releases it.
+func commitDomainsForReleaseWithRetry(ctx context.Context, store *state.Store, app, claimID, releaseID string, finalDomains []string) error {
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		err := store.CommitDomainsForRelease(app, claimID, releaseID, finalDomains)
+		if err == nil || !errors.Is(err, state.ErrAppLockBusy) {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return err
+		}
+		timer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+	}
 }
 
 func attachDomainCommitWarning(res *Result, existingErr, commitErr error) error {

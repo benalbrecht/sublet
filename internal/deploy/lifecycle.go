@@ -116,7 +116,7 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 	}
 
 	committed = true
-	if cErr := e.Store.CommitDomainsForRelease(app, claimID, out.ReleaseID, finalDoms); cErr != nil {
+	if cErr := commitDomainsForReleaseWithRetry(ctx, e.Store, app, claimID, out.ReleaseID, finalDoms); cErr != nil {
 		depErr = attachDomainCommitWarning(out, depErr, cErr)
 	}
 	if e.OnDomainsChanged != nil {
