@@ -225,7 +225,8 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 		if err != nil {
 			return err
 		}
-		if err := e.Traefik.WriteApp(route); err != nil {
+		if err := e.publishRoute(ctx, route, false); err != nil {
+			_ = e.Traefik.RemoveApp(m.App)
 			return fmt.Errorf("restore traefik route: %w", err)
 		}
 

@@ -134,6 +134,15 @@ type bufferingMiddleware struct {
 	MaxRequestBodyBytes int64 `yaml:"maxRequestBodyBytes"`
 }
 
+// HostRule renders the canonical Traefik Host(...) router rule for domains.
+func HostRule(domains []string) string {
+	hostClauses := make([]string, 0, len(domains))
+	for _, d := range domains {
+		hostClauses = append(hostClauses, fmt.Sprintf("Host(`%s`)", d))
+	}
+	return strings.Join(hostClauses, " || ")
+}
+
 // RenderYAML renders the Traefik v3 dynamic configuration YAML for a single app.
 func RenderYAML(cfg RouteConfig) ([]byte, error) {
 	if err := validate.AppName(cfg.App); err != nil {
@@ -142,12 +151,10 @@ func RenderYAML(cfg RouteConfig) ([]byte, error) {
 	if len(cfg.Domains) == 0 {
 		return nil, fmt.Errorf("traefik route for %q requires at least one domain", cfg.App)
 	}
-	hostClauses := make([]string, 0, len(cfg.Domains))
 	for _, d := range cfg.Domains {
 		if err := validate.Domain(d); err != nil {
 			return nil, err
 		}
-		hostClauses = append(hostClauses, fmt.Sprintf("Host(`%s`)", d))
 	}
 	if !cfg.Maintenance && (cfg.UpstreamPort < 1 || cfg.UpstreamPort > 65535) {
 		return nil, fmt.Errorf("invalid upstream port %d", cfg.UpstreamPort)
@@ -200,7 +207,7 @@ func RenderYAML(cfg RouteConfig) ([]byte, error) {
 	}
 
 	rc := routerConfig{
-		Rule:        strings.Join(hostClauses, " || "),
+		Rule:        HostRule(cfg.Domains),
 		Priority:    DefaultRouterPriority,
 		EntryPoints: eps,
 		Service:     svcName,

@@ -830,16 +830,10 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 		stagedID = snap.ID
 	}
 
-	if err := e.Traefik.WriteApp(p.routeCfg); err != nil {
-		return "traefik", rollbackBeforeCommit(fmt.Errorf("write traefik route: %w", err))
-	}
-
-	// Confirm Traefik actually activated the target slot BEFORE persisting meta.toml
-	// or draining the old slot so a rejected/stalled route never causes split-brain.
-	if isBlueGreenSwap {
-		if err := e.waitForTraefikCutover(ctx, p.m.App, p.targetSlot); err != nil {
-			return "traefik", rollbackBeforeCommit(err)
-		}
+	// Publish the Traefik route and confirm Traefik activated it BEFORE persisting meta.toml
+	// or draining the old slot so a rejected/stalled route never causes split-brain or 404s.
+	if err := e.publishRoute(ctx, p.routeCfg, isBlueGreenSwap); err != nil {
+		return "traefik", rollbackBeforeCommit(err)
 	}
 
 	// Single canonical commit point: persist meta.toml alongside the confirmed live Traefik route.
@@ -985,17 +979,30 @@ func (e *Engine) convergePostCommit(ctx context.Context, p *deployPlan, ev *tele
 	return "", nil
 }
 
-func (e *Engine) waitForTraefikCutover(ctx context.Context, app string, targetSlot state.Slot) error {
+// publishRoute atomically writes cfg to Traefik's apps.d/ and confirms Traefik activated
+// the router via the loopback API before returning. When waitDrainSettle is true (blue-green
+// slot swap), it also waits CutoverSettleDelay so in-flight requests finish on the old slot.
+func (e *Engine) publishRoute(ctx context.Context, cfg traefik.RouteConfig, waitDrainSettle bool) error {
+	if err := e.Traefik.WriteApp(cfg); err != nil {
+		return fmt.Errorf("write traefik route: %w", err)
+	}
+	return e.confirmTraefikRoute(ctx, cfg, waitDrainSettle)
+}
+
+func (e *Engine) confirmTraefikRoute(ctx context.Context, cfg traefik.RouteConfig, waitDrainSettle bool) error {
 	apiURL := strings.TrimSpace(e.TraefikAPIURL)
 	if apiURL == "" && e.CutoverDelay >= 0 {
 		apiURL = traefik.DefaultAPIURL
 	}
 	if apiURL != "" && !strings.EqualFold(apiURL, "off") {
-		confirmed, fallback, err := e.pollTraefikRouterSlot(ctx, apiURL, app, targetSlot)
+		confirmed, fallback, err := e.pollTraefikRouter(ctx, apiURL, cfg)
 		if err != nil {
 			return err
 		}
 		if confirmed {
+			if !waitDrainSettle {
+				return nil
+			}
 			floor := e.CutoverSettleDelay
 			if floor == 0 {
 				floor = defaultCutoverSettleFloor
@@ -1003,7 +1010,7 @@ func (e *Engine) waitForTraefikCutover(ctx context.Context, app string, targetSl
 			return sleepContext(ctx, floor)
 		}
 		if !fallback {
-			return fmt.Errorf("traefik loopback API at %s did not confirm router app-%s@file for slot %s", apiURL, app, targetSlot)
+			return fmt.Errorf("traefik loopback API at %s did not confirm router app-%s@file for slot %s", apiURL, cfg.App, cfg.Slot)
 		}
 	}
 
@@ -1022,13 +1029,15 @@ const (
 	routerFallback
 )
 
-func (e *Engine) pollTraefikRouterSlot(ctx context.Context, apiURL, app string, targetSlot state.Slot) (confirmed bool, fallback bool, err error) {
+func (e *Engine) pollTraefikRouter(ctx context.Context, apiURL string, cfg traefik.RouteConfig) (confirmed bool, fallback bool, err error) {
 	client := e.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 1 * time.Second}
 	}
-	endpoint := fmt.Sprintf("%s/api/http/routers/app-%s@file", strings.TrimRight(apiURL, "/"), app)
-	wantService := fmt.Sprintf("app-%s-%s", app, targetSlot)
+	endpoint := fmt.Sprintf("%s/api/http/routers/app-%s@file", strings.TrimRight(apiURL, "/"), cfg.App)
+	wantService := fmt.Sprintf("app-%s-%s", cfg.App, cfg.Slot)
+	wantRule := traefik.HostRule(cfg.Domains)
+	wantRetryMW := cfg.Retry && !cfg.Maintenance
 
 	poll := 25 * time.Millisecond
 	if e.PollInterval > 0 && e.PollInterval < poll {
@@ -1040,7 +1049,7 @@ func (e *Engine) pollTraefikRouterSlot(ctx context.Context, apiURL, app string, 
 	defer ticker.Stop()
 
 	for {
-		st, probeErr := probeTraefikRouterOnce(ctx, client, endpoint, app, wantService)
+		st, probeErr := probeTraefikRouterOnce(ctx, client, endpoint, cfg.App, wantService, wantRule, wantRetryMW)
 		if probeErr != nil {
 			return false, false, probeErr
 		}
@@ -1051,7 +1060,7 @@ func (e *Engine) pollTraefikRouterSlot(ctx context.Context, apiURL, app string, 
 			return false, true, nil
 		}
 		if !time.Now().Before(deadline) {
-			return false, false, fmt.Errorf("traefik loopback API at %s did not activate router app-%s@file -> %s within %s (previous slot preserved)", apiURL, app, wantService, confirmLimit)
+			return false, false, fmt.Errorf("traefik loopback API at %s did not activate router app-%s@file -> %s within %s", apiURL, cfg.App, wantService, confirmLimit)
 		}
 		select {
 		case <-ctx.Done():
@@ -1061,11 +1070,13 @@ func (e *Engine) pollTraefikRouterSlot(ctx context.Context, apiURL, app string, 
 	}
 }
 
-func probeTraefikRouterOnce(ctx context.Context, client *http.Client, endpoint, app, wantService string) (routerProbeState, error) {
+func probeTraefikRouterOnce(ctx context.Context, client *http.Client, endpoint, app, wantService, wantRule string, wantRetryMW bool) (routerProbeState, error) {
 	type routerResp struct {
-		Service string   `json:"service"`
-		Status  string   `json:"status"`
-		Error   []string `json:"error"`
+		Service     string   `json:"service"`
+		Rule        string   `json:"rule"`
+		Middlewares []string `json:"middlewares"`
+		Status      string   `json:"status"`
+		Error       []string `json:"error"`
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
@@ -1100,14 +1111,24 @@ func probeTraefikRouterOnce(ctx context.Context, client *http.Client, endpoint, 
 	if json.Unmarshal(body, &rr) != nil {
 		return routerPending, nil
 	}
-	if rr.Status == "enabled" && rr.Service == wantService && len(rr.Error) == 0 {
-		return routerConfirmed, nil
-	}
 	if rr.Status == "disabled" || rr.Status == "warning" || len(rr.Error) > 0 {
 		detail := cmp.Or(strings.Join(rr.Error, "; "), "status="+rr.Status)
-		return routerPending, fmt.Errorf("traefik rejected router app-%s@file (%s); previous slot preserved", app, detail)
+		return routerPending, fmt.Errorf("traefik rejected router app-%s@file (%s)", app, detail)
 	}
-	return routerPending, nil
+	if rr.Status != "enabled" || rr.Service != wantService {
+		return routerPending, nil
+	}
+	if rr.Rule != "" && wantRule != "" && rr.Rule != wantRule {
+		return routerPending, nil
+	}
+	retryName := "app-" + app + "-retry"
+	hasRetryMW := slices.ContainsFunc(rr.Middlewares, func(mw string) bool {
+		return mw == retryName || mw == retryName+"@file"
+	})
+	if hasRetryMW != wantRetryMW {
+		return routerPending, nil
+	}
+	return routerConfirmed, nil
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {
