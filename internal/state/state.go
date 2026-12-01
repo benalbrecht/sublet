@@ -65,37 +65,39 @@ const (
 	StatusMaintenance AppStatus = "maintenance"
 	StatusStopped     AppStatus = "stopped"
 	StatusFailed      AppStatus = "failed"
+	StatusPurging     AppStatus = "purging"
 )
 
-// Meta stores immutable per-app allocations plus active slot, status, and secret versions.
+// ErrAppPurging is returned when a non-purge mutation targets an app in StatusPurging.
+var ErrAppPurging = errors.New("app is currently being purged")
+
+// Meta stores immutable per-app allocations plus active slot, status, release ring,
+// volume owners, and secret versions.
 type Meta struct {
-	App           string            `toml:"app"`
-	ID            int               `toml:"id"`
-	UIDOffset     int               `toml:"uid_offset"`
-	PortA         int               `toml:"port_a"`
-	PortB         int               `toml:"port_b"`
-	ActiveSlot    Slot              `toml:"active_slot"`
-	ActiveImage   string            `toml:"active_image,omitempty"`
-	Status        AppStatus         `toml:"status,omitempty"`
-	ActiveSecrets map[string]string `toml:"active_secrets,omitempty"`
-	SecretUpdated map[string]string `toml:"secret_updated,omitempty"`
-	Maintenance   bool              `toml:"maintenance,omitempty"`
-	CreatedAt     time.Time         `toml:"created_at"`
-	UpdatedAt     time.Time         `toml:"updated_at"`
+	App             string            `toml:"app"`
+	ID              int               `toml:"id"`
+	UIDOffset       int               `toml:"uid_offset"`
+	PortA           int               `toml:"port_a"`
+	PortB           int               `toml:"port_b"`
+	ActiveSlot      Slot              `toml:"active_slot"`
+	ActiveImage     string            `toml:"active_image,omitempty"`
+	ActiveReleaseID string            `toml:"active_release_id,omitempty"`
+	Releases        []string          `toml:"releases,omitempty"`
+	VolumeOwners    map[string]string `toml:"volume_owners,omitempty"`
+	Status          AppStatus         `toml:"status,omitempty"`
+	ActiveSecrets   map[string]string `toml:"active_secrets,omitempty"`
+	SecretUpdated   map[string]string `toml:"secret_updated,omitempty"`
+	Maintenance     bool              `toml:"maintenance,omitempty"`
+	CreatedAt       time.Time         `toml:"created_at"`
+	UpdatedAt       time.Time         `toml:"updated_at"`
 }
 
-// EffectiveStatus returns the app's operational status, inferring cleanly for legacy meta.toml files.
+// EffectiveStatus returns the app's operational status (defaulting an empty zero-value Meta to StatusUndeployed).
 func (m *Meta) EffectiveStatus() AppStatus {
-	if m.Status != "" {
-		return m.Status
-	}
-	if m.ActiveImage == "" {
+	if m.Status == "" {
 		return StatusUndeployed
 	}
-	if m.Maintenance {
-		return StatusMaintenance
-	}
-	return StatusRunning
+	return m.Status
 }
 
 // ActivePort returns the loopback port assigned to the currently active web slot.
@@ -129,6 +131,9 @@ type Store struct {
 	// SubIDProvider optionally returns the host's live (subuidStart, subgidStart) for
 	// sublet-runtime so Store can persist and verify start offsets against /etc/subuid drift.
 	SubIDProvider func() (uidStart, gidStart int, ok bool)
+	// PIDAlive optionally overrides the live-PID probe used to garbage-collect stale
+	// domain claims from crashed processes. When nil, syscall.Kill(pid, 0) is used.
+	PIDAlive func(pid int) bool
 }
 
 // AppTx is a lock-capability handle representing a held per-app exclusive flock.
@@ -215,8 +220,36 @@ func appLockRelPath(app string) string {
 }
 
 // WithExistingApp acquires the per-app exclusive flock for an already allocated app
-// (never creating apps/<app> for typos or nonexistent apps) and runs fn with *AppTx.
+// (never creating apps/<app> for typos or nonexistent apps), rejects apps in StatusPurging
+// with ErrAppPurging, and runs fn with *AppTx.
 func (s *Store) WithExistingApp(app string, fn func(tx *AppTx) error) error {
+	if err := validate.AppName(app); err != nil {
+		return err
+	}
+	metaPath := filepath.Join("apps", app, "meta.toml")
+	if _, err := s.root.Stat(metaPath); err != nil {
+		return err
+	}
+	lock, err := s.acquireLock(appLockRelPath(app))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.unlock() }()
+
+	meta, err := s.LoadMeta(app)
+	if err != nil {
+		return err
+	}
+	if meta.EffectiveStatus() == StatusPurging {
+		return fmt.Errorf("app %q: %w", app, ErrAppPurging)
+	}
+	return fn(&AppTx{store: s, app: app, meta: meta})
+}
+
+// WithAppForPurge acquires ONLY the per-app exclusive flock (never .alloc.lock) for an
+// existing app and allows entry even when meta.Status == StatusPurging so failed purges
+// can be retried cleanly without stalling other apps across slow systemd stops.
+func (s *Store) WithAppForPurge(app string, fn func(tx *AppTx) error) error {
 	if err := validate.AppName(app); err != nil {
 		return err
 	}
@@ -238,7 +271,8 @@ func (s *Store) WithExistingApp(app string, fn func(tx *AppTx) error) error {
 }
 
 // WithEnsuredApp atomically allocates app (if missing) under .alloc.lock, acquires the
-// per-app exclusive flock, reloads the latest Meta, and runs fn with *AppTx.
+// per-app exclusive flock, reloads the latest Meta, rejects apps in StatusPurging with
+// ErrAppPurging, and runs fn with *AppTx.
 func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func(tx *AppTx) error) error {
 	if err := validate.AppName(app); err != nil {
 		return err
@@ -251,11 +285,6 @@ func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func
 		if err != nil {
 			return err
 		}
-		if !created {
-			if err := s.ensureUIDMapExists(); err != nil {
-				return err
-			}
-		}
 		lock, err := s.acquireLock(appLockRelPath(app))
 		if err != nil {
 			return err
@@ -264,11 +293,15 @@ func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func
 		if err != nil {
 			_ = lock.unlock()
 			if errors.Is(err, os.ErrNotExist) {
-				// A concurrent PurgeApp/WithPurgingApp deleted apps/<app> before we acquired
+				// A concurrent PurgeApp/FinalizePurge deleted apps/<app> before we acquired
 				// the per-app lock; loop and re-allocate cleanly.
 				continue
 			}
 			return err
+		}
+		if meta.EffectiveStatus() == StatusPurging {
+			_ = lock.unlock()
+			return fmt.Errorf("app %q: %w", app, ErrAppPurging)
 		}
 		fnErr := fn(&AppTx{store: s, app: app, meta: meta, created: created})
 		_ = lock.unlock()
@@ -313,6 +346,7 @@ func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool
 		PortB:         portB,
 		ActiveSlot:    SlotBlue,
 		Status:        StatusUndeployed,
+		VolumeOwners:  map[string]string{},
 		ActiveSecrets: map[string]string{},
 		SecretUpdated: map[string]string{},
 		CreatedAt:     now,
@@ -452,6 +486,9 @@ func (s *Store) LoadMeta(app string) (*Meta, error) {
 	if !m.ActiveSlot.Valid() {
 		m.ActiveSlot = SlotBlue
 	}
+	if m.VolumeOwners == nil {
+		m.VolumeOwners = map[string]string{}
+	}
 	if m.ActiveSecrets == nil {
 		m.ActiveSecrets = map[string]string{}
 	}
@@ -485,12 +522,7 @@ func (tx *AppTx) SaveMeta(m *Meta) error {
 	return nil
 }
 
-// SaveManifest atomically saves the last deployed sublet.toml under the per-app flock.
-func (tx *AppTx) SaveManifest(raw []byte) error {
-	return atomicfile.Write(tx.store.root, filepath.Join("apps", tx.app, "sublet.toml"), raw, 0o600)
-}
-
-// LoadManifest reads apps/<app>/sublet.toml through *os.Root while holding the lock.
+// LoadManifest reads the committed active release manifest through *os.Root while holding the lock.
 func (tx *AppTx) LoadManifest() ([]byte, error) {
 	return tx.store.LoadManifest(tx.app)
 }
@@ -557,12 +589,11 @@ func (s *Store) ListApps() ([]*Meta, error) {
 	return out, nil
 }
 
-// WithPurgingApp holds .alloc.lock and then apps/<app>/.lock across fn and the subsequent
-// deletion of apps/<app>. This closes any window between app teardown (stopping units,
-// purging volume dirs) and deleting apps/<app> where a concurrent deploy or secret set
-// could recreate state that would then be wiped. If fn returns an error, apps/<app> is
-// preserved untouched so the operator can retry.
-func (s *Store) WithPurgingApp(app string, fn func(tx *AppTx) error) error {
+// FinalizePurge completes a two-phase purge after slow unit/volume teardown has finished
+// outside .alloc.lock. It acquires .alloc.lock then app.lock (strict lock order), verifies
+// the app is in StatusPurging, deletes apps/<app>, clears app's domains and pending claims,
+// and bumps/writes uidmap.json.
+func (s *Store) FinalizePurge(app string) error {
 	if err := validate.AppName(app); err != nil {
 		return err
 	}
@@ -572,10 +603,6 @@ func (s *Store) WithPurgingApp(app string, fn func(tx *AppTx) error) error {
 	}
 	defer func() { _ = allocLock.unlock() }()
 
-	metaPath := filepath.Join("apps", app, "meta.toml")
-	if _, err := s.root.Stat(metaPath); err != nil {
-		return err
-	}
 	appLock, err := s.acquireLock(appLockRelPath(app))
 	if err != nil {
 		return err
@@ -584,16 +611,19 @@ func (s *Store) WithPurgingApp(app string, fn func(tx *AppTx) error) error {
 
 	meta, err := s.LoadMeta(app)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return s.clearDomainsAndWriteUIDMapLocked(app)
+		}
 		return err
 	}
-	if err := fn(&AppTx{store: s, app: app, meta: meta}); err != nil {
-		return err
+	if meta.EffectiveStatus() != StatusPurging {
+		return fmt.Errorf("cannot finalize purge for %q: status is %q, want %q", app, meta.EffectiveStatus(), StatusPurging)
 	}
 	if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
 		return fmt.Errorf("purge app %q: %w", app, err)
 	}
-	if err := s.bumpAndWriteUIDMapLocked(); err != nil {
-		return fmt.Errorf("update uidmap after purging %q: %w", app, err)
+	if err := s.clearDomainsAndWriteUIDMapLocked(app); err != nil {
+		return fmt.Errorf("update state after purging %q: %w", app, err)
 	}
 	return nil
 }
@@ -623,8 +653,8 @@ func (s *Store) PurgeApp(app string) error {
 	if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
 		return fmt.Errorf("purge app %q: %w", app, err)
 	}
-	if err := s.bumpAndWriteUIDMapLocked(); err != nil {
-		return fmt.Errorf("update uidmap after purging %q: %w", app, err)
+	if err := s.clearDomainsAndWriteUIDMapLocked(app); err != nil {
+		return fmt.Errorf("update state after purging %q: %w", app, err)
 	}
 	return nil
 }

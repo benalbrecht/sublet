@@ -46,6 +46,15 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		ev.SlotFrom = string(meta.ActiveSlot)
 		ev.Image = meta.ActiveImage
 
+		if purgeData {
+			if err := meta.Apply(state.EventPurgeBegin); err != nil {
+				return fail("state", err)
+			}
+			if err := tx.SaveMeta(meta); err != nil {
+				return fail("state", err)
+			}
+		}
+
 		if e.Traefik != nil {
 			if err := e.Traefik.RemoveApp(app); err != nil {
 				return fail("traefik", fmt.Errorf("remove traefik route: %w", err))
@@ -71,8 +80,10 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		meta.ActiveSecrets = map[string]string{}
 		meta.SecretUpdated = map[string]string{}
 		meta.ActiveImage = ""
-		if err := meta.Apply(state.EventRemove); err != nil {
-			return fail("state", err)
+		if !purgeData {
+			if err := meta.Apply(state.EventRemove); err != nil {
+				return fail("state", err)
+			}
 		}
 		if e.Secrets != nil {
 			pruned, err := e.Secrets.PruneUnused(ctx, meta)
@@ -96,7 +107,10 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 
 	var err error
 	if purgeData {
-		err = e.Store.WithPurgingApp(app, teardown)
+		err = e.Store.WithAppForPurge(app, teardown)
+		if err == nil {
+			err = e.Store.FinalizePurge(app)
+		}
 	} else {
 		err = e.Store.WithExistingApp(app, teardown)
 	}

@@ -151,11 +151,16 @@ func (m *storeStateMachine) RuleSaveManifestAndRelease(tc hegel.TestCase) {
 	raw := fmt.Sprintf("app = %q\ndomains = [%q]\n[web]\nport = %d\n", appName, appName+".example.com", port)
 
 	if err := m.store.WithExistingApp(appName, func(tx *AppTx) error {
-		if err := tx.SaveManifest([]byte(raw)); err != nil {
+		snap, err := tx.StageRelease(ReleaseSnapshot{Image: fmt.Sprintf("localhost/sublet-%s:p%d", appName, port)}, []byte(raw))
+		if err != nil {
 			return err
 		}
-		_, err := tx.SaveRelease(ReleaseSnapshot{Image: fmt.Sprintf("localhost/sublet-%s:p%d", appName, port)}, []byte(raw), DefaultReleaseRetention)
-		return err
+		meta := tx.Meta()
+		meta.RecordRelease(snap.ID, DefaultReleaseRetention)
+		if err := tx.SaveMeta(meta); err != nil {
+			return err
+		}
+		return tx.PruneReleases()
 	}); err != nil {
 		tc.Errorf("SaveManifestAndRelease(%q) failed: %v", appName, err)
 	}

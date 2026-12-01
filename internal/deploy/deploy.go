@@ -676,29 +676,38 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 		}
 	}
 
+	// Stage the immutable release snapshot before SaveMeta so meta.toml is the single
+	// canonical commit point (no mutable apps/<app>/sublet.toml).
+	var stagedID string
+	if len(p.req.ManifestRaw) > 0 {
+		snap, err := tx.StageRelease(state.ReleaseSnapshot{
+			Image:      p.req.Image,
+			LocalImage: p.req.LocalImage,
+			ImageUID:   p.req.ImageUID,
+			ImageGID:   p.req.ImageGID,
+			GitSHA:     p.req.GitSHA,
+		}, p.req.ManifestRaw)
+		if err != nil {
+			return "state", err
+		}
+		stagedID = snap.ID
+	}
+
 	// Persist meta.toml immediately alongside the confirmed live Traefik route so post-commit
 	// errors (worker/cron/prune) can never leave meta.toml out of sync with live traffic.
 	p.meta.ActiveSlot = p.targetSlot
 	p.meta.ActiveImage = p.req.Image
+	if stagedID != "" {
+		p.meta.RecordRelease(stagedID, state.DefaultReleaseRetention)
+	}
 	if err := p.meta.Apply(state.EventDeployOK); err != nil {
 		return "state", err
 	}
 	if err := tx.SaveMeta(p.meta); err != nil {
 		return "state", err
 	}
-	if len(p.req.ManifestRaw) > 0 {
-		if err := tx.SaveManifest(p.req.ManifestRaw); err != nil {
-			return "state", err
-		}
-		if _, err := tx.SaveRelease(state.ReleaseSnapshot{
-			Image:      p.req.Image,
-			LocalImage: p.req.LocalImage,
-			ImageUID:   p.req.ImageUID,
-			ImageGID:   p.req.ImageGID,
-			GitSHA:     p.req.GitSHA,
-		}, p.req.ManifestRaw, state.DefaultReleaseRetention); err != nil {
-			return "state", err
-		}
+	if stagedID != "" {
+		_ = tx.PruneReleases()
 	}
 	return "", nil
 }

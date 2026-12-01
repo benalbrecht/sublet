@@ -271,7 +271,7 @@ command = "npm run cleanup"
 		t.Fatal("failed green slot unit should be removed")
 	}
 	workerRaw, err := os.ReadFile(filepath.Join(unitDir, quadlet.WorkerUnitFile("safe", "default")))
-	if err != nil || !strings.Contains(string(workerRaw), "Image=localhost/sublet-safe:v1") || !strings.Contains(string(workerRaw), "PartOf=app_safe_web-blue.service") {
+	if err != nil || !strings.Contains(string(workerRaw), "Image=localhost/sublet-safe:v1") || strings.Contains(string(workerRaw), "PartOf=") || !strings.Contains(string(workerRaw), "WantedBy=default.target") {
 		t.Fatalf("worker unit was corrupted by failed blue-green candidate:\n%s (err=%v)", workerRaw, err)
 	}
 	cronRaw, err := os.ReadFile(filepath.Join(unitDir, quadlet.CronUnitFile("safe", "nightly")))
@@ -1147,19 +1147,13 @@ allow_apps = ["raceapp"]
 	eng.EgressConfigPath = egCfg
 
 	raw := []byte("app = \"raceapp\"\ndomains = [\"race.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
-	// Initial deploy, then remove uidmap.json to exercise upgraded-host backfill before app.lock.
+	// Initial deploy writes uidmap.json atomically on allocation.
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "localhost/sublet-raceapp:v0", LocalImage: true}); err != nil {
 		t.Fatalf("initial deploy: %v", err)
 	}
 	uidMapPath := filepath.Join(eng.Store.BaseDir(), "egress", "uidmap.json")
-	if err := os.Remove(uidMapPath); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "localhost/sublet-raceapp:v1", LocalImage: true}); err != nil {
-		t.Fatalf("backfill deploy: %v", err)
-	}
 	if _, err := os.Stat(uidMapPath); err != nil {
-		t.Fatalf("expected uidmap.json backfilled before app.lock: %v", err)
+		t.Fatalf("expected uidmap.json written on initial deploy: %v", err)
 	}
 
 	// Hammer concurrent Deploy (with egress) and Remove(purgeData=true) on the same app.

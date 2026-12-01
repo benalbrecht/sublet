@@ -22,6 +22,11 @@ const (
 	// InternalEntryPoint is the loopback-only Traefik entryPoint (127.0.0.1:17443) for
 	// apps that opt in via [ingress] internal_egress = true.
 	InternalEntryPoint = "sublet-internal"
+	// DefaultRouterPriority assigns a uniform low priority to every app router so a
+	// multi-host `Host(...) || Host(...)` rule never outranks another app's router,
+	// while operator-managed routers in apps.d/_internal/*.yml (default rule-length
+	// priority > 1) retain natural precedence.
+	DefaultRouterPriority = 1
 )
 
 // EntryPointsForIngress returns the Traefik entrypoints for an app route.
@@ -92,6 +97,7 @@ type httpConfig struct {
 
 type routerConfig struct {
 	Rule        string     `yaml:"rule"`
+	Priority    int        `yaml:"priority,omitempty"`
 	EntryPoints []string   `yaml:"entryPoints"`
 	Service     string     `yaml:"service"`
 	Middlewares []string   `yaml:"middlewares,omitempty"`
@@ -195,6 +201,7 @@ func RenderYAML(cfg RouteConfig) ([]byte, error) {
 
 	rc := routerConfig{
 		Rule:        strings.Join(hostClauses, " || "),
+		Priority:    DefaultRouterPriority,
 		EntryPoints: eps,
 		Service:     svcName,
 		Middlewares: attached,

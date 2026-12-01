@@ -8,7 +8,7 @@ func TestLifecycleTransitionMatrixExhaustive(t *testing.T) {
 		wantState AppStatus
 	}
 
-	// Exhaustive 5 x 7 specification of every (status, event) transition with maintenance=false.
+	// Exhaustive 6 x 8 specification of every (status, event) transition with maintenance=false.
 	matrix := map[transitionKey]cell{
 		// undeployed
 		{StatusUndeployed, EventDeployOK}:               {true, StatusRunning},
@@ -18,6 +18,7 @@ func TestLifecycleTransitionMatrixExhaustive(t *testing.T) {
 		{StatusUndeployed, EventStop}:                   {false, StatusUndeployed},
 		{StatusUndeployed, EventStart}:                  {false, StatusUndeployed},
 		{StatusUndeployed, EventRemove}:                 {true, StatusUndeployed},
+		{StatusUndeployed, EventPurgeBegin}:             {true, StatusPurging},
 
 		// running
 		{StatusRunning, EventDeployOK}:               {true, StatusRunning},
@@ -27,6 +28,7 @@ func TestLifecycleTransitionMatrixExhaustive(t *testing.T) {
 		{StatusRunning, EventStop}:                   {true, StatusStopped},
 		{StatusRunning, EventStart}:                  {true, StatusRunning},
 		{StatusRunning, EventRemove}:                 {true, StatusUndeployed},
+		{StatusRunning, EventPurgeBegin}:             {true, StatusPurging},
 
 		// maintenance
 		{StatusMaintenance, EventDeployOK}:               {true, StatusRunning}, // with maint=false; tested with maint=true below
@@ -36,6 +38,7 @@ func TestLifecycleTransitionMatrixExhaustive(t *testing.T) {
 		{StatusMaintenance, EventStop}:                   {true, StatusStopped},
 		{StatusMaintenance, EventStart}:                  {true, StatusRunning},
 		{StatusMaintenance, EventRemove}:                 {true, StatusUndeployed},
+		{StatusMaintenance, EventPurgeBegin}:             {true, StatusPurging},
 
 		// stopped
 		{StatusStopped, EventDeployOK}:               {true, StatusRunning},
@@ -45,6 +48,7 @@ func TestLifecycleTransitionMatrixExhaustive(t *testing.T) {
 		{StatusStopped, EventStop}:                   {true, StatusStopped},
 		{StatusStopped, EventStart}:                  {true, StatusRunning},
 		{StatusStopped, EventRemove}:                 {true, StatusUndeployed},
+		{StatusStopped, EventPurgeBegin}:             {true, StatusPurging},
 
 		// failed
 		{StatusFailed, EventDeployOK}:               {true, StatusRunning},
@@ -54,6 +58,17 @@ func TestLifecycleTransitionMatrixExhaustive(t *testing.T) {
 		{StatusFailed, EventStop}:                   {false, StatusFailed},
 		{StatusFailed, EventStart}:                  {false, StatusFailed},
 		{StatusFailed, EventRemove}:                 {true, StatusUndeployed},
+		{StatusFailed, EventPurgeBegin}:             {true, StatusPurging},
+
+		// purging
+		{StatusPurging, EventDeployOK}:               {false, StatusPurging},
+		{StatusPurging, EventRecreateFailNoRollback}: {false, StatusPurging},
+		{StatusPurging, EventMaintenanceOn}:          {false, StatusPurging},
+		{StatusPurging, EventMaintenanceOff}:         {false, StatusPurging},
+		{StatusPurging, EventStop}:                   {false, StatusPurging},
+		{StatusPurging, EventStart}:                  {false, StatusPurging},
+		{StatusPurging, EventRemove}:                 {false, StatusPurging},
+		{StatusPurging, EventPurgeBegin}:             {true, StatusPurging},
 	}
 
 	// Ensure every defined (status, event) pair is explicitly covered by the matrix above.
@@ -88,7 +103,7 @@ func TestLifecycleTransitionMatrixExhaustive(t *testing.T) {
 		}
 	}
 
-	// Verify maintenance flag preservation across stop -> start, deploy, and fail -> redeploy, and reset on remove.
+	// Verify maintenance flag preservation across stop -> start, deploy, and fail -> redeploy, and reset on remove/purge_begin.
 	m := &Meta{App: "demo", Status: StatusRunning, ActiveImage: "img:v1"}
 	if err := m.Apply(EventMaintenanceOn); err != nil || m.Status != StatusMaintenance || !m.Maintenance {
 		t.Fatalf("maint on: %+v err=%v", m, err)
@@ -107,5 +122,8 @@ func TestLifecycleTransitionMatrixExhaustive(t *testing.T) {
 	}
 	if err := m.Apply(EventRemove); err != nil || m.Status != StatusUndeployed || m.Maintenance {
 		t.Fatalf("remove resets maint: %+v err=%v", m, err)
+	}
+	if err := m.Apply(EventPurgeBegin); err != nil || m.Status != StatusPurging || m.Maintenance {
+		t.Fatalf("purge_begin sets purging: %+v err=%v", m, err)
 	}
 }

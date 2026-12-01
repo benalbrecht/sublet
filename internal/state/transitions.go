@@ -13,6 +13,7 @@ const (
 	EventStop                   LifecycleEvent = "stop"
 	EventStart                  LifecycleEvent = "start"
 	EventRemove                 LifecycleEvent = "remove"
+	EventPurgeBegin             LifecycleEvent = "purge_begin"
 )
 
 // AllStatuses returns every defined AppStatus value (used by exhaustive state-machine tests).
@@ -23,6 +24,7 @@ func AllStatuses() []AppStatus {
 		StatusMaintenance,
 		StatusStopped,
 		StatusFailed,
+		StatusPurging,
 	}
 }
 
@@ -36,6 +38,7 @@ func AllLifecycleEvents() []LifecycleEvent {
 		EventStop,
 		EventStart,
 		EventRemove,
+		EventPurgeBegin,
 	}
 }
 
@@ -62,6 +65,7 @@ var lifecycleTransitions = map[transitionKey]transitionRule{
 	{StatusUndeployed, EventDeployOK}:               {next: activeForMaint},
 	{StatusUndeployed, EventRecreateFailNoRollback}: {next: func(m bool) (AppStatus, bool) { return StatusUndeployed, m }},
 	{StatusUndeployed, EventRemove}:                 {next: func(bool) (AppStatus, bool) { return StatusUndeployed, false }},
+	{StatusUndeployed, EventPurgeBegin}:             {next: func(bool) (AppStatus, bool) { return StatusPurging, false }},
 
 	// From running
 	{StatusRunning, EventDeployOK}:               {next: activeForMaint},
@@ -71,6 +75,7 @@ var lifecycleTransitions = map[transitionKey]transitionRule{
 	{StatusRunning, EventStop}:                   {next: func(m bool) (AppStatus, bool) { return StatusStopped, m }},
 	{StatusRunning, EventStart}:                  {next: activeForMaint},
 	{StatusRunning, EventRemove}:                 {next: func(bool) (AppStatus, bool) { return StatusUndeployed, false }},
+	{StatusRunning, EventPurgeBegin}:             {next: func(bool) (AppStatus, bool) { return StatusPurging, false }},
 
 	// From maintenance
 	{StatusMaintenance, EventDeployOK}:               {next: activeForMaint},
@@ -80,6 +85,7 @@ var lifecycleTransitions = map[transitionKey]transitionRule{
 	{StatusMaintenance, EventStop}:                   {next: func(m bool) (AppStatus, bool) { return StatusStopped, m }},
 	{StatusMaintenance, EventStart}:                  {next: activeForMaint},
 	{StatusMaintenance, EventRemove}:                 {next: func(bool) (AppStatus, bool) { return StatusUndeployed, false }},
+	{StatusMaintenance, EventPurgeBegin}:             {next: func(bool) (AppStatus, bool) { return StatusPurging, false }},
 
 	// From stopped
 	{StatusStopped, EventDeployOK}:               {next: activeForMaint},
@@ -87,11 +93,16 @@ var lifecycleTransitions = map[transitionKey]transitionRule{
 	{StatusStopped, EventStop}:                   {next: func(m bool) (AppStatus, bool) { return StatusStopped, m }},
 	{StatusStopped, EventStart}:                  {next: activeForMaint},
 	{StatusStopped, EventRemove}:                 {next: func(bool) (AppStatus, bool) { return StatusUndeployed, false }},
+	{StatusStopped, EventPurgeBegin}:             {next: func(bool) (AppStatus, bool) { return StatusPurging, false }},
 
 	// From failed (recreate with auto_rollback=false; web unit removed, all units stopped)
 	{StatusFailed, EventDeployOK}:               {next: activeForMaint},
 	{StatusFailed, EventRecreateFailNoRollback}: {next: func(m bool) (AppStatus, bool) { return StatusFailed, m }},
 	{StatusFailed, EventRemove}:                 {next: func(bool) (AppStatus, bool) { return StatusUndeployed, false }},
+	{StatusFailed, EventPurgeBegin}:             {next: func(bool) (AppStatus, bool) { return StatusPurging, false }},
+
+	// From purging (only retryable purge_begin is legal until FinalizePurge deletes apps/<app>)
+	{StatusPurging, EventPurgeBegin}: {next: func(bool) (AppStatus, bool) { return StatusPurging, false }},
 }
 
 // Transition evaluates whether event is legal from status and returns the resulting
@@ -143,6 +154,11 @@ func transitionError(app string, from AppStatus, event LifecycleEvent) error {
 			return fmt.Errorf("%s is in failed state with no active web unit on disk; redeploy a fix or run `sublet rollback %s`", label, app)
 		}
 		return fmt.Errorf("%s is in failed state with no active web unit on disk; redeploy a fix or run `sublet rollback`", label)
+	case StatusPurging:
+		if app != "" {
+			return fmt.Errorf("%s is currently being purged (retry `sublet rm --purge-data %s` to finish cleanup)", label, app)
+		}
+		return fmt.Errorf("%s is currently being purged (retry `sublet rm --purge-data` to finish cleanup)", label)
 	default:
 		return fmt.Errorf("invalid transition %q from state %q for %s", event, from, label)
 	}
