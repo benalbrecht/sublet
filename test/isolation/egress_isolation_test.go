@@ -388,7 +388,7 @@ domains = ["eg-ok.sublet.test"]
 port = 3000
 healthcheck = "/healthz"
 `
-	_ = runAs(t, "sublet-runtime", manifestOK, subletBin, "_server", "deploy", "--stage", stageName, "--image", builtImg)
+	_ = runAs(t, "sublet-runtime", manifestOK, subletBin, "_server", "deploy", "--app", appOK, "--stage", stageName, "--image", builtImg)
 	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageName)
 
 	// 4. Authorized app -> allowed SNI via aardvark-dns alias + sidecar + sublet-egress succeeds with full TLS verification.
@@ -441,12 +441,12 @@ healthcheck = "/healthz"
 	if hasLocalInternal {
 		imgKC, stageKC := buildEgressProbeImage(t, subletBin, appKC, tag, caPEM, "KC_BODY")
 		manifestKC := "app = \"eg-kc\"\ndomains = [\"eg-kc.sublet.test\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[ingress]\ninternal_egress = true\n"
-		_ = runAs(t, "sublet-runtime", manifestKC, subletBin, "_server", "deploy", "--stage", stageKC, "--image", imgKC)
+		_ = runAs(t, "sublet-runtime", manifestKC, subletBin, "_server", "deploy", "--app", appKC, "--stage", stageKC, "--image", imgKC)
 		runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageKC)
 
 		imgVault, stageVault := buildEgressProbeImage(t, subletBin, appVault, tag, caPEM, "VAULT_SECRET")
 		manifestVault := "app = \"eg-vault\"\ndomains = [\"eg-vault.sublet.test\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[ingress]\ninternal_egress = true\n"
-		_ = runAs(t, "sublet-runtime", manifestVault, subletBin, "_server", "deploy", "--stage", stageVault, "--image", imgVault)
+		_ = runAs(t, "sublet-runtime", manifestVault, subletBin, "_server", "deploy", "--app", appVault, "--stage", stageVault, "--image", imgVault)
 		runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageVault)
 
 		// Matching SNI + Host reaches eg-kc (200 KC_BODY).

@@ -419,7 +419,7 @@ func (e *soakEnv) checkAdversarialInputs(ctx context.Context, batch int, liveApp
 	}
 	for _, tc := range hostileManifests {
 		if _, _, err := e.runAs(ctx, "sublet-runtime", tc.raw,
-			e.subletBin, "_server", "deploy", "--local", "--image", e.fixtures.imageV1, "--git-sha", "adv"); err == nil {
+			e.subletBin, "_server", "deploy", "--app", liveApp, "--local", "--image", e.fixtures.imageV1, "--git-sha", "adv"); err == nil {
 			e.recordFailure(batch, "adversarial_accepted", "hostile manifest %q was unexpectedly accepted", tc.name)
 		}
 	}

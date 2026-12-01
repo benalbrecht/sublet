@@ -45,7 +45,7 @@ sudo sublet doctor --probe
 
 ## 3. Dual-Account SSH Bootstrap
 
-Remote `sublet deploy --host <host>` connects over passwordless `BatchMode=yes` SSH (`ControlMaster=auto`) to **two** unprivileged accounts:
+Remote `sublet deploy <app> --host <host>` connects over passwordless `BatchMode=yes` SSH (`ControlMaster=auto`) to **two** unprivileged accounts:
 - `sublet-builder@<host>` — uploads source via `rsync` and runs native-`overlayfs` builds.
 - `sublet-runtime@<host>` — pulls staged OCI layers and reconciles Quadlets, secrets, and Traefik routes.
 

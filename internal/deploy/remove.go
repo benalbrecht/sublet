@@ -4,18 +4,16 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"strings"
 	"time"
 
-	"github.com/benalbrecht/sublet/internal/backend"
-	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
-// Remove stops and removes an app's Quadlet units, Traefik route, and versioned secrets.
-// When purgeData is true, /var/lib/sublet/apps/<app> (including persistent volumes) is also deleted.
+// Remove stops and removes an app's Quadlet units, Traefik route, versioned secrets,
+// and global domain ownership. When purgeData is true, /var/lib/sublet/apps/<app>
+// (including persistent volumes) is also deleted via two-phase StatusPurging + FinalizePurge.
 func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 	started := time.Now()
 	if err := validate.AppName(app); err != nil {
@@ -55,28 +53,12 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 			}
 		}
 
-		if e.Traefik != nil {
-			if err := e.Traefik.RemoveApp(app); err != nil {
-				return fail("traefik", fmt.Errorf("remove traefik route: %w", err))
-			}
-		}
-
 		sd := e.Backend.Systemd()
-		if err := e.stopExistingAppUnits(ctx, sd, app); err != nil {
+		if err := e.teardownRuntime(ctx, sd, app, true); err != nil {
 			return fail("stop", err)
 		}
-		if _, err := quadlet.SyncTargetUnits(sd, app, map[string]string{}, nil); err != nil {
-			return fail("quadlet", fmt.Errorf("remove quadlet units: %w", err))
-		}
-		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
-			return fail("daemon_reload", fmt.Errorf("systemd daemon-reload: %w", err))
-		}
-		// Delete app_<app>_net Podman network on remove (kept on `stop`, removed on `rm`).
-		if err := e.Backend.RemoveNetwork(ctx, app); err != nil {
-			return fail("network", err)
-		}
 
-		// Prune all versioned podman secrets belonging to this app.
+		// Prune all versioned secrets belonging to this app.
 		meta.ActiveSecrets = map[string]string{}
 		meta.SecretUpdated = map[string]string{}
 		meta.ActiveImage = ""
@@ -113,6 +95,9 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		}
 	} else {
 		err = e.Store.WithExistingApp(app, teardown)
+		if err == nil {
+			err = e.Store.ClearAppDomains(app)
+		}
 	}
 	if err != nil {
 		if ev.ErrorStage == "" {
@@ -125,42 +110,4 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		e.OnDomainsChanged(ctx, app, nil)
 	}
 	return nil
-}
-
-func (e *Engine) stopExistingAppUnits(ctx context.Context, sd backend.SystemdTarget, app string) error {
-	names, err := quadlet.ListTargetUnits(sd, app)
-	if err != nil {
-		return err
-	}
-	e.stopUnitFilesOrdered(ctx, sd, names)
-	return nil
-}
-
-// stopUnitFilesOrdered stops timers first, then containers, then networks last so
-// containers are cleanly down before any network service is stopped.
-func (e *Engine) stopUnitFilesOrdered(ctx context.Context, sd backend.SystemdTarget, filenames []string) {
-	var timers, containers, networks []string
-	for _, name := range filenames {
-		unitName, isTimer, ok := quadlet.SystemdUnitFromFile(name)
-		if !ok {
-			continue
-		}
-		switch {
-		case isTimer:
-			timers = append(timers, unitName)
-		case strings.HasSuffix(name, ".network"):
-			networks = append(networks, unitName)
-		default:
-			containers = append(containers, unitName)
-		}
-	}
-	for _, u := range timers {
-		_ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("disable", "--now", u))
-	}
-	for _, u := range containers {
-		_ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("stop", u))
-	}
-	for _, u := range networks {
-		_ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("stop", u))
-	}
 }

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -141,8 +142,9 @@ type secretLsInput struct {
 }
 
 type rollbackInput struct {
-	App     string `json:"app" jsonschema:"App name"`
-	Release string `json:"release,omitempty" jsonschema:"Optional release ID (e.g. 000001)"`
+	App            string `json:"app" jsonschema:"App name"`
+	Release        string `json:"release,omitempty" jsonschema:"Optional release ID (e.g. 000001)"`
+	RunReleaseHook bool   `json:"run_release_hook,omitempty" jsonschema:"Run manifest deploy.release hook during rollback (default false)"`
 }
 
 type maintenanceInput struct {
@@ -340,8 +342,20 @@ func (s *Server) handleRollback(ctx context.Context, _ *sdkmcp.CallToolRequest, 
 	if err := s.requireEngine(); err != nil {
 		return nil, nil, err
 	}
-	res, err := s.Engine.Rollback(ctx, args.App, args.Release)
+	res, err := s.Engine.Rollback(ctx, args.App, args.Release, deploy.RollbackOptions{
+		RunReleaseHook: args.RunReleaseHook,
+	})
 	if err != nil {
+		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
+			b, mErr := json.Marshal(wErr.Result)
+			if mErr != nil {
+				return nil, nil, err
+			}
+			return &sdkmcp.CallToolResult{
+				IsError: true,
+				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: string(b)}},
+			}, nil, nil
+		}
 		return nil, nil, err
 	}
 	return jsonTextResult(res)

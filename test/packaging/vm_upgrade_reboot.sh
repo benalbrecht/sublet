@@ -154,7 +154,7 @@ command = [\"python3\", \"-c\", \"import time; time.sleep(86400)\"]
 volumes = [\"data:/data\"]
 EOF
 )\"
-  printf '%s' \"\$MANIFEST\" | sudo -u sublet-runtime -- sublet _server deploy --stage \"\$STAGE_NAME\" --image 'localhost/sublet-${APP_NAME}:v1' --git-sha v1 >/dev/null
+  printf '%s' \"\$MANIFEST\" | sudo -u sublet-runtime -- sublet _server deploy --app '${APP_NAME}' --stage \"\$STAGE_NAME\" --image 'localhost/sublet-${APP_NAME}:v1' --git-sha v1 >/dev/null
   BODY=\"\"
   for i in \$(seq 1 20); do
     BODY=\"\$(curl -sk --resolve '${APP_DOMAIN}:443:127.0.0.1' 'https://${APP_DOMAIN}/' || true)\"
@@ -236,7 +236,7 @@ command = [\"python3\", \"-c\", \"import time; time.sleep(86400)\"]
 volumes = [\"data:/data\"]
 EOF
 )\"
-  printf '%s' \"\$MANIFEST_V2\" | sudo -u sublet-runtime -- sublet _server deploy --local --image 'localhost/sublet-${APP_NAME}:v1' --git-sha v2 >/dev/null
+  printf '%s' \"\$MANIFEST_V2\" | sudo -u sublet-runtime -- sublet _server deploy --app '${APP_NAME}' --local --image 'localhost/sublet-${APP_NAME}:v1' --git-sha v2 >/dev/null
   BODY2=\"\$(curl -sk --resolve '${APP_DOMAIN}:443:127.0.0.1' 'https://${APP_DOMAIN}/')\"
   test \"\$BODY2\" = \"v2:persisted-ok\"
   DIAG_V2=\"\$(sudo -u sublet-runtime -- sublet diagnose --json '${APP_NAME}')\"

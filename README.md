@@ -53,7 +53,7 @@ allow_apps = ["myapp"]
 
 ```sh
 sudo systemctl reload sublet-egress   # Synchronous Type=notify-reload; revokes removed sessions immediately
-sublet deploy                         # Auto-wires read-only app_<app>_egress sidecar on app_<app>_net
+sublet deploy myapp                   # Auto-wires read-only app_<app>_egress sidecar on app_<app>_net
 sublet egress ls                      # Inspect configured internal egress services
 sudo sublet doctor                    # Validate permissions, active daemon, and local Traefik entrypoint
 ```

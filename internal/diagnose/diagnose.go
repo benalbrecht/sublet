@@ -294,6 +294,20 @@ func (d *Diagnoser) checkUnits(ctx context.Context, sd backend.SystemdTarget, me
 			OK:             ok,
 		})
 	}
+	if desiredRunning {
+		if _, hasNet := onDisk[quadlet.NetworkUnitFile(meta.App)]; hasNet {
+			if exists, err := d.Backend.NetworkExists(ctx, meta.App); err == nil && !exists {
+				out = append(out, UnitHop{
+					Unit:        quadlet.NetworkServiceName(meta.App),
+					Role:        "network",
+					LoadState:   "loaded",
+					ActiveState: "missing-podman-network",
+					SubState:    "drifted",
+					OK:          false,
+				})
+			}
+		}
+	}
 	return out
 }
 
@@ -504,8 +518,10 @@ func (d *Diagnoser) latestReleaseImageUser(app string) (uid, gid int) {
 }
 
 func (d *Diagnoser) checkLoopback(ctx context.Context, meta *state.Meta, m *manifest.Manifest) LoopbackHop {
-	if meta.EffectiveStatus() == state.StatusStopped || meta.EffectiveStatus() == state.StatusUndeployed {
+	switch meta.EffectiveStatus() {
+	case state.StatusStopped, state.StatusUndeployed, state.StatusFailed, state.StatusPurging:
 		return LoopbackHop{OK: true, Message: fmt.Sprintf("app status is %s (loopback probe skipped)", meta.EffectiveStatus())}
+	case state.StatusRunning, state.StatusMaintenance:
 	}
 	healthPath := "/"
 	if m != nil && m.Web.Healthcheck != "" {
@@ -554,8 +570,19 @@ func (d *Diagnoser) checkLoopback(ctx context.Context, meta *state.Meta, m *mani
 }
 
 func (d *Diagnoser) checkTraefik(ctx context.Context, meta *state.Meta) TraefikHop {
-	if meta.EffectiveStatus() == state.StatusStopped || meta.EffectiveStatus() == state.StatusUndeployed {
+	switch meta.EffectiveStatus() {
+	case state.StatusStopped, state.StatusUndeployed, state.StatusFailed, state.StatusPurging:
+		if d.Traefik != nil {
+			if raw, err := d.Traefik.ReadRaw(meta.App); err == nil && len(raw) > 0 {
+				return TraefikHop{
+					RoutePresent: true,
+					OK:           false,
+					Message:      fmt.Sprintf("app status is %s but Traefik route file still exists", meta.EffectiveStatus()),
+				}
+			}
+		}
 		return TraefikHop{OK: true, Message: fmt.Sprintf("app status is %s (no active route expected)", meta.EffectiveStatus())}
+	case state.StatusRunning, state.StatusMaintenance:
 	}
 	th := TraefikHop{OK: true}
 	if d.Traefik != nil {

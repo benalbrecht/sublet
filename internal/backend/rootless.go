@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -272,26 +273,43 @@ func (r *Rootless) PurgeVolumeDir(ctx context.Context, hostPath string) error {
 	return nil
 }
 
+// NetworkExists reports whether an app's isolated Podman network (`app_<app>_net`)
+// currently exists in Podman storage (used to detect RemainAfterExit=yes drift).
+func (r *Rootless) NetworkExists(ctx context.Context, app string) (bool, error) {
+	if err := validate.AppName(app); err != nil {
+		return false, err
+	}
+	netName := "app_" + app + "_net"
+	_, err := r.runner.Run(ctx, Cmd{
+		Name: "podman",
+		Args: []string{"network", "exists", netName},
+		Env:  r.Systemd().Env,
+	})
+	if err == nil {
+		return true, nil
+	}
+	if ctx.Err() != nil || IsUserBusError(err) {
+		return false, err
+	}
+	return false, nil
+}
+
 // RemoveNetwork deletes an app's isolated Podman network (`app_<app>_net`) if present.
 // Podman 5.4 Quadlet's `*-network.service` intentionally does not delete networks on stop,
 // so Sublet removes the network explicitly on `sublet rm` and multi->single downgrades.
 func (r *Rootless) RemoveNetwork(ctx context.Context, app string) error {
-	if err := validate.AppName(app); err != nil {
+	exists, err := r.NetworkExists(ctx, app)
+	if err != nil {
 		return err
 	}
-	netName := "app_" + app + "_net"
-	env := r.Systemd().Env
-	if _, err := r.runner.Run(ctx, Cmd{
-		Name: "podman",
-		Args: []string{"network", "exists", netName},
-		Env:  env,
-	}); err != nil {
-		return nil //nolint:nilerr // idempotent network removal when already absent
+	if !exists {
+		return nil
 	}
+	netName := "app_" + app + "_net"
 	if _, err := r.runner.Run(ctx, Cmd{
 		Name: "podman",
 		Args: []string{"network", "rm", "-f", "--", netName},
-		Env:  env,
+		Env:  r.Systemd().Env,
 	}); err != nil {
 		return fmt.Errorf("remove podman network %q: %w", netName, err)
 	}
@@ -306,38 +324,94 @@ func (r *Rootless) NetworkDirectives(app string, multiContainer bool) []string {
 	return []string{"Network=pasta:--no-map-gw"}
 }
 
-// PodmanNetworkArg returns the `--network` value for one-off `podman run` invocations.
-func (r *Rootless) PodmanNetworkArg(app string, multiContainer bool) string {
+func (r *Rootless) podmanNetworkArg(app string, multiContainer bool) string {
 	if multiContainer {
 		return "app_" + app + "_net"
 	}
 	return "pasta:--no-map-gw"
 }
 
-// ReleaseRunCmd wraps a one-off `podman run` release/migration hook in a transient
-// systemd user service (`systemd-run --user --quiet --wait --collect --pipe`).
-// When multiContainer is true, it declares native systemd Requires=/After= on the
-// app's Quadlet network service (`app_<app>_net-network.service`), matching .container units.
-func (r *Rootless) ReleaseRunCmd(app, unitName string, multiContainer bool, memLimit, cpuQuota string, podmanArgs []string) Cmd {
-	args := []string{"--user", "--quiet", "--wait", "--collect", "--pipe"}
-	if unitName != "" {
-		args = append(args, "--unit", unitName)
+// OneOffRunCmd builds an isolated one-off `podman run --rm` command (or wraps it in a
+// transient `systemd-run --user --quiet --wait --collect --pipe` unit when SystemdUnit is set).
+func (r *Rootless) OneOffRunCmd(spec OneOffRunSpec) Cmd {
+	uidMap := fmt.Sprintf("0:%d:%d", spec.UIDOffset, UIDSliceSize)
+	podmanArgs := []string{"run", "--rm"}
+	if spec.ContainerName != "" {
+		podmanArgs = append(podmanArgs, "--name", spec.ContainerName)
 	}
-	if multiContainer {
-		netSvc := "app_" + app + "_net-network.service"
+	if spec.ClearEntrypoint {
+		podmanArgs = append(podmanArgs, "--entrypoint", "")
+	}
+	if spec.Interactive {
+		podmanArgs = append(podmanArgs, "-it")
+	}
+	podmanArgs = append(podmanArgs,
+		"--uidmap", uidMap,
+		"--gidmap", uidMap,
+		"--security-opt", "no-new-privileges",
+		"--network", r.podmanNetworkArg(spec.App, spec.MultiContainer),
+	)
+	for _, k := range slices.Sorted(maps.Keys(spec.Env)) {
+		podmanArgs = append(podmanArgs, "-e", k+"="+spec.Env[k])
+	}
+	for _, k := range slices.Sorted(maps.Keys(spec.Secrets)) {
+		podmanArgs = append(podmanArgs, "--secret", fmt.Sprintf("%s,type=env,target=%s", spec.Secrets[k], k))
+	}
+	for _, v := range spec.Volumes {
+		podmanArgs = append(podmanArgs, "-v", v.HostPath+":"+v.ContainerPath)
+	}
+	podmanArgs = append(podmanArgs, spec.Image)
+	podmanArgs = append(podmanArgs, spec.CmdArgs...)
+
+	env := r.Systemd().Env
+	if spec.SystemdUnit == "" {
+		return Cmd{
+			Name: "podman",
+			Args: podmanArgs,
+			Env:  env,
+		}
+	}
+
+	args := []string{"--user", "--quiet", "--wait", "--collect", "--pipe", "--unit", spec.SystemdUnit}
+	if spec.MultiContainer {
+		netSvc := "app_" + spec.App + "_net-network.service"
 		args = append(args, "-p", "Requires="+netSvc, "-p", "After="+netSvc)
 	}
-	if memLimit != "" {
-		args = append(args, "-p", "MemoryMax="+memLimit)
+	if spec.MemLimit != "" {
+		args = append(args, "-p", "MemoryMax="+spec.MemLimit)
 	}
-	if cpuQuota != "" {
-		args = append(args, "-p", "CPUQuota="+cpuQuota)
+	if spec.CPUQuota != "" {
+		args = append(args, "-p", "CPUQuota="+spec.CPUQuota)
 	}
 	args = append(args, "--", "podman")
 	args = append(args, podmanArgs...)
 	return Cmd{
 		Name: "systemd-run",
 		Args: args,
+		Env:  env,
+	}
+}
+
+// ExecContainerCmd builds a `podman exec` command targeting a Quadlet container (`systemd-<unitBase>`).
+func (r *Rootless) ExecContainerCmd(unitBase string, interactive bool, cmdArgs []string) Cmd {
+	args := []string{"exec"}
+	if interactive {
+		args = append(args, "-it")
+	}
+	args = append(args, "systemd-"+unitBase)
+	args = append(args, cmdArgs...)
+	return Cmd{
+		Name: "podman",
+		Args: args,
+		Env:  r.Systemd().Env,
+	}
+}
+
+// ForceRemoveContainerCmd builds a `podman rm -f <ctrName>` command for cleaning up timed-out containers.
+func (r *Rootless) ForceRemoveContainerCmd(ctrName string) Cmd {
+	return Cmd{
+		Name: "podman",
+		Args: []string{"rm", "-f", ctrName},
 		Env:  r.Systemd().Env,
 	}
 }
@@ -353,6 +427,6 @@ func (r *Rootless) BuildScopeArgs(memLimit, cpuQuota string) []string {
 		"--user", "--scope",
 		"-p", "MemoryMax=" + mem,
 		"-p", "CPUQuota=" + cpu,
-		"podman", "build", "--layers",
+		"podman", "build", "--layers", "--network=pasta:--no-map-gw",
 	}
 }

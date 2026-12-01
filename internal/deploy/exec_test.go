@@ -76,7 +76,7 @@ image = "docker.io/library/redis:7-alpine"
 		"--uidmap 0:1:65536",
 		"--network app_opsapp_net",
 		"--security-opt no-new-privileges",
-		"-e NODE_ENV=production",
+		"-e NODE_ENV=[REDACTED]",
 		"--secret opsapp_DB_URL_deadbeef,type=env,target=DB_URL",
 		"/apps/opsapp/volumes/uploads:/app/uploads",
 		"localhost/sublet-opsapp:v1 npm run seed",
@@ -84,6 +84,12 @@ image = "docker.io/library/redis:7-alpine"
 		if !strings.Contains(joined, needle) {
 			t.Errorf("RunCommand missing %q:\n%s", needle, joined)
 		}
+	}
+	if strings.Contains(joined, "production") {
+		t.Errorf("DescribeCmd leaked raw [env] value:\n%s", joined)
+	}
+	if !strings.Contains(strings.Join(runCmd.Args, " "), "-e NODE_ENV=production") {
+		t.Errorf("raw RunCommand args missing NODE_ENV=production: %v", runCmd.Args)
 	}
 
 	// Error cases for ExecCommand and RunCommand.

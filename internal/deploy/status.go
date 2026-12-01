@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,7 +12,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/state"
 )
 
-// LiveStatus captures the live systemd runtime state for an app's active web unit
+// LiveStatus captures the live systemd runtime state for an app's units
 // alongside whether it agrees with the desired state recorded in meta.toml.
 type LiveStatus struct {
 	Unit    string
@@ -24,55 +25,163 @@ type LiveStatus struct {
 
 const liveStatusQueryTimeout = 5 * time.Second
 
-// QueryLiveStatus runs a single batched `systemctl show` query for all deployed apps'
-// active web units and returns desired-vs-live reconciliation per app. If systemd is
-// unavailable or runner returns empty/error output, apps degrade cleanly to "unknown".
+type appUnitQuery struct {
+	meta        *state.Meta
+	primaryWeb  string
+	inactiveWeb string
+	auxiliary   []string // on-disk addons, workers, egress, cron timers
+}
+
+// QueryLiveStatus runs a single batched `systemctl show` query across both web slots
+// (catching stray active inactive slots even after unit file deletion) plus on-disk
+// addons, workers, egress sidecars, and cron timers, returning desired-vs-live
+// reconciliation per app.
 func QueryLiveStatus(ctx context.Context, sd backend.SystemdTarget, runner backend.Runner, apps []*state.Meta) map[string]LiveStatus {
 	out := make(map[string]LiveStatus, len(apps))
 	if len(apps) == 0 {
 		return out
 	}
 
-	units := make([]string, 0, len(apps))
-	appByUnit := make(map[string]*state.Meta, len(apps))
+	var (
+		allUnits []string
+		seenUnit = map[string]struct{}{}
+		queries  []appUnitQuery
+	)
+	addUnit := func(u string) {
+		if u == "" {
+			return
+		}
+		if _, dup := seenUnit[u]; !dup {
+			seenUnit[u] = struct{}{}
+			allUnits = append(allUnits, u)
+		}
+	}
+
 	for _, a := range apps {
-		if a.ActiveImage == "" || a.EffectiveStatus() == state.StatusUndeployed {
+		desired := a.EffectiveStatus()
+		if desired == state.StatusUndeployed && a.ActiveImage == "" {
 			out[a.App] = LiveStatus{Active: "-", Display: "-"}
 			continue
 		}
-		if !a.ActiveSlot.Valid() {
+		if desired != state.StatusPurging && !a.ActiveSlot.Valid() {
 			out[a.App] = LiveStatus{Active: "unknown", Display: "unknown"}
 			continue
 		}
-		unit := quadlet.WebServiceName(a.App, a.ActiveSlot)
-		units = append(units, unit)
-		appByUnit[unit] = a
-		out[a.App] = LiveStatus{Unit: unit, Active: "unknown", Display: "unknown"}
+		slot := a.ActiveSlot
+		if !slot.Valid() {
+			slot = state.SlotBlue
+		}
+		primaryWeb := quadlet.WebServiceName(a.App, slot)
+		inactiveWeb := quadlet.WebServiceName(a.App, slot.Other())
+		addUnit(primaryWeb)
+		addUnit(inactiveWeb)
+
+		aux := collectOnDiskAuxiliaryUnits(sd, a.App)
+		for _, u := range aux {
+			addUnit(u)
+		}
+		queries = append(queries, appUnitQuery{
+			meta:        a,
+			primaryWeb:  primaryWeb,
+			inactiveWeb: inactiveWeb,
+			auxiliary:   aux,
+		})
+		out[a.App] = LiveStatus{Unit: primaryWeb, Active: "unknown", Display: "unknown"}
 	}
 
-	if len(units) == 0 || runner == nil {
+	if len(allUnits) == 0 || runner == nil {
 		return out
 	}
 
 	qCtx, cancel := context.WithTimeout(ctx, liveStatusQueryTimeout)
 	defer cancel()
-	args := make([]string, 0, len(units)+2)
+	args := make([]string, 0, len(allUnits)+2)
 	args = append(args, "show", "--property=Id,LoadState,ActiveState,SubState")
-	args = append(args, units...)
+	args = append(args, allUnits...)
 	res, err := runner.Run(qCtx, sd.SystemctlCmd(args...))
 	if err != nil || strings.TrimSpace(res.Stdout) == "" {
 		return out
 	}
 
 	parsed := parseSystemctlShow(res.Stdout)
-	for unit, meta := range appByUnit {
-		raw, ok := parsed[unit]
+	for _, q := range queries {
+		out[q.meta.App] = reconcileAppLiveStatus(q, parsed)
+	}
+	return out
+}
+
+func collectOnDiskAuxiliaryUnits(sd backend.SystemdTarget, app string) []string {
+	files, err := quadlet.ListTargetUnits(sd, app)
+	if err != nil || len(files) == 0 {
+		return nil
+	}
+	var out []string
+	for _, f := range files {
+		u, ok := quadlet.ParseUnitFile(f)
 		if !ok {
 			continue
 		}
-		out[meta.App] = reconcileLiveStatus(meta.EffectiveStatus(), unit, raw)
+		switch u.Role {
+		case "addon", "worker", "egress":
+			if unitName, _, ok := quadlet.SystemdUnitFromFile(f); ok {
+				out = append(out, unitName)
+			}
+		case "cron":
+			if strings.HasSuffix(f, ".timer") {
+				if unitName, _, ok := quadlet.SystemdUnitFromFile(f); ok {
+					out = append(out, unitName)
+				}
+			}
+		}
 	}
+	slices.Sort(out)
 	return out
+}
+
+func reconcileAppLiveStatus(q appUnitQuery, parsed map[string]rawUnitProps) LiveStatus {
+	desired := q.meta.EffectiveStatus()
+	raw, ok := parsed[q.primaryWeb]
+	var ls LiveStatus
+	if ok {
+		ls = reconcileLiveStatus(desired, q.primaryWeb, raw)
+	} else {
+		ls = LiveStatus{Unit: q.primaryWeb, Active: "unknown", Display: "unknown"}
+	}
+
+	var notes []string
+	// Catch stray active inactive web slot even after its unit file was removed.
+	if inact, hasInact := parsed[q.inactiveWeb]; hasInact && inact.active == "active" {
+		ls.Drifted = true
+		notes = append(notes, "stray "+string(q.meta.ActiveSlot.Other()))
+	}
+
+	desiredRunning := desired == state.StatusRunning || desired == state.StatusMaintenance
+	for _, auxUnit := range q.auxiliary {
+		p, has := parsed[auxUnit]
+		if !has || p.active == "" {
+			continue
+		}
+		if desiredRunning {
+			if p.active != "active" {
+				ls.Drifted = true
+				notes = append(notes, shortUnitLabel(q.meta.App, auxUnit)+"="+p.active)
+			}
+		} else if p.active == "active" {
+			ls.Drifted = true
+			notes = append(notes, shortUnitLabel(q.meta.App, auxUnit)+"=active")
+		}
+	}
+
+	if len(notes) > 0 {
+		ls.Display = fmt.Sprintf("%s [%s]", ls.Display, strings.Join(notes, ","))
+	}
+	return ls
+}
+
+func shortUnitLabel(app, unit string) string {
+	s := strings.TrimPrefix(unit, "app_"+app+"_")
+	s = strings.TrimSuffix(s, ".service")
+	return s
 }
 
 type rawUnitProps struct {

@@ -397,7 +397,7 @@ func (c *cli) runSecret(ctx context.Context, args []string) error {
 					return err
 				}
 				dirty = true
-				fmt.Fprintf(c.stdout, "Set %s (run `sublet deploy` to roll containers)\n", e.Key)
+				fmt.Fprintf(c.stdout, "Set %s (run `sublet deploy <app>` to roll containers)\n", e.Key)
 			}
 			return tx.SaveMeta(meta)
 		})
@@ -412,7 +412,7 @@ func (c *cli) runSecret(ctx context.Context, args []string) error {
 				if _, err := mgr.Unset(meta, k); err != nil {
 					return err
 				}
-				fmt.Fprintf(c.stdout, "Unset %s (run `sublet deploy` to roll containers and prune)\n", k)
+				fmt.Fprintf(c.stdout, "Unset %s (run `sublet deploy <app>` to roll containers and prune)\n", k)
 			}
 			return tx.SaveMeta(meta)
 		})
@@ -443,12 +443,56 @@ func (c *cli) runSecret(ctx context.Context, args []string) error {
 		}); err != nil {
 			return err
 		}
-		fmt.Fprintf(c.stdout, "Imported %d secret(s) for %s (run `sublet deploy` to roll containers)\n", len(entries), app)
+		fmt.Fprintf(c.stdout, "Imported %d secret(s) for %s (run `sublet deploy <app>` to roll containers)\n", len(entries), app)
 		return nil
 
 	default:
 		return fmt.Errorf("unknown secret subcommand %q (expected set, unset, ls, or import)", sub)
 	}
+}
+
+// reorderFlagsFirst moves flags before positional arguments so callers may pass
+// flags either before or after `<app>` (e.g. `sublet deploy myapp --host h` or
+// `sublet deploy --host h myapp`) with Go's standard flag.FlagSet.
+func reorderFlagsFirst(args []string, boolFlags map[string]bool) []string {
+	var flags, positional []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			flags = append(flags, arg)
+			if strings.Contains(arg, "=") {
+				continue
+			}
+			name := strings.TrimLeft(arg, "-")
+			if !boolFlags[name] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		positional = append(positional, arg)
+	}
+	return append(flags, positional...)
+}
+
+func (c *cli) inspectOrPullImageUser(ctx context.Context, b backend.Backend, img string, local bool) (uid, gid int, known bool) {
+	uid, gid, err := build.InspectImageUser(ctx, b, c.runner, img)
+	if err == nil {
+		return uid, gid, true
+	}
+	if !local {
+		if pullErr := build.PullImage(ctx, b, c.runner, img); pullErr == nil {
+			if uid, gid, err = build.InspectImageUser(ctx, b, c.runner, img); err == nil {
+				return uid, gid, true
+			}
+		}
+	}
+	fmt.Fprintf(c.stderr, "sublet: warning: inspect image user for %s failed: %v (defaulting to uid=0 gid=0)\n", img, err)
+	return 0, 0, false
 }
 
 func (c *cli) runDeploy(ctx context.Context, args []string) error {
@@ -462,7 +506,14 @@ func (c *cli) runDeploy(ctx context.Context, args []string) error {
 	image := fs.String("image", "", "pre-built OCI image tag or digest (skips remote build when set)")
 	tag := fs.String("tag", "", "release image tag / git sha (auto-generated when empty)")
 	localImage := fs.Bool("local", false, "treat image as locally built (emits Pull=never)")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlagsFirst(args, map[string]bool{"local": true})); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: sublet deploy <app> [--host HOST] [--file sublet.toml] [--image IMG]")
+	}
+	expectedApp := fs.Arg(0)
+	if err := validate.AppName(expectedApp); err != nil {
 		return err
 	}
 
@@ -484,6 +535,9 @@ func (c *cli) runDeploy(ctx context.Context, args []string) error {
 	m, err := manifest.Parse(raw)
 	if err != nil {
 		return err
+	}
+	if m.App != expectedApp {
+		return fmt.Errorf("manifest app %q does not match requested app %q", m.App, expectedApp)
 	}
 
 	if *host != "" {
@@ -511,19 +565,22 @@ func (c *cli) runDeploy(ctx context.Context, args []string) error {
 	}
 	defer cleanup()
 
-	uid, gid, inspectErr := build.InspectImageUser(ctx, eng.Backend, eng.Runner, img)
-	if inspectErr != nil {
-		fmt.Fprintf(c.stderr, "sublet: warning: inspect image user for %s failed: %v (defaulting to uid=0 gid=0)\n", img, inspectErr)
-	}
+	uid, gid, known := c.inspectOrPullImageUser(ctx, eng.Backend, img, *localImage)
 	res, err := eng.Deploy(ctx, deploy.Request{
-		ManifestRaw: raw,
-		Manifest:    m,
-		Image:       img,
-		LocalImage:  *localImage,
-		ImageUID:    uid,
-		ImageGID:    gid,
+		ManifestRaw:    raw,
+		Manifest:       m,
+		Image:          img,
+		LocalImage:     *localImage,
+		ImageUID:       uid,
+		ImageGID:       gid,
+		ImageUserKnown: known,
 	})
 	if err != nil {
+		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
+			r := wErr.Result
+			fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, %dms)\n", r.App, r.Strategy, r.ActiveSlot, r.ActivePort, r.Event.DurationMS)
+			return wErr
+		}
 		return err
 	}
 	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, %dms)\n", res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.DurationMS)
@@ -608,6 +665,7 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 
 	serverArgs := []string{
 		"sublet", "_server", "deploy",
+		"--app", opts.Manifest.App,
 		"--image", image,
 		"--git-sha", releaseTag,
 		"--rsync-ms", strconv.FormatInt(rsyncMS, 10),
@@ -622,6 +680,17 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 
 	srvOut, err := client.Run(ctx, runtimeTarget, bytes.NewReader(opts.ManifestRaw), serverArgs...)
 	if err != nil {
+		var dres deploy.Result
+		if trimmed := strings.TrimSpace(srvOut.Stdout); trimmed != "" && json.Unmarshal([]byte(trimmed), &dres) == nil && dres.App != "" && dres.Warning != "" {
+			fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, total=%dms rsync=%dms build=%dms transfer=%dms)\n",
+				dres.App, dres.Strategy, dres.ActiveSlot, dres.ActivePort,
+				dres.Event.DurationMS, dres.Event.RsyncMS, dres.Event.BuildMS, dres.Event.StageTransferMS)
+			return &deploy.PostCommitWarningError{
+				Result: &dres,
+				Stage:  dres.WarningStage,
+				Err:    errors.New(dres.Warning),
+			}
+		}
 		return fmt.Errorf("remote _server deploy failed: %w", err)
 	}
 	var dres deploy.Result
@@ -724,6 +793,7 @@ func (c *cli) runInternalServer(ctx context.Context, args []string) error {
 
 func (c *cli) runInternalServerDeploy(ctx context.Context, args []string) error {
 	fs := c.newFlagSet("_server deploy")
+	expectedApp := fs.String("app", "", "expected app name (must match manifest app)")
 	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	stageRoot := fs.String("stage-root", build.DefaultStageRoot, "ephemeral oci-stage directory")
 	stageName := fs.String("stage", "", "staged OCI directory name under stage-root")
@@ -735,6 +805,9 @@ func (c *cli) runInternalServerDeploy(ctx context.Context, args []string) error 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if err := validate.AppName(*expectedApp); err != nil {
+		return fmt.Errorf("_server deploy requires valid --app: %w", err)
+	}
 
 	raw, err := io.ReadAll(c.stdin)
 	if err != nil {
@@ -743,6 +816,9 @@ func (c *cli) runInternalServerDeploy(ctx context.Context, args []string) error 
 	m, err := manifest.Parse(raw)
 	if err != nil {
 		return err
+	}
+	if m.App != *expectedApp {
+		return fmt.Errorf("manifest app %q does not match --app %q", m.App, *expectedApp)
 	}
 
 	img := cmp.Or(*image, m.Build.Image)
@@ -760,23 +836,28 @@ func (c *cli) runInternalServerDeploy(ctx context.Context, args []string) error 
 		}
 	}
 
-	uid, gid, inspectErr := build.InspectImageUser(ctx, eng.Backend, eng.Runner, img)
-	if inspectErr != nil {
-		fmt.Fprintf(c.stderr, "sublet: warning: inspect image user for %s failed: %v (defaulting to uid=0 gid=0)\n", img, inspectErr)
-	}
+	isLocal := *localImage || *stageName != ""
+	uid, gid, known := c.inspectOrPullImageUser(ctx, eng.Backend, img, isLocal)
 	res, err := eng.Deploy(ctx, deploy.Request{
 		ManifestRaw:     raw,
 		Manifest:        m,
 		Image:           img,
-		LocalImage:      *localImage || *stageName != "",
+		LocalImage:      isLocal,
 		ImageUID:        uid,
 		ImageGID:        gid,
+		ImageUserKnown:  known,
 		GitSHA:          *gitSHA,
 		RsyncMS:         *rsyncMS,
 		BuildMS:         *buildMS,
 		StageTransferMS: transferMS,
 	})
 	if err != nil {
+		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
+			if out, mErr := json.Marshal(wErr.Result); mErr == nil {
+				fmt.Fprintln(c.stdout, string(out))
+			}
+			return wErr
+		}
 		return err
 	}
 
@@ -963,11 +1044,12 @@ func (c *cli) runRollback(ctx context.Context, args []string) error {
 	fs := c.newFlagSet("rollback")
 	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
 	releaseID := fs.String("release", "", "specific release ID to restore (defaults to previous release)")
-	if err := fs.Parse(args); err != nil {
+	runReleaseHook := fs.Bool("run-release-hook", false, "run manifest deploy.release hook during rollback (default skips it)")
+	if err := fs.Parse(reorderFlagsFirst(args, map[string]bool{"run-release-hook": true})); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: sublet rollback [--release ID] <app>")
+		return fmt.Errorf("usage: sublet rollback [--release ID] [--run-release-hook] <app>")
 	}
 	app := fs.Arg(0)
 
@@ -977,8 +1059,16 @@ func (c *cli) runRollback(ctx context.Context, args []string) error {
 	}
 	defer cleanup()
 
-	res, err := eng.Rollback(ctx, app, *releaseID)
+	res, err := eng.Rollback(ctx, app, *releaseID, deploy.RollbackOptions{
+		RunReleaseHook: *runReleaseHook,
+	})
 	if err != nil {
+		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
+			r := wErr.Result
+			fmt.Fprintf(c.stdout, "Rolled back %s (%s -> slot=%s port=%d image=%s, %dms)\n",
+				r.App, r.Strategy, r.ActiveSlot, r.ActivePort, r.Event.Image, r.Event.DurationMS)
+			return wErr
+		}
 		return err
 	}
 	fmt.Fprintf(c.stdout, "Rolled back %s (%s -> slot=%s port=%d image=%s, %dms)\n",
@@ -1466,7 +1556,7 @@ Usage:
   sublet <command> [flags]
 
 Commands:
-  deploy       Build and deploy an app from sublet.toml (--host for remote SSH deploy)
+  deploy       Build and deploy <app> from sublet.toml (--host for remote SSH deploy)
   rollback     Roll back an app to the previous (or specified) release snapshot
   maintenance  Toggle 503 maintenance mode (<app> on|off) without stopping containers
   stop         Stop an app's containers and remove its ingress route

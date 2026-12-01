@@ -1,0 +1,246 @@
+package deploy
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/manifest"
+	"github.com/benalbrecht/sublet/internal/quadlet"
+	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/traefik"
+)
+
+// PostCommitWarningError is returned when live traffic and meta.toml committed
+// successfully, but one or more post-commit convergence steps (old-slot drain,
+// worker/cron sync, obsolete unit cleanup, domain registry commit, or secret
+// pruning) failed. Callers must surface both the live cutover in Result and
+// the warning error (non-zero exit).
+type PostCommitWarningError struct {
+	Result *Result
+	Stage  string
+	Err    error
+}
+
+func (e *PostCommitWarningError) Error() string {
+	if e == nil {
+		return ""
+	}
+	stage := cmp.Or(e.Stage, "convergence")
+	if e.Result != nil && e.Result.App != "" {
+		return fmt.Sprintf("deploy committed live traffic for %s (slot=%s port=%d), but post-commit %s failed: %v",
+			e.Result.App, e.Result.ActiveSlot, e.Result.ActivePort, stage, e.Err)
+	}
+	return fmt.Sprintf("deploy committed live traffic, but post-commit %s failed: %v", stage, e.Err)
+}
+
+func (e *PostCommitWarningError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// desiredRoute constructs the canonical Traefik RouteConfig for an app slot/port.
+// Shared across Deploy, Start, and SetMaintenance.
+func desiredRoute(m *manifest.Manifest, slot state.Slot, port int, maintenance bool) (traefik.RouteConfig, error) {
+	var maxBody int64
+	if m.Ingress.MaxBodySize != "" {
+		var err error
+		maxBody, err = manifest.ParseByteSize(m.Ingress.MaxBodySize)
+		if err != nil {
+			return traefik.RouteConfig{}, err
+		}
+	}
+	return traefik.RouteConfig{
+		App:          m.App,
+		Slot:         slot,
+		Domains:      m.Domains,
+		UpstreamPort: port,
+		EntryPoints:  traefik.EntryPointsForIngress(m.Ingress.InternalEgress),
+		Retry:        m.EffectiveStrategy() == manifest.StrategyRecreate,
+		MaxBodyBytes: maxBody,
+		Maintenance:  maintenance,
+		TLS:          true,
+	}, nil
+}
+
+// ensureAppNetwork repairs Podman Quadlet `RemainAfterExit=yes` drift where
+// `app_<app>_net` vanished from Podman storage while `app_<app>_net-network.service`
+// still reports `active (exited)`.
+func (e *Engine) ensureAppNetwork(ctx context.Context, sd backend.SystemdTarget, app string, hasNetwork bool) error {
+	if !hasNetwork {
+		return nil
+	}
+	exists, err := e.Backend.NetworkExists(ctx, app)
+	if err != nil {
+		return fmt.Errorf("check app network for %q: %w", app, err)
+	}
+	if exists {
+		return nil
+	}
+	if err := e.resetAndStart(ctx, sd, "restart", quadlet.NetworkServiceName(app)); err != nil {
+		return fmt.Errorf("recreate missing app network for %q: %w", app, err)
+	}
+	return nil
+}
+
+// startWorkersAndCron starts or restarts the given workers and enables/starts cron timers.
+// Returns the failing stage ("workers" or "cron") and error on first failure.
+func (e *Engine) startWorkersAndCron(ctx context.Context, sd backend.SystemdTarget, app string, workers, crons []string, workerAction string) (string, error) {
+	sortedWorkers := slices.Clone(workers)
+	slices.Sort(sortedWorkers)
+	for _, name := range sortedWorkers {
+		if err := e.resetAndStart(ctx, sd, workerAction, quadlet.WorkerServiceName(app, name)); err != nil {
+			return "workers", fmt.Errorf("%s worker %q: %w", workerAction, name, err)
+		}
+	}
+	sortedCrons := slices.Clone(crons)
+	slices.Sort(sortedCrons)
+	for _, name := range sortedCrons {
+		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(app, name))); err != nil {
+			return "cron", fmt.Errorf("enable cron timer %q: %w", name, err)
+		}
+	}
+	return "", nil
+}
+
+// stopUnitFilesOrdered stops unit files in strict order: timers (`disable --now`),
+// then containers (`stop`), then networks (`stop`). It ignores only unit-not-found
+// errors (never user-bus or live stop failures) and returns the exact filenames
+// whose stop failed so callers never delete a unit file that is still running.
+func (e *Engine) stopUnitFilesOrdered(ctx context.Context, sd backend.SystemdTarget, filenames []string, timeout time.Duration) (failed []string, err error) {
+	type target struct {
+		file string
+		unit string
+	}
+	var timers, containers, networks []target
+	for _, name := range filenames {
+		unitName, isTimer, ok := quadlet.SystemdUnitFromFile(name)
+		if !ok {
+			continue
+		}
+		t := target{file: name, unit: unitName}
+		switch {
+		case isTimer:
+			timers = append(timers, t)
+		case strings.HasSuffix(name, ".network"):
+			networks = append(networks, t)
+		default:
+			containers = append(containers, t)
+		}
+	}
+
+	stopTimeout := cmp.Or(timeout, defaultCmdTimeout)
+	var errs []error
+	runOne := func(t target, cmd backend.Cmd) {
+		if runErr := e.runCmd(ctx, stopTimeout, cmd); runErr != nil {
+			if backend.IsUnitNotFoundError(runErr) {
+				return
+			}
+			failed = append(failed, t.file)
+			errs = append(errs, fmt.Errorf("stop %s: %w", t.unit, runErr))
+		}
+	}
+	for _, t := range timers {
+		runOne(t, sd.SystemctlCmd("disable", "--now", t.unit))
+	}
+	for _, t := range containers {
+		runOne(t, sd.SystemctlCmd("stop", t.unit))
+	}
+	for _, t := range networks {
+		runOne(t, sd.SystemctlCmd("stop", t.unit))
+	}
+	return failed, errors.Join(errs...)
+}
+
+// teardownRuntime performs disk-only runtime teardown without parsing sublet.toml or egress.toml.
+// When deleteUnits is false (Stop), it strips autostart [Install] lines, reloads systemd, and stops
+// all on-disk units. When deleteUnits is true (Remove and auto_rollback=false failure), it stops all
+// on-disk units first and aborts before deleting unit files or removing the Podman network if any
+// live stop fails.
+func (e *Engine) teardownRuntime(ctx context.Context, sd backend.SystemdTarget, app string, deleteUnits bool) error {
+	if e.Traefik != nil {
+		if err := e.Traefik.RemoveApp(app); err != nil {
+			return fmt.Errorf("remove traefik route: %w", err)
+		}
+	}
+	if !deleteUnits {
+		if _, err := quadlet.DisableAppAutostart(sd.UnitDir, app); err != nil {
+			return fmt.Errorf("disable app autostart: %w", err)
+		}
+		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+			return fmt.Errorf("systemd daemon-reload: %w", err)
+		}
+	}
+
+	names, err := quadlet.ListTargetUnits(sd, app)
+	if err != nil {
+		return err
+	}
+	if _, err := e.stopUnitFilesOrdered(ctx, sd, names, defaultCmdTimeout); err != nil {
+		return err
+	}
+	if !deleteUnits {
+		return nil
+	}
+
+	if _, err := quadlet.SyncTargetUnits(sd, app, map[string]string{}, nil); err != nil {
+		return fmt.Errorf("remove quadlet units: %w", err)
+	}
+	if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+		return fmt.Errorf("systemd daemon-reload: %w", err)
+	}
+	if err := e.Backend.RemoveNetwork(ctx, app); err != nil {
+		return err
+	}
+	return nil
+}
+
+// recreatePreHookUnits returns all on-disk web, worker, and cron (.timer and .container)
+// filenames that must be stopped before running `deploy.release` in recreate mode.
+func recreatePreHookUnits(prevUnits map[string]string) []string {
+	var out []string
+	for name := range prevUnits {
+		u, ok := quadlet.ParseUnitFile(name)
+		if !ok {
+			continue
+		}
+		switch u.Role {
+		case "web", "worker", "cron":
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// workerAndCronNamesFromUnits derives sorted worker and cron job names from an on-disk unit map.
+func workerAndCronNamesFromUnits(units map[string]string) (workers, crons []string) {
+	cronSet := map[string]struct{}{}
+	for name := range units {
+		u, ok := quadlet.ParseUnitFile(name)
+		if !ok {
+			continue
+		}
+		switch u.Role {
+		case "worker":
+			if u.Name != "" {
+				workers = append(workers, u.Name)
+			}
+		case "cron":
+			if u.Name != "" && strings.HasSuffix(name, ".timer") {
+				cronSet[u.Name] = struct{}{}
+			}
+		}
+	}
+	slices.Sort(workers)
+	crons = slices.Sorted(maps.Keys(cronSet))
+	return workers, crons
+}

@@ -201,7 +201,7 @@ port = 3000
 healthcheck = "/healthz"
 volumes = ["vault:/vault"]
 `
-	deployOut := runAs(t, "sublet-runtime", manifestA, subletBin, "_server", "deploy", "--stage", stageName, "--image", builtImg)
+	deployOut := runAs(t, "sublet-runtime", manifestA, subletBin, "_server", "deploy", "--app", appA, "--stage", stageName, "--image", builtImg)
 	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageName)
 
 	var dres struct {

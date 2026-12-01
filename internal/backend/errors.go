@@ -106,15 +106,43 @@ func isUserSystemdCmd(cmdBase string, args []string) bool {
 	return slices.Contains(args, "--user")
 }
 
-func isUserBusError(cmdBase string, args []string, lower string) bool {
-	if !isUserSystemdCmd(cmdBase, args) && cmdBase != "podman" {
+// IsUserBusError reports whether err indicates an unavailable systemd --user D-Bus session.
+func IsUserBusError(err error) bool {
+	if err == nil {
 		return false
 	}
+	if he, ok := errors.AsType[*HintError](err); ok && he.Category == "user-bus" {
+		return true
+	}
+	return isUserBusMessage(strings.ToLower(err.Error()))
+}
+
+// IsUnitNotFoundError reports whether err indicates that a systemd unit or unit file
+// does not exist or is not loaded. It never returns true for user-bus failures.
+func IsUnitNotFoundError(err error) bool {
+	if err == nil || IsUserBusError(err) {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "not loaded") ||
+		strings.Contains(lower, "not found") ||
+		strings.Contains(lower, "could not be found") ||
+		strings.Contains(lower, "does not exist")
+}
+
+func isUserBusMessage(lower string) bool {
 	return strings.Contains(lower, "failed to connect to bus") ||
 		strings.Contains(lower, "no medium found") ||
 		strings.Contains(lower, "failed to connect to user scope bus") ||
 		(strings.Contains(lower, "/run/user/") && strings.Contains(lower, "/bus") &&
 			(strings.Contains(lower, "no such file") || strings.Contains(lower, "connection refused")))
+}
+
+func isUserBusError(cmdBase string, args []string, lower string) bool {
+	if !isUserSystemdCmd(cmdBase, args) && cmdBase != "podman" {
+		return false
+	}
+	return isUserBusMessage(lower)
 }
 
 func isAppArmorUsernsError(cmdBase, lower string) bool {

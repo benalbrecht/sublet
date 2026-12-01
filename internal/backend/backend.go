@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strings"
 )
 
 // Cmd describes an external command invocation executed via Runner.
@@ -16,6 +17,43 @@ type Cmd struct {
 	Env   []string
 	Dir   string
 	Stdin io.Reader
+}
+
+// RedactedArgs returns a copy of c.Args with `-e KEY=VAL`, `-eKEY=VAL`,
+// `--env KEY=VAL`, and `--env=KEY=VAL` values masked as `KEY=[REDACTED]`
+// across the full slice (including after `--` in `systemd-run ... -- podman run`).
+func (c Cmd) RedactedArgs() []string {
+	out := make([]string, 0, len(c.Args))
+	for i := 0; i < len(c.Args); i++ {
+		arg := c.Args[i]
+		switch {
+		case arg == "-e" || arg == "--env":
+			out = append(out, arg)
+			if i+1 < len(c.Args) {
+				i++
+				out = append(out, redactEnvPair(c.Args[i]))
+			}
+		case strings.HasPrefix(arg, "--env="):
+			out = append(out, "--env="+redactEnvPair(strings.TrimPrefix(arg, "--env=")))
+		case strings.HasPrefix(arg, "-e") && len(arg) > 2:
+			rest := strings.TrimPrefix(arg, "-e")
+			if k, _, ok := strings.Cut(rest, "="); ok {
+				out = append(out, "-e"+k+"=[REDACTED]")
+			} else {
+				out = append(out, arg)
+			}
+		default:
+			out = append(out, arg)
+		}
+	}
+	return out
+}
+
+func redactEnvPair(s string) string {
+	if k, _, ok := strings.Cut(s, "="); ok {
+		return k + "=[REDACTED]"
+	}
+	return s
 }
 
 // Result holds captured command output.
@@ -50,7 +88,7 @@ func (ExecRunner) Run(ctx context.Context, c Cmd) (Result, error) {
 	err := cmd.Run()
 	res := Result{Stdout: stdout.String(), Stderr: stderr.String()}
 	if err != nil {
-		baseErr := fmt.Errorf("%s %v failed: %w (stderr: %s)", c.Name, c.Args, err, res.Stderr)
+		baseErr := fmt.Errorf("%s %v failed: %w (stderr: %s)", c.Name, c.RedactedArgs(), err, res.Stderr)
 		return res, ClassifyError(c, res, baseErr)
 	}
 	return res, nil
@@ -89,6 +127,31 @@ func (t SystemdTarget) JournalctlCmd(args ...string) Cmd {
 	return Cmd{Name: "journalctl", Args: full, Env: t.Env}
 }
 
+// VolumeBind specifies a single host-to-container bind mount for one-off containers.
+type VolumeBind struct {
+	HostPath      string
+	ContainerPath string
+}
+
+// OneOffRunSpec configures an isolated one-off container execution (used for both
+// `deploy.release` hooks and `sublet run` commands).
+type OneOffRunSpec struct {
+	App             string
+	ContainerName   string // optional --name <name>
+	SystemdUnit     string // when non-empty, wraps execution in a transient systemd-run unit
+	ClearEntrypoint bool   // passes --entrypoint "" so ENTRYPOINT images don't swallow `sh -c`
+	MultiContainer  bool
+	UIDOffset       int
+	Image           string
+	CmdArgs         []string
+	Env             map[string]string
+	Secrets         map[string]string // env key -> versioned podman secret name
+	Volumes         []VolumeBind
+	Interactive     bool
+	MemLimit        string
+	CPUQuota        string
+}
+
 // Backend isolates the runtime differences between Rootless (v0.1 default)
 // and Rootful (v0.3 opt-in) modes.
 type Backend interface {
@@ -99,9 +162,11 @@ type Backend interface {
 	UIDOffsetForApp(appID int) int
 	ChownVolume(ctx context.Context, hostPath string, appUID, appGID, uidOffset int) error
 	PurgeVolumeDir(ctx context.Context, hostPath string) error
+	NetworkExists(ctx context.Context, app string) (bool, error)
 	RemoveNetwork(ctx context.Context, app string) error
 	NetworkDirectives(app string, multiContainer bool) []string
-	PodmanNetworkArg(app string, multiContainer bool) string
-	ReleaseRunCmd(app, unitName string, multiContainer bool, memLimit, cpuQuota string, podmanArgs []string) Cmd
+	OneOffRunCmd(spec OneOffRunSpec) Cmd
+	ExecContainerCmd(unitBase string, interactive bool, cmdArgs []string) Cmd
+	ForceRemoveContainerCmd(ctrName string) Cmd
 	BuildScopeArgs(memLimit, cpuQuota string) []string
 }

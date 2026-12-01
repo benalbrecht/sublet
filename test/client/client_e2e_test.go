@@ -331,7 +331,7 @@ healthcheck = "/healthz"
 	writeFile("sublet.toml", fmt.Sprintf(manifestTmpl, "v1"))
 
 	// 1. Deploy v1 over real SSH + rsync using explicit --host.
-	deployV1Args := append([]string{"deploy", "--host", vm.host, "--file", manifestPath, "--tag", "v1"}, vm.portFlags()...)
+	deployV1Args := append([]string{"deploy", testAppName, "--host", vm.host, "--file", manifestPath, "--tag", "v1"}, vm.portFlags()...)
 	stdout, stderr, err := runSublet(t, bin, nil, deployV1Args...)
 	if err != nil {
 		t.Fatalf("remote deploy v1 failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
@@ -402,7 +402,7 @@ echo "sync-ok"
 	writeFile(".dockerignore", "*\n!app\n!Dockerfile\n!included.txt\n")
 	writeFile("sublet.toml", fmt.Sprintf(manifestTmpl, "v2"))
 
-	deployV2Args := append([]string{"deploy", "--file", manifestPath, "--tag", "v2"}, vm.portFlags()...)
+	deployV2Args := append([]string{"deploy", "--file", manifestPath, "--tag", "v2", testAppName}, vm.portFlags()...)
 	stdout, stderr, err = runSublet(t, bin, []string{"SUBLET_HOST=" + vm.host}, deployV2Args...)
 	if err != nil {
 		t.Fatalf("remote deploy v2 (SUBLET_HOST + negation .dockerignore) failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)

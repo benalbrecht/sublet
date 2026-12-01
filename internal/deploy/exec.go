@@ -11,7 +11,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
-// ExecCommand builds the `podman exec` command targeting an app's running Quadlet container.
+// ExecCommand builds the container exec command targeting an app's running Quadlet container.
 // svc may be "" or "web" (active web slot), "worker-<name>", or "addon-<name>".
 func (e *Engine) ExecCommand(app, svc string, interactive bool, cmdArgs []string) (backend.Cmd, error) {
 	if err := validate.AppName(app); err != nil {
@@ -48,21 +48,10 @@ func (e *Engine) ExecCommand(app, svc string, interactive bool, cmdArgs []string
 		return backend.Cmd{}, fmt.Errorf("invalid service %q: expected web, worker-<name>, or addon-<name>", svc)
 	}
 
-	// Podman Quadlet names containers "systemd-<unit_base>".
-	args := []string{"exec"}
-	if interactive {
-		args = append(args, "-it")
-	}
-	args = append(args, "systemd-"+unitBase)
-	args = append(args, cmdArgs...)
-	return backend.Cmd{
-		Name: "podman",
-		Args: args,
-		Env:  e.Backend.Systemd().Env,
-	}, nil
+	return e.Backend.ExecContainerCmd(unitBase, interactive, cmdArgs), nil
 }
 
-// RunCommand builds an isolated one-off `podman run --rm` command in the app's exact
+// RunCommand builds an isolated one-off container command in the app's exact
 // 65k UID slice, network, env, versioned secrets, and volumes.
 func (e *Engine) RunCommand(app string, interactive bool, cmdArgs []string) (backend.Cmd, error) {
 	if err := validate.AppName(app); err != nil {
@@ -91,13 +80,25 @@ func (e *Engine) RunCommand(app string, interactive bool, cmdArgs []string) (bac
 	// egress.toml before redeploying never breaks `sublet run` with a missing Podman network.
 	sd := e.Backend.Systemd()
 	netUnit, netErr := quadlet.ReadUnit(sd.UnitDir, quadlet.NetworkUnitFile(m.App))
-	hasDeployedEgressNet := netErr == nil && len(netUnit) > 0
+	hasDeployedNet := netErr == nil && len(netUnit) > 0
 
 	volDir := filepath.Join(e.Store.BaseDir(), "apps", m.App, "volumes")
-	args := e.oneOffContainerArgs(m, meta, meta.ActiveImage, volDir, interactive, hasDeployedEgressNet, cmdArgs)
-	return backend.Cmd{
-		Name: "podman",
-		Args: args,
-		Env:  e.Backend.Systemd().Env,
-	}, nil
+	vols := make([]backend.VolumeBind, 0, len(m.Web.ParsedVolumes))
+	for _, v := range m.Web.ParsedVolumes {
+		vols = append(vols, backend.VolumeBind{
+			HostPath:      filepath.Join(volDir, v.Name),
+			ContainerPath: v.Target,
+		})
+	}
+	return e.Backend.OneOffRunCmd(backend.OneOffRunSpec{
+		App:            m.App,
+		MultiContainer: m.IsMultiContainer() || hasDeployedNet,
+		UIDOffset:      meta.UIDOffset,
+		Image:          meta.ActiveImage,
+		CmdArgs:        cmdArgs,
+		Env:            m.Env,
+		Secrets:        meta.ActiveSecrets,
+		Volumes:        vols,
+		Interactive:    interactive,
+	}), nil
 }

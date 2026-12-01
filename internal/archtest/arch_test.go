@@ -90,6 +90,22 @@ func TestBackendBoundary(t *testing.T) {
 						pos := fset.Position(node.Pos())
 						t.Errorf("%s:%d: concrete backend.%s reference forbidden in %s (use backend.Backend interface)", rel, pos.Line, node.Sel.Name, pkg)
 					}
+				case *ast.KeyValueExpr:
+					if pkg != "internal/deploy" {
+						return true
+					}
+					key, ok := node.Key.(*ast.Ident)
+					if !ok || key.Name != "Name" {
+						return true
+					}
+					lit, ok := node.Value.(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						return true
+					}
+					if val, err := strconv.Unquote(lit.Value); err == nil && val == "podman" {
+						pos := fset.Position(node.Pos())
+						t.Errorf("%s:%d: raw backend.Cmd{Name: \"podman\"} forbidden in internal/deploy (use backend.Backend methods)", rel, pos.Line)
+					}
 				}
 				return true
 			})
