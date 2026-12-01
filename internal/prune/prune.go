@@ -102,7 +102,7 @@ func pruneBuilderWithClock(ctx context.Context, b backend.Backend, runner backen
 
 	// Always sweep orphaned oci-stage dirs first via *os.Root so Podman storage issues
 	// can never prevent /var/lib/sublet/oci-stage cleanup.
-	removedStages, stageErr := sweepStaleStages(stageRoot, maxStageAge, nowFn())
+	removedStages, stageErr := sweepStaleStages(ctx, stageRoot, maxStageAge, nowFn())
 	if removedStages != nil {
 		rep.RemovedStages = removedStages
 	}
@@ -475,7 +475,12 @@ func listSubletImages(ctx context.Context, b backend.Backend, runner backend.Run
 	return out, nil
 }
 
-func sweepStaleStages(stageRoot string, maxAge time.Duration, now time.Time) ([]string, error) {
+const (
+	stageRemoveMaxAttempts = 5
+	stageRemoveRetryDelay  = 50 * time.Millisecond
+)
+
+func sweepStaleStages(ctx context.Context, stageRoot string, maxAge time.Duration, now time.Time) ([]string, error) {
 	root, err := os.OpenRoot(stageRoot)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -496,6 +501,7 @@ func sweepStaleStages(stageRoot string, maxAge time.Duration, now time.Time) ([]
 	}
 
 	removed := []string{}
+	var errs []error
 	for _, ent := range entries {
 		name := ent.Name()
 		if err := build.ValidateStageName(name); err != nil {
@@ -506,11 +512,34 @@ func sweepStaleStages(stageRoot string, maxAge time.Duration, now time.Time) ([]
 			continue
 		}
 		if now.Sub(info.ModTime()) >= maxAge {
-			if err := root.RemoveAll(name); err == nil {
+			if err := removeStageWithRetry(ctx, root, name); err != nil {
+				errs = append(errs, fmt.Errorf("remove stale oci-stage %q: %w", name, err))
+			} else {
 				removed = append(removed, name)
 			}
 		}
 	}
 	slices.Sort(removed)
-	return removed, nil
+	return removed, errors.Join(errs...)
+}
+
+// removeStageWithRetry retries RemoveAll briefly to tolerate a racing writer
+// (e.g. a podman push exiting asynchronously after Pdeathsig) returning ENOTEMPTY/EBUSY.
+func removeStageWithRetry(ctx context.Context, root *os.Root, name string) error {
+	var lastErr error
+	for attempt := range stageRemoveMaxAttempts {
+		lastErr = root.RemoveAll(name)
+		if lastErr == nil || errors.Is(lastErr, os.ErrNotExist) {
+			return nil
+		}
+		if attempt+1 == stageRemoveMaxAttempts {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return lastErr
+		case <-time.After(stageRemoveRetryDelay):
+		}
+	}
+	return lastErr
 }

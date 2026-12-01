@@ -74,6 +74,7 @@ type Engine struct {
 	HealthURLFunc         func(port int, healthPath string) string
 	OnDomainsChanged      func(ctx context.Context, app string, domains []string)
 	StatOwner             func(path string) (uid, gid uint32, ok bool) // optional override for volume owner mismatch hints
+	ReadCgroupOOMKills    func(controlGroup string) (uint64, bool)     // optional override for cgroup v2 memory.events oom_kill lookup
 	EgressConfigPath      string                                       // optional host egress.toml path (empty disables; CLI sets egress.DefaultConfigPath)
 	EgressSocketDir       string                                       // optional override for host UDS directory
 	EgressRootfsDir       string                                       // optional override for sidecar empty rootfs
@@ -99,28 +100,29 @@ const (
 
 // deployPlan captures all immutable inputs and staged artifacts for a single locked deploy transition.
 type deployPlan struct {
-	req            Request
-	m              *manifest.Manifest
-	meta           *state.Meta
-	sd             backend.SystemdTarget
-	strat          manifest.Strategy
-	prior          priorState
-	oldSlot        state.Slot
-	targetSlot     state.Slot
-	targetPort     int
-	volDir         string
-	volumeOwners   map[string]string // target VolumeOwners to persist on SaveMeta commit
-	routeCfg       traefik.RouteConfig
-	egressSpec     *egress.AppSidecarSpec
-	egressChanged  bool
-	candidateUnits map[string]string
-	stagedUnits    map[string]string // subset of candidateUnits actually written to disk so far
-	fullUnits      map[string]string
-	prevUnits      map[string]string // full on-disk unit snapshot captured before Phase 2 for transactional rollback
-	prevRoute      []byte            // saved before pre-bounce retry write in recreate mode for auto_rollback
-	releaseHookRan bool              // set once deploy.release starts in recreate mode
-	warnStage      string
-	warnErrs       []error
+	req              Request
+	m                *manifest.Manifest
+	meta             *state.Meta
+	sd               backend.SystemdTarget
+	strat            manifest.Strategy
+	prior            priorState
+	oldSlot          state.Slot
+	targetSlot       state.Slot
+	targetPort       int
+	volDir           string
+	volumeOwners     map[string]string // target VolumeOwners to persist on SaveMeta commit
+	routeCfg         traefik.RouteConfig
+	egressSpec       *egress.AppSidecarSpec
+	egressChanged    bool
+	candidateUnits   map[string]string
+	stagedUnits      map[string]string // subset of candidateUnits actually written to disk so far
+	fullUnits        map[string]string
+	prevUnits        map[string]string // full on-disk unit snapshot captured before Phase 2 for transactional rollback
+	prevRoute        []byte            // saved before pre-bounce retry write in recreate mode for auto_rollback
+	releaseHookRan   bool              // set once deploy.release starts in recreate mode
+	candidateStartAt time.Time         // recorded right before starting candidate unit to scope logs and journalctl
+	warnStage        string
+	warnErrs         []error
 }
 
 func (p *deployPlan) addWarning(stage string, err error) {
@@ -652,6 +654,7 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 	targetSvc := quadlet.WebServiceName(p.m.App, p.targetSlot)
 	// Always use "restart" so a stale container left running by a prior failed drain
 	// is replaced with the candidate image rather than silently certified as healthy.
+	p.candidateStartAt = time.Now()
 	if err := e.resetAndStart(ctx, p.sd, "restart", targetSvc); err != nil {
 		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("start %s", targetSvc), err)
 		_ = e.restoreUnitSnapshot(ctx, p)
@@ -729,6 +732,7 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 		}
 	}
 
+	p.candidateStartAt = time.Now()
 	if err := e.resetAndStart(ctx, p.sd, "restart", svc); err != nil {
 		wrapped := e.wrapCandidateFailure(ctx, p, svc, fmt.Sprintf("start %s", svc), err)
 		return "start", e.handleRecreateFailure(ctx, tx, p, wrapped)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -62,11 +63,16 @@ type unitHealth struct {
 	Result         string
 	ExecMainStatus int
 	NRestarts      int
+	ControlGroup   string
+	OOMKills       uint64
 }
 
 func (u unitHealth) fatalReason() (string, bool) {
 	switch {
-	case u.Result == "oom-kill":
+	case u.Result == "oom-kill" || u.OOMKills > 0:
+		if u.OOMKills > 0 && u.Result != "oom-kill" {
+			return fmt.Sprintf("candidate container was OOM-killed (Result=oom-kill, cgroup oom_kill=%d)", u.OOMKills), true
+		}
 		return "candidate container was OOM-killed (Result=oom-kill)", true
 	case u.Result == "start-limit-hit":
 		return "candidate container hit systemd start limit (Result=start-limit-hit)", true
@@ -100,13 +106,65 @@ func (e *Engine) queryUnitHealth(ctx context.Context, sd backend.SystemdTarget, 
 	defer cancel()
 	res, err := e.Runner.Run(qCtx, sd.SystemctlCmd(
 		"show",
-		"--property=ActiveState,SubState,Result,ExecMainStatus,NRestarts",
+		"--property=ActiveState,SubState,Result,ExecMainStatus,NRestarts,ControlGroup",
 		svc,
 	))
 	if err != nil || strings.TrimSpace(res.Stdout) == "" {
 		return unitHealth{}, false
 	}
-	return parseUnitHealth(res.Stdout), true
+	uh := parseUnitHealth(res.Stdout)
+	if uh.ControlGroup != "" && uh.Result != "oom-kill" {
+		if kills, ok := e.cgroupOOMKills(uh.ControlGroup); ok {
+			uh.OOMKills = kills
+		}
+	}
+	return uh, true
+}
+
+func (e *Engine) cgroupOOMKills(controlGroup string) (uint64, bool) {
+	if e.ReadCgroupOOMKills != nil {
+		return e.ReadCgroupOOMKills(controlGroup)
+	}
+	return defaultReadCgroupOOMKills(controlGroup)
+}
+
+func defaultReadCgroupOOMKills(controlGroup string) (uint64, bool) {
+	if !strings.HasPrefix(controlGroup, "/") {
+		return 0, false
+	}
+	rel := strings.TrimPrefix(path.Clean(controlGroup), "/")
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return 0, false
+	}
+	root, err := os.OpenRoot("/sys/fs/cgroup")
+	if err != nil {
+		return 0, false
+	}
+	defer root.Close()
+	data, err := root.ReadFile(path.Join(rel, "memory.events"))
+	if err != nil {
+		return 0, false
+	}
+	return parseMemoryEventsOOMKills(string(data))
+}
+
+func parseMemoryEventsOOMKills(content string) (uint64, bool) {
+	var total uint64
+	var seen bool
+	for line := range strings.SplitSeq(content, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if !ok {
+			continue
+		}
+		if k != "oom_kill" && k != "oom_group_kill" {
+			continue
+		}
+		if n, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64); err == nil {
+			total += n
+			seen = true
+		}
+	}
+	return total, seen
 }
 
 func parseUnitHealth(stdout string) unitHealth {
@@ -123,6 +181,8 @@ func parseUnitHealth(stdout string) unitHealth {
 			uh.SubState = v
 		case "Result":
 			uh.Result = v
+		case "ControlGroup":
+			uh.ControlGroup = v
 		case "ExecMainStatus":
 			if n, err := strconv.Atoi(v); err == nil {
 				uh.ExecMainStatus = n
@@ -191,7 +251,9 @@ func (e *Engine) wrapCandidateFailure(ctx context.Context, p *deployPlan, target
 	defer cancel()
 
 	summary := fmt.Sprintf("%s: %v", prefix, cause)
-	if uh, ok := e.queryUnitHealth(diagCtx, p.sd, targetSvc); ok {
+	var uh unitHealth
+	if queried, ok := e.queryUnitHealth(diagCtx, p.sd, targetSvc); ok {
+		uh = queried
 		if s := uh.formatSummary(); s != "" {
 			summary = fmt.Sprintf("%s [%s]", summary, s)
 		}
@@ -201,8 +263,15 @@ func (e *Engine) wrapCandidateFailure(ctx context.Context, p *deployPlan, target
 	if volHint := e.volumeOwnerHint(p); volHint != "" {
 		details = append(details, "hint: "+volHint)
 	}
-	lines := e.readCandidateLogTail(diagCtx, p, targetSvc)
-	if logsIndicateOOM(lines) && !strings.Contains(strings.ToLower(summary), "oom-kill") {
+	lines, fromJournal := e.readCandidateLogTail(diagCtx, p, targetSvc)
+	oomDetected := uh.OOMKills > 0 || logsIndicateOOM(lines)
+	if !oomDetected && !fromJournal && !strings.Contains(strings.ToLower(summary), "oom-kill") {
+		// Container k8s-file logs never record kernel cgroup OOM kills; when the cgroup
+		// has already been torn down during auto-restart and container stdout/stderr exists,
+		// also inspect systemd's journal scoped to this deploy attempt.
+		oomDetected = logsIndicateOOM(e.readUnitJournalTail(diagCtx, p.sd, targetSvc, p.candidateStartAt))
+	}
+	if oomDetected && !strings.Contains(strings.ToLower(summary), "oom-kill") {
 		summary = fmt.Sprintf("%s (OOM-killed; increase [resources] memory)", summary)
 	}
 	if len(lines) > 0 {
@@ -227,17 +296,45 @@ func logsIndicateOOM(lines []string) bool {
 	return false
 }
 
-func (e *Engine) readCandidateLogTail(ctx context.Context, p *deployPlan, targetSvc string) []string {
+func (e *Engine) readCandidateLogTail(ctx context.Context, p *deployPlan, targetSvc string) ([]string, bool) {
 	if e.Telemetry != nil {
 		logName := "web-" + string(p.targetSlot)
-		if lines, err := e.Telemetry.ReadAppLogs(p.m.App, logName, candidateLogTailLines); err == nil && len(lines) > 0 {
-			return lines
+		if lines, err := e.Telemetry.ReadAppLogs(p.m.App, logName, candidateLogTailLines); err == nil {
+			if fresh := filterLogsSince(lines, p.candidateStartAt); len(fresh) > 0 {
+				return fresh, false
+			}
 		}
 	}
+	return e.readUnitJournalTail(ctx, p.sd, targetSvc, p.candidateStartAt), true
+}
+
+// filterLogsSince drops k8s-file log lines whose leading RFC3339Nano timestamp
+// precedes since so stale output from an earlier deploy on the same slot never
+// masks a silent failure (such as an OOM kill) on the current deploy.
+func filterLogsSince(lines []string, since time.Time) []string {
+	if since.IsZero() || len(lines) == 0 {
+		return lines
+	}
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		tsStr, _, _ := strings.Cut(line, " ")
+		if ts, err := time.Parse(time.RFC3339Nano, tsStr); err == nil && ts.Before(since) {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func (e *Engine) readUnitJournalTail(ctx context.Context, sd backend.SystemdTarget, targetSvc string, since time.Time) []string {
 	if e.Runner == nil {
 		return nil
 	}
-	res, err := e.Runner.Run(ctx, p.sd.JournalctlCmd("-u", targetSvc, "-n", strconv.Itoa(candidateLogTailLines), "--no-pager", "--output=cat"))
+	args := []string{"-u", targetSvc, "-n", strconv.Itoa(candidateLogTailLines), "--no-pager", "--output=cat"}
+	if !since.IsZero() {
+		args = append(args, "--since", since.UTC().Format("2006-01-02 15:04:05.000000 UTC"))
+	}
+	res, err := e.Runner.Run(ctx, sd.JournalctlCmd(args...))
 	if err != nil || strings.TrimSpace(res.Stdout) == "" {
 		return nil
 	}
