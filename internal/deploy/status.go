@@ -26,10 +26,11 @@ type LiveStatus struct {
 const liveStatusQueryTimeout = 5 * time.Second
 
 type appUnitQuery struct {
-	meta        *state.Meta
-	primaryWeb  string
-	inactiveWeb string
-	auxiliary   []string // on-disk addons, workers, egress, cron timers
+	meta         *state.Meta
+	primaryWeb   string
+	inactiveWeb  string
+	inactiveSlot state.Slot
+	auxiliary    []string // on-disk addons, workers, egress, cron timers
 }
 
 // QueryLiveStatus runs a single batched `systemctl show` query across both web slots
@@ -81,10 +82,11 @@ func QueryLiveStatus(ctx context.Context, sd backend.SystemdTarget, runner backe
 			addUnit(u)
 		}
 		queries = append(queries, appUnitQuery{
-			meta:        a,
-			primaryWeb:  primaryWeb,
-			inactiveWeb: inactiveWeb,
-			auxiliary:   aux,
+			meta:         a,
+			primaryWeb:   primaryWeb,
+			inactiveWeb:  inactiveWeb,
+			inactiveSlot: slot.Other(),
+			auxiliary:    aux,
 		})
 		out[a.App] = LiveStatus{Unit: primaryWeb, Active: "unknown", Display: "unknown"}
 	}
@@ -152,7 +154,7 @@ func reconcileAppLiveStatus(q appUnitQuery, parsed map[string]rawUnitProps) Live
 	// Catch stray active inactive web slot even after its unit file was removed.
 	if inact, hasInact := parsed[q.inactiveWeb]; hasInact && inact.active == "active" {
 		ls.Drifted = true
-		notes = append(notes, "stray "+string(q.meta.ActiveSlot.Other()))
+		notes = append(notes, "stray "+string(q.inactiveSlot))
 	}
 
 	desiredRunning := desired == state.StatusRunning || desired == state.StatusMaintenance

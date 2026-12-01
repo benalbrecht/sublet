@@ -1190,10 +1190,11 @@ func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest
 						vm.Name, recorded, wantOwner, vm.Name, vm.Target, uid, gid,
 					)
 				}
-			} else if known {
-				volOwners[vm.Name] = wantOwner
+				continue
 			}
-			continue
+			// Volume dir exists on disk without a committed VolumeOwners entry (e.g. an
+			// earlier deploy #1 failed before SaveMeta): fall through to ChownVolume so
+			// ownership matches the current image before recording wantOwner.
 		}
 
 		if err := e.Backend.ChownVolume(ctx, hostPath, uid, gid, meta.UIDOffset); err != nil {

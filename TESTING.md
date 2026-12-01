@@ -10,7 +10,7 @@ Because Sublet is developed on macOS/Linux while orchestrating **Linux-specific 
 
 ```mermaid
 flowchart TD
-    T1["Tier 1: Pure-Go Unit, Component & Hegel PBT\n(macOS & Linux, fake Runner + httptest, -race, <15s)"]
+    T1["Tier 1: Pure-Go Unit, Component & Hegel PBT\n(macOS & Linux, fake Runner + httptest, -race, <25s)"]
     T2["Tier 2: Linux Podman, Quadlet & Traefik Tests\n(Debian 13 VM, -tags=podman, real containers + blue/green cutover)"]
     T3["Tier 3: Isolation, SSRF & Crash-Recovery Tests\n(Debian 13 VM, -tags=isolation, UID/volume/LAN/nftables verification)"]
     TS["Overnight Soak: Tier 2/3 Hegel Mini-Jepsen\n(Debian 13 VM, -tags=podman,soak, Generator + Nemesis + Checker)"]
@@ -67,7 +67,7 @@ Must remain 100% deterministic, race-clean (`-race`), and runnable on macOS with
   - Pure-stdlib TLS `ClientHello` SNI peeking (TLS 1.2/1.3, fragmented writes, wire-level trailing-dot rejection, missing SNI, plaintext, oversized garbage) plus pre-peek `SO_PEERCRED` admission and global connection cap (`maxGlobalConns`).
   - `UIDResolver` subuid-bounds/overlap validation and same-tick equal-size UID reuse regression test (inode check prevents stale-cache impersonation) plus Hegel property tests (`egress_hegel_test.go`).
   - End-to-end UDS daemon tests (`-race`): TLS SNI + raw TCP forwarding, `SO_PEERCRED` denial, per-app connection limits, `sd_notify` (`READY=1`/`RELOADING=1`/`MONOTONIC_USEC=`), two-phase atomic reload preserving policy on error, active-session revocation (including concurrent attach/revoke race), and preserved socket-directory survival across `Shutdown()`.
-- **`internal/backend`**: Verifies `RootlessBackend` generates `--user` systemd commands with `XDG_RUNTIME_DIR` + `DBUS_SESSION_BUS_ADDRESS`, `podman unshare chown <offset+uid>:<offset+gid>`, `pasta:--no-map-gw` vs `app_<app>_net.network`, `RunReleaseHook`, `ExecContainer`, `RunOneOff`, and build `systemd-run --user --scope` args.
+- **`internal/backend`**: Verifies `RootlessBackend` generates `--user` systemd commands with `XDG_RUNTIME_DIR` + `DBUS_SESSION_BUS_ADDRESS`, `podman unshare chown <offset+uid>:<offset+gid>`, `pasta:--no-map-gw` vs `app_<app>_net.network`, `OneOffRunCmd`, `ExecContainerCmd`, `ForceRemoveContainerCmd`, `NetworkExists`, `Cmd.RedactedArgs()`, and build `systemd-run --user --scope` args.
 - **`internal/secrets`**: Verifies 16-hex domain-separated versioned names (`sha256(app + "\x00" + key + "\x00" + value)`), strict `sublet.digest` label verification on `podman secret exists` hits (failing closed on missing or mismatched labels), non-leaking `List()` and error redaction, and Hegel property tests (`secrets_hegel_test.go`) executing `PruneUnused` across arbitrary validated app names.
 - **`internal/prune`**: Verifies builder stage/container/image pruning and fail-closed runtime keep-set construction (skipping `os.ErrNotExist`/`ErrAppPurging` apps while aborting image deletion on unreadable or corrupt app/release metadata).
 - **`internal/hostsync` & `internal/probe`**: Verifies canonical `nftables` `table inet sublet_egress` rendering/sync (matching `packaging/nftables/sublet-egress.nft.tmpl` and `doctor` expectations) and hardened `_egress-probe` error classification.
@@ -129,8 +129,8 @@ Because Sublet is a single-host PaaS with a ~0.5–2s deploy loop, an overnight 
   - **Telemetry stability under churn (when `sublet-stats` is running):** Asserts `sublet-stats.service` stays active with bounded RSS/disk and zero ingestion/query errors.
 
 ### Overnight Guardrails & Local Run Ledger
-1. **Isolated build tag & timeout:** Gated behind `-tags=podman,soak` with `make vm-soak` (`SOAK_DURATION`, `SOAK_HEGEL_CASES`, `SOAK_HEGEL_STEPS`) running `go test -timeout=12h` so regular `make vm-test` stays fast.
+1. **Isolated build tag & timeout:** Gated behind `-tags=podman,soak` with `make vm-soak` (`SOAK_DURATION`, `SOAK_HEGEL_CASES`, `SOAK_HEGEL_STEPS`) running `go test -timeout=13h` so regular `make vm-test` stays fast.
 2. **Pre-baked fixture images:** Builds tiny test images once up front (`ok-v1`, `ok-v2`, `nonroot-uid1000`, `fail-healthcheck`, `fail-release`, `isolation-probe`), mixing in full `sublet-builder` → `oci-stage` builds so overnight time tests lifecycle seams rather than repeating `podman build`.
 3. **Failure snapshot bundles:** Deterministic bugs shrink via Hegel; timing races dump a failure artifact bundle (action log, Hegel seed/blob, `meta.toml`, Quadlets, Traefik YAML, `systemctl --user list-units`) so failures are always actionable.
 4. **Local run tracking (`.soak/history.jsonl`):** Every soak run appends a structured JSON record to `.soak/history.jsonl` (gitignored, synced back from the VM by `make vm-soak`, excluded from `make vm-sync`). Run `make soak-stats` to inspect total runs, pass rate, and cumulative soak hours.
-5. **Commit trailers for soak-found fixes:** When a fix addresses a bug uncovered by a soak run, include `Soak-Found: <run_id>` (and optional `Soak-Repro: <bundle_or_seed>`) commit trailers so `make soak-stats` and git history track regressions caught by soaking.
+5. **Commit trailers for soak-found fixes:** When a fix addresses a bug uncovered by a soak run, include `Soak-Found: suite=... seed=... batch=... category=...` and `Soak-Repro: SOAK_SEED=... make vm-soak` commit trailers so git history tracks regressions caught by soaking.

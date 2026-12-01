@@ -798,3 +798,101 @@ API_TOKEN = %q
 		t.Fatalf("deploys.jsonl leaked raw [env] value: %+v", events[0])
 	}
 }
+
+func TestQueryLiveStatusPurgingEmptySlotReportsStrayGreen(t *testing.T) {
+	showOut := strings.Join([]string{
+		"Id=app_purgeapp_web-blue.service",
+		"LoadState=not-found",
+		"ActiveState=inactive",
+		"SubState=dead",
+		"",
+		"Id=app_purgeapp_web-green.service",
+		"LoadState=loaded",
+		"ActiveState=active",
+		"SubState=running",
+	}, "\n")
+	fr := &fakeRunner{
+		respondTo: func(cmd backend.Cmd) (backend.Result, bool) {
+			if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "show") {
+				return backend.Result{Stdout: showOut}, true
+			}
+			return backend.Result{}, false
+		},
+	}
+	sd := backend.SystemdTarget{UnitDir: t.TempDir()}
+	meta := &state.Meta{
+		App:    "purgeapp",
+		Status: state.StatusPurging,
+	}
+	got := QueryLiveStatus(t.Context(), sd, fr, []*state.Meta{meta})
+	ls, ok := got["purgeapp"]
+	if !ok {
+		t.Fatal("missing LiveStatus for purgeapp")
+	}
+	if !ls.Drifted || !strings.Contains(ls.Display, "stray green") {
+		t.Fatalf("expected drifted status with 'stray green', got %+v", ls)
+	}
+}
+
+func TestEnsureVolumesRechownsUncommittedVolumeDirOnRetry(t *testing.T) {
+	failRestart := true
+	fr := &fakeRunner{
+		failWhen: func(cmd backend.Cmd) error {
+			if failRestart && cmd.Name == "systemctl" && slices.Contains(cmd.Args, "restart") {
+				return errors.New("simulated candidate start failure")
+			}
+			return nil
+		},
+	}
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+
+	manifestRaw := []byte(`
+app = "volretry"
+domains = ["volretry.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+volumes = ["data:/data"]
+`)
+	// First deploy creates and chowns the volume dir to 0:0, then fails before SaveMeta.
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw:    manifestRaw,
+		Image:          "localhost/sublet-volretry:v1",
+		LocalImage:     true,
+		ImageUID:       0,
+		ImageGID:       0,
+		ImageUserKnown: true,
+	}); err == nil {
+		t.Fatal("expected first deploy to fail candidate start")
+	}
+
+	countChowns := func() int {
+		n := 0
+		for _, c := range fr.cmds {
+			if strings.Contains(c, "unshare chown") {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Second deploy uses 1000:1000: because meta.VolumeOwners was never committed,
+	// ensureVolumes must re-chown the existing directory rather than skipping ChownVolume.
+	failRestart = false
+	beforeChowns := countChowns()
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw:    manifestRaw,
+		Image:          "localhost/sublet-volretry:v2",
+		LocalImage:     true,
+		ImageUID:       1000,
+		ImageGID:       1000,
+		ImageUserKnown: true,
+	}); err != nil {
+		t.Fatalf("second deploy failed: %v", err)
+	}
+	if after := countChowns(); after <= beforeChowns {
+		t.Fatalf("expected ChownVolume to re-chown uncommitted volume dir on retry (before=%d, after=%d)", beforeChowns, after)
+	}
+}

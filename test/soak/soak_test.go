@@ -994,7 +994,7 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 	raw2 := renderManifest(manifestOpts{App: app, Version: fmt.Sprintf("c%db", seq), Strategy: "blue-green", WithVolume: app == "soak-a"})
 
 	// Exercise concurrent rm --purge-data vs deploy/secret on soak-a-v2 (~25% of bursts)
-	// to stress apps/.locks/<app>.lock + Store.WithPurgingApp under real Podman/systemd load.
+	// to stress apps/.locks/<app>.lock + Store.FinalizePurge under real Podman/systemd load.
 	withPurgeRace := app == "soak-a-v2" && rng.IntN(4) == 0
 	var wg sync.WaitGroup
 	wg.Go(func() {

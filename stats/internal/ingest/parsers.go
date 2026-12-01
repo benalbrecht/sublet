@@ -430,19 +430,21 @@ func buildAppEventRow(app, role string, ts time.Time, stream, rawBody string) (s
 			if lvl, ok := redacted["level"].(string); ok && lvl != "" {
 				row.Level = strings.ToLower(lvl)
 			}
-			switch {
-			case redacted["message"] != nil:
-				row.Message = truncateUTF8(fmt.Sprint(redacted["message"]), maxLogBodyLen)
-			case redacted["msg"] != nil:
-				row.Message = truncateUTF8(fmt.Sprint(redacted["msg"]), maxLogBodyLen)
-			case row.Event != "":
-				row.Message = truncateUTF8(row.Event, maxLogBodyLen)
-			}
 			if enc, err := json.Marshal(redacted); err == nil {
 				if len(enc) <= maxSerializedAttrsBytes {
 					row.Attrs = string(enc)
 				} else {
 					row.Attrs = `{"_truncated":true}`
+				}
+				switch {
+				case redacted["message"] != nil:
+					row.Message = truncateUTF8(fmt.Sprint(redacted["message"]), maxLogBodyLen)
+				case redacted["msg"] != nil:
+					row.Message = truncateUTF8(fmt.Sprint(redacted["msg"]), maxLogBodyLen)
+				case row.Event != "":
+					row.Message = truncateUTF8(row.Event, maxLogBodyLen)
+				default:
+					row.Message = truncateUTF8(string(enc), maxLogBodyLen)
 				}
 			}
 		}
