@@ -54,17 +54,23 @@ func envSeed() int64 {
 }
 
 type manifestOpts struct {
-	App          string
-	ExtraDomains []string
-	Version      string
-	Strategy     string // "blue-green" or "recreate"
-	AutoRollback bool
-	WithVolume   bool
-	WithWorker   bool
-	WithCron     bool
-	WithAddonImg string // non-empty adds [addons.cache] running `/app addon`
-	FailHealth   bool
-	ReleaseHook  string // "", "/app release-ok", "/app release-fail"
+	App             string
+	ExtraDomains    []string
+	Version         string
+	Strategy        string // "blue-green" or "recreate"
+	AutoRollback    bool
+	WithVolume      bool
+	WithWorker      bool
+	WithCron        bool
+	WithAddonImg    string // non-empty adds [addons.cache] running `/app addon`
+	FailHealth      bool
+	ReleaseHook     string // "", "/app release-ok", "/app release-fail"
+	DeployTimeout   string // overrides default deploy_timeout ("20s" or "3s" when FailHealth)
+	ResourcesMemory string // non-empty renders [resources] memory = ...
+	BootDelay       string // non-empty sets BOOT_DELAY env var
+	ExitOnBoot      bool   // sets EXIT_ON_BOOT = "1"
+	AllocMB         int    // >0 sets ALLOC_MB env var
+	IgnoreSIGTERM   bool   // sets IGNORE_SIGTERM = "1"
 }
 
 func renderManifest(o manifestOpts) string {
@@ -82,14 +88,29 @@ func renderManifest(o manifestOpts) string {
 	if o.FailHealth {
 		fmt.Fprintf(&b, "FAIL_HEALTH = \"1\"\n")
 	}
+	if o.BootDelay != "" {
+		fmt.Fprintf(&b, "BOOT_DELAY = %q\n", o.BootDelay)
+	}
+	if o.ExitOnBoot {
+		fmt.Fprintf(&b, "EXIT_ON_BOOT = \"1\"\n")
+	}
+	if o.AllocMB > 0 {
+		fmt.Fprintf(&b, "ALLOC_MB = \"%d\"\n", o.AllocMB)
+	}
+	if o.IgnoreSIGTERM {
+		fmt.Fprintf(&b, "IGNORE_SIGTERM = \"1\"\n")
+	}
 	fmt.Fprintf(&b, "\n[deploy]\nstrategy = %q\n", o.Strategy)
 	if o.Strategy == "recreate" && !o.AutoRollback {
 		fmt.Fprintf(&b, "auto_rollback = false\n")
 	}
-	if o.FailHealth {
+	switch {
+	case o.DeployTimeout != "":
+		fmt.Fprintf(&b, "deploy_timeout = %q\n", o.DeployTimeout)
+	case o.FailHealth:
 		// Short timeout so intentional healthcheck failure steps finish quickly.
 		fmt.Fprintf(&b, "deploy_timeout = \"3s\"\n")
-	} else {
+	default:
 		fmt.Fprintf(&b, "deploy_timeout = \"20s\"\n")
 	}
 	fmt.Fprintf(&b, "drain_timeout = \"5s\"\n")
@@ -101,6 +122,9 @@ func renderManifest(o manifestOpts) string {
 			quoted[i] = fmt.Sprintf("%q", p)
 		}
 		fmt.Fprintf(&b, "release = [%s]\n", strings.Join(quoted, ", "))
+	}
+	if o.ResourcesMemory != "" {
+		fmt.Fprintf(&b, "\n[resources]\nmemory = %q\n", o.ResourcesMemory)
 	}
 	fmt.Fprintf(&b, "\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
 	if o.WithVolume {
@@ -787,7 +811,7 @@ func TestSoakHegelLifecycle(t *testing.T) {
 	if hegelDur == 0 && cases == 0 {
 		t.Skip("SOAK_HEGEL_CASES=0 and SOAK_HEGEL_DURATION unset; skipping Hegel soak")
 	}
-	steps := envInt("SOAK_HEGEL_STEPS", 6)
+	steps := envInt("SOAK_HEGEL_STEPS", 8)
 
 	seed := envSeed()
 	t.Logf("Starting Hegel soak: seed=%d cases=%d duration=%s steps=%d", seed, cases, hegelDur, steps)
@@ -1038,6 +1062,10 @@ func TestSoakChaosDuration(t *testing.T) {
 		t.Fatalf("wsApp route not ready: %v", err)
 	}
 	env.baselineMount = env.countFuseMounts(t.Context())
+	hostHasSwap := env.hostHasSwap(t.Context())
+	if hostHasSwap {
+		t.Logf("Note: host has swap enabled (/proc/swaps); skipping OOM-kill fault gate")
+	}
 
 	prober := newLiveProber(env)
 	prober.StartWithSwap(t.Context(), soakApps, wsApp, "soak-a")
@@ -1086,6 +1114,7 @@ func TestSoakChaosDuration(t *testing.T) {
 			}
 		}
 
+		batchIgnoreSIGTERM := false
 		for step := 0; step < batchOps && time.Now().Before(deadline) && t.Context().Err() == nil; step++ {
 			env.metrics.OpsTotal.Add(1)
 			app := soakApps[rng.IntN(len(soakApps))]
@@ -1093,24 +1122,32 @@ func TestSoakChaosDuration(t *testing.T) {
 
 			roll := rng.IntN(100)
 			switch {
-			case roll < 36:
+			case roll < 28:
 				// Deploy (blue-green, recreate, auto_rollback, occasional fault or full builder rebuild)
 				seq++
 				runChaosDeploy(t.Context(), env, prober, rng, batch, seq, app, st)
-			case roll < 48:
+			case roll < 37:
+				// Phase 4.1: misbehaving apps (BOOT_DELAY, EXIT_ON_BOOT, OOM-kill, GET /crash, IGNORE_SIGTERM)
+				seq++
+				runChaosMisbehavingApp(t.Context(), env, prober, rng, batch, seq, app, st, states, hostHasSwap, &batchIgnoreSIGTERM)
+			case roll < 43:
+				// Phase 4.2: offline build diversity (multi-stage, ~24MB multi-layer, deterministic failing build)
+				seq++
+				runChaosBuildVariant(t.Context(), env, prober, rng, batch, seq, app, st)
+			case roll < 53:
 				// Secret set / import / unset with tracked sentinel
 				seq++
 				runChaosSecret(t.Context(), env, rng, batch, seq, app, st)
-			case roll < 58:
+			case roll < 62:
 				// Rollback
 				runChaosRollback(t.Context(), env, prober, batch, app, st)
-			case roll < 65:
+			case roll < 68:
 				// Maintenance on / off
 				runChaosMaintenance(t.Context(), env, prober, rng, batch, app, st)
-			case roll < 72:
+			case roll < 74:
 				// Stop / Start
 				runChaosStopStart(t.Context(), env, prober, rng, batch, app, st)
-			case roll < 78:
+			case roll < 80:
 				// Runtime or builder prune
 				if rng.IntN(4) == 0 {
 					env.metrics.BuilderPrunes.Add(1)
@@ -1125,11 +1162,11 @@ func TestSoakChaosDuration(t *testing.T) {
 						env.recordFailure(batch, "prune_err", "_prune runtime failed: %v (%s)", err, stderr)
 					}
 				}
-			case roll < 84:
+			case roll < 86:
 				// Same-app concurrent contention burst (2-3 overlapping commands, including occasional rm --purge-data)
 				seq++
 				runContentionBurst(t.Context(), env, prober, rng, batch, seq, app, st)
-			case roll < 90:
+			case roll < 92:
 				// Cross-app concurrent contention burst across sibling apps + duplicate-domain race
 				seq++
 				runCrossAppContentionBurst(t.Context(), env, prober, rng, batch, seq, states)
@@ -1209,27 +1246,39 @@ func TestSoakChaosDuration(t *testing.T) {
 	prober.Stop()
 	elapsed := time.Since(start)
 	if duration >= 4*time.Minute {
-		env.checkCoverageGates(t, map[string]int64{
-			"deploys":            env.metrics.Deploys.Load(),
-			"rollbacks":          env.metrics.Rollbacks.Load(),
-			"secrets":            env.metrics.Secrets.Load(),
-			"secret_imports":     env.metrics.SecretImports.Load(),
-			"maintenance":        env.metrics.Maintenance.Load(),
-			"stop_start":         env.metrics.StopStart.Load(),
-			"prunes":             env.metrics.Prunes.Load(),
-			"contention_bursts":  env.metrics.ContentionBursts.Load(),
-			"cross_app_bursts":   env.metrics.CrossAppBursts.Load(),
-			"body_assertions":    env.metrics.BodyAssertions.Load(),
-			"addon_checks":       env.metrics.AddonChecks.Load(),
-			"worker_checks":      env.metrics.WorkerChecks.Load(),
-			"cron_checks":        env.metrics.CronChecks.Load(),
-			"vol_writes_acked":   env.metrics.VolWritesAcked.Load(),
-			"slow_inflight_ok":   env.metrics.SlowInFlightOK.Load(),
-			"swap_ws_reconnects": env.metrics.SwapWSReconnects.Load(),
-			"nemesis_total":      env.metrics.nemesisTotal(),
-			"isolation_checks":   env.metrics.IsolationChecks.Load(),
-			"zero_leak_sweeps":   env.metrics.ZeroLeakSweeps.Load(),
-		})
+		gates := map[string]int64{
+			"deploys":                  env.metrics.Deploys.Load(),
+			"rollbacks":                env.metrics.Rollbacks.Load(),
+			"secrets":                  env.metrics.Secrets.Load(),
+			"secret_imports":           env.metrics.SecretImports.Load(),
+			"maintenance":              env.metrics.Maintenance.Load(),
+			"stop_start":               env.metrics.StopStart.Load(),
+			"prunes":                   env.metrics.Prunes.Load(),
+			"contention_bursts":        env.metrics.ContentionBursts.Load(),
+			"cross_app_bursts":         env.metrics.CrossAppBursts.Load(),
+			"body_assertions":          env.metrics.BodyAssertions.Load(),
+			"addon_checks":             env.metrics.AddonChecks.Load(),
+			"worker_checks":            env.metrics.WorkerChecks.Load(),
+			"cron_checks":              env.metrics.CronChecks.Load(),
+			"vol_writes_acked":         env.metrics.VolWritesAcked.Load(),
+			"slow_inflight_ok":         env.metrics.SlowInFlightOK.Load(),
+			"swap_ws_reconnects":       env.metrics.SwapWSReconnects.Load(),
+			"fault_boot_delay_ok":      env.metrics.FaultBootDelayOK.Load(),
+			"fault_boot_delay_timeout": env.metrics.FaultBootDelayTimeout.Load(),
+			"fault_exit_on_boot":       env.metrics.FaultExitOnBoot.Load(),
+			"fault_crash_revive":       env.metrics.FaultCrashRevive.Load(),
+			"fault_ignore_sigterm":     env.metrics.FaultIgnoreSIGTERM.Load(),
+			"build_multi_stage":        env.metrics.BuildMultiStage.Load(),
+			"build_multi_layer":        env.metrics.BuildMultiLayer.Load(),
+			"build_fail":               env.metrics.BuildFail.Load(),
+			"nemesis_total":            env.metrics.nemesisTotal(),
+			"isolation_checks":         env.metrics.IsolationChecks.Load(),
+			"zero_leak_sweeps":         env.metrics.ZeroLeakSweeps.Load(),
+		}
+		if !hostHasSwap {
+			gates["fault_oom_kill"] = env.metrics.FaultOOMKill.Load()
+		}
+		env.checkCoverageGates(t, gates)
 	}
 	env.printSummary(elapsed, prober)
 	env.appendHistory("chaos", elapsed, env.metrics.Batches.Load(), 0, prober, 0)

@@ -54,8 +54,17 @@ type soakHistoryRecord struct {
 	CronChecks       int64   `json:"cron_checks,omitzero"`
 	VolWritesAcked   int64   `json:"vol_writes_acked,omitzero"`
 	SlowInFlightOK   int64   `json:"slow_inflight_ok,omitzero"`
-	SwapWSReconnects int64   `json:"swap_ws_reconnects,omitzero"`
-	NemesisTotal     int64   `json:"nemesis_total"`
+	SwapWSReconnects      int64   `json:"swap_ws_reconnects,omitzero"`
+	FaultBootDelayOK      int64   `json:"fault_boot_delay_ok,omitzero"`
+	FaultBootDelayTimeout int64   `json:"fault_boot_delay_timeout,omitzero"`
+	FaultExitOnBoot       int64   `json:"fault_exit_on_boot,omitzero"`
+	FaultCrashRevive      int64   `json:"fault_crash_revive,omitzero"`
+	FaultOOMKill          int64   `json:"fault_oom_kill,omitzero"`
+	FaultIgnoreSIGTERM    int64   `json:"fault_ignore_sigterm,omitzero"`
+	BuildMultiStage       int64   `json:"build_multi_stage,omitzero"`
+	BuildMultiLayer       int64   `json:"build_multi_layer,omitzero"`
+	BuildFail             int64   `json:"build_fail,omitzero"`
+	NemesisTotal          int64   `json:"nemesis_total"`
 	IsolationChecks int64   `json:"isolation_checks"`
 	HTTPReqs        int64   `json:"http_reqs"`
 	HTTP5xx         int64   `json:"http_5xx"`
@@ -85,8 +94,17 @@ type soakMetrics struct {
 	CronChecks        atomic.Int64
 	VolWritesAcked    atomic.Int64
 	SlowInFlightOK    atomic.Int64
-	SwapWSReconnects  atomic.Int64
-	NemesisKillSrv    atomic.Int64
+	SwapWSReconnects      atomic.Int64
+	FaultBootDelayOK      atomic.Int64
+	FaultBootDelayTimeout atomic.Int64
+	FaultExitOnBoot       atomic.Int64
+	FaultCrashRevive      atomic.Int64
+	FaultOOMKill          atomic.Int64
+	FaultIgnoreSIGTERM    atomic.Int64
+	BuildMultiStage       atomic.Int64
+	BuildMultiLayer       atomic.Int64
+	BuildFail             atomic.Int64
+	NemesisKillSrv        atomic.Int64
 	NemesisKillCtr    atomic.Int64
 	NemesisKillPrune  atomic.Int64
 	NemesisKillBuild  atomic.Int64
@@ -341,8 +359,17 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 		CronChecks:       e.metrics.CronChecks.Load(),
 		VolWritesAcked:   e.metrics.VolWritesAcked.Load(),
 		SlowInFlightOK:   e.metrics.SlowInFlightOK.Load(),
-		SwapWSReconnects: e.metrics.SwapWSReconnects.Load(),
-		NemesisTotal:     e.metrics.nemesisTotal(),
+		SwapWSReconnects:      e.metrics.SwapWSReconnects.Load(),
+		FaultBootDelayOK:      e.metrics.FaultBootDelayOK.Load(),
+		FaultBootDelayTimeout: e.metrics.FaultBootDelayTimeout.Load(),
+		FaultExitOnBoot:       e.metrics.FaultExitOnBoot.Load(),
+		FaultCrashRevive:      e.metrics.FaultCrashRevive.Load(),
+		FaultOOMKill:          e.metrics.FaultOOMKill.Load(),
+		FaultIgnoreSIGTERM:    e.metrics.FaultIgnoreSIGTERM.Load(),
+		BuildMultiStage:       e.metrics.BuildMultiStage.Load(),
+		BuildMultiLayer:       e.metrics.BuildMultiLayer.Load(),
+		BuildFail:             e.metrics.BuildFail.Load(),
+		NemesisTotal:          e.metrics.nemesisTotal(),
 		IsolationChecks: e.metrics.IsolationChecks.Load(),
 		HTTPReqs:        httpReqs,
 		HTTP5xx:         http5xx,
@@ -469,6 +496,20 @@ func (e *soakEnv) countFuseMounts(ctx context.Context) int {
 	return n
 }
 
+func (e *soakEnv) hostHasSwap(ctx context.Context) bool {
+	out, _, err := e.runAs(ctx, "root", "", "cat", "/proc/swaps")
+	if err != nil {
+		return false
+	}
+	lines := 0
+	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+		if strings.TrimSpace(line) != "" {
+			lines++
+		}
+	}
+	return lines > 1
+}
+
 func (e *soakEnv) checkCoverageGates(t *testing.T, gates map[string]int64) {
 	t.Helper()
 	var missing []string
@@ -503,8 +544,13 @@ func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
 		e.metrics.OpsTotal.Load(), e.metrics.Deploys.Load(), e.metrics.Rollbacks.Load(),
 		e.metrics.Secrets.Load(), e.metrics.SecretImports.Load(), e.metrics.Maintenance.Load(), e.metrics.StopStart.Load(),
 		e.metrics.Prunes.Load(), e.metrics.Removes.Load())
-	fmt.Fprintf(&b, "Contention bursts: %d (cross_app=%d) | Full builder rebuilds: %d | Builder prunes: %d\n",
-		e.metrics.ContentionBursts.Load(), e.metrics.CrossAppBursts.Load(), e.metrics.BuilderRebuilds.Load(), e.metrics.BuilderPrunes.Load())
+	fmt.Fprintf(&b, "Contention bursts: %d (cross_app=%d) | Builds: rebuild=%d multi_stage=%d multi_layer=%d fail=%d prune=%d\n",
+		e.metrics.ContentionBursts.Load(), e.metrics.CrossAppBursts.Load(),
+		e.metrics.BuilderRebuilds.Load(), e.metrics.BuildMultiStage.Load(), e.metrics.BuildMultiLayer.Load(), e.metrics.BuildFail.Load(),
+		e.metrics.BuilderPrunes.Load())
+	fmt.Fprintf(&b, "Fixture faults:    boot_delay_ok=%d boot_delay_timeout=%d exit_on_boot=%d crash_revive=%d oom_kill=%d ignore_sigterm=%d\n",
+		e.metrics.FaultBootDelayOK.Load(), e.metrics.FaultBootDelayTimeout.Load(), e.metrics.FaultExitOnBoot.Load(),
+		e.metrics.FaultCrashRevive.Load(), e.metrics.FaultOOMKill.Load(), e.metrics.FaultIgnoreSIGTERM.Load())
 	fmt.Fprintf(&b, "Nemesis faults:    kill_server=%d kill_ctr=%d kill_prune=%d kill_build=%d daemon_reload=%d traefik_restart=%d drift_check=%d nftables=%d egress_reload=%d user_mgr=%d\n",
 		e.metrics.NemesisKillSrv.Load(), e.metrics.NemesisKillCtr.Load(),
 		e.metrics.NemesisKillPrune.Load(), e.metrics.NemesisKillBuild.Load(),

@@ -208,6 +208,25 @@ func main() {
 		ver = "v0"
 	}
 	failHealth := os.Getenv("FAIL_HEALTH") == "1"
+	if os.Getenv("EXIT_ON_BOOT") == "1" {
+		fmt.Fprintln(os.Stderr, "injected exit on boot")
+		os.Exit(42)
+	}
+	var allocBuf []byte
+	if raw := strings.TrimSpace(os.Getenv("ALLOC_MB")); raw != "" {
+		if mb, err := strconv.Atoi(raw); err == nil && mb > 0 {
+			allocBuf = make([]byte, mb*1024*1024)
+			for i := 0; i < len(allocBuf); i += 4096 {
+				allocBuf[i] = byte(i)
+			}
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("BOOT_DELAY")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			time.Sleep(d)
+		}
+	}
+	ignoreSIGTERM := os.Getenv("IGNORE_SIGTERM") == "1"
 
 	// Touch volume marker if /data is mounted.
 	if info, err := os.Stat("/data"); err == nil && info.IsDir() {
@@ -329,6 +348,17 @@ func main() {
 		}
 		_, _ = w.Write(b)
 	})
+	mux.HandleFunc("/crash", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, "CRASHING\n")
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			os.Exit(13)
+		}()
+	})
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
 		handleWS(w, r, ver)
 	})
@@ -339,13 +369,22 @@ func main() {
 		defer close(shutdownDone)
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
-		<-sig
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
+		for {
+			s := <-sig
+			if ignoreSIGTERM && s == syscall.SIGTERM {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+			return
+		}
 	}()
 	if err := srv.ListenAndServe(); err == http.ErrServerClosed {
 		<-shutdownDone
+	}
+	if len(allocBuf) > 0 {
+		_ = allocBuf[0]
 	}
 }
 
@@ -569,10 +608,13 @@ func probeDNSTCP(ns, qname string) (byte, error) {
 `
 
 type soakFixtures struct {
-	srcDir   string
-	imageV1  string
-	imageV2  string
-	buildSeq int
+	srcDir        string
+	multiStageDir string
+	multiLayerDir string
+	failBuildDir  string
+	imageV1       string
+	imageV2       string
+	buildSeq      int
 }
 
 func (e *soakEnv) buildFixtures(ctx context.Context) (*soakFixtures, error) {
@@ -586,20 +628,91 @@ func (e *soakEnv) buildFixtures(ctx context.Context) (*soakFixtures, error) {
 	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(fixtureMainGo), 0o644); err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", filepath.Join(srcDir, "app"), filepath.Join(srcDir, "main.go"))
+	appBinPath := filepath.Join(srcDir, "app")
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", appBinPath, filepath.Join(srcDir, "main.go"))
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("compile soak fixture: %w\n%s", err, out)
 	}
-	if err := os.Chmod(filepath.Join(srcDir, "app"), 0o755); err != nil {
+	if err := os.Chmod(appBinPath, 0o755); err != nil {
 		return nil, err
+	}
+	appBytes, err := os.ReadFile(appBinPath)
+	if err != nil {
+		return nil, fmt.Errorf("read compiled soak fixture: %w", err)
 	}
 	dockerfile := "FROM scratch\nCOPY app /app\nUSER 1000:1000\nENTRYPOINT [\"/app\"]\n"
 	if err := os.WriteFile(filepath.Join(srcDir, "Dockerfile"), []byte(dockerfile), 0o644); err != nil {
 		return nil, err
 	}
 
-	fx := &soakFixtures{srcDir: srcDir}
+	// Offline build variant 1: multi-stage FROM scratch build.
+	multiStageDir, err := os.MkdirTemp("", "sublet-soak-multistage-*")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(multiStageDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(multiStageDir, "app"), appBytes, 0o755); err != nil {
+		return nil, err
+	}
+	multiStageDF := "FROM scratch AS stage\nCOPY app /app\nFROM scratch\nCOPY --from=stage /app /app\nUSER 1000:1000\nENTRYPOINT [\"/app\"]\n"
+	if err := os.WriteFile(filepath.Join(multiStageDir, "Dockerfile"), []byte(multiStageDF), 0o644); err != nil {
+		return nil, err
+	}
+
+	// Offline build variant 2: larger multi-layer build (~24 MB across 2 deterministic COPY layers).
+	multiLayerDir, err := os.MkdirTemp("", "sublet-soak-multilayer-*")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(multiLayerDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(multiLayerDir, "app"), appBytes, 0o755); err != nil {
+		return nil, err
+	}
+	blob := make([]byte, 12*1024*1024)
+	for i := range blob {
+		blob[i] = byte(i*31 + 7)
+	}
+	if err := os.WriteFile(filepath.Join(multiLayerDir, "blob1.bin"), blob, 0o644); err != nil {
+		return nil, err
+	}
+	blob[0] ^= 0xFF
+	if err := os.WriteFile(filepath.Join(multiLayerDir, "blob2.bin"), blob, 0o644); err != nil {
+		return nil, err
+	}
+	multiLayerDF := "FROM scratch\nCOPY blob1.bin /blob1.bin\nCOPY blob2.bin /blob2.bin\nCOPY app /app\nUSER 1000:1000\nENTRYPOINT [\"/app\"]\n"
+	if err := os.WriteFile(filepath.Join(multiLayerDir, "Dockerfile"), []byte(multiLayerDF), 0o644); err != nil {
+		return nil, err
+	}
+
+	// Offline build variant 3: deterministic failing build (zero network).
+	failBuildDir, err := os.MkdirTemp("", "sublet-soak-failbuild-*")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(failBuildDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(failBuildDir, "Dockerfile"), []byte("FROM scratch\nCOPY nonexistent-file /x\n"), 0o644); err != nil {
+		return nil, err
+	}
+
+	fx := &soakFixtures{
+		srcDir:        srcDir,
+		multiStageDir: multiStageDir,
+		multiLayerDir: multiLayerDir,
+		failBuildDir:  failBuildDir,
+	}
+	e.t.Cleanup(func() {
+		_ = os.RemoveAll(srcDir)
+		_ = os.RemoveAll(multiStageDir)
+		_ = os.RemoveAll(multiLayerDir)
+		_ = os.RemoveAll(failBuildDir)
+	})
 	var err1 error
 	// Tag the shared pre-baked fixture images outside `localhost/sublet-*` so `sublet _prune --role runtime`
 	// never reclaims them after the 10-minute grace window (full `_build` chaos ops still exercise `localhost/sublet-*` pruning).
