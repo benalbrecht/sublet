@@ -111,12 +111,17 @@ type soakMetrics struct {
 	NemesisKillCtr        atomic.Int64
 	NemesisKillPrune      atomic.Int64
 	NemesisKillBuild      atomic.Int64
+	NemesisKillRollback   atomic.Int64
+	NemesisKillRm         atomic.Int64
+	NemesisKillSecret     atomic.Int64
+	NemesisKillEgress     atomic.Int64
 	NemesisReload         atomic.Int64
 	NemesisTraefik        atomic.Int64
 	NemesisDriftCheck     atomic.Int64
 	NemesisNFTables       atomic.Int64
 	NemesisEgress         atomic.Int64
 	NemesisUserMgr        atomic.Int64
+	HegelNemeses          atomic.Int64
 	BuilderRebuilds       atomic.Int64
 	BuilderPrunes         atomic.Int64
 	IsolationChecks       atomic.Int64
@@ -132,6 +137,10 @@ func (m *soakMetrics) nemesisTotal() int64 {
 		m.NemesisKillCtr.Load() +
 		m.NemesisKillPrune.Load() +
 		m.NemesisKillBuild.Load() +
+		m.NemesisKillRollback.Load() +
+		m.NemesisKillRm.Load() +
+		m.NemesisKillSecret.Load() +
+		m.NemesisKillEgress.Load() +
 		m.NemesisReload.Load() +
 		m.NemesisTraefik.Load() +
 		m.NemesisDriftCheck.Load() +
