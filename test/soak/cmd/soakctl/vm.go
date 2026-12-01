@@ -254,7 +254,7 @@ func syncSoakArtifacts(ctx context.Context, cfg soakConfig, clearAfter bool) (st
 d=%s; d="${d/#\~/$HOME}"
 printf 'dir=%%d\nhist=%%d\nenv=%%d\n' "$(test -d "$d/.soak" && echo 1 || echo 0)" "$(test -f "$d/.soak/history.jsonl" && echo 1 || echo 0)" "$(test -f "$d/.soak/last-run.env" && echo 1 || echo 0)"
 `, shellQuote(cfg.VMSoakDir))
-	probeOut, err := sshRunOutput(ctx, cfg.VM, "bash", "-c", probeScript)
+	probeOut, err := sshRunOutput(ctx, cfg.VM, "bash", "-c", shellQuote(probeScript))
 	if err != nil {
 		return hostShort, fmt.Errorf("probe %s:%s/.soak: %w (%s)", cfg.VM, cfg.VMSoakDir, err, probeOut)
 	}
@@ -352,7 +352,7 @@ cd "$d"
 exec go run ./test/soak/cmd/soakctl remote-clear --dir "$d" --unit %s
 `, shellQuote(cfg.VMSoakDir), shellQuote(cfg.Unit), shellQuote(cfg.Unit))
 
-	cmd := exec.CommandContext(ctx, "ssh", sshBatchArgs(cfg.VM, "bash", "-c", remoteCmd)...) // #nosec G204 -- ssh to configured soak VM
+	cmd := exec.CommandContext(ctx, "ssh", sshBatchArgs(cfg.VM, "bash", "-c", shellQuote(remoteCmd))...) // #nosec G204 -- ssh to configured soak VM
 	cmd.Stdin = bytes.NewReader(payload)
 	out, err := cmd.CombinedOutput()
 	if s := strings.TrimSpace(string(out)); s != "" {
