@@ -2,6 +2,7 @@ package state
 
 import (
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -14,16 +15,17 @@ import (
 )
 
 type appModel struct {
-	id        int
-	uidOffset int
-	portA     int
-	portB     int
-	slot      Slot
-	image     string
-	secrets   map[string]string
-	volumes   map[string]bool
-	manifest  string
-	releases  int
+	id         int
+	uidOffset  int
+	portA      int
+	portB      int
+	slot       Slot
+	image      string
+	purging    bool
+	secrets    map[string]string
+	volumes    map[string]bool
+	releaseIDs []string
+	manifests  map[string]string
 }
 
 type storeStateMachine struct {
@@ -31,25 +33,42 @@ type storeStateMachine struct {
 	baseDir string
 	store   *Store
 	apps    map[string]*appModel
+	domains map[string]string
 }
 
 func (m *storeStateMachine) uidOffsetForApp(id int) int {
 	return (id-1)*65536 + 1
 }
 
+func (m *storeStateMachine) dropAppDomains(app string) {
+	for d, owner := range m.domains {
+		if owner == app {
+			delete(m.domains, d)
+		}
+	}
+}
+
 func (m *storeStateMachine) RuleEnsureApp(tc hegel.TestCase) {
 	name := hegel.Draw(tc, hegel.SampledFrom([]string{"alpha", "beta", "gamma", "delta", "web-1", "api-2"}))
+	existing, ok := m.apps[name]
 	var meta *Meta
 	var created bool
-	if err := m.store.WithEnsuredApp(name, m.uidOffsetForApp, func(tx *AppTx) error {
+	err := m.store.WithEnsuredApp(name, m.uidOffsetForApp, func(tx *AppTx) error {
 		meta = tx.Meta()
 		created = tx.Created()
 		return nil
-	}); err != nil {
+	})
+	if ok && existing.purging {
+		if !errors.Is(err, ErrAppPurging) {
+			tc.Errorf("WithEnsuredApp(%q) while purging: got %v, want ErrAppPurging", name, err)
+		}
+		return
+	}
+	if err != nil {
 		tc.Errorf("WithEnsuredApp(%q) failed: %v", name, err)
+		return
 	}
 
-	existing, ok := m.apps[name]
 	if ok {
 		if created {
 			tc.Errorf("WithEnsuredApp(%q) reported created=true for already allocated app", name)
@@ -74,6 +93,7 @@ func (m *storeStateMachine) RuleEnsureApp(tc hegel.TestCase) {
 		image:     meta.ActiveImage,
 		secrets:   maps.Clone(meta.ActiveSecrets),
 		volumes:   map[string]bool{},
+		manifests: map[string]string{},
 	}
 }
 
@@ -83,17 +103,25 @@ func (m *storeStateMachine) RuleEnsureVolume(tc hegel.TestCase) {
 	}
 	appName := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.apps))))
 	volName := hegel.Draw(tc, hegel.SampledFrom([]string{"data", "uploads", "cache", "pg_data"}))
+	model := m.apps[appName]
 
 	var hostPath string
 	var created bool
-	if err := m.store.WithExistingApp(appName, func(tx *AppTx) error {
+	err := m.store.WithExistingApp(appName, func(tx *AppTx) error {
 		var err error
 		hostPath, created, err = tx.EnsureVolumeDir(volName)
 		return err
-	}); err != nil {
-		tc.Errorf("EnsureVolumeDir(%q, %q) failed: %v", appName, volName, err)
+	})
+	if model.purging {
+		if !errors.Is(err, ErrAppPurging) {
+			tc.Errorf("EnsureVolumeDir(%q) while purging: got %v, want ErrAppPurging", appName, err)
+		}
+		return
 	}
-	model := m.apps[appName]
+	if err != nil {
+		tc.Errorf("EnsureVolumeDir(%q, %q) failed: %v", appName, volName, err)
+		return
+	}
 	if model.volumes[volName] && created {
 		tc.Errorf("EnsureVolumeDir(%q, %q) reported created=true twice", appName, volName)
 	}
@@ -119,9 +147,10 @@ func (m *storeStateMachine) RuleUpdateMeta(tc hegel.TestCase) {
 	ver := hegel.Draw(tc, hegel.Integers(1, 20))
 	secretKey := hegel.Draw(tc, hegel.SampledFrom([]string{"API_KEY", "DB_URL", "JWT_SECRET"}))
 	setSecret := hegel.Draw(tc, hegel.Booleans())
+	model := m.apps[appName]
 
 	var updated *Meta
-	if err := m.store.WithExistingApp(appName, func(tx *AppTx) error {
+	err := m.store.WithExistingApp(appName, func(tx *AppTx) error {
 		meta := tx.Meta()
 		meta.ActiveSlot = slot
 		meta.ActiveImage = fmt.Sprintf("localhost/sublet-%s:v%d", appName, ver)
@@ -132,40 +161,199 @@ func (m *storeStateMachine) RuleUpdateMeta(tc hegel.TestCase) {
 		}
 		updated = meta
 		return tx.SaveMeta(meta)
-	}); err != nil {
+	})
+	if model.purging {
+		if !errors.Is(err, ErrAppPurging) {
+			tc.Errorf("RuleUpdateMeta(%q) while purging: got %v, want ErrAppPurging", appName, err)
+		}
+		return
+	}
+	if err != nil {
 		tc.Errorf("RuleUpdateMeta(%q) failed: %v", appName, err)
+		return
 	}
 
-	model := m.apps[appName]
 	model.slot = updated.ActiveSlot
 	model.image = updated.ActiveImage
 	model.secrets = maps.Clone(updated.ActiveSecrets)
 }
 
-func (m *storeStateMachine) RuleSaveManifestAndRelease(tc hegel.TestCase) {
+func (m *storeStateMachine) RuleCommitRelease(tc hegel.TestCase) {
 	if len(m.apps) == 0 {
 		tc.Assume(false)
 	}
 	appName := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.apps))))
 	port := hegel.Draw(tc, hegel.Integers(3000, 9000))
 	raw := fmt.Sprintf("app = %q\ndomains = [%q]\n[web]\nport = %d\n", appName, appName+".example.com", port)
+	model := m.apps[appName]
 
-	if err := m.store.WithExistingApp(appName, func(tx *AppTx) error {
+	var stagedID string
+	err := m.store.WithExistingApp(appName, func(tx *AppTx) error {
 		snap, err := tx.StageRelease(ReleaseSnapshot{Image: fmt.Sprintf("localhost/sublet-%s:p%d", appName, port)}, []byte(raw))
 		if err != nil {
 			return err
 		}
+		stagedID = snap.ID
 		meta := tx.Meta()
 		meta.RecordRelease(snap.ID, DefaultReleaseRetention)
 		if err := tx.SaveMeta(meta); err != nil {
 			return err
 		}
 		return tx.PruneReleases()
-	}); err != nil {
-		tc.Errorf("SaveManifestAndRelease(%q) failed: %v", appName, err)
+	})
+	if model.purging {
+		if !errors.Is(err, ErrAppPurging) {
+			tc.Errorf("RuleCommitRelease(%q) while purging: got %v, want ErrAppPurging", appName, err)
+		}
+		return
 	}
-	m.apps[appName].manifest = raw
-	m.apps[appName].releases = min(m.apps[appName].releases+1, DefaultReleaseRetention)
+	if err != nil {
+		tc.Errorf("RuleCommitRelease(%q) failed: %v", appName, err)
+		return
+	}
+	model.manifests[stagedID] = raw
+	ring := make([]string, 0, min(len(model.releaseIDs)+1, DefaultReleaseRetention))
+	ring = append(ring, stagedID)
+	for _, id := range model.releaseIDs {
+		if len(ring) < DefaultReleaseRetention {
+			ring = append(ring, id)
+		}
+	}
+	model.releaseIDs = ring
+}
+
+func (m *storeStateMachine) RuleStageUncommittedRelease(tc hegel.TestCase) {
+	if len(m.apps) == 0 {
+		tc.Assume(false)
+	}
+	appName := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.apps))))
+	model := m.apps[appName]
+	if model.purging {
+		tc.Assume(false)
+	}
+	port := hegel.Draw(tc, hegel.Integers(3000, 9000))
+	orphanRaw := fmt.Sprintf("app = %q\ndomains = [\"orphan-%d.example.com\"]\n[web]\nport = %d\n", appName, port, port)
+
+	// Stage without SaveMeta (simulating crash before commit); committed model must not change.
+	if err := m.store.WithExistingApp(appName, func(tx *AppTx) error {
+		_, err := tx.StageRelease(ReleaseSnapshot{Image: fmt.Sprintf("localhost/sublet-%s:orphan-%d", appName, port)}, []byte(orphanRaw))
+		return err
+	}); err != nil {
+		tc.Errorf("RuleStageUncommittedRelease(%q) failed: %v", appName, err)
+	}
+}
+
+func (m *storeStateMachine) RuleClaimAndCommitDomains(tc hegel.TestCase) {
+	appName := hegel.Draw(tc, hegel.SampledFrom([]string{"alpha", "beta", "gamma", "delta", "web-1", "api-2"}))
+	pool := []string{"a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com"}
+	count := hegel.Draw(tc, hegel.Integers(1, 3))
+	cand := make([]string, 0, count)
+	for range count {
+		cand = append(cand, hegel.Draw(tc, hegel.SampledFrom(pool)))
+	}
+
+	wantConflict := false
+	for _, d := range cand {
+		if owner, exists := m.domains[d]; exists && owner != appName {
+			wantConflict = true
+			break
+		}
+	}
+
+	claimID, err := m.store.ClaimDomains(appName, cand)
+	if wantConflict {
+		if err == nil {
+			tc.Errorf("ClaimDomains(%q, %v) succeeded despite committed conflict in %v", appName, cand, m.domains)
+			_ = m.store.ReleaseDomainClaim(claimID)
+		}
+		return
+	}
+	if err != nil {
+		tc.Errorf("ClaimDomains(%q, %v) unexpectedly failed: %v", appName, cand, err)
+		return
+	}
+	if err := m.store.CommitDomains(appName, claimID, cand); err != nil {
+		tc.Errorf("CommitDomains(%q, %v) failed: %v", appName, cand, err)
+		return
+	}
+	m.dropAppDomains(appName)
+	for _, d := range cand {
+		m.domains[d] = appName
+	}
+}
+
+func (m *storeStateMachine) RuleClaimAndAbortDomains(tc hegel.TestCase) {
+	appName := hegel.Draw(tc, hegel.SampledFrom([]string{"alpha", "beta", "gamma", "delta"}))
+	otherApp := "api-2"
+	d := hegel.Draw(tc, hegel.SampledFrom([]string{"a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com"}))
+
+	if owner, exists := m.domains[d]; exists && owner != appName {
+		if claimID, err := m.store.ClaimDomains(appName, []string{d}); err == nil {
+			tc.Errorf("ClaimDomains(%q, %q) succeeded despite owner %q", appName, d, owner)
+			_ = m.store.ReleaseDomainClaim(claimID)
+		}
+		return
+	}
+	claimID, err := m.store.ClaimDomains(appName, []string{d})
+	if err != nil {
+		tc.Errorf("ClaimDomains(%q, %q) failed: %v", appName, d, err)
+		return
+	}
+	// While claimID is live, another app must be rejected.
+	if otherClaim, otherErr := m.store.ClaimDomains(otherApp, []string{d}); otherErr == nil {
+		tc.Errorf("concurrent ClaimDomains(%q, %q) succeeded while %q held live claim", otherApp, d, appName)
+		_ = m.store.ReleaseDomainClaim(otherClaim)
+	}
+	if err := m.store.ReleaseDomainClaim(claimID); err != nil {
+		tc.Errorf("ReleaseDomainClaim(%q) failed: %v", claimID, err)
+	}
+}
+
+func (m *storeStateMachine) RuleClearDomains(tc hegel.TestCase) {
+	appName := hegel.Draw(tc, hegel.SampledFrom([]string{"alpha", "beta", "gamma", "delta", "web-1", "api-2"}))
+	if err := m.store.ClearAppDomains(appName); err != nil {
+		tc.Errorf("ClearAppDomains(%q) failed: %v", appName, err)
+		return
+	}
+	m.dropAppDomains(appName)
+}
+
+func (m *storeStateMachine) RuleBeginPurge(tc hegel.TestCase) {
+	if len(m.apps) == 0 {
+		tc.Assume(false)
+	}
+	appName := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.apps))))
+	if err := m.store.WithAppForPurge(appName, func(tx *AppTx) error {
+		if err := tx.Meta().Apply(EventPurgeBegin); err != nil {
+			return err
+		}
+		return tx.SaveMeta(tx.Meta())
+	}); err != nil {
+		tc.Errorf("RuleBeginPurge(%q) failed: %v", appName, err)
+		return
+	}
+	m.apps[appName].purging = true
+}
+
+func (m *storeStateMachine) RuleFinalizePurge(tc hegel.TestCase) {
+	if len(m.apps) == 0 {
+		tc.Assume(false)
+	}
+	appName := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.apps))))
+	model := m.apps[appName]
+	err := m.store.FinalizePurge(appName)
+	if !model.purging {
+		if err == nil {
+			tc.Errorf("FinalizePurge(%q) succeeded on non-purging app", appName)
+		}
+		return
+	}
+	if err != nil {
+		tc.Errorf("FinalizePurge(%q) failed: %v", appName, err)
+		return
+	}
+	delete(m.apps, appName)
+	m.dropAppDomains(appName)
 }
 
 func (m *storeStateMachine) RulePurgeApp(tc hegel.TestCase) {
@@ -175,19 +363,29 @@ func (m *storeStateMachine) RulePurgeApp(tc hegel.TestCase) {
 	appName := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.apps))))
 	if err := m.store.PurgeApp(appName); err != nil {
 		tc.Errorf("PurgeApp(%q) failed: %v", appName, err)
+		return
 	}
 	delete(m.apps, appName)
+	m.dropAppDomains(appName)
 }
 
 func (m *storeStateMachine) InvariantAllocationsDisjointAndConsistent(tc hegel.TestCase) {
 	listed, err := m.store.ListApps()
 	if err != nil {
 		tc.Errorf("ListApps failed: %v", err)
+		return
 	}
 	if len(listed) != len(m.apps) {
 		tc.Errorf("ListApps count = %d, want %d", len(listed), len(m.apps))
+		return
 	}
 
+	m.checkAppInvariants(tc, listed)
+	m.checkUIDMapInvariant(tc)
+	m.checkDomainInvariants(tc)
+}
+
+func (m *storeStateMachine) checkAppInvariants(tc hegel.TestCase, listed []*Meta) {
 	seenIDs := make(map[int]string, len(listed))
 	seenPorts := make(map[int]string, len(listed)*2)
 	type uidRange struct {
@@ -201,11 +399,13 @@ func (m *storeStateMachine) InvariantAllocationsDisjointAndConsistent(tc hegel.T
 	for i, meta := range listed {
 		if meta.App != wantOrder[i] {
 			tc.Errorf("ListApps[%d] = %q, want %q", i, meta.App, wantOrder[i])
+			continue
 		}
 		model := m.apps[meta.App]
 		if meta.ID != model.id || meta.UIDOffset != model.uidOffset ||
 			meta.PortA != model.portA || meta.PortB != model.portB ||
-			meta.ActiveSlot != model.slot || meta.ActiveImage != model.image {
+			meta.ActiveSlot != model.slot || meta.ActiveImage != model.image ||
+			(meta.EffectiveStatus() == StatusPurging) != model.purging {
 			tc.Errorf("meta mismatch for %q: got %+v, want %+v", meta.App, meta, model)
 		}
 		if !maps.Equal(meta.ActiveSecrets, model.secrets) {
@@ -214,10 +414,7 @@ func (m *storeStateMachine) InvariantAllocationsDisjointAndConsistent(tc hegel.T
 		if meta.PortA < BasePort+2 || meta.PortA%2 != 0 || meta.PortB != meta.PortA+1 {
 			tc.Errorf("invalid port pair for %q: PortA=%d PortB=%d", meta.App, meta.PortA, meta.PortB)
 		}
-		rels, err := m.store.ListReleases(meta.App)
-		if err != nil || len(rels) != model.releases {
-			tc.Errorf("releases for %q = (%d, %v), want %d", meta.App, len(rels), err, model.releases)
-		}
+		m.checkReleaseInvariants(tc, meta.App, model)
 
 		if prev, dup := seenIDs[meta.ID]; dup {
 			tc.Errorf("duplicate ID %d shared by %q and %q", meta.ID, prev, meta.App)
@@ -240,24 +437,78 @@ func (m *storeStateMachine) InvariantAllocationsDisjointAndConsistent(tc hegel.T
 		}
 		ranges = append(ranges, cur)
 	}
+}
 
-	// Verify transactional uidmap.json matches the exact set of active apps and UIDOffsets.
-	umPath := filepath.Join(m.baseDir, EgressUIDMapDirName, UIDMapFileName)
-	if raw, err := os.ReadFile(umPath); err == nil {
-		var um UIDMapFile
-		if uErr := json.Unmarshal(raw, &um); uErr != nil {
-			tc.Errorf("uidmap.json invalid JSON: %v", uErr)
-		} else {
-			wantUM := make(map[string]int, len(m.apps))
-			for name, model := range m.apps {
-				wantUM[name] = model.uidOffset
-			}
-			if !maps.Equal(um.Apps, wantUM) {
-				tc.Errorf("uidmap.json mismatch: got %v, want %v", um.Apps, wantUM)
-			}
+func (m *storeStateMachine) checkReleaseInvariants(tc hegel.TestCase, app string, model *appModel) {
+	rels, err := m.store.ListReleases(app)
+	if err != nil {
+		tc.Errorf("ListReleases(%q) failed: %v", app, err)
+		return
+	}
+	gotIDs := make([]string, len(rels))
+	for i, r := range rels {
+		gotIDs[i] = r.ID
+	}
+	if !slices.Equal(gotIDs, model.releaseIDs) {
+		tc.Errorf("ListReleases(%q) IDs = %v, want %v", app, gotIDs, model.releaseIDs)
+	}
+	if len(model.releaseIDs) == 0 {
+		if _, err := m.store.LoadManifest(app); !errors.Is(err, os.ErrNotExist) {
+			tc.Errorf("LoadManifest(%q) with 0 releases = %v, want ErrNotExist", app, err)
 		}
-	} else if len(m.apps) > 0 {
-		tc.Errorf("uidmap.json missing with %d active apps: %v", len(m.apps), err)
+		return
+	}
+	gotManifest, err := m.store.LoadManifest(app)
+	if err != nil || string(gotManifest) != model.manifests[model.releaseIDs[0]] {
+		tc.Errorf("LoadManifest(%q) = (%q, %v), want %q", app, gotManifest, err, model.manifests[model.releaseIDs[0]])
+	}
+	if len(model.releaseIDs) >= 2 {
+		prev, prevRaw, err := m.store.PreviousRelease(app)
+		if err != nil || prev.ID != model.releaseIDs[1] || string(prevRaw) != model.manifests[model.releaseIDs[1]] {
+			tc.Errorf("PreviousRelease(%q) = (%+v, %q, %v), want id=%q", app, prev, prevRaw, err, model.releaseIDs[1])
+		}
+	}
+}
+
+func (m *storeStateMachine) checkUIDMapInvariant(tc hegel.TestCase) {
+	umPath := filepath.Join(m.baseDir, EgressUIDMapDirName, UIDMapFileName)
+	raw, err := os.ReadFile(umPath)
+	if err != nil {
+		if len(m.apps) > 0 {
+			tc.Errorf("uidmap.json missing with %d active apps: %v", len(m.apps), err)
+		}
+		return
+	}
+	var um UIDMapFile
+	if uErr := json.Unmarshal(raw, &um); uErr != nil {
+		tc.Errorf("uidmap.json invalid JSON: %v", uErr)
+		return
+	}
+	wantUM := make(map[string]int, len(m.apps))
+	for name, model := range m.apps {
+		wantUM[name] = model.uidOffset
+	}
+	if !maps.Equal(um.Apps, wantUM) {
+		tc.Errorf("uidmap.json mismatch: got %v, want %v", um.Apps, wantUM)
+	}
+}
+
+func (m *storeStateMachine) checkDomainInvariants(tc hegel.TestCase) {
+	committed, err := m.store.CommittedDomains()
+	if err != nil {
+		tc.Errorf("CommittedDomains failed: %v", err)
+		return
+	}
+	if !maps.Equal(committed, m.domains) {
+		tc.Errorf("CommittedDomains = %v, want %v", committed, m.domains)
+	}
+	st, err := m.store.loadAllocStateLocked()
+	if err != nil {
+		tc.Errorf("loadAllocStateLocked failed: %v", err)
+		return
+	}
+	if len(st.PendingClaims) != 0 {
+		tc.Errorf("leaked PendingClaims at rest: %+v", st.PendingClaims)
 	}
 }
 
@@ -276,6 +527,7 @@ func TestHegelStoreStateMachine(t *testing.T) {
 			baseDir: baseDir,
 			store:   store,
 			apps:    map[string]*appModel{},
+			domains: map[string]string{},
 		}
 		hegel.RunStateful(ht, sm,
 			hegel.WithStatefulStepCount(20),
