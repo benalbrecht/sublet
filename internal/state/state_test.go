@@ -8,9 +8,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/benalbrecht/sublet/internal/atomicfile"
 )
 
 func TestConcurrentAppAllocation(t *testing.T) {
@@ -420,6 +423,56 @@ func TestMonotonicIDWraparoundAndDecoupledPortProbe(t *testing.T) {
 		if probed.PortA == MinAppPort || probed.PortB == MinAppPort {
 			t.Fatalf("allocator assigned occupied port %d: %+v", MinAppPort, probed)
 		}
+	}
+}
+
+func TestMaxAppIDPoolExhaustionAndReclaim(t *testing.T) {
+	atomicfile.SetSkipSyncForTesting(t, true)
+	baseDir := t.TempDir()
+	store, err := Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Pre-populate all MaxAppID (1000) app directories with valid meta.toml files directly
+	// to test allocator exhaustion without 1000 sequential port-probe syscalls.
+	uidFn := func(id int) int { return 1 + (id-1)*65536 }
+	for id := 1; id <= MaxAppID; id++ {
+		app := fmt.Sprintf("pool-%04d", id)
+		pA := BasePort + 2*id
+		pB := pA + 1
+		raw := fmt.Sprintf("app = %q\nid = %d\nuid_offset = %d\nport_a = %d\nport_b = %d\nactive_slot = \"blue\"\nstatus = \"running\"\n",
+			app, id, uidFn(id), pA, pB)
+		appDir := filepath.Join(baseDir, "apps", app)
+		if err := os.MkdirAll(appDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(appDir, "meta.toml"), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The 1001st app must fail cleanly with app ID pool exhaustion.
+	if err := store.WithEnsuredApp("pool-overflow", uidFn, func(*AppTx) error { return nil }); err == nil {
+		t.Fatal("expected app ID pool exhaustion error on 1001st app")
+	} else if !strings.Contains(err.Error(), "app ID pool exhausted") {
+		t.Fatalf("unexpected exhaustion error: %v", err)
+	}
+
+	// Removing one app frees its ID and port pair for immediate reuse.
+	if err := os.RemoveAll(filepath.Join(baseDir, "apps", "pool-0500")); err != nil {
+		t.Fatal(err)
+	}
+	var reclaimed *Meta
+	if err := store.WithEnsuredApp("pool-reclaimed", uidFn, func(tx *AppTx) error {
+		reclaimed = tx.Meta()
+		return nil
+	}); err != nil {
+		t.Fatalf("reclaim after freeing 1 slot: %v", err)
+	}
+	if reclaimed.ID != 500 || reclaimed.PortA != BasePort+1000 || reclaimed.PortB != BasePort+1001 {
+		t.Fatalf("unexpected reclaimed allocation: %+v", reclaimed)
 	}
 }
 

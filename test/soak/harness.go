@@ -526,7 +526,8 @@ func (e *soakEnv) allManagedApps() []string {
 }
 
 func (e *soakEnv) cleanupApps(apps []string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	timeout := max(45*time.Second, time.Duration(len(apps))*5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	for _, app := range apps {
 		_, _, _ = e.runAs(ctx, "sublet-runtime", "", e.subletBin, "rm", "--purge-data", app)

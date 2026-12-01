@@ -125,6 +125,7 @@ func buildRemoteStartScript(cfg soakConfig, gitSHA string, goTimeout, hardTimeou
 	fmt.Fprintf(&b, "soak_hegel_duration=%s\n", shellQuote(cfg.HegelDuration))
 	fmt.Fprintf(&b, "soak_hegel_cases=%d\n", cfg.HegelCases)
 	fmt.Fprintf(&b, "soak_hegel_steps=%d\n", cfg.HegelSteps)
+	fmt.Fprintf(&b, "soak_scale_apps=%d\n", cfg.ScaleApps)
 	fmt.Fprintf(&b, "soak_seed=%s\n", shellQuote(cfg.Seed))
 	fmt.Fprintf(&b, "go_timeout=%s\n", shellQuote(fmt.Sprintf("%ds", int(goTimeout.Seconds()))))
 	fmt.Fprintf(&b, "slice_hard_timeout=%d\n", int(hardTimeout.Seconds()))
@@ -165,6 +166,7 @@ systemd_args=(
 	--setenv="SOAK_HEGEL_DURATION=${soak_hegel_duration}"
 	--setenv="SOAK_HEGEL_CASES=${soak_hegel_cases}"
 	--setenv="SOAK_HEGEL_STEPS=${soak_hegel_steps}"
+	--setenv="SOAK_SCALE_APPS=${soak_scale_apps}"
 	--setenv="SOAK_TIMEOUT=${go_timeout}"
 	--setenv="SOAK_SLICE_HARD_TIMEOUT=${slice_hard_timeout}"
 	--setenv="SOAK_RUN=${soak_run}"
