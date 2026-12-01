@@ -476,6 +476,48 @@ func TestMaxAppIDPoolExhaustionAndReclaim(t *testing.T) {
 	}
 }
 
+func TestSaveMetaSweepsOrphanedTempFiles(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	uidFn := func(id int) int { return 1 + (id-1)*65536 }
+	if err := store.WithEnsuredApp("sweep-app", uidFn, func(tx *AppTx) error {
+		return tx.SaveMeta(tx.Meta())
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an orphaned temp file left behind by a SIGKILLed atomicfile.Write.
+	orphanMeta := filepath.Join(baseDir, "apps", "sweep-app", ".meta.toml.tmp.99999.1")
+	if err := os.WriteFile(orphanMeta, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orphanUIDMap := filepath.Join(baseDir, EgressUIDMapDirName, "."+UIDMapFileName+".tmp.99999.1")
+	if err := os.WriteFile(orphanUIDMap, []byte("partial"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.WithExistingApp("sweep-app", func(tx *AppTx) error {
+		return tx.SaveMeta(tx.Meta())
+	}); err != nil {
+		t.Fatalf("SaveMeta: %v", err)
+	}
+	if _, err := os.Stat(orphanMeta); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected SaveMeta to sweep %s, stat err=%v", orphanMeta, err)
+	}
+
+	if err := store.SyncEgressUIDMap(); err != nil {
+		t.Fatalf("SyncEgressUIDMap: %v", err)
+	}
+	if _, err := os.Stat(orphanUIDMap); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected SyncEgressUIDMap to sweep %s, stat err=%v", orphanUIDMap, err)
+	}
+}
+
 func TestUIDMapConsistentUnderConcurrentAllocAndPurge(t *testing.T) {
 	baseDir := t.TempDir()
 	store, err := Open(baseDir)
