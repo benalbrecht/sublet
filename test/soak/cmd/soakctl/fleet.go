@@ -76,7 +76,7 @@ if [[ -f "${soak_dir}/.soak/last-run.env" ]]; then
 fi
 `, shellQuote(vmSoakDir), shellQuote(unit))
 
-	out, err := sshRunOutput(ctx, h.Target, "bash", "-c", script)
+	out, err := sshRunOutput(ctx, h.Target, "bash", "-c", shellQuote(script))
 	if err != nil {
 		return fmt.Sprintf("%-15s %-13s %-18s %-8s %-8s %-6s %-7s %-6s %s",
 			h.Name, "unreachable", "ssh-error", h.Profile, "-", "-", "-", "-", "-")
