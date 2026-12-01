@@ -762,7 +762,10 @@ func nemesisPauseDeployContention(ctx context.Context, env *soakEnv, prober *liv
 	}
 
 	// Arm independent systemd-run resume watchdog BEFORE sending SIGSTOP (fail closed).
-	resumeCmd := fmt.Sprintf("kill -CONT %d 2>/dev/null || true", holderPID)
+	// Include pausedCmd.Process.Pid (the sudo wrapper) because sudo stops itself when its
+	// child receives SIGSTOP; resuming only holderPID leaves sudo stopped and unable to reap.
+	sudoPID := pausedCmd.Process.Pid
+	resumeCmd := fmt.Sprintf("kill -CONT %d %d 2>/dev/null || true", sudoPID, holderPID)
 	_, cancelWatchdog, armed := armResumeWatchdog(ctx, env, fmt.Sprintf("pid-%d", holderPID), 15, resumeCmd)
 	if !armed {
 		err := <-pausedDone
@@ -777,7 +780,7 @@ func nemesisPauseDeployContention(ctx context.Context, env *soakEnv, prober *liv
 	}
 	defer cancelWatchdog()
 
-	// Send SIGSTOP to the verified lock-holder PID, with fresh-context defer SIGCONT.
+	// Send SIGSTOP to the verified lock-holder PID, with fresh-context defer SIGCONT for both sudo and holder.
 	resumed := atomic.Bool{}
 	resumeNow := func() {
 		if !resumed.CompareAndSwap(false, true) {
@@ -785,7 +788,7 @@ func nemesisPauseDeployContention(ctx context.Context, env *soakEnv, prober *liv
 		}
 		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer rCancel()
-		_, _, _ = env.runAs(rCtx, "root", "", "kill", "-CONT", strconv.Itoa(holderPID))
+		_, _, _ = env.runAs(rCtx, "root", "", "kill", "-CONT", strconv.Itoa(sudoPID), strconv.Itoa(holderPID))
 	}
 	defer resumeNow()
 
