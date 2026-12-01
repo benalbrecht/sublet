@@ -171,6 +171,7 @@ define _fleet_env
 	VM_SOAK_DIR="$(VM_SOAK_DIR)" SOAK_UNIT="$(SOAK_UNIT)" \
 	SOAK_HEGEL_CASES="$(SOAK_HEGEL_CASES)" SOAK_HEGEL_STEPS="$(SOAK_HEGEL_STEPS)" \
 	$(if $(filter command line environment,$(origin FLEET_CONF)),FLEET_CONF="$(FLEET_CONF)",) \
+	$(if $(filter command line environment,$(origin SUBLET_FLEET)),SUBLET_FLEET="$(SUBLET_FLEET)",) \
 	$(if $(filter command line environment,$(origin FLEET_HOST)),FLEET_HOST="$(FLEET_HOST)",) \
 	$(if $(filter command line environment,$(origin ROLL_DEBS)),ROLL_DEBS="$(ROLL_DEBS)",) \
 	$(if $(filter command line environment,$(origin FORCE)),FORCE="$(FORCE)",) \
@@ -179,6 +180,7 @@ define _fleet_env
 	$(if $(filter command line environment,$(origin SOAK_MAX_CONSECUTIVE_FAILS)),SOAK_MAX_CONSECUTIVE_FAILS="$(SOAK_MAX_CONSECUTIVE_FAILS)",) \
 	$(if $(filter command line environment,$(origin SOAK_MAX_DISK_PCT)),SOAK_MAX_DISK_PCT="$(SOAK_MAX_DISK_PCT)",) \
 	$(if $(filter command line environment,$(origin SOAK_KEEP_REMOTE)),SOAK_KEEP_REMOTE="$(SOAK_KEEP_REMOTE)",) \
+	$(if $(filter command line environment,$(origin SOAK_SEED)),SOAK_SEED="$(SOAK_SEED)",) \
 	$(if $(filter command line environment,$(origin SOAK_DURATION)),SOAK_DURATION="$(SOAK_DURATION)",) \
 	$(if $(filter command line environment,$(origin SOAK_HEGEL_DURATION)),SOAK_HEGEL_DURATION="$(SOAK_HEGEL_DURATION)",) \
 	$(if $(filter command line environment,$(origin SOAK_RUN)),SOAK_RUN="$(SOAK_RUN)",) \
@@ -186,7 +188,7 @@ define _fleet_env
 endef
 
 define _vm_check_no_soak
-	@SUBLET_VM="$(SUBLET_VM)" SOAK_UNIT="$(SOAK_UNIT)" bash ./test/soak/vm_soak.sh guard
+	@SUBLET_VM="$(SUBLET_VM)" SOAK_UNIT="$(SOAK_UNIT)" $(GO) run ./test/soak/cmd/soakctl vm guard
 endef
 
 ## Sync local repository to the Debian 13 test VM (safe while a background soak runs in $(VM_SOAK_DIR)).
@@ -250,57 +252,57 @@ vm-soak:
 	@git_sha="$$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"; \
 	rc=0; \
 	ssh $(SUBLET_VM) "export PATH=\"$(VM_PATH)\" SOAK_GIT_SHA=\"$$git_sha\" SOAK_SEED=\"$(SOAK_SEED)\" && cd $(VM_SOAK_DIR) && make test-soak SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS) SOAK_TIMEOUT=$(SOAK_TIMEOUT) SOAK_RUN='$(SOAK_RUN)'" || rc=$$?; \
-	SUBLET_VM="$(SUBLET_VM)" VM_SOAK_DIR="$(VM_SOAK_DIR)" bash ./test/soak/vm_soak.sh sync-artifacts || true; \
+	SUBLET_VM="$(SUBLET_VM)" VM_SOAK_DIR="$(VM_SOAK_DIR)" $(GO) run ./test/soak/cmd/soakctl vm sync-artifacts || true; \
 	exit $$rc
 
 ## Start a detached background soak via systemd-run on the Debian 13 VM in $(VM_SOAK_DIR) (survives SSH disconnect).
 ## Example: make vm-soak-start SOAK_DURATION=4h SOAK_HEGEL_DURATION=30m
 vm-soak-start:
-	@$(_vm_soak_env) bash ./test/soak/vm_soak.sh start
+	@$(_vm_soak_env) $(GO) run ./test/soak/cmd/soakctl vm start
 
 ## Check the status and recent log output of the background soak unit on the Debian 13 VM.
 vm-soak-status:
-	@$(_vm_soak_env) bash ./test/soak/vm_soak.sh status
+	@$(_vm_soak_env) $(GO) run ./test/soak/cmd/soakctl vm status
 
 ## Follow live journald logs for the background soak unit on the Debian 13 VM.
 vm-soak-logs:
-	@$(_vm_soak_env) bash ./test/soak/vm_soak.sh logs
+	@$(_vm_soak_env) $(GO) run ./test/soak/cmd/soakctl vm logs
 
 ## Stop the background soak unit cleanly on the Debian 13 VM.
 vm-soak-stop:
-	@$(_vm_soak_env) bash ./test/soak/vm_soak.sh stop
+	@$(_vm_soak_env) $(GO) run ./test/soak/cmd/soakctl vm stop
 
 ## Sync .soak/ ledger, failure bundles, and run logs back from the Debian 13 VM, clear collected remote logs/bundles, and print soak-stats.
 vm-soak-collect:
-	@$(_vm_soak_env) bash ./test/soak/vm_soak.sh collect
+	@$(_vm_soak_env) $(GO) run ./test/soak/cmd/soakctl vm collect
 
 ## Print live status table across all soak fleet VMs defined in .soak/fleet.conf.
 fleet-status:
-	@$(_fleet_env) bash ./test/soak/fleet.sh status
+	@$(_fleet_env) $(GO) run ./test/soak/cmd/soakctl fleet status
 
 ## Start always-on soak loops on all idle fleet VMs (pass FLEET_HOST=<name> for one, FORCE=1 to restart active).
 fleet-start:
-	@$(_fleet_env) bash ./test/soak/fleet.sh start
+	@$(_fleet_env) $(GO) run ./test/soak/cmd/soakctl fleet start
 
 ## Stop sublet-soak.service across all fleet VMs (or a single FLEET_HOST=<name>).
 fleet-stop:
-	@$(_fleet_env) bash ./test/soak/fleet.sh stop
+	@$(_fleet_env) $(GO) run ./test/soak/cmd/soakctl fleet stop
 
 ## Zero-gap rolling update across the soak fleet: stop -> collect -> install debs (ROLL_DEBS=1) -> doctor -> start loop.
 fleet-roll:
-	@$(_fleet_env) bash ./test/soak/fleet.sh roll
+	@$(_fleet_env) $(GO) run ./test/soak/cmd/soakctl fleet roll
 
 ## Collect and merge .soak/ artifacts from all fleet VMs, clear completed remote logs/bundles, highlight new failures, and print soak-stats.
 fleet-collect:
-	@$(_fleet_env) bash ./test/soak/fleet.sh collect
+	@$(_fleet_env) $(GO) run ./test/soak/cmd/soakctl fleet collect
 
 ## Run `sudo sublet doctor --probe` across all soak fleet VMs in parallel.
 fleet-doctor:
-	@$(_fleet_env) bash ./test/soak/fleet.sh doctor
+	@$(_fleet_env) $(GO) run ./test/soak/cmd/soakctl fleet doctor
 
 ## Print cumulative soak hours, per-host/OS/SHA breakdown, and recent runs from .soak/history.jsonl.
 soak-stats:
-	@python3 ./test/soak/soak_stats.py .soak/history.jsonl
+	@$(GO) run ./test/soak/cmd/soakctl stats .soak/history.jsonl
 
 clean:
 	rm -rf $(BIN_DIR) $(DIST_DIR)
