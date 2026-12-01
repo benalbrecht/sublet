@@ -66,8 +66,16 @@ func TestProfileDefaultsAndOverrides(t *testing.T) {
 		if err := cfg.applyProfileDefaults(); err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Run != "" || cfg.Duration != "1h" || cfg.HegelDuration != "30m" {
+		if cfg.Run != "" || cfg.Duration != "1h" || cfg.HegelDuration != "30m" || cfg.ScaleApps != 25 {
 			t.Fatalf("unexpected scale defaults: %+v", cfg)
+		}
+		goT, _, err := cfg.computeTimeouts()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantGoT := 90*time.Minute + 25*10*time.Second + 30*time.Minute
+		if goT != wantGoT {
+			t.Fatalf("scale timeout = %v, want %v", goT, wantGoT)
 		}
 	})
 

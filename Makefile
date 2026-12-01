@@ -19,6 +19,7 @@ SOAK_DURATION       ?= 2m
 SOAK_HEGEL_DURATION ?=
 SOAK_HEGEL_CASES    ?= 3
 SOAK_HEGEL_STEPS    ?= 10
+SOAK_SCALE_APPS     ?= 0
 SOAK_TIMEOUT        ?= 13h
 SOAK_RUN            ?=
 
@@ -28,7 +29,7 @@ TRAEFIK_PKG_SRCS := packaging/nfpm-traefik.yaml packaging/systemd/sublet-traefik
 STATS_GO_SRCS    := $(shell find stats -type f -name '*.go') stats/go.mod stats/go.sum
 STATS_PKG_SRCS   := packaging/nfpm-stats.yaml packaging/systemd/sublet-stats.service $(wildcard packaging/scripts/stats-*.sh) $(shell find packaging/stats -type f)
 
-.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-unit vm-test-client vm-test-lifecycle vm-soak vm-soak-start vm-soak-status vm-soak-logs vm-soak-stop vm-soak-collect vm-soak-enospc vm-soak-reboot fleet-status fleet-start fleet-stop fleet-roll fleet-collect fleet-doctor vm-doctor vm-runtime vm-builder clean print-nfpm-version
+.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-unit vm-test-client vm-test-lifecycle vm-soak vm-soak-start vm-soak-status vm-soak-logs vm-soak-stop vm-soak-collect vm-soak-enospc vm-soak-reboot vm-soak-scale fleet-status fleet-start fleet-stop fleet-roll fleet-collect fleet-doctor vm-doctor vm-runtime vm-builder clean print-nfpm-version
 
 ## Print the nfpm version pinned for Debian package builds.
 print-nfpm-version:
@@ -147,7 +148,7 @@ test-isolation:
 ## Overnight Soak (Tier 2/3 Hegel + Timed Mini-Jepsen chaos, opt-in).
 test-soak:
 	@test "$$($(GO) env GOOS)" = linux || { echo "test-soak requires Linux" >&2; exit 1; }
-	SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS) \
+	SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS) SOAK_SCALE_APPS=$(SOAK_SCALE_APPS) \
 		$(GO) test -count=1 -v -race -timeout=$(SOAK_TIMEOUT) -tags=podman,soak $(if $(SOAK_RUN),-run '$(SOAK_RUN)',) ./test/soak/...
 
 define _vm_soak_env
@@ -163,6 +164,7 @@ define _vm_soak_env
 	$(if $(filter command line environment,$(origin SOAK_KEEP_REMOTE)),SOAK_KEEP_REMOTE="$(SOAK_KEEP_REMOTE)",) \
 	$(if $(filter command line environment,$(origin SOAK_DURATION)),SOAK_DURATION="$(SOAK_DURATION)",) \
 	$(if $(filter command line environment,$(origin SOAK_HEGEL_DURATION)),SOAK_HEGEL_DURATION="$(SOAK_HEGEL_DURATION)",) \
+	$(if $(filter command line environment,$(origin SOAK_SCALE_APPS)),SOAK_SCALE_APPS="$(SOAK_SCALE_APPS)",) \
 	$(if $(filter command line environment,$(origin SOAK_RUN)),SOAK_RUN="$(SOAK_RUN)",) \
 	$(if $(filter command line environment,$(origin SOAK_TIMEOUT)),SOAK_TIMEOUT="$(SOAK_TIMEOUT)",)
 endef
@@ -183,6 +185,7 @@ define _fleet_env
 	$(if $(filter command line environment,$(origin SOAK_SEED)),SOAK_SEED="$(SOAK_SEED)",) \
 	$(if $(filter command line environment,$(origin SOAK_DURATION)),SOAK_DURATION="$(SOAK_DURATION)",) \
 	$(if $(filter command line environment,$(origin SOAK_HEGEL_DURATION)),SOAK_HEGEL_DURATION="$(SOAK_HEGEL_DURATION)",) \
+	$(if $(filter command line environment,$(origin SOAK_SCALE_APPS)),SOAK_SCALE_APPS="$(SOAK_SCALE_APPS)",) \
 	$(if $(filter command line environment,$(origin SOAK_RUN)),SOAK_RUN="$(SOAK_RUN)",) \
 	$(if $(filter command line environment,$(origin SOAK_TIMEOUT)),SOAK_TIMEOUT="$(SOAK_TIMEOUT)",)
 endef
@@ -251,7 +254,7 @@ vm-soak:
 	rsync -az --delete --exclude '.git' --exclude '.soak/' --exclude '$(BIN_DIR)/' --exclude '$(DIST_DIR)/' ./ $(SUBLET_VM):$(VM_SOAK_DIR)/
 	@git_sha="$$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"; \
 	rc=0; \
-	ssh $(SUBLET_VM) "export PATH=\"$(VM_PATH)\" SOAK_GIT_SHA=\"$$git_sha\" SOAK_SEED=\"$(SOAK_SEED)\" && cd $(VM_SOAK_DIR) && make test-soak SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS) SOAK_TIMEOUT=$(SOAK_TIMEOUT) SOAK_RUN='$(SOAK_RUN)'" || rc=$$?; \
+	ssh $(SUBLET_VM) "export PATH=\"$(VM_PATH)\" SOAK_GIT_SHA=\"$$git_sha\" SOAK_SEED=\"$(SOAK_SEED)\" && cd $(VM_SOAK_DIR) && make test-soak SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS) SOAK_SCALE_APPS=$(SOAK_SCALE_APPS) SOAK_TIMEOUT=$(SOAK_TIMEOUT) SOAK_RUN='$(SOAK_RUN)'" || rc=$$?; \
 	SUBLET_VM="$(SUBLET_VM)" VM_SOAK_DIR="$(VM_SOAK_DIR)" $(GO) run ./test/soak/cmd/soakctl vm sync-artifacts || true; \
 	exit $$rc
 
@@ -285,6 +288,10 @@ vm-soak-enospc:
 ## Run opt-in VM reboot soak test: TestSoakRebootPrep -> sudo reboot -> TestSoakRebootVerify.
 vm-soak-reboot:
 	@$(_vm_soak_env) $(GO) run ./test/soak/cmd/soakctl vm reboot-test
+
+## Run Phase 6 scale soak test (default SOAK_SCALE_APPS=25) on the Debian 13 VM.
+vm-soak-scale:
+	$(MAKE) --no-print-directory vm-soak SOAK_RUN='^TestSoakScale$$' SOAK_SCALE_APPS=$(if $(filter 0,$(SOAK_SCALE_APPS)),25,$(SOAK_SCALE_APPS))
 
 ## Print live status table across all soak fleet VMs defined in .soak/fleet.conf.
 fleet-status:

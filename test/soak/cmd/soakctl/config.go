@@ -44,6 +44,7 @@ type soakConfig struct {
 	HegelDuration string
 	HegelCases    int
 	HegelSteps    int
+	ScaleApps     int
 	Seed          string
 	Timeout       string
 	Run           string
@@ -51,12 +52,14 @@ type soakConfig struct {
 	hasDuration      bool
 	hasHegelDuration bool
 	hasRun           bool
+	hasScaleApps     bool
 }
 
 func configFromEnv(getenv func(string) string, lookupEnv func(string) (string, bool)) soakConfig {
 	dur, hasDur := lookupEnv("SOAK_DURATION")
 	hegelDur, hasHegelDur := lookupEnv("SOAK_HEGEL_DURATION")
 	runExpr, hasRun := lookupEnv("SOAK_RUN")
+	scaleRaw, hasScale := lookupEnv("SOAK_SCALE_APPS")
 
 	return soakConfig{
 		VM:                 cmp.Or(strings.TrimSpace(getenv("SUBLET_VM")), defaultVM),
@@ -74,12 +77,14 @@ func configFromEnv(getenv func(string) string, lookupEnv func(string) (string, b
 		HegelDuration:      strings.TrimSpace(hegelDur),
 		HegelCases:         parseEnvInt(getenv("SOAK_HEGEL_CASES"), defaultHegelCases),
 		HegelSteps:         parseEnvInt(getenv("SOAK_HEGEL_STEPS"), defaultHegelSteps),
+		ScaleApps:          parseEnvInt(scaleRaw, 0),
 		Seed:               strings.TrimSpace(getenv("SOAK_SEED")),
 		Timeout:            strings.TrimSpace(getenv("SOAK_TIMEOUT")),
 		Run:                strings.TrimSpace(runExpr),
 		hasDuration:        hasDur,
 		hasHegelDuration:   hasHegelDur,
 		hasRun:             hasRun,
+		hasScaleApps:       hasScale,
 	}
 }
 
@@ -129,6 +134,9 @@ func (c *soakConfig) applyProfileDefaults() error {
 		if !c.hasHegelDuration || c.HegelDuration == "" {
 			c.HegelDuration = "30m"
 		}
+		if !c.hasScaleApps {
+			c.ScaleApps = 25
+		}
 	case "default", "":
 		c.Profile = "default"
 		if !c.hasDuration || c.Duration == "" {
@@ -159,7 +167,8 @@ func (c *soakConfig) computeTimeouts() (goTimeout, hardTimeout time.Duration, er
 			return 0, 0, fmt.Errorf("SOAK_TIMEOUT: invalid duration %q", c.Timeout)
 		}
 	} else {
-		goTimeout = max(chaosDur+hegelDur+goTimeoutBuffer, minGoTimeout)
+		scaleBuf := time.Duration(max(c.ScaleApps, 0)) * 10 * time.Second
+		goTimeout = max(chaosDur+hegelDur+scaleBuf+goTimeoutBuffer, minGoTimeout)
 	}
 	hardTimeout = goTimeout + hardTimeoutBuffer
 	return goTimeout, hardTimeout, nil
@@ -252,6 +261,7 @@ type lastRunEnv struct {
 	SoakHegelDuration string
 	SoakHegelCases    int
 	SoakHegelSteps    int
+	SoakScaleApps     int
 	SoakSeed          string
 	SoakTimeout       string
 	SoakRun           string
@@ -277,6 +287,7 @@ func (e lastRunEnv) format() string {
 	fmt.Fprintf(&b, "SOAK_HEGEL_DURATION=%s\n", e.SoakHegelDuration)
 	fmt.Fprintf(&b, "SOAK_HEGEL_CASES=%d\n", e.SoakHegelCases)
 	fmt.Fprintf(&b, "SOAK_HEGEL_STEPS=%d\n", e.SoakHegelSteps)
+	fmt.Fprintf(&b, "SOAK_SCALE_APPS=%d\n", e.SoakScaleApps)
 	fmt.Fprintf(&b, "SOAK_SEED=%s\n", e.SoakSeed)
 	fmt.Fprintf(&b, "SOAK_TIMEOUT=%s\n", e.SoakTimeout)
 	fmt.Fprintf(&b, "SOAK_RUN=%s\n", e.SoakRun)
