@@ -33,13 +33,18 @@ const (
 	faultReleaseHook
 	faultStartWeb
 	faultWorkerRestart
+	faultDrain
+	faultNetworkDrift
 )
 
 type statefulRunner struct {
-	secrets       map[string]string // secret name -> raw value
-	failRelease   bool
-	failStartWeb  bool
-	failWorkerRes bool
+	secrets          map[string]string // secret name -> raw value
+	failRelease      bool
+	failStartWeb     bool
+	failWorkerRes    bool
+	failDrainSlot    state.Slot
+	networkMissing   bool
+	restartedNetwork bool
 }
 
 func (r *statefulRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, error) {
@@ -66,14 +71,23 @@ func (r *statefulRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result
 		cmd.Name == "systemd-run" && slices.Contains(cmd.Args, "podman") && slices.Contains(cmd.Args, "run")) && r.failRelease {
 		return backend.Result{}, errors.New("injected release hook failure")
 	}
-	if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "start") {
+	if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "network" && cmd.Args[1] == "exists" && r.networkMissing {
+		return backend.Result{}, errors.New("exit status 1: network missing")
+	}
+	if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "stop") && r.failDrainSlot != "" {
 		last := cmd.Args[len(cmd.Args)-1]
+		if strings.HasSuffix(last, fmt.Sprintf("_web-%s.service", r.failDrainSlot)) {
+			return backend.Result{}, errors.New("injected old-slot drain failure")
+		}
+	}
+	if cmd.Name == "systemctl" && (slices.Contains(cmd.Args, "start") || slices.Contains(cmd.Args, "restart")) {
+		last := cmd.Args[len(cmd.Args)-1]
+		if strings.HasSuffix(last, "_net-network.service") && slices.Contains(cmd.Args, "restart") {
+			r.restartedNetwork = true
+		}
 		if strings.Contains(last, "_web-") && r.failStartWeb {
 			return backend.Result{}, errors.New("injected web start failure")
 		}
-	}
-	if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "restart") {
-		last := cmd.Args[len(cmd.Args)-1]
 		if strings.Contains(last, "_worker-") && r.failWorkerRes {
 			return backend.Result{}, errors.New("injected worker restart failure")
 		}
@@ -82,23 +96,24 @@ func (r *statefulRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result
 }
 
 type appExpected struct {
-	hasDeployed   bool
-	stopped       bool // true when stopped explicitly or via recreate auto_rollback=false
-	webUnitAbsent bool // true when recreate auto_rollback=false removed the candidate web unit
-	maintenance   bool
-	successCount  int
-	expectedSlot  state.Slot
-	expectedPort  int
-	expectedImage string
-	expectedID    int
-	expectedUID   int
-	expectedPortA int
-	expectedPortB int
-	hasWorker     bool
-	hasCron       bool
-	secretValues  map[string]string
-	secretsClean  bool
-	eventCount    int
+	hasDeployed     bool
+	stopped         bool // true when stopped explicitly or via recreate auto_rollback=false
+	webUnitAbsent   bool // true when recreate auto_rollback=false removed the candidate web unit
+	maintenance     bool
+	successCount    int
+	expectedSlot    state.Slot
+	expectedPort    int
+	expectedImage   string
+	expectedID      int
+	expectedUID     int
+	expectedPortA   int
+	expectedPortB   int
+	hasWorker       bool
+	hasCron         bool
+	strayOldWebSlot state.Slot // non-empty when a prior blue/green drain failed and preserved old web unit (without [Install])
+	secretValues    map[string]string
+	secretsClean    bool
+	eventCount      int
 }
 
 type deployStateMachine struct {
@@ -192,11 +207,19 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 		faultReleaseHook,
 		faultStartWeb,
 		faultWorkerRestart,
+		faultDrain,
+		faultNetworkDrift,
 	}))
 	if fault == faultReleaseHook && !withRelease {
 		fault = faultNone
 	}
 	if fault == faultWorkerRestart && !withWorker {
+		fault = faultNone
+	}
+	if fault == faultDrain && (strat != manifest.StrategyBlueGreen || !st.hasDeployed || st.webUnitAbsent) {
+		fault = faultNone
+	}
+	if fault == faultNetworkDrift && (!withAddon && !withWorker && !withCron) {
 		fault = faultNone
 	}
 
@@ -230,6 +253,12 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	m.runner.failRelease = fault == faultReleaseHook
 	m.runner.failStartWeb = fault == faultStartWeb
 	m.runner.failWorkerRes = fault == faultWorkerRestart
+	m.runner.failDrainSlot = ""
+	if fault == faultDrain {
+		m.runner.failDrainSlot = st.expectedSlot
+	}
+	m.runner.networkMissing = fault == faultNetworkDrift
+	m.runner.restartedNetwork = false
 
 	prevDeployed := st.hasDeployed
 	prevSlot := st.expectedSlot
@@ -243,9 +272,12 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	})
 	st.eventCount++
 
+	restartedNet := m.runner.restartedNetwork
 	m.runner.failRelease = false
 	m.runner.failStartWeb = false
 	m.runner.failWorkerRes = false
+	m.runner.failDrainSlot = ""
+	m.runner.networkMissing = false
 	m.healthy = true
 
 	meta, loadErr := m.eng.Store.LoadMeta(app)
@@ -254,10 +286,14 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	}
 	m.recordImmutableAlloc(tc, st, meta)
 
-	if fault == faultWorkerRestart {
-		// Worker restart fails AFTER atomic commit: live web + meta.toml MUST reflect the new release!
-		if err == nil {
-			tc.Errorf("Deploy with faultWorkerRestart unexpectedly succeeded")
+	if fault == faultWorkerRestart || fault == faultDrain {
+		// Post-commit convergence failure: returns *PostCommitWarningError while
+		// live web + meta.toml reflect the new release AND best-effort convergence finishes.
+		if _, ok := errors.AsType[*PostCommitWarningError](err); !ok {
+			tc.Errorf("Deploy with post-commit fault=%d expected *PostCommitWarningError, got %v", fault, err)
+		}
+		if res == nil || res.Warning == "" {
+			tc.Errorf("Deploy with post-commit fault=%d expected non-nil Result with Warning, got %+v", fault, res)
 		}
 		st.hasDeployed = true
 		st.stopped = false
@@ -268,15 +304,31 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 		st.expectedImage = img
 		st.hasWorker = withWorker
 		st.hasCron = withCron
-		// PruneUnused did not run because worker restart aborted post-commit convergence.
+		if fault == faultDrain {
+			st.strayOldWebSlot = prevSlot
+			st.secretsClean = false // surviving old web unit intentionally protects its referenced secrets
+		} else {
+			st.strayOldWebSlot = ""
+			st.secretsClean = true
+		}
 		return
+	}
+
+	if fault == faultNetworkDrift {
+		if err != nil {
+			tc.Errorf("Deploy with faultNetworkDrift failed: %v", err)
+		}
+		if !restartedNet {
+			tc.Errorf("Deploy with faultNetworkDrift did not restart app_%s_net-network.service", app)
+		}
+		fault = faultNone
 	}
 
 	if fault != faultNone {
 		if err == nil {
 			tc.Errorf("Deploy #%d with fault=%d unexpectedly succeeded: %+v", m.deploySeq, fault, res)
 		}
-		if strat == manifest.StrategyRecreate && prevDeployed && (fault == faultHealthcheck || fault == faultStartWeb) {
+		if strat == manifest.StrategyRecreate && prevDeployed && (fault == faultHealthcheck || fault == faultStartWeb || fault == faultReleaseHook) {
 			if !autoRollback || st.webUnitAbsent {
 				st.stopped = true
 				st.webUnitAbsent = true
@@ -310,6 +362,7 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	st.expectedImage = img
 	st.hasWorker = withWorker
 	st.hasCron = withCron
+	st.strayOldWebSlot = ""
 	st.secretsClean = true
 }
 
@@ -358,7 +411,7 @@ func (m *deployStateMachine) RuleRollback(tc hegel.TestCase) {
 	}
 
 	m.deploySeq++
-	res, err := m.eng.Rollback(m.t.Context(), app, "")
+	res, err := m.eng.Rollback(m.t.Context(), app, "", RollbackOptions{})
 	st.eventCount++
 	if err != nil {
 		tc.Errorf("Rollback(%q) failed: %v", app, err)
@@ -375,6 +428,7 @@ func (m *deployStateMachine) RuleRollback(tc hegel.TestCase) {
 	st.expectedImage = prevSnap.Image
 	st.hasWorker = len(prevManifest.Workers) > 0
 	st.hasCron = len(prevManifest.Cron) > 0
+	st.strayOldWebSlot = ""
 	st.secretsClean = true
 }
 
@@ -440,19 +494,37 @@ func (m *deployStateMachine) InvariantDeploySafety(tc hegel.TestCase) {
 						tc.Errorf("raw secret value %q leaked into Quadlet unit %q", secretVal, name)
 					}
 				}
-				// Verify every active container unit (web, worker, cron) matches expectedImage!
+				// Verify active container units match expectedImage and reboot [Install] invariants!
+				strayUnit := ""
+				if st.strayOldWebSlot != "" {
+					strayUnit = quadlet.WebUnitFile(app, st.strayOldWebSlot)
+				}
 				if st.hasDeployed && !st.webUnitAbsent && u.Ext == ".container" && (u.Role == "web" || u.Role == "worker" || u.Role == "cron") {
-					wantImgLine := "Image=" + st.expectedImage + "\n"
-					if !strings.Contains(content, wantImgLine) {
-						tc.Errorf("%q unit %q has wrong image (want %q):\n%s", app, name, st.expectedImage, content)
+					if name == strayUnit {
+						// Failed-drain old web unit MUST have [Install] stripped so reboot cannot resurrect it.
+						if strings.Contains(content, "[Install]") || strings.Contains(content, "WantedBy=default.target") {
+							tc.Errorf("%q surviving old web unit %q still contains [Install]:\n%s", app, name, content)
+						}
+					} else {
+						wantImgLine := "Image=" + st.expectedImage + "\n"
+						if !strings.Contains(content, wantImgLine) {
+							tc.Errorf("%q unit %q has wrong image (want %q):\n%s", app, name, st.expectedImage, content)
+						}
+						if u.Role == "web" && !st.stopped && !strings.Contains(content, "[Install]\nWantedBy=default.target") {
+							tc.Errorf("%q active web unit %q missing [Install] while running:\n%s", app, name, content)
+						}
 					}
 				}
 			}
 		}
 		if st.hasDeployed && !st.webUnitAbsent {
-			wantUnit := quadlet.WebUnitFile(app, st.expectedSlot)
-			if !slices.Equal(webUnits, []string{wantUnit}) {
-				tc.Errorf("%q reboot-safety violated: web units = %v, want [%s]", app, webUnits, wantUnit)
+			wantUnits := []string{quadlet.WebUnitFile(app, st.expectedSlot)}
+			if st.strayOldWebSlot != "" {
+				wantUnits = append(wantUnits, quadlet.WebUnitFile(app, st.strayOldWebSlot))
+				slices.Sort(wantUnits)
+			}
+			if !slices.Equal(webUnits, wantUnits) {
+				tc.Errorf("%q reboot-safety violated: web units = %v, want %v", app, webUnits, wantUnits)
 			}
 		} else if len(webUnits) > 0 {
 			tc.Errorf("%q stale web units left on disk: %v", app, webUnits)

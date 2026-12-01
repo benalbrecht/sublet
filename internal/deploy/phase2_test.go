@@ -1,0 +1,817 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/quadlet"
+	"github.com/benalbrecht/sublet/internal/secrets"
+	"github.com/benalbrecht/sublet/internal/state"
+)
+
+func TestPhase2FailedBlueGreenDrainPreservesUnitStripsInstallProtectsSecretsAndWarns(t *testing.T) {
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, unitDir, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	fr.failWhen = func(cmd backend.Cmd) error {
+		if cmd.Name == "podman" && len(cmd.Args) >= 3 && cmd.Args[0] == "secret" && cmd.Args[1] == "exists" {
+			if _, ok := fr.secrets[cmd.Args[2]]; !ok {
+				return errors.New("secret not found")
+			}
+		}
+		return nil
+	}
+	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
+		if cmd.Name == "podman" && len(cmd.Args) >= 3 && cmd.Args[0] == "secret" && cmd.Args[1] == "create" {
+			fr.secrets[cmd.Args[2]] = struct{}{}
+			return backend.Result{}, true
+		}
+		return backend.Result{}, false
+	}
+
+	// Pre-set secret V1_KEY before deploy v1.
+	var oldSecName string
+	if err := eng.Store.WithEnsuredApp("demo", eng.Backend.UIDOffsetForApp, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		var err error
+		oldSecName, _, err = eng.Secrets.Set(t.Context(), meta, "API_KEY", secrets.NewSecretValue("val-v1"))
+		if err != nil {
+			return err
+		}
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatalf("set v1 secret: %v", err)
+	}
+
+	manifestV1 := []byte(`
+app = "demo"
+domains = ["demo.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+[workers.jobs]
+command = "work"
+[cron.nightly]
+on_calendar = "daily"
+command = "cleanup"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestV1,
+		Image:       "localhost/sublet-demo:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+
+	// Rotate secret before v2 so v1 web unit references oldSecName while v2 references newSecName.
+	var newSecName string
+	if err := eng.Store.WithExistingApp("demo", func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		var err error
+		newSecName, _, err = eng.Secrets.Set(t.Context(), meta, "API_KEY", secrets.NewSecretValue("val-v2"))
+		if err != nil {
+			return err
+		}
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatalf("rotate secret: %v", err)
+	}
+	if oldSecName == newSecName {
+		t.Fatalf("expected rotated secret name to change, both %q", oldSecName)
+	}
+
+	// Inject stop failure on old blue slot during v2 deploy.
+	baseFailWhen := fr.failWhen
+	fr.failWhen = func(cmd backend.Cmd) error {
+		if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "stop") && slices.Contains(cmd.Args, "app_demo_web-blue.service") {
+			return errors.New("systemd timeout stopping old blue slot")
+		}
+		return baseFailWhen(cmd)
+	}
+
+	res2, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestV1,
+		Image:       "localhost/sublet-demo:v2",
+		LocalImage:  true,
+	})
+	warnErr, ok := errors.AsType[*PostCommitWarningError](err)
+	if !ok {
+		t.Fatalf("expected *PostCommitWarningError on failed drain, got %v", err)
+	}
+	if res2 == nil || res2.ActiveSlot != state.SlotGreen || res2.Warning == "" || res2.WarningStage != "drain" {
+		t.Fatalf("unexpected warning result: %+v (warnErr=%+v)", res2, warnErr)
+	}
+
+	// Audit log must record result="warn" and stage="drain".
+	events, err := eng.Telemetry.ReadDeploys("demo", 5)
+	if err != nil || len(events) == 0 {
+		t.Fatalf("ReadDeploys: %v (len=%d)", err, len(events))
+	}
+	lastEv := events[0]
+	if lastEv.Result != "warn" || lastEv.ErrorStage != "drain" {
+		t.Fatalf("expected warn/drain audit event, got %+v", lastEv)
+	}
+
+	// Old blue web unit MUST remain on disk WITHOUT [Install], while active green HAS [Install].
+	oldWebRaw, err := quadlet.ReadUnit(unitDir, "app_demo_web-blue.container")
+	if err != nil {
+		t.Fatalf("expected surviving app_demo_web-blue.container on disk: %v", err)
+	}
+	if strings.Contains(string(oldWebRaw), "[Install]") || strings.Contains(string(oldWebRaw), "WantedBy=default.target") {
+		t.Fatalf("old web-blue unit still has [Install] after SaveMeta:\n%s", oldWebRaw)
+	}
+	newWebRaw, err := quadlet.ReadUnit(unitDir, "app_demo_web-green.container")
+	if err != nil {
+		t.Fatalf("read active web-green unit: %v", err)
+	}
+	if !strings.Contains(string(newWebRaw), "[Install]\nWantedBy=default.target") {
+		t.Fatalf("active web-green unit missing [Install]:\n%s", newWebRaw)
+	}
+
+	// Workers and cron MUST still have converged to v2 best-effort!
+	workerRaw, err := quadlet.ReadUnit(unitDir, "app_demo_worker-jobs.container")
+	if err != nil || !strings.Contains(string(workerRaw), "Image=localhost/sublet-demo:v2") {
+		t.Fatalf("worker did not converge to v2: err=%v\n%s", err, workerRaw)
+	}
+	if !slices.ContainsFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "restart app_demo_worker-jobs.service")
+	}) {
+		t.Fatalf("expected worker restart during best-effort post-commit convergence; cmds=%v", fr.cmds)
+	}
+
+	// Surviving old-slot secret MUST NOT have been pruned!
+	if _, stillExists := fr.secrets[oldSecName]; !stillExists {
+		t.Fatalf("old secret %q referenced by surviving web-blue unit was prematurely pruned!", oldSecName)
+	}
+	if _, activeExists := fr.secrets[newSecName]; !activeExists {
+		t.Fatalf("active secret %q missing!", newSecName)
+	}
+
+	// QueryLiveStatus MUST batch-query BOTH web-blue and web-green and flag the stray active inactive slot.
+	fr.failWhen = baseFailWhen
+	prevRespond := fr.respondTo
+	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
+		if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "show") {
+			var b strings.Builder
+			for _, u := range cmd.Args {
+				if strings.HasPrefix(u, "app_demo_") {
+					fmt.Fprintf(&b, "Id=%s\nLoadState=loaded\nActiveState=active\nSubState=running\n\n", u)
+				}
+			}
+			return backend.Result{Stdout: b.String()}, true
+		}
+		return prevRespond(cmd)
+	}
+	metaDemo, err := eng.Store.LoadMeta("demo")
+	if err != nil {
+		t.Fatalf("LoadMeta demo: %v", err)
+	}
+	liveMap := QueryLiveStatus(t.Context(), eng.Backend.Systemd(), eng.Runner, []*state.Meta{metaDemo})
+	live := liveMap["demo"]
+	if !live.Drifted || !strings.Contains(live.Display, "stray") {
+		t.Fatalf("expected QueryLiveStatus to flag stray active inactive web-blue slot, got %+v", live)
+	}
+
+	// Next deploy (v3 back to blue) MUST use `restart` on candidate web-blue and succeed cleanly!
+	fr.cmds = nil
+	fr.respondTo = prevRespond
+	res3, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestV1,
+		Image:       "localhost/sublet-demo:v3",
+		LocalImage:  true,
+	})
+	if err != nil {
+		t.Fatalf("deploy v3: %v", err)
+	}
+	if res3.ActiveSlot != state.SlotBlue {
+		t.Fatalf("expected v3 on blue slot, got %s", res3.ActiveSlot)
+	}
+	if !slices.ContainsFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "restart app_demo_web-blue.service")
+	}) {
+		t.Fatalf("expected deploy v3 to restart candidate web-blue; cmds=%v", fr.cmds)
+	}
+}
+
+func TestPhase2AddonDiffRestartAndSymmetricRollback(t *testing.T) {
+	healthy := true
+	fr := &fakeRunner{}
+	eng, unitDir, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		if healthy {
+			return httpResp(http.StatusOK), nil
+		}
+		return httpResp(http.StatusServiceUnavailable), nil
+	})
+
+	manifestV1 := []byte(`
+app = "shop"
+domains = ["shop.example.com"]
+[deploy]
+deploy_timeout = "30ms"
+[web]
+port = 3000
+healthcheck = "/healthz"
+[addons.redis]
+image = "docker.io/library/redis:7-alpine"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestV1,
+		Image:       "localhost/sublet-shop:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+	// Initial deploy starts (not restarts) new addon.
+	if !slices.ContainsFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "start app_shop_addon-redis.service") && !strings.Contains(c, "restart app_shop_addon-redis.service")
+	}) {
+		t.Fatalf("expected v1 to start new addon redis; cmds=%v", fr.cmds)
+	}
+
+	// Deploy v2 changing redis image, with failing candidate healthcheck!
+	fr.cmds = nil
+	healthy = false
+	manifestV2 := []byte(`
+app = "shop"
+domains = ["shop.example.com"]
+[deploy]
+deploy_timeout = "30ms"
+[web]
+port = 3000
+healthcheck = "/healthz"
+[addons.redis]
+image = "docker.io/library/redis:7.4-alpine"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestV2,
+		Image:       "localhost/sublet-shop:v2",
+		LocalImage:  true,
+	}); err == nil {
+		t.Fatal("expected v2 deploy with failing healthcheck to fail")
+	}
+
+	// Count `restart app_shop_addon-redis.service`: MUST occur TWICE
+	// (once in Phase 2 for the modified addon, and once symmetrically in restoreUnitSnapshot!).
+	addonRestarts := 0
+	for _, c := range fr.cmds {
+		if strings.Contains(c, "restart app_shop_addon-redis.service") {
+			addonRestarts++
+		}
+	}
+	if addonRestarts != 2 {
+		t.Fatalf("expected 2 restarts of modified addon redis (stage + rollback), got %d; cmds=%v", addonRestarts, fr.cmds)
+	}
+	addonRaw, err := quadlet.ReadUnit(unitDir, "app_shop_addon-redis.container")
+	if err != nil || !strings.Contains(string(addonRaw), "Image=docker.io/library/redis:7-alpine") {
+		t.Fatalf("expected addon unit restored to redis:7-alpine; err=%v\n%s", err, addonRaw)
+	}
+}
+
+func TestPhase2EnsureAppNetworkRepairsDrift(t *testing.T) {
+	networkMissing := false
+	fr := &fakeRunner{}
+	fr.failWhen = func(cmd backend.Cmd) error {
+		if cmd.Name == "podman" && len(cmd.Args) >= 3 && cmd.Args[0] == "network" && cmd.Args[1] == "exists" && networkMissing {
+			return errors.New("exit status 1: network not found")
+		}
+		return nil
+	}
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+
+	manifestRaw := []byte(`
+app = "netapp"
+domains = ["netapp.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+[workers.jobs]
+command = "work"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-netapp:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+
+	// Simulate RemainAfterExit=yes network drift on Deploy v2.
+	fr.cmds = nil
+	networkMissing = true
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-netapp:v2",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy v2 with missing network: %v", err)
+	}
+	if !slices.ContainsFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "restart app_netapp_net-network.service")
+	}) {
+		t.Fatalf("expected deploy to restart app_netapp_net-network.service on drift; cmds=%v", fr.cmds)
+	}
+
+	// Also verify Start repairs network drift on a stopped app.
+	networkMissing = false
+	if err := eng.Stop(t.Context(), "netapp"); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	fr.cmds = nil
+	networkMissing = true
+	if err := eng.Start(t.Context(), "netapp"); err != nil {
+		t.Fatalf("start with missing network: %v", err)
+	}
+	if !slices.ContainsFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "restart app_netapp_net-network.service")
+	}) {
+		t.Fatalf("expected Start to restart app_netapp_net-network.service on drift; cmds=%v", fr.cmds)
+	}
+}
+
+func TestPhase2RecreateExclusiveWindowAndAutoRollbackRestoresAll(t *testing.T) {
+	healthy := true
+	fr := &fakeRunner{}
+	eng, _, traefikDir := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		if healthy {
+			return httpResp(http.StatusOK), nil
+		}
+		return httpResp(http.StatusServiceUnavailable), nil
+	})
+
+	v1 := []byte(`
+app = "rec"
+domains = ["v1.example.com"]
+[deploy]
+strategy = "recreate"
+deploy_timeout = "30ms"
+[web]
+port = 3000
+healthcheck = "/healthz"
+[workers.jobs]
+command = "work-v1"
+[cron.nightly]
+on_calendar = "daily"
+command = "clean-v1"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: v1,
+		Image:       "localhost/sublet-rec:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+	v1Route, err := os.ReadFile(filepath.Join(traefikDir, "rec.yml"))
+	if err != nil {
+		t.Fatalf("read v1 route: %v", err)
+	}
+
+	// Deploy v2 with release hook and failing healthcheck (auto_rollback=true by default).
+	fr.cmds = nil
+	healthy = false
+	v2 := []byte(`
+app = "rec"
+domains = ["v2.example.com"]
+[deploy]
+strategy = "recreate"
+auto_rollback = true
+deploy_timeout = "30ms"
+release = "migrate-up"
+[web]
+port = 3000
+healthcheck = "/healthz"
+[workers.jobs]
+command = "work-v2"
+[cron.nightly]
+on_calendar = "daily"
+command = "clean-v2"
+`)
+	_, err = eng.Deploy(t.Context(), Request{
+		ManifestRaw: v2,
+		Image:       "localhost/sublet-rec:v2",
+		LocalImage:  true,
+	})
+	if err == nil {
+		t.Fatal("expected v2 recreate deploy to fail healthcheck")
+	}
+	if !strings.Contains(err.Error(), "deploy.release already executed") {
+		t.Fatalf("expected auto-rollback error to note deploy.release already executed, got: %v", err)
+	}
+
+	// Verify exclusive recreate window ordering: web, worker, cron .timer, and cron .service
+	// MUST all be stopped BEFORE the release hook runs!
+	releaseIdx := slices.IndexFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "app_rec_release_")
+	})
+	if releaseIdx < 0 {
+		t.Fatalf("expected release hook command in cmds: %v", fr.cmds)
+	}
+	for _, stoppedUnit := range []string{
+		"stop app_rec_web-blue.service",
+		"stop app_rec_worker-jobs.service",
+		"disable --now app_rec_cron-nightly.timer",
+		"stop app_rec_cron-nightly.service",
+	} {
+		idx := slices.IndexFunc(fr.cmds, func(c string) bool { return strings.Contains(c, stoppedUnit) })
+		if idx < 0 || idx > releaseIdx {
+			t.Fatalf("expected %q before release hook (idx=%d, releaseIdx=%d); cmds=%v", stoppedUnit, idx, releaseIdx, fr.cmds)
+		}
+	}
+
+	// Verify auto_rollback restored web, worker, cron timer, and exact v1 Traefik route.
+	afterRelease := fr.cmds[releaseIdx+1:]
+	for _, wantRestore := range []string{
+		"restart app_rec_web-blue.service",
+		"restart app_rec_worker-jobs.service",
+		"enable --now app_rec_cron-nightly.timer",
+	} {
+		if !slices.ContainsFunc(afterRelease, func(c string) bool { return strings.Contains(c, wantRestore) }) {
+			t.Fatalf("expected auto_rollback command %q after release hook; cmds=%v", wantRestore, afterRelease)
+		}
+	}
+	gotRoute, err := os.ReadFile(filepath.Join(traefikDir, "rec.yml"))
+	if err != nil {
+		t.Fatalf("read restored route: %v", err)
+	}
+	if string(gotRoute) != string(v1Route) {
+		t.Fatalf("expected exact v1 route restored after auto_rollback:\nwant:\n%s\ngot:\n%s", v1Route, gotRoute)
+	}
+}
+
+func TestPhase2RollbackSkipsReleaseHookByDefaultAndClaimsDomains(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+
+	v1 := []byte(`
+app = "rbapp"
+domains = ["v1.example.com"]
+[deploy]
+release = "migrate"
+[web]
+port = 3000
+healthcheck = "/healthz"
+`)
+	v2 := []byte(`
+app = "rbapp"
+domains = ["v2.example.com"]
+[deploy]
+release = "migrate"
+[web]
+port = 3000
+healthcheck = "/healthz"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v1, Image: "localhost/sublet-rbapp:v1", LocalImage: true}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v2, Image: "localhost/sublet-rbapp:v2", LocalImage: true}); err != nil {
+		t.Fatalf("deploy v2: %v", err)
+	}
+
+	// Default Rollback MUST skip deploy.release and reclaim v1.example.com.
+	fr.cmds = nil
+	if _, err := eng.Rollback(t.Context(), "rbapp", "", RollbackOptions{}); err != nil {
+		t.Fatalf("default rollback: %v", err)
+	}
+	if slices.ContainsFunc(fr.cmds, func(c string) bool { return strings.Contains(c, "app_rbapp_release_") }) {
+		t.Fatalf("default Rollback unexpectedly ran deploy.release! cmds=%v", fr.cmds)
+	}
+
+	// Rollback with RunReleaseHook=true MUST run deploy.release.
+	fr.cmds = nil
+	if _, err := eng.Rollback(t.Context(), "rbapp", "", RollbackOptions{RunReleaseHook: true}); err != nil {
+		t.Fatalf("rollback with RunReleaseHook: %v", err)
+	}
+	if !slices.ContainsFunc(fr.cmds, func(c string) bool { return strings.Contains(c, "app_rbapp_release_") }) {
+		t.Fatalf("expected Rollback(RunReleaseHook: true) to run deploy.release; cmds=%v", fr.cmds)
+	}
+
+	// Now rbapp is back on v2 (v2.example.com), so v1.example.com is free.
+	// Claim v1.example.com from another app ("squatter") and verify Rollback rejects!
+	squatter := []byte(`
+app = "squatter"
+domains = ["v1.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: squatter, Image: "localhost/sublet-squatter:v1", LocalImage: true}); err != nil {
+		t.Fatalf("deploy squatter: %v", err)
+	}
+	if _, err := eng.Rollback(t.Context(), "rbapp", "", RollbackOptions{}); err == nil || !strings.Contains(err.Error(), "v1.example.com") {
+		t.Fatalf("expected domain conflict error mentioning v1.example.com, got %v", err)
+	}
+}
+
+func TestPhase2VolumeOwnersDriftGateAndRuntimeChown(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+
+	manifestRaw := []byte(`
+app = "volapp"
+domains = ["volapp.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+volumes = ["uploads:/app/uploads"]
+`)
+	// v1 deploys as UID 0 / GID 0 (ImageUserKnown=true).
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw:    manifestRaw,
+		Image:          "localhost/sublet-volapp:v1",
+		LocalImage:     true,
+		ImageUID:       0,
+		ImageGID:       0,
+		ImageUserKnown: true,
+	}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+
+	// Verify meta recorded VolumeOwners["uploads"] = "0:0".
+	meta, err := eng.Store.LoadMeta("volapp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := meta.VolumeOwners["uploads"]; got != "0:0" {
+		t.Fatalf("VolumeOwners[uploads] = %q, want 0:0", got)
+	}
+
+	// v2 with same UID 0 / GID 0 succeeds cleanly even if container chowned mountpoint at runtime.
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw:    manifestRaw,
+		Image:          "localhost/sublet-volapp:v2",
+		LocalImage:     true,
+		ImageUID:       0,
+		ImageGID:       0,
+		ImageUserKnown: true,
+	}); err != nil {
+		t.Fatalf("deploy v2 with same owner: %v", err)
+	}
+
+	// v3 switches image USER 0 -> 1000 without explicit uid/gid in manifest -> MUST fail fast with hint!
+	_, err = eng.Deploy(t.Context(), Request{
+		ManifestRaw:    manifestRaw,
+		Image:          "localhost/sublet-volapp:v3",
+		LocalImage:     true,
+		ImageUID:       1000,
+		ImageGID:       1000,
+		ImageUserKnown: true,
+	})
+	if err == nil {
+		t.Fatal("expected volume owner drift error on USER 0 -> 1000")
+	}
+	if !strings.Contains(err.Error(), "uploads:/app/uploads:uid=1000,gid=1000") {
+		t.Fatalf("expected explicit volume hint in error, got: %v", err)
+	}
+}
+
+func TestPhase2SaveMetaFailureRollsBackBlueGreenAndRecreate(t *testing.T) {
+	for _, strat := range []string{"blue-green", "recreate"} {
+		t.Run(strat, func(t *testing.T) {
+			fr := &fakeRunner{}
+			var onV2Health func()
+			eng, unitDir, traefikDir := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+				if onV2Health != nil {
+					onV2Health()
+				}
+				return httpResp(http.StatusOK), nil
+			})
+
+			v1 := []byte(fmt.Sprintf(`
+app = "meta"
+domains = ["v1.example.com"]
+[deploy]
+strategy = %q
+[web]
+port = 3000
+healthcheck = "/healthz"
+`, strat))
+			if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v1, Image: "localhost/sublet-meta:v1", LocalImage: true}); err != nil {
+				t.Fatalf("deploy v1: %v", err)
+			}
+			v1Route, err := os.ReadFile(filepath.Join(traefikDir, "meta.yml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			v1Web, err := quadlet.ReadUnit(unitDir, "app_meta_web-blue.container")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Right as v2's healthcheck passes, chmod apps/meta to 0500 while leaving
+			// apps/meta/releases at 0700: StageRelease and Traefik.WriteApp succeed,
+			// then tx.SaveMeta fails atomically and rollbackBeforeCommit must restore v1!
+			appDir := filepath.Join(eng.Store.BaseDir(), "apps", "meta")
+			t.Cleanup(func() { _ = os.Chmod(appDir, 0o700) })
+			var once sync.Once
+			onV2Health = func() {
+				once.Do(func() {
+					_ = os.Chmod(appDir, 0o500)
+				})
+			}
+
+			v2 := []byte(fmt.Sprintf(`
+app = "meta"
+domains = ["v2.example.com"]
+[deploy]
+strategy = %q
+[web]
+port = 3000
+healthcheck = "/healthz"
+`, strat))
+			_, err = eng.Deploy(t.Context(), Request{ManifestRaw: v2, Image: "localhost/sublet-meta:v2", LocalImage: true})
+			_ = os.Chmod(appDir, 0o700)
+			if err == nil {
+				t.Fatal("expected SaveMeta failure to fail deploy")
+			}
+
+			// Verify Traefik route and live units were rolled back to v1!
+			gotRoute, err := os.ReadFile(filepath.Join(traefikDir, "meta.yml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotRoute) != string(v1Route) {
+				t.Fatalf("Traefik route was not rolled back on SaveMeta failure:\nwant:\n%s\ngot:\n%s", v1Route, gotRoute)
+			}
+			gotWeb, err := quadlet.ReadUnit(unitDir, "app_meta_web-blue.container")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotWeb) != string(v1Web) {
+				t.Fatalf("web-blue unit was not restored on SaveMeta failure:\nwant:\n%s\ngot:\n%s", v1Web, gotWeb)
+			}
+			meta, err := eng.Store.LoadMeta("meta")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if meta.ActiveImage != "localhost/sublet-meta:v1" {
+				t.Fatalf("meta.ActiveImage = %q, want v1", meta.ActiveImage)
+			}
+		})
+	}
+}
+
+func TestPhase2RemoveStopFailureAbortsAndClearsDomains(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, unitDir, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+
+	manifestRaw := []byte(`
+app = "rmapp"
+domains = ["gone.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-rmapp:v1", LocalImage: true}); err != nil {
+		t.Fatalf("deploy: %v", err)
+	}
+
+	// Non-purge Remove clears domains after unlocking app.lock so another app can claim gone.example.com.
+	if err := eng.Remove(t.Context(), "rmapp", false); err != nil {
+		t.Fatalf("remove (keep data): %v", err)
+	}
+	other := []byte(`
+app = "other"
+domains = ["gone.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: other, Image: "localhost/sublet-other:v1", LocalImage: true}); err != nil {
+		t.Fatalf("expected domain freed after Remove(purge=false), deploy other failed: %v", err)
+	}
+
+	// Now test purgeData=true when systemctl stop fails: MUST abort before deleting units/data and stay StatusPurging!
+	fr.failWhen = func(cmd backend.Cmd) error {
+		if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "stop") {
+			return errors.New("systemd bus busy")
+		}
+		return nil
+	}
+	if err := eng.Remove(t.Context(), "other", true); err == nil {
+		t.Fatal("expected Remove(purge=true) to abort when stop fails")
+	}
+	meta, err := eng.Store.LoadMeta("other")
+	if err != nil {
+		t.Fatalf("expected app to remain in store as StatusPurging after aborted purge: %v", err)
+	}
+	if meta.EffectiveStatus() != state.StatusPurging {
+		t.Fatalf("expected StatusPurging, got %s", meta.EffectiveStatus())
+	}
+	if _, err := quadlet.ReadUnit(unitDir, "app_other_web-blue.container"); err != nil {
+		t.Fatalf("expected unit file preserved when stop aborted purge: %v", err)
+	}
+
+	// Retrying Remove(purge=true) once stop succeeds completes purge cleanly.
+	fr.failWhen = nil
+	if err := eng.Remove(t.Context(), "other", true); err != nil {
+		t.Fatalf("retry Remove(purge=true): %v", err)
+	}
+	if _, err := eng.Store.LoadMeta("other"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected other purged from store, got err=%v", err)
+	}
+}
+
+func TestPhase2OnDomainsChangedReentryNoDeadlock(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+
+	hookCalls := 0
+	eng.OnDomainsChanged = func(_ context.Context, app string, _ []string) {
+		hookCalls++
+		// Re-enter both .alloc.lock (ListApps) and app.lock (WithExistingApp).
+		if _, err := eng.Store.ListApps(); err != nil {
+			t.Errorf("OnDomainsChanged ListApps: %v", err)
+		}
+		if err := eng.Store.WithExistingApp(app, func(tx *state.AppTx) error {
+			_ = tx.Meta()
+			return nil
+		}); err != nil {
+			t.Errorf("OnDomainsChanged WithExistingApp: %v", err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+
+	m1 := []byte("app = \"hook\"\ndomains = [\"h1.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	m2 := []byte("app = \"hook\"\ndomains = [\"h2.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(ctx, Request{ManifestRaw: m1, Image: "localhost/sublet-hook:v1", LocalImage: true}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+	if _, err := eng.Deploy(ctx, Request{ManifestRaw: m2, Image: "localhost/sublet-hook:v2", LocalImage: true}); err != nil {
+		t.Fatalf("deploy v2: %v", err)
+	}
+	if _, err := eng.Rollback(ctx, "hook", "", RollbackOptions{}); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if hookCalls != 3 {
+		t.Fatalf("expected 3 OnDomainsChanged callbacks, got %d", hookCalls)
+	}
+}
+
+func TestPhase2EnvValuesRedactedInFailedReleaseHookAndAuditLog(t *testing.T) {
+	secretEnv := "top-secret-env-token-99999"
+	fr := &fakeRunner{}
+	fr.failWhen = func(cmd backend.Cmd) error {
+		if cmd.Name == "systemd-run" && strings.Contains(DescribeCmd(cmd), "app_envapp_release_") {
+			return fmt.Errorf("command %s %s failed: exit status 1", cmd.Name, strings.Join(cmd.RedactedArgs(), " "))
+		}
+		return nil
+	}
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+
+	manifestRaw := []byte(fmt.Sprintf(`
+app = "envapp"
+domains = ["envapp.example.com"]
+[deploy]
+release = "migrate"
+[web]
+port = 3000
+healthcheck = "/healthz"
+[env]
+API_TOKEN = %q
+`, secretEnv))
+	_, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-envapp:v1",
+		LocalImage:  true,
+	})
+	if err == nil {
+		t.Fatal("expected release hook failure")
+	}
+	if strings.Contains(err.Error(), secretEnv) {
+		t.Fatalf("error leaked raw [env] value: %v", err)
+	}
+	if !strings.Contains(err.Error(), "API_TOKEN=[REDACTED]") {
+		t.Fatalf("expected redacted API_TOKEN in error, got: %v", err)
+	}
+	events, rErr := eng.Telemetry.ReadDeploys("envapp", 5)
+	if rErr != nil || len(events) == 0 {
+		t.Fatalf("ReadDeploys: %v", rErr)
+	}
+	if strings.Contains(events[0].Error, secretEnv) {
+		t.Fatalf("deploys.jsonl leaked raw [env] value: %+v", events[0])
+	}
+}

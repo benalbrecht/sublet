@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -10,18 +11,61 @@ import (
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
-	"github.com/benalbrecht/sublet/internal/traefik"
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
-// Rollback restores either a specific release ID or the immediately preceding release snapshot
-// atomically under the per-app exclusive flock.
-func (e *Engine) Rollback(ctx context.Context, app, releaseID string) (*Result, error) {
+// RollbackOptions configures Engine.Rollback behavior.
+type RollbackOptions struct {
+	RunReleaseHook bool // default false: skip deploy.release during rollback unless explicitly requested
+}
+
+// Rollback restores either a specific release ID or the immediately preceding release snapshot.
+// Domain leases are claimed before acquiring app.lock and committed/notified after app.lock releases.
+func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts RollbackOptions) (*Result, error) {
 	if err := validate.AppName(app); err != nil {
 		return nil, err
 	}
-	var out *Result
-	err := e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
+	if err := e.Backend.Preflight(ctx); err != nil {
+		return nil, err
+	}
+
+	// Pre-read the target release outside app.lock so ClaimDomains strictly preserves
+	// lock ordering (.alloc.lock before app.lock).
+	var (
+		preRaw []byte
+		preErr error
+	)
+	if releaseID != "" {
+		_, preRaw, preErr = e.Store.LoadRelease(app, releaseID)
+	} else {
+		_, preRaw, preErr = e.Store.PreviousRelease(app)
+	}
+	if preErr != nil {
+		return nil, preErr
+	}
+	preManifest, err := manifest.Parse(preRaw)
+	if err != nil {
+		return nil, err
+	}
+
+	claimID, err := e.Store.ClaimDomains(app, preManifest.Domains)
+	if err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = e.Store.ReleaseDomainClaim(claimID)
+		}
+	}()
+
+	var (
+		out       *Result
+		finalDoms []string
+		depErr    error
+		didCommit bool
+	)
+	lockErr := e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
 		var (
 			snap *state.ReleaseSnapshot
 			raw  []byte
@@ -39,22 +83,43 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string) (*Result, 
 		if err != nil {
 			return err
 		}
-		out, err = e.deployLocked(ctx, tx, m, Request{
-			ManifestRaw: raw,
-			Manifest:    m,
-			Image:       snap.Image,
-			LocalImage:  snap.LocalImage,
-			ImageUID:    snap.ImageUID,
-			ImageGID:    snap.ImageGID,
-			GitSHA:      snap.GitSHA,
-			EventName:   telemetry.EventRollback,
+		if !slices.Equal(m.Domains, preManifest.Domains) {
+			return fmt.Errorf("rollback %q: target release domains changed concurrently; retry rollback", app)
+		}
+		finalDoms = m.Domains
+		out, depErr = e.deployLocked(ctx, tx, m, Request{
+			ManifestRaw:     raw,
+			Manifest:        m,
+			Image:           snap.Image,
+			LocalImage:      snap.LocalImage,
+			ImageUID:        snap.ImageUID,
+			ImageGID:        snap.ImageGID,
+			ImageUserKnown:  true,
+			SkipReleaseHook: !opts.RunReleaseHook,
+			GitSHA:          snap.GitSHA,
+			EventName:       telemetry.EventRollback,
 		})
-		return err
+		if depErr == nil {
+			didCommit = true
+			return nil
+		}
+		if _, isWarn := errors.AsType[*PostCommitWarningError](depErr); isWarn {
+			didCommit = true
+		}
+		return depErr
 	})
-	if err != nil {
-		return nil, err
+	if !didCommit {
+		return nil, lockErr
 	}
-	return out, nil
+
+	committed = true
+	if cErr := e.Store.CommitDomains(app, claimID, finalDoms); cErr != nil {
+		depErr = attachDomainCommitWarning(out, depErr, cErr)
+	}
+	if e.OnDomainsChanged != nil {
+		e.OnDomainsChanged(ctx, app, finalDoms)
+	}
+	return out, depErr
 }
 
 // SetMaintenance toggles 503 maintenance mode in Traefik without stopping running containers.
@@ -77,25 +142,12 @@ func (e *Engine) SetMaintenance(_ context.Context, app string, on bool) error {
 			return err
 		}
 
-		var maxBody int64
-		if m.Ingress.MaxBodySize != "" {
-			maxBody, err = manifest.ParseByteSize(m.Ingress.MaxBodySize)
-			if err != nil {
-				return err
-			}
+		route, err := desiredRoute(m, meta.ActiveSlot, meta.ActivePort(), on)
+		if err != nil {
+			return err
 		}
 
-		if err := e.Traefik.WriteApp(traefik.RouteConfig{
-			App:          m.App,
-			Slot:         meta.ActiveSlot,
-			Domains:      m.Domains,
-			UpstreamPort: meta.ActivePort(),
-			EntryPoints:  traefik.EntryPointsForIngress(m.Ingress.InternalEgress),
-			Retry:        m.EffectiveStrategy() == manifest.StrategyRecreate,
-			MaxBodyBytes: maxBody,
-			Maintenance:  on,
-			TLS:          true,
-		}); err != nil {
+		if err := e.Traefik.WriteApp(route); err != nil {
 			return fmt.Errorf("update traefik route for maintenance=%v: %w", on, err)
 		}
 		if err := meta.Apply(ev); err != nil {
@@ -115,19 +167,7 @@ func (e *Engine) Stop(ctx context.Context, app string) error {
 		if err := meta.CanTransition(state.EventStop); err != nil {
 			return err
 		}
-		if e.Traefik != nil {
-			if err := e.Traefik.RemoveApp(app); err != nil {
-				return fmt.Errorf("remove traefik route: %w", err)
-			}
-		}
-		sd := e.Backend.Systemd()
-		if _, err := quadlet.DisableAppAutostart(sd.UnitDir, app); err != nil {
-			return fmt.Errorf("disable app autostart: %w", err)
-		}
-		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
-			return fmt.Errorf("systemd daemon-reload: %w", err)
-		}
-		if err := e.stopExistingAppUnits(ctx, sd, app); err != nil {
+		if err := e.teardownRuntime(ctx, e.Backend.Systemd(), app, false); err != nil {
 			return err
 		}
 		if err := meta.Apply(state.EventStop); err != nil {
@@ -158,6 +198,10 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 		if rawUnit, uErr := quadlet.ReadUnit(sd.UnitDir, quadlet.WebUnitFile(m.App, meta.ActiveSlot)); uErr != nil || len(rawUnit) == 0 {
 			return fmt.Errorf("app %q has no active web unit (%s) on disk; redeploy a fix or run `sublet rollback %s`", app, quadlet.WebUnitFile(m.App, meta.ActiveSlot), app)
 		}
+		netUnit, netErr := quadlet.ReadUnit(sd.UnitDir, quadlet.NetworkUnitFile(m.App))
+		if err := e.ensureAppNetwork(ctx, sd, m.App, netErr == nil && len(netUnit) > 0); err != nil {
+			return err
+		}
 		if egUnit, egErr := quadlet.ReadUnit(sd.UnitDir, quadlet.EgressUnitFile(m.App)); egErr == nil && len(egUnit) > 0 {
 			if err := e.resetAndStart(ctx, sd, "start", quadlet.EgressServiceName(m.App)); err != nil {
 				return fmt.Errorf("start egress sidecar: %w", err)
@@ -177,24 +221,11 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 			return fmt.Errorf("healthcheck failed starting %s: %w", webSvc, err)
 		}
 
-		var maxBody int64
-		if m.Ingress.MaxBodySize != "" {
-			maxBody, err = manifest.ParseByteSize(m.Ingress.MaxBodySize)
-			if err != nil {
-				return err
-			}
+		route, err := desiredRoute(m, meta.ActiveSlot, meta.ActivePort(), meta.Maintenance)
+		if err != nil {
+			return err
 		}
-		if err := e.Traefik.WriteApp(traefik.RouteConfig{
-			App:          m.App,
-			Slot:         meta.ActiveSlot,
-			Domains:      m.Domains,
-			UpstreamPort: meta.ActivePort(),
-			EntryPoints:  traefik.EntryPointsForIngress(m.Ingress.InternalEgress),
-			Retry:        m.EffectiveStrategy() == manifest.StrategyRecreate,
-			MaxBodyBytes: maxBody,
-			Maintenance:  meta.Maintenance,
-			TLS:          true,
-		}); err != nil {
+		if err := e.Traefik.WriteApp(route); err != nil {
 			return fmt.Errorf("restore traefik route: %w", err)
 		}
 
@@ -214,15 +245,8 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 			return err
 		}
 
-		for _, name := range slices.Sorted(maps.Keys(m.Workers)) {
-			if err := e.resetAndStart(ctx, sd, "restart", quadlet.WorkerServiceName(m.App, name)); err != nil {
-				return fmt.Errorf("start worker %q: %w", name, err)
-			}
-		}
-		for _, name := range slices.Sorted(maps.Keys(m.Cron)) {
-			if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(m.App, name))); err != nil {
-				return fmt.Errorf("enable cron timer %q: %w", name, err)
-			}
+		if _, err := e.startWorkersAndCron(ctx, sd, m.App, slices.Sorted(maps.Keys(m.Workers)), slices.Sorted(maps.Keys(m.Cron)), "restart"); err != nil {
+			return err
 		}
 		return nil
 	})

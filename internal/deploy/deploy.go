@@ -34,8 +34,10 @@ type Request struct {
 	Manifest        *manifest.Manifest
 	Image           string
 	LocalImage      bool
-	ImageUID        int // auto-detected from image Config.User (default 0)
-	ImageGID        int // auto-detected from image Config.User (default 0)
+	ImageUID        int  // auto-detected from image Config.User (default 0)
+	ImageGID        int  // auto-detected from image Config.User (default 0)
+	ImageUserKnown  bool // true when ImageUID/ImageGID came from an authoritative image inspect or release snapshot
+	SkipReleaseHook bool // when true, skips manifest [deploy].release hook (default on Rollback)
 	DeployID        string
 	GitSHA          string
 	EventName       string // optional override (e.g. telemetry.EventRollback)
@@ -44,13 +46,15 @@ type Request struct {
 	StageTransferMS int64
 }
 
-// Result reports the settled state after a successful deploy.
+// Result reports the settled state after a committed deploy (clean or with post-commit warnings).
 type Result struct {
-	App        string
-	ActiveSlot state.Slot
-	ActivePort int
-	Strategy   manifest.Strategy
-	Event      telemetry.DeployEvent
+	App          string
+	ActiveSlot   state.Slot
+	ActivePort   int
+	Strategy     manifest.Strategy
+	Event        telemetry.DeployEvent
+	Warning      string `json:"Warning,omitempty"`
+	WarningStage string `json:"WarningStage,omitempty"`
 }
 
 // Engine reconciles Quadlets, Traefik routes, secrets, and systemd lifecycle for deploys.
@@ -105,6 +109,7 @@ type deployPlan struct {
 	targetSlot     state.Slot
 	targetPort     int
 	volDir         string
+	volumeOwners   map[string]string // target VolumeOwners to persist on SaveMeta commit
 	routeCfg       traefik.RouteConfig
 	egressSpec     *egress.AppSidecarSpec
 	egressChanged  bool
@@ -113,6 +118,19 @@ type deployPlan struct {
 	fullUnits      map[string]string
 	prevUnits      map[string]string // full on-disk unit snapshot captured before Phase 2 for transactional rollback
 	prevRoute      []byte            // saved before pre-bounce retry write in recreate mode for auto_rollback
+	releaseHookRan bool              // set once deploy.release starts in recreate mode
+	warnStage      string
+	warnErrs       []error
+}
+
+func (p *deployPlan) addWarning(stage string, err error) {
+	if err == nil {
+		return
+	}
+	if p.warnStage == "" {
+		p.warnStage = stage
+	}
+	p.warnErrs = append(p.warnErrs, err)
 }
 
 // runCmd executes cmd with an explicit deadline (respecting any tighter parent deadline)
@@ -136,6 +154,7 @@ func (e *Engine) resetAndStart(ctx context.Context, sd backend.SystemdTarget, ac
 }
 
 // Deploy executes a locked, phased blue/green or recreate deployment.
+// Domain leases are claimed before acquiring app.lock and committed/notified after app.lock releases.
 func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr error) {
 	m := req.Manifest
 	if m == nil {
@@ -156,16 +175,72 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 		return nil, err
 	}
 
-	var out *Result
-	err := e.Store.WithEnsuredApp(m.App, e.Backend.UIDOffsetForApp, func(tx *state.AppTx) error {
-		var depErr error
-		out, depErr = e.deployLocked(ctx, tx, m, req)
-		return depErr
-	})
+	claimID, err := e.Store.ClaimDomains(m.App, m.Domains)
 	if err != nil {
+		e.recordEarlyFailure(req, m.App, "domains", err)
 		return nil, err
 	}
-	return out, nil
+	committed := false
+	defer func() {
+		if !committed {
+			_ = e.Store.ReleaseDomainClaim(claimID)
+		}
+	}()
+
+	var (
+		out       *Result
+		depErr    error
+		didCommit bool
+	)
+	lockErr := e.Store.WithEnsuredApp(m.App, e.Backend.UIDOffsetForApp, func(tx *state.AppTx) error {
+		out, depErr = e.deployLocked(ctx, tx, m, req)
+		if depErr == nil {
+			didCommit = true
+			return nil
+		}
+		if _, isWarn := errors.AsType[*PostCommitWarningError](depErr); isWarn {
+			didCommit = true
+		}
+		return depErr
+	})
+	if !didCommit {
+		return nil, lockErr
+	}
+
+	committed = true
+	if cErr := e.Store.CommitDomains(m.App, claimID, m.Domains); cErr != nil {
+		depErr = attachDomainCommitWarning(out, depErr, cErr)
+	}
+	if e.OnDomainsChanged != nil {
+		e.OnDomainsChanged(ctx, m.App, m.Domains)
+	}
+	return out, depErr
+}
+
+func attachDomainCommitWarning(res *Result, existingErr, commitErr error) error {
+	if existingErr != nil {
+		if wErr, ok := errors.AsType[*PostCommitWarningError](existingErr); ok {
+			wErr.Err = errors.Join(wErr.Err, commitErr)
+			if res != nil {
+				res.Warning = wErr.Err.Error()
+				res.Event.Error = res.Warning
+			}
+			return wErr
+		}
+		return errors.Join(existingErr, commitErr)
+	}
+	if res != nil {
+		res.WarningStage = "domains"
+		res.Warning = commitErr.Error()
+		res.Event.Result = "warn"
+		res.Event.ErrorStage = "domains"
+		res.Event.Error = commitErr.Error()
+	}
+	return &PostCommitWarningError{
+		Result: res,
+		Stage:  "domains",
+		Err:    commitErr,
+	}
 }
 
 func (e *Engine) recordEarlyFailure(req Request, app, stage string, err error) {
@@ -234,31 +309,39 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 		return fail(stage, err)
 	}
 
-	// Phase 3: Atomic commit (Traefik live swap + SaveMeta/Manifest/Release together so state never splits).
+	// Phase 3: Atomic commit (StageRelease + Traefik live swap + SaveMeta together so state never splits).
 	if stage, err := e.commitLiveTraffic(ctx, tx, plan); err != nil {
 		return fail(stage, err)
 	}
 
-	// Phase 4: Post-commit convergence (drain old slot, sync workers/cron, stop removed units, prune secrets).
-	if stage, err := e.convergePostCommit(ctx, plan, &ev); err != nil {
-		return fail(stage, err)
-	}
+	// Phase 4: Best-effort post-commit convergence (drain old slot, sync workers/cron, stop removed units, prune secrets).
+	warnStage, warnErr := e.convergePostCommit(ctx, plan, &ev)
 
-	if e.OnDomainsChanged != nil {
-		e.OnDomainsChanged(ctx, m.App, m.Domains)
-	}
-
-	return &Result{
+	out := &Result{
 		App:        m.App,
 		ActiveSlot: plan.targetSlot,
 		ActivePort: plan.targetPort,
 		Strategy:   plan.strat,
-	}, nil
+	}
+	if warnErr != nil {
+		ev.Result = "warn"
+		ev.ErrorStage = warnStage
+		ev.Error = warnErr.Error()
+		out.WarningStage = warnStage
+		out.Warning = warnErr.Error()
+		return out, &PostCommitWarningError{
+			Result: out,
+			Stage:  warnStage,
+			Err:    warnErr,
+		}
+	}
+	return out, nil
 }
 
 func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, req Request, ev *telemetry.DeployEvent) (*deployPlan, string, error) {
 	meta := tx.Meta()
-	if err := e.ensureVolumes(ctx, tx, m, meta, req.ImageUID, req.ImageGID); err != nil {
+	volOwners, err := e.ensureVolumes(ctx, tx, m, meta, req)
+	if err != nil {
 		return nil, "volumes", err
 	}
 
@@ -306,13 +389,9 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		}
 	}
 
-	var maxBody int64
-	if m.Ingress.MaxBodySize != "" {
-		var err error
-		maxBody, err = manifest.ParseByteSize(m.Ingress.MaxBodySize)
-		if err != nil {
-			return nil, "manifest", err
-		}
+	routeCfg, err := desiredRoute(m, targetSlot, targetPort, meta.Maintenance)
+	if err != nil {
+		return nil, "manifest", err
 	}
 
 	volDir := filepath.Join(e.Store.BaseDir(), "apps", m.App, "volumes")
@@ -331,7 +410,9 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		EgressRootfsDir: e.EgressRootfsDir,
 		EgressSubletBin: e.EgressSubletBin,
 	}
-	candUnits, err := quadlet.RenderCandidate(renderOpts)
+	candOpts := renderOpts
+	candOpts.OmitWebAutostart = true
+	candUnits, err := quadlet.RenderCandidate(candOpts)
 	if err != nil {
 		return nil, "quadlet", err
 	}
@@ -359,18 +440,6 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 	egFile := quadlet.EgressUnitFile(m.App)
 	egChanged := egressSpec != nil && prevUnits[egFile] != candUnits[egFile]
 
-	routeCfg := traefik.RouteConfig{
-		App:          m.App,
-		Slot:         targetSlot,
-		Domains:      m.Domains,
-		UpstreamPort: targetPort,
-		EntryPoints:  traefik.EntryPointsForIngress(m.Ingress.InternalEgress),
-		Retry:        strat == manifest.StrategyRecreate,
-		MaxBodyBytes: maxBody,
-		Maintenance:  meta.Maintenance,
-		TLS:          true,
-	}
-
 	return &deployPlan{
 		req:            req,
 		m:              m,
@@ -382,6 +451,7 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		targetSlot:     targetSlot,
 		targetPort:     targetPort,
 		volDir:         volDir,
+		volumeOwners:   volOwners,
 		routeCfg:       routeCfg,
 		egressSpec:     egressSpec,
 		egressChanged:  egChanged,
@@ -413,7 +483,7 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 	}
 
 	// Write ONLY pre-cutover units safe to stage while the live app is serving traffic:
-	// - blue-green / first deploy / stopped app: network, egress, addons, and candidate web slot.
+	// - blue-green / first deploy / stopped app: network, egress, addons, and candidate web slot (OmitWebAutostart).
 	// - recreate on a live app: ONLY prereq infra units (network, egress, addons); the live
 	//   web-<slot>.container stays completely untouched on disk until verifyRecreateCandidate
 	//   has drained and stopped the running container.
@@ -438,6 +508,12 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 		ev.DaemonReloadMS = time.Since(reloadStart).Milliseconds()
 	}
 
+	hasNetwork := p.candidateUnits[quadlet.NetworkUnitFile(p.m.App)] != ""
+	if err := e.ensureAppNetwork(ctx, p.sd, p.m.App, hasNetwork); err != nil {
+		e.rollbackPreStart(ctx, p)
+		return "network", err
+	}
+
 	if p.egressSpec != nil {
 		// Only restart an already-existing egress sidecar when its rendered unit actually changed;
 		// unchanged sidecars use idempotent "start" so blue/green deploys never sever live egress connections.
@@ -452,20 +528,15 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(p.m.Addons)) {
-		if err := e.resetAndStart(ctx, p.sd, "start", quadlet.AddonServiceName(p.m.App, name)); err != nil {
-			e.rollbackPreStart(ctx, p)
-			return "addons", fmt.Errorf("start addon %q: %w", name, err)
+		addonFile := quadlet.AddonUnitFile(p.m.App, name)
+		action := "start"
+		if prev := p.prevUnits[addonFile]; prev != "" && prev != p.candidateUnits[addonFile] {
+			action = "restart"
 		}
-	}
-
-	if !p.m.Deploy.Release.IsZero() {
-		relStart := time.Now()
-		if err := e.runReleaseHook(ctx, p.m, p.meta, p.req.Image, p.volDir, p.egressSpec != nil); err != nil {
-			ev.ReleaseHookMS = time.Since(relStart).Milliseconds()
+		if err := e.resetAndStart(ctx, p.sd, action, quadlet.AddonServiceName(p.m.App, name)); err != nil {
 			e.rollbackPreStart(ctx, p)
-			return "release_hook", err
+			return "addons", fmt.Errorf("%s addon %q: %w", action, name, err)
 		}
-		ev.ReleaseHookMS = time.Since(relStart).Milliseconds()
 	}
 
 	switch p.strat {
@@ -480,7 +551,7 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 
 // restoreUnitSnapshot transactionally restores the exact pre-deploy unit set on disk,
 // stopping and removing any newly introduced units (candidate web slot, egress sidecar,
-// network) and restarting a restored egress sidecar if Phase 2 had modified it.
+// addons, network) and restarting any modified pre-existing egress sidecar or addons.
 func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
 	if len(p.stagedUnits) == 0 {
 		return nil
@@ -507,8 +578,9 @@ func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
 		detachErr = errors.Join(detachWriteErr, detachReloadErr)
 	}
 
+	var stopErr error
 	if len(added) > 0 {
-		e.stopUnitFilesOrdered(ctx, p.sd, added)
+		_, stopErr = e.stopUnitFilesOrdered(ctx, p.sd, added, defaultCmdTimeout)
 	}
 
 	_, syncErr := quadlet.SyncTargetUnits(p.sd, p.m.App, p.prevUnits, nil)
@@ -522,12 +594,26 @@ func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
 		}
 	}
 
-	var egErr error
-	egFile := quadlet.EgressUnitFile(p.m.App)
-	if p.egressChanged && p.prevUnits[egFile] != "" && p.prior == priorRunning {
-		egErr = e.resetAndStart(ctx, p.sd, "restart", quadlet.EgressServiceName(p.m.App))
+	var restartErrs []error
+	if p.prior == priorRunning {
+		for _, name := range slices.Sorted(maps.Keys(modified)) {
+			u, ok := quadlet.ParseUnitFile(name)
+			if !ok {
+				continue
+			}
+			switch u.Role {
+			case "egress":
+				if err := e.resetAndStart(ctx, p.sd, "restart", quadlet.EgressServiceName(p.m.App)); err != nil {
+					restartErrs = append(restartErrs, err)
+				}
+			case "addon":
+				if err := e.resetAndStart(ctx, p.sd, "restart", quadlet.AddonServiceName(p.m.App, u.Name)); err != nil {
+					restartErrs = append(restartErrs, err)
+				}
+			}
+		}
 	}
-	return errors.Join(detachErr, syncErr, reloadErr, netErr, egErr)
+	return errors.Join(append([]error{detachErr, stopErr, syncErr, reloadErr, netErr}, restartErrs...)...)
 }
 
 func (e *Engine) rollbackPreStart(ctx context.Context, p *deployPlan) {
@@ -535,8 +621,20 @@ func (e *Engine) rollbackPreStart(ctx context.Context, p *deployPlan) {
 }
 
 func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
+	if !p.req.SkipReleaseHook && !p.m.Deploy.Release.IsZero() {
+		relStart := time.Now()
+		if err := e.runReleaseHook(ctx, p.m, p.meta, p.req.Image, p.volDir, p.egressSpec != nil); err != nil {
+			ev.ReleaseHookMS = time.Since(relStart).Milliseconds()
+			e.rollbackPreStart(ctx, p)
+			return "release_hook", err
+		}
+		ev.ReleaseHookMS = time.Since(relStart).Milliseconds()
+	}
+
 	targetSvc := quadlet.WebServiceName(p.m.App, p.targetSlot)
-	if err := e.resetAndStart(ctx, p.sd, "start", targetSvc); err != nil {
+	// Always use "restart" so a stale container left running by a prior failed drain
+	// is replaced with the candidate image rather than silently certified as healthy.
+	if err := e.resetAndStart(ctx, p.sd, "restart", targetSvc); err != nil {
 		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("start %s", targetSvc), err)
 		_ = e.restoreUnitSnapshot(ctx, p)
 		return "start", wrapped
@@ -566,18 +664,38 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 			e.rollbackPreStart(ctx, p)
 			return "traefik", fmt.Errorf("write traefik route (retry): %w", err)
 		}
+
+		// Exclusive recreate window: stop live web, all workers, and both cron .timer and
+		// .service units BEFORE running deploy.release so migrations never race old writers.
 		drainStart := time.Now()
-		if err := e.runCmd(ctx, p.m.DrainTimeoutDuration()+15*time.Second, p.sd.SystemctlCmd("stop", svc)); err != nil {
+		toStop := recreatePreHookUnits(p.prevUnits)
+		if _, err := e.stopUnitFilesOrdered(ctx, p.sd, toStop, p.m.DrainTimeoutDuration()+15*time.Second); err != nil {
 			ev.DrainMS = time.Since(drainStart).Milliseconds()
 			if len(p.prevRoute) > 0 {
 				_ = e.Traefik.WriteRaw(p.m.App, p.prevRoute)
 			}
 			e.rollbackPreStart(ctx, p)
-			return "drain", fmt.Errorf("stop %s: %w", svc, err)
+			return "drain", fmt.Errorf("stop live units before recreate: %w", err)
 		}
 		ev.DrainMS = time.Since(drainStart).Milliseconds()
 
-		// Now that the old live web container is stopped, stage and reload the new web unit.
+	}
+
+	// Run deploy.release inside the exclusive recreate window BEFORE mutating the
+	// live web unit file on disk so a failing release hook never touches it.
+	if !p.req.SkipReleaseHook && !p.m.Deploy.Release.IsZero() {
+		p.releaseHookRan = true
+		relStart := time.Now()
+		if err := e.runReleaseHook(ctx, p.m, p.meta, p.req.Image, p.volDir, p.egressSpec != nil); err != nil {
+			ev.ReleaseHookMS = time.Since(relStart).Milliseconds()
+			return "release_hook", e.handleRecreateFailure(ctx, tx, p, err)
+		}
+		ev.ReleaseHookMS = time.Since(relStart).Milliseconds()
+	}
+
+	if p.prior == priorRunning {
+		// Now that old live units are stopped and deploy.release succeeded, stage
+		// and reload the new web unit (with [Install] omitted until commit).
 		webFile := quadlet.WebUnitFile(p.m.App, p.targetSlot)
 		if webContent, ok := p.candidateUnits[webFile]; ok {
 			if err := quadlet.WriteUnits(p.sd.UnitDir, p.m.App, map[string]string{webFile: webContent}); err != nil {
@@ -592,7 +710,8 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 			ev.DaemonReloadMS += time.Since(reloadStart).Milliseconds()
 		}
 	}
-	if err := e.resetAndStart(ctx, p.sd, "start", svc); err != nil {
+
+	if err := e.resetAndStart(ctx, p.sd, "restart", svc); err != nil {
 		wrapped := e.wrapCandidateFailure(ctx, p, svc, fmt.Sprintf("start %s", svc), err)
 		return "start", e.handleRecreateFailure(ctx, tx, p, wrapped)
 	}
@@ -615,69 +734,83 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 		return cause
 
 	case p.m.EffectiveAutoRollback():
-		svc := quadlet.WebServiceName(p.m.App, p.targetSlot)
-		_ = e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("stop", svc))
+		webFile := quadlet.WebUnitFile(p.m.App, p.targetSlot)
+		_, _ = e.stopUnitFilesOrdered(ctx, p.sd, []string{webFile}, defaultCmdTimeout)
 		if err := e.restoreUnitSnapshot(ctx, p); err != nil {
 			return fmt.Errorf("%w (auto-rollback restore units failed: %w)", cause, err)
 		}
 		if p.prior == priorRunning {
-			if err := e.resetAndStart(ctx, p.sd, "start", svc); err != nil {
+			svc := quadlet.WebServiceName(p.m.App, p.targetSlot)
+			if err := e.resetAndStart(ctx, p.sd, "restart", svc); err != nil {
 				return fmt.Errorf("%w (auto-rollback start previous slot failed: %w)", cause, err)
 			}
+			prevWorkers, prevCrons := workerAndCronNamesFromUnits(p.prevUnits)
+			if _, err := e.startWorkersAndCron(ctx, p.sd, p.m.App, prevWorkers, prevCrons, "restart"); err != nil {
+				return fmt.Errorf("%w (auto-rollback restore workers/cron failed: %w)", cause, err)
+			}
 			if len(p.prevRoute) > 0 {
-				_ = e.Traefik.WriteRaw(p.m.App, p.prevRoute)
+				if err := e.Traefik.WriteRaw(p.m.App, p.prevRoute); err != nil {
+					return fmt.Errorf("%w (auto-rollback restore traefik route failed: %w)", cause, err)
+				}
 			}
 		} else {
 			_ = e.Traefik.RemoveApp(p.m.App)
 		}
+		if p.releaseHookRan {
+			return fmt.Errorf("%w (auto-rolled back to previous release; note: deploy.release already executed)", cause)
+		}
 		return fmt.Errorf("%w (auto-rolled back to previous release)", cause)
 
 	default:
-		// auto_rollback = false: enforce the full StatusFailed invariant — remove Traefik route,
-		// stop all running app units (workers/cron/addons/egress/web), and remove all app Quadlets
-		// so neither the broken image nor sidecars/workers/timers remain active or auto-boot on reboot.
-		_ = e.Traefik.RemoveApp(p.m.App)
-		_ = e.stopExistingAppUnits(ctx, p.sd, p.m.App)
-		_, _ = quadlet.SyncTargetUnits(p.sd, p.m.App, map[string]string{}, nil)
-		_ = e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload"))
-		_ = p.meta.Apply(state.EventRecreateFailNoRollback)
-		_ = tx.SaveMeta(p.meta)
+		// auto_rollback = false: enforce the full StatusFailed invariant via disk-only teardownRuntime
+		// (preserving secrets for rollback) and surface any teardown or SaveMeta errors explicitly.
+		tdErr := e.teardownRuntime(ctx, p.sd, p.m.App, true)
+		applyErr := p.meta.Apply(state.EventRecreateFailNoRollback)
+		saveErr := tx.SaveMeta(p.meta)
+		if extra := errors.Join(tdErr, applyErr, saveErr); extra != nil {
+			return fmt.Errorf("%w (auto_rollback=false teardown/state failed: %w)", cause, extra)
+		}
 		return fmt.Errorf("%w (auto_rollback=false: app marked failed, all units stopped, and route removed; fix and redeploy or run `sublet rollback`)", cause)
 	}
 }
 
+func cloneMeta(m *state.Meta) *state.Meta {
+	cp := *m
+	cp.ActiveSecrets = maps.Clone(m.ActiveSecrets)
+	cp.SecretUpdated = maps.Clone(m.SecretUpdated)
+	cp.Releases = slices.Clone(m.Releases)
+	cp.VolumeOwners = maps.Clone(m.VolumeOwners)
+	return &cp
+}
+
 func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *deployPlan) (string, error) {
 	isBlueGreenSwap := p.strat == manifest.StrategyBlueGreen && p.prior != priorNone && p.oldSlot != p.targetSlot
-	var prevRoute []byte
+	prevRoute := p.prevRoute
 	if isBlueGreenSwap {
 		if raw, err := e.Traefik.ReadRaw(p.m.App); err == nil {
 			prevRoute = raw
 		}
 	}
 
-	if err := e.Traefik.WriteApp(p.routeCfg); err != nil {
-		if p.strat == manifest.StrategyBlueGreen || p.prior != priorRunning {
-			_ = e.restoreUnitSnapshot(context.WithoutCancel(ctx), p)
+	rollbackBeforeCommit := func(cause error) error {
+		cleanCtx := context.WithoutCancel(ctx)
+		if p.strat == manifest.StrategyRecreate && p.prior == priorRunning {
+			rbErr := e.handleRecreateFailure(cleanCtx, tx, p, cause)
+			_ = tx.PruneReleases()
+			return rbErr
 		}
-		return "traefik", fmt.Errorf("write traefik route: %w", err)
+		if len(prevRoute) > 0 {
+			_ = e.Traefik.WriteRaw(p.m.App, prevRoute)
+		} else {
+			_ = e.Traefik.RemoveApp(p.m.App)
+		}
+		_ = e.restoreUnitSnapshot(cleanCtx, p)
+		_ = tx.PruneReleases()
+		return cause
 	}
 
-	// Confirm Traefik actually activated the target slot BEFORE persisting meta.toml
-	// or draining the old slot so a rejected/stalled route never causes split-brain.
-	if isBlueGreenSwap {
-		if err := e.waitForTraefikCutover(ctx, p.m.App, p.targetSlot); err != nil {
-			if len(prevRoute) > 0 {
-				_ = e.Traefik.WriteRaw(p.m.App, prevRoute)
-			} else {
-				_ = e.Traefik.RemoveApp(p.m.App)
-			}
-			_ = e.restoreUnitSnapshot(context.WithoutCancel(ctx), p)
-			return "traefik", err
-		}
-	}
-
-	// Stage the immutable release snapshot before SaveMeta so meta.toml is the single
-	// canonical commit point (no mutable apps/<app>/sublet.toml).
+	// Stage immutable release snapshot BEFORE writing live Traefik route so meta.toml is the single
+	// canonical commit point (crash orphans stay invisible and are cleaned by PruneReleases).
 	var stagedID string
 	if len(p.req.ManifestRaw) > 0 {
 		snap, err := tx.StageRelease(state.ReleaseSnapshot{
@@ -688,23 +821,57 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 			GitSHA:     p.req.GitSHA,
 		}, p.req.ManifestRaw)
 		if err != nil {
+			if p.strat == manifest.StrategyRecreate && p.prior == priorRunning {
+				return "state", e.handleRecreateFailure(context.WithoutCancel(ctx), tx, p, err)
+			}
+			_ = e.restoreUnitSnapshot(context.WithoutCancel(ctx), p)
 			return "state", err
 		}
 		stagedID = snap.ID
 	}
 
-	// Persist meta.toml immediately alongside the confirmed live Traefik route so post-commit
-	// errors (worker/cron/prune) can never leave meta.toml out of sync with live traffic.
-	p.meta.ActiveSlot = p.targetSlot
-	p.meta.ActiveImage = p.req.Image
+	if err := e.Traefik.WriteApp(p.routeCfg); err != nil {
+		return "traefik", rollbackBeforeCommit(fmt.Errorf("write traefik route: %w", err))
+	}
+
+	// Confirm Traefik actually activated the target slot BEFORE persisting meta.toml
+	// or draining the old slot so a rejected/stalled route never causes split-brain.
+	if isBlueGreenSwap {
+		if err := e.waitForTraefikCutover(ctx, p.m.App, p.targetSlot); err != nil {
+			return "traefik", rollbackBeforeCommit(err)
+		}
+	}
+
+	// Single canonical commit point: persist meta.toml alongside the confirmed live Traefik route.
+	nextMeta := cloneMeta(p.meta)
+	nextMeta.ActiveSlot = p.targetSlot
+	nextMeta.ActiveImage = p.req.Image
+	nextMeta.VolumeOwners = maps.Clone(p.volumeOwners)
 	if stagedID != "" {
-		p.meta.RecordRelease(stagedID, state.DefaultReleaseRetention)
+		nextMeta.RecordRelease(stagedID, state.DefaultReleaseRetention)
 	}
-	if err := p.meta.Apply(state.EventDeployOK); err != nil {
-		return "state", err
+	if err := nextMeta.Apply(state.EventDeployOK); err != nil {
+		return "state", rollbackBeforeCommit(err)
 	}
-	if err := tx.SaveMeta(p.meta); err != nil {
-		return "state", err
+	if err := tx.SaveMeta(nextMeta); err != nil {
+		return "state", rollbackBeforeCommit(err)
+	}
+	*p.meta = *nextMeta
+
+	// Immediately after SaveMeta commits (before slow old-slot drain in Phase 4):
+	// promote the active web unit to reboot-safe [Install], demote oldWeb on disk,
+	// and prune excess release directories. Any error here is a post-commit warning.
+	newWebFile := quadlet.WebUnitFile(p.m.App, p.targetSlot)
+	if newWebContent, ok := p.fullUnits[newWebFile]; ok {
+		if err := quadlet.WriteUnits(p.sd.UnitDir, p.m.App, map[string]string{newWebFile: newWebContent}); err != nil {
+			p.addWarning("quadlet", fmt.Errorf("promote active web autostart: %w", err))
+		}
+	}
+	if isBlueGreenSwap {
+		oldWebFile := quadlet.WebUnitFile(p.m.App, p.oldSlot)
+		if _, err := quadlet.DisableUnitAutostart(p.sd.UnitDir, oldWebFile); err != nil {
+			p.addWarning("quadlet", fmt.Errorf("demote old web autostart: %w", err))
+		}
 	}
 	if stagedID != "" {
 		_ = tx.PruneReleases()
@@ -712,73 +879,108 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 	return "", nil
 }
 
-func (e *Engine) convergePostCommit(ctx context.Context, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
-	// 1. Drain and delete old blue-green web slot (reboot safety).
-	// Cutover confirmation already completed in commitLiveTraffic before meta.toml was saved.
-	if p.strat == manifest.StrategyBlueGreen && p.prior != priorNone && p.oldSlot != p.targetSlot {
-		drainStart := time.Now()
-		oldSvc := quadlet.WebServiceName(p.m.App, p.oldSlot)
-		if err := e.runCmd(ctx, p.m.DrainTimeoutDuration()+15*time.Second, p.sd.SystemctlCmd("stop", oldSvc)); err != nil {
-			ev.DrainMS = time.Since(drainStart).Milliseconds()
-			return "drain", fmt.Errorf("drain/stop old slot %s: %w", oldSvc, err)
-		}
-		if err := quadlet.RemoveUnit(p.sd.UnitDir, quadlet.WebUnitFile(p.m.App, p.oldSlot)); err != nil {
-			ev.DrainMS = time.Since(drainStart).Milliseconds()
-			return "drain", fmt.Errorf("remove old slot unit: %w", err)
-		}
-		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
-			ev.DrainMS = time.Since(drainStart).Milliseconds()
-			return "drain", fmt.Errorf("post-drain daemon-reload: %w", err)
-		}
-		_ = e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("reset-failed", oldSvc))
-		ev.DrainMS = time.Since(drainStart).Milliseconds()
+func (e *Engine) drainOldBlueGreenSlot(ctx context.Context, p *deployPlan, ev *telemetry.DeployEvent, keepFiles map[string]bool) {
+	if p.strat != manifest.StrategyBlueGreen || p.prior == priorNone || p.oldSlot == p.targetSlot {
+		return
 	}
+	drainStart := time.Now()
+	oldWebFile := quadlet.WebUnitFile(p.m.App, p.oldSlot)
+	oldSvc := quadlet.WebServiceName(p.m.App, p.oldSlot)
+	failed, stopErr := e.stopUnitFilesOrdered(ctx, p.sd, []string{oldWebFile}, p.m.DrainTimeoutDuration()+15*time.Second)
+	ev.DrainMS = time.Since(drainStart).Milliseconds()
+	if stopErr != nil {
+		p.addWarning("drain", fmt.Errorf("drain/stop old slot %s: %w", oldSvc, stopErr))
+		for _, f := range failed {
+			keepFiles[f] = true
+		}
+		keepFiles[oldWebFile] = true
+		return
+	}
+	if err := quadlet.RemoveUnit(p.sd.UnitDir, oldWebFile); err != nil {
+		p.addWarning("drain", fmt.Errorf("remove old slot unit: %w", err))
+		return
+	}
+	if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
+		p.addWarning("drain", fmt.Errorf("post-drain daemon-reload: %w", err))
+		return
+	}
+	_ = e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("reset-failed", oldSvc))
+}
 
-	// 2. Sync full desired units (Quadlets in UnitDir, .timer units in TimerDir), and
-	// stop/disable any units removed from sublet.toml (timers -> containers -> network last).
-	existingBefore, _ := quadlet.ListTargetUnits(p.sd, p.m.App)
+func (e *Engine) syncPostCommitUnits(ctx context.Context, p *deployPlan, keepFiles map[string]bool) {
+	onDiskBefore, _ := quadlet.ReadAllTargetUnits(p.sd, p.m.App)
 	var obsolete []string
-	for _, oldFile := range existingBefore {
-		if _, stillWanted := p.fullUnits[oldFile]; !stillWanted {
+	for oldFile := range onDiskBefore {
+		if _, stillWanted := p.fullUnits[oldFile]; !stillWanted && !keepFiles[oldFile] {
 			obsolete = append(obsolete, oldFile)
 		}
 	}
-	e.stopUnitFilesOrdered(ctx, p.sd, obsolete)
-	removed, err := quadlet.SyncTargetUnits(p.sd, p.m.App, p.fullUnits, nil)
-	if err != nil {
-		return "quadlet", fmt.Errorf("sync final quadlets: %w", err)
-	}
-	if len(p.m.Workers) > 0 || len(p.m.Cron) > 0 || len(removed) > 0 {
-		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
-			return "daemon_reload", fmt.Errorf("post-cutover daemon-reload: %w", err)
+	slices.Sort(obsolete)
+	if len(obsolete) > 0 {
+		if failedObs, stopErr := e.stopUnitFilesOrdered(ctx, p.sd, obsolete, defaultCmdTimeout); stopErr != nil {
+			p.addWarning("stop", fmt.Errorf("stop obsolete units: %w", stopErr))
+			for _, f := range failedObs {
+				keepFiles[f] = true
+			}
 		}
 	}
-	// If the app downgraded from multi-container to single-container, clean up the unused Podman network.
+
+	syncDesired := maps.Clone(p.fullUnits)
+	for f := range keepFiles {
+		if content, ok := onDiskBefore[f]; ok {
+			syncDesired[f] = content
+		}
+	}
+	removed, syncErr := quadlet.SyncTargetUnits(p.sd, p.m.App, syncDesired, nil)
+	if syncErr != nil {
+		p.addWarning("quadlet", fmt.Errorf("sync final quadlets: %w", syncErr))
+	}
+	if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
+		p.addWarning("daemon_reload", fmt.Errorf("post-cutover daemon-reload: %w", err))
+	}
 	if slices.Contains(removed, quadlet.NetworkUnitFile(p.m.App)) {
 		if err := e.Backend.RemoveNetwork(ctx, p.m.App); err != nil {
-			return "network", err
+			p.addWarning("network", err)
 		}
+	}
+}
+
+func (e *Engine) convergePostCommit(ctx context.Context, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
+	keepFiles := map[string]bool{}
+
+	// 1. Drain old blue-green web slot; if stop fails, preserve its unit file (already
+	// stripped of [Install]) so reboot stays safe and secret/visibility tracking remain intact.
+	e.drainOldBlueGreenSlot(ctx, p, ev, keepFiles)
+
+	// 2. Stop obsolete units and sync full desired units while keeping any failed-stop files.
+	e.syncPostCommitUnits(ctx, p, keepFiles)
+
+	// 3. Converge workers and cron timers best-effort even if old-slot drain warned.
+	if wStage, wErr := e.startWorkersAndCron(
+		ctx,
+		p.sd,
+		p.m.App,
+		slices.Sorted(maps.Keys(p.m.Workers)),
+		slices.Sorted(maps.Keys(p.m.Cron)),
+		"restart",
+	); wErr != nil {
+		p.addWarning(wStage, wErr)
 	}
 
-	// 3. Restart workers and enable cron timers after web cutover.
-	for _, name := range slices.Sorted(maps.Keys(p.m.Workers)) {
-		if err := e.resetAndStart(ctx, p.sd, "restart", quadlet.WorkerServiceName(p.m.App, name)); err != nil {
-			return "workers", fmt.Errorf("restart worker %q: %w", name, err)
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(p.m.Cron)) {
-		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(p.m.App, name))); err != nil {
-			return "cron", fmt.Errorf("enable cron timer %q: %w", name, err)
-		}
-	}
-
-	// 4. Prune superseded secret versions after old slot drain.
+	// 4. Prune only secrets unreferenced by meta.ActiveSecrets AND any surviving on-disk units.
 	if e.Secrets != nil {
-		pruned, err := e.Secrets.PruneUnused(ctx, p.meta)
-		if err != nil {
-			return "secrets", fmt.Errorf("prune superseded secrets: %w", err)
+		refSecs, refErr := quadlet.ReferencedSecrets(p.sd.UnitDir, p.m.App)
+		if refErr != nil {
+			p.addWarning("secrets", fmt.Errorf("scan referenced secrets: %w", refErr))
+		} else if pruned, err := e.Secrets.PruneUnused(ctx, p.meta, refSecs...); err != nil {
+			p.addWarning("secrets", fmt.Errorf("prune superseded secrets: %w", err))
+		} else {
+			ev.SecretsPruned = len(pruned)
 		}
-		ev.SecretsPruned = len(pruned)
+	}
+
+	if len(p.warnErrs) > 0 {
+		return p.warnStage, errors.Join(p.warnErrs...)
 	}
 	return "", nil
 }
@@ -922,23 +1124,38 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-type imageUIDGID struct{ uid, gid int }
+type imageUIDGID struct {
+	uid   int
+	gid   int
+	known bool
+}
 
-func (e *Engine) resolveVolumeOwner(ctx context.Context, vm manifest.VolumeMount, imgUID, imgGID int, addonVolImage map[string]string, inspectedAddons map[string]imageUIDGID) (int, int) {
-	uid, gid := imgUID, imgGID
-	if addonImg, isAddonOnly := addonVolImage[vm.Name]; isAddonOnly {
-		if vm.UID == nil || vm.GID == nil {
-			cached, ok := inspectedAddons[addonImg]
-			if !ok {
-				if u, g, err := build.InspectImageUser(ctx, e.Backend, e.Runner, addonImg); err == nil {
-					cached = imageUIDGID{uid: u, gid: g}
-				}
-				inspectedAddons[addonImg] = cached
-			}
-			uid, gid = cached.uid, cached.gid
-		} else {
-			uid, gid = 0, 0
+func (e *Engine) inspectAddonImageUser(ctx context.Context, addonImg string) imageUIDGID {
+	if u, g, err := build.InspectImageUser(ctx, e.Backend, e.Runner, addonImg); err == nil {
+		return imageUIDGID{uid: u, gid: g, known: true}
+	}
+	// If the addon image is not yet in local storage, pull it once and retry inspect.
+	if err := build.PullImage(ctx, e.Backend, e.Runner, addonImg); err == nil {
+		if u, g, err := build.InspectImageUser(ctx, e.Backend, e.Runner, addonImg); err == nil {
+			return imageUIDGID{uid: u, gid: g, known: true}
 		}
+	}
+	return imageUIDGID{}
+}
+
+func (e *Engine) resolveVolumeOwner(ctx context.Context, vm manifest.VolumeMount, req Request, addonVolImage map[string]string, inspectedAddons map[string]imageUIDGID) (uid, gid int, known bool) {
+	if vm.UID != nil && vm.GID != nil {
+		return *vm.UID, *vm.GID, true
+	}
+	uid, gid = req.ImageUID, req.ImageGID
+	known = req.ImageUserKnown || req.ImageUID != 0 || req.ImageGID != 0
+	if addonImg, isAddonOnly := addonVolImage[vm.Name]; isAddonOnly {
+		cached, ok := inspectedAddons[addonImg]
+		if !ok {
+			cached = e.inspectAddonImageUser(ctx, addonImg)
+			inspectedAddons[addonImg] = cached
+		}
+		uid, gid, known = cached.uid, cached.gid, cached.known
 	}
 	if vm.UID != nil {
 		uid = *vm.UID
@@ -946,27 +1163,45 @@ func (e *Engine) resolveVolumeOwner(ctx context.Context, vm manifest.VolumeMount
 	if vm.GID != nil {
 		gid = *vm.GID
 	}
-	return uid, gid
+	return uid, gid, known
 }
 
-func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, meta *state.Meta, imgUID, imgGID int) error {
+func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, meta *state.Meta, req Request) (map[string]string, error) {
 	addonVolImage := m.AddonOnlyVolumeImages()
 	inspectedAddons := make(map[string]imageUIDGID)
+	volOwners := maps.Clone(meta.VolumeOwners)
+	if volOwners == nil {
+		volOwners = map[string]string{}
+	}
 
 	for _, vm := range m.AllUniqueVolumes() {
 		hostPath, created, err := tx.EnsureVolumeDir(vm.Name)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		uid, gid, known := e.resolveVolumeOwner(ctx, vm, req, addonVolImage, inspectedAddons)
+		wantOwner := fmt.Sprintf("%d:%d", uid, gid)
+
 		if !created && vm.UID == nil && vm.GID == nil {
+			if recorded, hasRecorded := meta.VolumeOwners[vm.Name]; hasRecorded {
+				if known && recorded != wantOwner {
+					return nil, fmt.Errorf(
+						"volume %q was provisioned for container uid:gid %s, but current image uses %s; add `%s:%s:uid=%d,gid=%d` in sublet.toml to re-chown",
+						vm.Name, recorded, wantOwner, vm.Name, vm.Target, uid, gid,
+					)
+				}
+			} else if known {
+				volOwners[vm.Name] = wantOwner
+			}
 			continue
 		}
-		uid, gid := e.resolveVolumeOwner(ctx, vm, imgUID, imgGID, addonVolImage, inspectedAddons)
+
 		if err := e.Backend.ChownVolume(ctx, hostPath, uid, gid, meta.UIDOffset); err != nil {
-			return err
+			return nil, err
 		}
+		volOwners[vm.Name] = wantOwner
 	}
-	return nil
+	return volOwners, nil
 }
 
 func (e *Engine) loadEgressSpec(app string) (*egress.AppSidecarSpec, error) {
@@ -983,34 +1218,6 @@ func (e *Engine) loadEgressSpec(app string) (*egress.AppSidecarSpec, error) {
 	return cfg.SpecForApp(app), nil
 }
 
-func (e *Engine) oneOffContainerArgs(m *manifest.Manifest, meta *state.Meta, image, volDir string, interactive, hasEgress bool, cmdArgs []string) []string {
-	uidMap := fmt.Sprintf("0:%d:%d", meta.UIDOffset, backend.UIDSliceSize)
-	networkArg := e.Backend.PodmanNetworkArg(m.App, m.IsMultiContainer() || hasEgress)
-
-	args := []string{"run", "--rm"}
-	if interactive {
-		args = append(args, "-it")
-	}
-	args = append(args,
-		"--uidmap", uidMap,
-		"--gidmap", uidMap,
-		"--security-opt", "no-new-privileges",
-		"--network", networkArg,
-	)
-	for _, k := range slices.Sorted(maps.Keys(m.Env)) {
-		args = append(args, "-e", k+"="+m.Env[k])
-	}
-	for _, k := range slices.Sorted(maps.Keys(meta.ActiveSecrets)) {
-		args = append(args, "--secret", fmt.Sprintf("%s,type=env,target=%s", meta.ActiveSecrets[k], k))
-	}
-	for _, v := range m.Web.ParsedVolumes {
-		args = append(args, "-v", filepath.Join(volDir, v.Name)+":"+v.Target)
-	}
-	args = append(args, image)
-	args = append(args, cmdArgs...)
-	return args
-}
-
 func (e *Engine) runReleaseHook(ctx context.Context, m *manifest.Manifest, meta *state.Meta, image, volDir string, hasEgress bool) error {
 	timeout := m.DeployTimeoutDuration()
 	hookCtx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("deploy.release timed out after %s", timeout))
@@ -1020,24 +1227,33 @@ func (e *Engine) runReleaseHook(ctx context.Context, m *manifest.Manifest, meta 
 	_, _ = rand.Read(nonce[:])
 	ctrName := fmt.Sprintf("app_%s_release_%s", m.App, hex.EncodeToString(nonce[:]))
 
-	baseArgs := e.oneOffContainerArgs(m, meta, image, volDir, false, hasEgress, m.Deploy.Release.ExecArgv())
-	// Insert --name and --entrypoint "" right after `run --rm` so ENTRYPOINT images don't
-	// swallow `sh -c` and timed-out hooks can be force-removed cleanly.
-	args := make([]string, 0, len(baseArgs)+4)
-	args = append(args, baseArgs[:2]...)
-	args = append(args, "--name", ctrName, "--entrypoint", "")
-	args = append(args, baseArgs[2:]...)
-
-	cmd := e.Backend.ReleaseRunCmd(m.App, ctrName, m.IsMultiContainer() || hasEgress, m.Resources.Memory, m.Resources.CPU, args)
+	vols := make([]backend.VolumeBind, 0, len(m.Web.ParsedVolumes))
+	for _, v := range m.Web.ParsedVolumes {
+		vols = append(vols, backend.VolumeBind{
+			HostPath:      filepath.Join(volDir, v.Name),
+			ContainerPath: v.Target,
+		})
+	}
+	cmd := e.Backend.OneOffRunCmd(backend.OneOffRunSpec{
+		App:             m.App,
+		ContainerName:   ctrName,
+		SystemdUnit:     ctrName,
+		ClearEntrypoint: true,
+		MultiContainer:  m.IsMultiContainer() || hasEgress,
+		UIDOffset:       meta.UIDOffset,
+		Image:           image,
+		CmdArgs:         m.Deploy.Release.ExecArgv(),
+		Env:             m.Env,
+		Secrets:         meta.ActiveSecrets,
+		Volumes:         vols,
+		MemLimit:        m.Resources.Memory,
+		CPUQuota:        m.Resources.CPU,
+	})
 	if _, err := e.Runner.Run(hookCtx, cmd); err != nil {
 		if hookCtx.Err() != nil {
 			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cleanCancel()
-			_, _ = e.Runner.Run(cleanCtx, backend.Cmd{
-				Name: "podman",
-				Args: []string{"rm", "-f", ctrName},
-				Env:  e.Backend.Systemd().Env,
-			})
+			_, _ = e.Runner.Run(cleanCtx, e.Backend.ForceRemoveContainerCmd(ctrName))
 			return fmt.Errorf("deploy.release failed: %w", context.Cause(hookCtx))
 		}
 		return fmt.Errorf("deploy.release failed: %w", err)
@@ -1045,7 +1261,7 @@ func (e *Engine) runReleaseHook(ctx context.Context, m *manifest.Manifest, meta 
 	return nil
 }
 
-// DescribeCmd returns a concise string for test diagnostics.
+// DescribeCmd returns a concise, env-redacted string for test and error diagnostics.
 func DescribeCmd(c backend.Cmd) string {
-	return c.Name + " " + strings.Join(c.Args, " ")
+	return c.Name + " " + strings.Join(c.RedactedArgs(), " ")
 }

@@ -205,3 +205,39 @@ func TestRootlessValidateQuadlets(t *testing.T) {
 		t.Fatalf("expected skipped unit error with stderr, got %v", err)
 	}
 }
+
+func TestIsUnitNotFoundAndIsUserBusError(t *testing.T) {
+	busErr := errors.New("systemctl [--user stop foo] failed: exit status 1 (stderr: Failed to connect to bus: No medium found)")
+	if !backend.IsUserBusError(busErr) {
+		t.Fatalf("expected IsUserBusError=true for %v", busErr)
+	}
+	if backend.IsUnitNotFoundError(busErr) {
+		t.Fatalf("user-bus error must NEVER be classified as unit-not-found: %v", busErr)
+	}
+
+	busPathErr := errors.New("Failed to connect to user scope bus via local transport: /run/user/1001/bus: No such file or directory")
+	if !backend.IsUserBusError(busPathErr) || backend.IsUnitNotFoundError(busPathErr) {
+		t.Fatalf("unexpected classification for bus path error: userBus=%v notFound=%v",
+			backend.IsUserBusError(busPathErr), backend.IsUnitNotFoundError(busPathErr))
+	}
+
+	for _, msg := range []string{
+		"Failed to stop app_a_web-blue.service: Unit app_a_web-blue.service not loaded.",
+		"Unit app_a_web-blue.service could not be found.",
+		"Failed to disable unit: Unit file app_a_cron-nightly.timer does not exist.",
+		"Unit app_a_web-blue.service not found.",
+	} {
+		err := errors.New(msg)
+		if !backend.IsUnitNotFoundError(err) {
+			t.Errorf("expected IsUnitNotFoundError=true for %q", msg)
+		}
+		if backend.IsUserBusError(err) {
+			t.Errorf("expected IsUserBusError=false for %q", msg)
+		}
+	}
+
+	liveStopErr := errors.New("systemctl [--user stop app_a_web-blue.service] failed: context deadline exceeded")
+	if backend.IsUnitNotFoundError(liveStopErr) || backend.IsUserBusError(liveStopErr) {
+		t.Fatalf("timeout stop error must not be classified as unit-not-found or user-bus")
+	}
+}

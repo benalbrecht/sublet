@@ -205,7 +205,7 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 	})
 
 	_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", raw,
-		m.env.subletBin, "_server", "deploy", "--local", "--image", img, "--git-sha", ver)
+		m.env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", img, "--git-sha", ver)
 	if fault == "none" {
 		if err != nil {
 			tc.Errorf("healthy deploy for %s (%s) failed: %v (%s)", app, strat, err, stderr)
@@ -459,7 +459,7 @@ func TestSoakChaosDuration(t *testing.T) {
 	// Deploy untouched sibling WebSocket app once and verify it responds before starting prober.
 	wsManifest := renderManifest(manifestOpts{App: wsApp, Version: "ws-v1", Strategy: "blue-green"})
 	if _, stderr, err := env.runAs(t.Context(), "sublet-runtime", wsManifest,
-		env.subletBin, "_server", "deploy", "--local", "--image", fx.imageV1, "--git-sha", "wsv1"); err != nil {
+		env.subletBin, "_server", "deploy", "--app", wsApp, "--local", "--image", fx.imageV1, "--git-sha", "wsv1"); err != nil {
 		t.Fatalf("deploy sibling wsApp %s failed: %v (%s)", wsApp, err, stderr)
 	}
 	if err := waitTraefikStatus(t.Context(), wsApp+".sublet.test", http.StatusOK, 8*time.Second); err != nil {
@@ -497,7 +497,7 @@ func TestSoakChaosDuration(t *testing.T) {
 			WithVolume: true,
 		})
 		if _, stderr, err := env.runAs(t.Context(), "sublet-runtime", initManifest,
-			env.subletBin, "_server", "deploy", "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("b%di", batch)); err != nil {
+			env.subletBin, "_server", "deploy", "--app", "soak-a", "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("b%di", batch)); err != nil {
 			env.recordFailure(batch, "batch_init_deploy", "initial deploy soak-a failed: %v (%s)", err, stderr)
 		} else {
 			states["soak-a"].deployed = true
@@ -575,7 +575,7 @@ func TestSoakChaosDuration(t *testing.T) {
 				WithVolume: true,
 			})
 			_, _, _ = env.runAs(t.Context(), "sublet-runtime", isoManifest,
-				env.subletBin, "_server", "deploy", "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("b%diso", batch))
+				env.subletBin, "_server", "deploy", "--app", "soak-a", "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("b%diso", batch))
 		}
 		env.checkVolumeDurability(t.Context(), batch, "soak-a", fmt.Sprintf("init-b%d-init", batch))
 		env.checkIsolationUnderChurn(t.Context(), batch, "soak-a")
@@ -690,7 +690,7 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 		prober.SetStrictHTTP(app, false)
 	}
 
-	args := []string{env.subletBin, "_server", "deploy", "--image", img, "--git-sha", ver}
+	args := []string{env.subletBin, "_server", "deploy", "--app", app, "--image", img, "--git-sha", ver}
 	if stageName != "" {
 		args = append(args, "--stage", stageName)
 	} else {
@@ -852,7 +852,7 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 	withPurgeRace := app == "soak-a-v2" && rng.IntN(4) == 0
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		_, _, _ = env.runAs(ctx, "sublet-runtime", raw1, env.subletBin, "_server", "deploy", "--local", "--image", env.fixtures.imageV1, "--git-sha", fmt.Sprintf("c%da", seq))
+		_, _, _ = env.runAs(ctx, "sublet-runtime", raw1, env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV1, "--git-sha", fmt.Sprintf("c%da", seq))
 	})
 	wg.Go(func() {
 		_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "secret", "set", app, "API_KEY="+sentinel)
@@ -864,7 +864,7 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 		})
 	case rng.IntN(2) == 0:
 		wg.Go(func() {
-			_, _, _ = env.runAs(ctx, "sublet-runtime", raw2, env.subletBin, "_server", "deploy", "--local", "--image", env.fixtures.imageV2, "--git-sha", fmt.Sprintf("c%db", seq))
+			_, _, _ = env.runAs(ctx, "sublet-runtime", raw2, env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV2, "--git-sha", fmt.Sprintf("c%db", seq))
 		})
 	default:
 		wg.Go(func() {
@@ -908,7 +908,7 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 
 		raw := renderManifest(manifestOpts{App: app, Version: fmt.Sprintf("kill%d", seq), Strategy: "blue-green", WithVolume: app == "soak-a"})
 		cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--",
-			env.subletBin, "_server", "deploy", "--local", "--image", env.fixtures.imageV2, "--git-sha", fmt.Sprintf("k%d", seq))
+			env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV2, "--git-sha", fmt.Sprintf("k%d", seq))
 		cmd.Dir = "/tmp"
 		cmd.Stdin = strings.NewReader(raw)
 		if err := cmd.Start(); err == nil {
@@ -924,7 +924,7 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		recCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		if _, stderr, err := env.runAs(recCtx, "sublet-runtime", recRaw,
-			env.subletBin, "_server", "deploy", "--local", "--image", env.fixtures.imageV1, "--git-sha", fmt.Sprintf("rec%d", seq)); err != nil {
+			env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV1, "--git-sha", fmt.Sprintf("rec%d", seq)); err != nil {
 			env.recordFailure(batch, "nemesis_lock_or_recover",
 				"recovery deploy on %s after SIGKILL failed: %v (%s)", app, err, stderr)
 			return

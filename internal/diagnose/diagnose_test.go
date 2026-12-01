@@ -213,3 +213,124 @@ allow_apps = ["shop"]
 		t.Fatalf("expected volume ownership mismatch hint on uploads, got %+v", repBad.Volumes)
 	}
 }
+func TestDiagnoseNetworkDriftAndFailedPurgingStates(t *testing.T) {
+	baseDir := t.TempDir()
+	homeDir := t.TempDir()
+	store, err := state.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.PortAvailable = func(int) bool { return true }
+	store.SubIDProvider = func() (int, int, bool) { return 1000000, 1000000, true }
+
+	tw, err := traefik.Open(filepath.Join(baseDir, "traefik", "apps.d"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tw.Close() })
+	tel, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tel.Close() })
+
+	// 1. Running app with app_netdrift_net.network on disk, active service, but podman network missing!
+	runner := &diagFakeRunner{
+		results: map[string]backend.Result{
+			"systemctl --user show --property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts,MemoryCurrent app_netdrift_net-network.service app_netdrift_web-blue.service": {
+				Stdout: "Id=app_netdrift_net-network.service\nLoadState=loaded\nActiveState=active\nSubState=exited\nResult=success\nExecMainStatus=0\nNRestarts=0\nMemoryCurrent=[not set]\n\nId=app_netdrift_web-blue.service\nLoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nNRestarts=0\nMemoryCurrent=1024\n",
+			},
+		},
+		errs: map[string]error{
+			"podman network exists app_netdrift_net": errors.New("exit status 1: no such network"),
+		},
+	}
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: homeDir, Runner: runner})
+	if err := store.WithEnsuredApp("netdrift", b.UIDOffsetForApp, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		meta.ActiveSlot = state.SlotBlue
+		meta.ActiveImage = "localhost/sublet-netdrift:v1"
+		_ = meta.Apply(state.EventDeployOK)
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := quadlet.WriteUnits(b.Systemd().UnitDir, "netdrift", map[string]string{
+		"app_netdrift_net.network":        "[Network]\nNetworkName=app_netdrift_net\n",
+		"app_netdrift_web-blue.container": "[Container]\nImage=localhost/sublet-netdrift:v1\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.WriteApp(traefik.RouteConfig{
+		App: "netdrift", Slot: state.SlotBlue, Domains: []string{"n.example.com"}, UpstreamPort: 18002, TLS: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	diag := &diagnose.Diagnoser{
+		Store: store, Traefik: tw, Telemetry: tel, Backend: b, Runner: runner,
+		HTTPClient: &http.Client{Transport: rtFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok")), Header: make(http.Header)}, nil
+		})},
+	}
+	rep, err := diag.Run(t.Context(), "netdrift")
+	if err != nil {
+		t.Fatalf("diagnose netdrift: %v", err)
+	}
+	if rep.OK {
+		t.Fatalf("expected diagnose to fail on missing Podman network drift, got %+v", rep)
+	}
+	foundNetDrift := false
+	for _, u := range rep.Units {
+		if u.Unit == "app_netdrift_net-network.service" && !u.OK && u.ActiveState == "missing-podman-network" && u.SubState == "drifted" {
+			foundNetDrift = true
+		}
+	}
+	if !foundNetDrift {
+		t.Fatalf("expected network drift unit failure in diagnose report, got %+v", rep.Units)
+	}
+
+	// 2. StatusFailed & StatusPurging skip loopback probe and reject dangling Traefik routes.
+	for _, tc := range []struct {
+		name  string
+		event state.LifecycleEvent
+	}{
+		{name: "failedapp", event: state.EventRecreateFailNoRollback},
+		{name: "purgeapp", event: state.EventPurgeBegin},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := store.WithEnsuredApp(tc.name, b.UIDOffsetForApp, func(tx *state.AppTx) error {
+				meta := tx.Meta()
+				meta.ActiveSlot = state.SlotBlue
+				meta.ActiveImage = "localhost/sublet-" + tc.name + ":v1"
+				_ = meta.Apply(state.EventDeployOK)
+				_ = meta.Apply(tc.event)
+				return tx.SaveMeta(meta)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Clean (no Traefik route) -> loopback & traefik hops both OK.
+			repClean, err := diag.Run(t.Context(), tc.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !repClean.Loopback.OK || !repClean.Traefik.OK {
+				t.Fatalf("expected clean %s loopback & traefik OK, got loopback=%+v traefik=%+v", tc.name, repClean.Loopback, repClean.Traefik)
+			}
+			// Dangling Traefik route -> Traefik hop fails!
+			if err := tw.WriteApp(traefik.RouteConfig{
+				App: tc.name, Slot: state.SlotBlue, Domains: []string{tc.name + ".example.com"}, UpstreamPort: 18004, TLS: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			repDirty, err := diag.Run(t.Context(), tc.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if repDirty.Traefik.OK {
+				t.Fatalf("expected %s with dangling Traefik route to fail Traefik hop, got %+v", tc.name, repDirty.Traefik)
+			}
+		})
+	}
+}

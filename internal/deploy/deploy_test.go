@@ -556,7 +556,7 @@ func TestRollbackMaintenanceAndStopStart(t *testing.T) {
 	}
 
 	// Rollback restores v1 onto blue slot, emits sublet.rollback, and fires OnDomainsChanged with v1 domains.
-	rb, err := eng.Rollback(t.Context(), "life", "")
+	rb, err := eng.Rollback(t.Context(), "life", "", RollbackOptions{})
 	if err != nil {
 		t.Fatalf("Rollback: %v", err)
 	}

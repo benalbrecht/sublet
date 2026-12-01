@@ -85,7 +85,7 @@ Must remain 100% deterministic, race-clean (`-race`), and runnable on macOS with
 
 Planned for v0.1 Linux verification on Debian 13:
 1. **Zero-copy UID shifting**: Deploy two apps sharing a base image; verify `overlay` storage size does not duplicate image layers and both containers run under distinct host subuids.
-2. **Hitless blue/green switch**: Sustain concurrent HTTP + WebSocket connections through live Traefik v3 (`User=sublet-ingress`) while running `sublet deploy`; assert **0 failed HTTP requests** and existing WebSockets on another app remain unbroken.
+2. **Hitless blue/green switch**: Sustain concurrent HTTP + WebSocket connections through live Traefik v3 (`User=sublet-ingress`) while running `sublet deploy <app>`; assert **0 failed HTTP requests** and existing WebSockets on another app remain unbroken.
 3. **Reboot-safe active slot**: Assert only one `app_<app>_web-<slot>.container` exists in `~/.config/containers/systemd/` after deploy completes.
 4. **Non-root image volumes**: Deploy a `USER 1000` container with a bind volume; verify auto-detected `offset+1000` ownership allows writes across restarts.
 5. **Blue/green secret rotation**: Rotate a secret while serving traffic; verify old slot stays intact during drain, new slot receives new value, and old secret version is pruned afterward.

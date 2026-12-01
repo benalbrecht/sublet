@@ -88,12 +88,10 @@ func TestRootlessBackend(t *testing.T) {
 	if got := b.NetworkDirectives("myapp", true); !slices.Equal(got, []string{"Network=app_myapp_net.network"}) {
 		t.Fatalf("multi-container network = %v", got)
 	}
-	if got := b.PodmanNetworkArg("hello", false); got != "pasta:--no-map-gw" {
-		t.Fatalf("single-container PodmanNetworkArg = %q", got)
+	if exists, err := b.NetworkExists(t.Context(), "myapp"); err != nil || !exists {
+		t.Fatalf("NetworkExists = (%v, %v), want (true, nil)", exists, err)
 	}
-	if got := b.PodmanNetworkArg("myapp", true); got != "app_myapp_net" {
-		t.Fatalf("multi-container PodmanNetworkArg = %q", got)
-	}
+	rec.cmds = nil
 
 	if err := b.ChownVolume(t.Context(), "/var/lib/sublet/apps/hello/volumes/data", 1000, 1000, 1); err != nil {
 		t.Fatalf("ChownVolume failed: %v", err)
@@ -127,7 +125,7 @@ func TestRootlessBackend(t *testing.T) {
 	}
 
 	buildArgs := b.BuildScopeArgs("", "")
-	if !slices.Contains(buildArgs, "MemoryMax=2G") || !slices.Contains(buildArgs, "--layers") {
+	if !slices.Contains(buildArgs, "MemoryMax=2G") || !slices.Contains(buildArgs, "--layers") || !slices.Contains(buildArgs, "--network=pasta:--no-map-gw") {
 		t.Fatalf("unexpected build args: %v", buildArgs)
 	}
 	if slices.Contains(buildArgs, "--uidmap") {
@@ -202,32 +200,130 @@ func TestRemoveNetwork(t *testing.T) {
 	}
 }
 
-func TestReleaseRunCmd(t *testing.T) {
+func TestOneOffExecAndForceRemoveCmds(t *testing.T) {
 	b := NewRootless(RootlessConfig{RuntimeUID: 1002, HomeDir: "/home/sublet-runtime"})
 
-	// Single-container app omits Requires=/After= on a .network service.
-	single := b.ReleaseRunCmd("solo", "app_solo_release_abcd", false, "", "", []string{"run", "--rm", "img"})
-	if single.Name != "systemd-run" {
-		t.Fatalf("single Name = %q, want systemd-run", single.Name)
+	// Direct interactive one-off run (`sublet run`).
+	direct := b.OneOffRunCmd(OneOffRunSpec{
+		App:         "solo",
+		UIDOffset:   1,
+		Image:       "localhost/sublet-solo:v1",
+		Interactive: true,
+		Env:         map[string]string{"APP_ENV": "prod", "TOKEN": "s3cr3t"},
+		Secrets:     map[string]string{"DB_URL": "solo_DB_URL_deadbeef"},
+		Volumes:     []VolumeBind{{HostPath: "/var/lib/sublet/apps/solo/volumes/data", ContainerPath: "/data"}},
+		CmdArgs:     []string{"sh"},
+	})
+	if direct.Name != "podman" {
+		t.Fatalf("direct Name = %q, want podman", direct.Name)
 	}
-	joinedSingle := strings.Join(single.Args, " ")
-	if strings.Contains(joinedSingle, "-network.service") || !strings.Contains(joinedSingle, "--user --quiet --wait --collect --pipe --unit app_solo_release_abcd -- podman run --rm img") {
-		t.Fatalf("unexpected single ReleaseRunCmd args: %v", single.Args)
+	joinedDirect := strings.Join(direct.Args, " ")
+	for _, want := range []string{
+		"run --rm -it",
+		"--uidmap 0:1:65536",
+		"--gidmap 0:1:65536",
+		"--network pasta:--no-map-gw",
+		"-e APP_ENV=prod",
+		"-e TOKEN=s3cr3t",
+		"--secret solo_DB_URL_deadbeef,type=env,target=DB_URL",
+		"-v /var/lib/sublet/apps/solo/volumes/data:/data",
+		"localhost/sublet-solo:v1 sh",
+	} {
+		if !strings.Contains(joinedDirect, want) {
+			t.Errorf("direct OneOffRunCmd missing %q: %v", want, direct.Args)
+		}
 	}
 
-	// Multi-container app binds Requires=/After= to app_<app>_net-network.service + resource caps.
-	multi := b.ReleaseRunCmd("api", "app_api_release_1234", true, "512M", "100%", []string{"run", "--rm", "img"})
-	joinedMulti := strings.Join(multi.Args, " ")
+	// Systemd-wrapped release hook (`deploy.release`) on a multi-container app.
+	hook := b.OneOffRunCmd(OneOffRunSpec{
+		App:             "api",
+		ContainerName:   "app_api_release_1234",
+		SystemdUnit:     "app_api_release_1234",
+		ClearEntrypoint: true,
+		MultiContainer:  true,
+		UIDOffset:       65537,
+		Image:           "localhost/sublet-api:v2",
+		MemLimit:        "512M",
+		CPUQuota:        "100%",
+		Env:             map[string]string{"API_KEY": "super-secret-val"},
+		CmdArgs:         []string{"sh", "-c", "./migrate"},
+	})
+	if hook.Name != "systemd-run" {
+		t.Fatalf("hook Name = %q, want systemd-run", hook.Name)
+	}
+	joinedHook := strings.Join(hook.Args, " ")
 	for _, want := range []string{
 		"--unit app_api_release_1234",
 		"Requires=app_api_net-network.service",
 		"After=app_api_net-network.service",
 		"MemoryMax=512M",
 		"CPUQuota=100%",
-		"-- podman run --rm img",
+		"-- podman run --rm --name app_api_release_1234 --entrypoint ",
+		"--network app_api_net",
 	} {
-		if !strings.Contains(joinedMulti, want) {
-			t.Errorf("multi ReleaseRunCmd missing %q: %v", want, multi.Args)
+		if !strings.Contains(joinedHook, want) {
+			t.Errorf("hook OneOffRunCmd missing %q: %v", want, hook.Args)
 		}
+	}
+
+	// RedactedArgs masks all env forms including after `--` in systemd-run.
+	redacted := strings.Join(hook.RedactedArgs(), " ")
+	if strings.Contains(redacted, "super-secret-val") || !strings.Contains(redacted, "API_KEY=[REDACTED]") {
+		t.Fatalf("RedactedArgs failed to mask systemd-run env value: %s", redacted)
+	}
+
+	execCmd := b.ExecContainerCmd("app_api_web-blue", true, []string{"sh"})
+	if execCmd.Name != "podman" || !slices.Equal(execCmd.Args, []string{"exec", "-it", "systemd-app_api_web-blue", "sh"}) {
+		t.Fatalf("unexpected ExecContainerCmd: %+v", execCmd)
+	}
+	rmCmd := b.ForceRemoveContainerCmd("app_api_release_1234")
+	if rmCmd.Name != "podman" || !slices.Equal(rmCmd.Args, []string{"rm", "-f", "app_api_release_1234"}) {
+		t.Fatalf("unexpected ForceRemoveContainerCmd: %+v", rmCmd)
+	}
+}
+
+func TestRedactedArgsFormsAndExecRunnerRedaction(t *testing.T) {
+	c := Cmd{
+		Name: "systemd-run",
+		Args: []string{
+			"--user", "--", "podman", "run",
+			"-e", "A=secret1",
+			"-eB=secret2",
+			"--env", "C=sec=ret3",
+			"--env=D=secret4",
+			"-e", "PASSTHROUGH_KEY",
+			"-extra",
+			"img",
+		},
+	}
+	got := c.RedactedArgs()
+	want := []string{
+		"--user", "--", "podman", "run",
+		"-e", "A=[REDACTED]",
+		"-eB=[REDACTED]",
+		"--env", "C=[REDACTED]",
+		"--env=D=[REDACTED]",
+		"-e", "PASSTHROUGH_KEY",
+		"-extra",
+		"img",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("RedactedArgs = %v, want %v", got, want)
+	}
+
+	// ExecRunner must never leak `-e` values in returned error strings.
+	var r ExecRunner
+	_, err := r.Run(t.Context(), Cmd{
+		Name: "sh",
+		Args: []string{"-c", "exit 3", "-e", "DB_PASS=never-leak-this"},
+	})
+	if err == nil {
+		t.Fatal("expected error from sh exit 3")
+	}
+	if strings.Contains(err.Error(), "never-leak-this") {
+		t.Fatalf("ExecRunner leaked env value in error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "DB_PASS=[REDACTED]") {
+		t.Fatalf("expected redacted placeholder in error: %v", err)
 	}
 }

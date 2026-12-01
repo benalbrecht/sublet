@@ -175,7 +175,7 @@ healthcheck = "/healthz"
 
 	// Build & deploy v1 (blue).
 	imgV1, stageV1 := buildAndStage(t, subletBin, app, "v1", srcDir)
-	runAs(t, "sublet-runtime", manifestFor("v1"), subletBin, "_server", "deploy", "--stage", stageV1, "--image", imgV1, "--git-sha", "v1")
+	runAs(t, "sublet-runtime", manifestFor("v1"), subletBin, "_server", "deploy", "--app", app, "--stage", stageV1, "--image", imgV1, "--git-sha", "v1")
 	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV1)
 
 	client := traefikClient(host)
@@ -226,7 +226,7 @@ healthcheck = "/healthz"
 	})
 
 	imgV2, stageV2 := buildAndStage(t, subletBin, app, "v2", srcDir)
-	runAs(t, "sublet-runtime", manifestFor("v2"), subletBin, "_server", "deploy", "--stage", stageV2, "--image", imgV2, "--git-sha", "v2")
+	runAs(t, "sublet-runtime", manifestFor("v2"), subletBin, "_server", "deploy", "--app", app, "--stage", stageV2, "--image", imgV2, "--git-sha", "v2")
 	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV2)
 	time.Sleep(150 * time.Millisecond)
 	probing.Store(false)
@@ -295,12 +295,12 @@ volumes = ["data:/data"]
 	}
 
 	imgV1, stageV1 := buildAndStage(t, subletBin, app, "v1", srcDir)
-	runAs(t, "sublet-runtime", manifestFor("v1"), subletBin, "_server", "deploy", "--stage", stageV1, "--image", imgV1)
+	runAs(t, "sublet-runtime", manifestFor("v1"), subletBin, "_server", "deploy", "--app", app, "--stage", stageV1, "--image", imgV1)
 	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV1)
 
 	// Redeploy v2 and verify non-root UID 1000 reads persisted marker written by v1.
 	imgV2, stageV2 := buildAndStage(t, subletBin, app, "v2", srcDir)
-	runAs(t, "sublet-runtime", manifestFor("v2"), subletBin, "_server", "deploy", "--stage", stageV2, "--image", imgV2)
+	runAs(t, "sublet-runtime", manifestFor("v2"), subletBin, "_server", "deploy", "--app", app, "--stage", stageV2, "--image", imgV2)
 	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV2)
 
 	client := traefikClient(host)
@@ -367,13 +367,13 @@ healthcheck = "/healthz"
 
 	runAs(t, "sublet-runtime", "", subletBin, "secret", "set", app, "API_KEY=secret-one")
 	imgV1, stageV1 := buildAndStage(t, subletBin, app, "v1", srcDir)
-	runAs(t, "sublet-runtime", manifestRaw, subletBin, "_server", "deploy", "--stage", stageV1, "--image", imgV1)
+	runAs(t, "sublet-runtime", manifestRaw, subletBin, "_server", "deploy", "--app", app, "--stage", stageV1, "--image", imgV1)
 	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV1)
 
 	// Rotate secret and deploy v2.
 	runAs(t, "sublet-runtime", "", subletBin, "secret", "set", app, "API_KEY=secret-two")
 	imgV2, stageV2 := buildAndStage(t, subletBin, app, "v2", srcDir)
-	runAs(t, "sublet-runtime", manifestRaw, subletBin, "_server", "deploy", "--stage", stageV2, "--image", imgV2)
+	runAs(t, "sublet-runtime", manifestRaw, subletBin, "_server", "deploy", "--app", app, "--stage", stageV2, "--image", imgV2)
 	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV2)
 
 	client := traefikClient(host)
@@ -434,11 +434,11 @@ func main() {
 	}
 
 	imgV1, stageV1 := buildAndStage(t, subletBin, app, "v1", srcDir)
-	runAs(t, "sublet-runtime", manifestFor("v1"), subletBin, "_server", "deploy", "--stage", stageV1, "--image", imgV1, "--git-sha", "v1")
+	runAs(t, "sublet-runtime", manifestFor("v1"), subletBin, "_server", "deploy", "--app", app, "--stage", stageV1, "--image", imgV1, "--git-sha", "v1")
 	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV1)
 
 	imgV2, stageV2 := buildAndStage(t, subletBin, app, "v2", srcDir)
-	runAs(t, "sublet-runtime", manifestFor("v2"), subletBin, "_server", "deploy", "--stage", stageV2, "--image", imgV2, "--git-sha", "v2")
+	runAs(t, "sublet-runtime", manifestFor("v2"), subletBin, "_server", "deploy", "--app", app, "--stage", stageV2, "--image", imgV2, "--git-sha", "v2")
 	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV2)
 
 	client := traefikClient(host)

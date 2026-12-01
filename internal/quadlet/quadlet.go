@@ -159,7 +159,8 @@ func LogFiles(m *manifest.Manifest, slot state.Slot) []string {
 }
 
 // NetworkUnitFile returns the Quadlet filename for a multi-container app's network.
-func NetworkUnitFile(app string) string { return fmt.Sprintf("app_%s_net.network", app) }
+func NetworkUnitFile(app string) string    { return fmt.Sprintf("app_%s_net.network", app) }
+func NetworkServiceName(app string) string { return fmt.Sprintf("app_%s_net-network.service", app) }
 
 // EgressUnitFile returns the Quadlet filename for an app's egress sidecar container.
 func EgressUnitFile(app string) string { return fmt.Sprintf("app_%s_egress.container", app) }
@@ -1016,6 +1017,21 @@ func EnableAppAutostart(unitDir, app string, activeSlot state.Slot) (bool, error
 func DisableAppAutostart(unitDir, app string) (bool, error) {
 	return updateAppAutostart(unitDir, app, false, func(u UnitMeta) bool {
 		return u.Role == "web" || u.Role == "addon" || u.Role == "egress" || u.Role == "worker"
+	})
+}
+
+// DisableUnitAutostart strips `[Install]` from a single `.container` Quadlet unit file
+// on disk (used right after SaveMeta to demote an old blue/green web slot before drain).
+func DisableUnitAutostart(unitDir, filename string) (bool, error) {
+	if !strings.HasSuffix(filename, ".container") {
+		return false, nil
+	}
+	u, ok := ParseUnitFile(filename)
+	if !ok {
+		return false, fmt.Errorf("invalid quadlet unit filename %q", filename)
+	}
+	return updateAppAutostart(unitDir, u.App, false, func(meta UnitMeta) bool {
+		return meta.Role == u.Role && meta.Name == u.Name
 	})
 }
 

@@ -220,3 +220,116 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 		t.Fatalf("expected error on unknown tool, got %+v", unkRes)
 	}
 }
+
+type funcRunner func(cmd backend.Cmd) (backend.Result, error)
+
+func (f funcRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, error) {
+	return f(cmd)
+}
+
+func TestMCPRollbackRunReleaseHookAndPostCommitWarning(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := state.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	tw, err := traefik.Open(filepath.Join(baseDir, "traefik", "apps.d"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tw.Close() })
+	tel, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tel.Close() })
+
+	sawRelease := false
+	failDrain := false
+	fr := funcRunner(func(cmd backend.Cmd) (backend.Result, error) {
+		joined := cmd.Name + " " + strings.Join(cmd.Args, " ")
+		if cmd.Name == "systemd-run" && strings.Contains(joined, "app_demo_release_") {
+			sawRelease = true
+		}
+		if failDrain && cmd.Name == "systemctl" && strings.Contains(joined, "stop app_demo_web-") {
+			return backend.Result{}, io.ErrUnexpectedEOF
+		}
+		return backend.Result{}, nil
+	})
+
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir(), Runner: fr})
+	eng := &deploy.Engine{
+		Store:        store,
+		Traefik:      tw,
+		Telemetry:    tel,
+		Backend:      b,
+		Runner:       fr,
+		Secrets:      secrets.NewManager(b, fr),
+		HTTPClient:   &http.Client{Transport: okRoundTripper{}},
+		PollInterval: 2 * time.Millisecond,
+		CutoverDelay: -1,
+	}
+	raw := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[deploy]\nrelease = \"migrate\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), deploy.Request{ManifestRaw: raw, Image: "localhost/sublet-demo:v1", LocalImage: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Deploy(t.Context(), deploy.Request{ManifestRaw: raw, Image: "localhost/sublet-demo:v2", LocalImage: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{Version: "0.2.0-test", BaseDir: baseDir, Engine: eng}
+	srvIn, cliOut := io.Pipe()
+	cliIn, srvOut := io.Pipe()
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = srv.ServeStdio(t.Context(), srvIn, srvOut)
+	}()
+	t.Cleanup(func() {
+		_ = cliOut.Close()
+		_ = cliIn.Close()
+		<-srvDone
+	})
+
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(t.Context(), &sdkmcp.IOTransport{Reader: cliIn, Writer: cliOut}, nil)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	// Default sublet_rollback skips deploy.release.
+	sawRelease = false
+	res, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{
+		Name:      "sublet_rollback",
+		Arguments: map[string]any{"app": "demo"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("default sublet_rollback failed: err=%v res=%+v", err, res)
+	}
+	if sawRelease {
+		t.Fatal("default sublet_rollback unexpectedly ran deploy.release")
+	}
+
+	// sublet_rollback with run_release_hook=true AND drain failure -> runs hook AND returns IsError=true with JSON Result!
+	sawRelease = false
+	failDrain = true
+	resWarn, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{
+		Name:      "sublet_rollback",
+		Arguments: map[string]any{"app": "demo", "run_release_hook": true},
+	})
+	if err != nil {
+		t.Fatalf("CallTool transport error: %v", err)
+	}
+	if !sawRelease {
+		t.Fatal("expected run_release_hook=true to execute deploy.release")
+	}
+	if !resWarn.IsError {
+		t.Fatalf("expected IsError=true on PostCommitWarningError, got %+v", resWarn)
+	}
+	body := firstText(t, resWarn)
+	if !strings.Contains(body, `"WarningStage":"drain"`) || !strings.Contains(body, `"ActiveSlot"`) {
+		t.Fatalf("expected JSON Result with warning_stage in MCP error body, got:\n%s", body)
+	}
+}

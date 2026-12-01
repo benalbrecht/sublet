@@ -316,6 +316,24 @@ func PullStagedImage(ctx context.Context, b backend.Backend, runner backend.Runn
 	return time.Since(start).Milliseconds(), nil
 }
 
+// PullImage pulls a remote OCI image into the target backend's Podman storage.
+func PullImage(ctx context.Context, b backend.Backend, runner backend.Runner, image string) error {
+	if err := ValidateImageRef(image); err != nil {
+		return err
+	}
+	if runner == nil {
+		runner = backend.ExecRunner{}
+	}
+	if _, err := runner.Run(ctx, backend.Cmd{
+		Name: "podman",
+		Args: []string{"pull", "-q", "--", image},
+		Env:  b.Systemd().Env,
+	}); err != nil {
+		return fmt.Errorf("pull image %q: %w", image, err)
+	}
+	return nil
+}
+
 // InspectImageUser inspects an image's Config.User via `podman image inspect` and parses
 // numeric uid/gid pairs for volume ownership (defaulting to 0:0 if unset or non-numeric).
 func InspectImageUser(ctx context.Context, b backend.Backend, runner backend.Runner, image string) (uid, gid int, err error) {
