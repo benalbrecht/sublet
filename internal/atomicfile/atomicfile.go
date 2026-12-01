@@ -8,10 +8,28 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"testing"
 	"time"
 )
 
-var tmpSeq atomic.Uint64
+var (
+	tmpSeq             atomic.Uint64
+	skipSyncForTesting atomic.Bool
+)
+
+// SetSkipSyncForTesting toggles fsync skipping inside Write during high-iteration
+// tests (such as Hegel stateful suites). It is a no-op outside `go test` binaries
+// (guarded by testing.Testing()) and restores the previous value via tb.Cleanup.
+func SetSkipSyncForTesting(tb testing.TB, skip bool) {
+	tb.Helper()
+	if !testing.Testing() {
+		return
+	}
+	prev := skipSyncForTesting.Swap(skip)
+	tb.Cleanup(func() {
+		skipSyncForTesting.Store(prev)
+	})
+}
 
 // Write atomically writes data to relPath inside root with exact permissions mode.
 // Temporary files use a dot-prefixed, PID + monotonic-counter name so concurrent
@@ -50,9 +68,11 @@ func Write(root *os.Root, relPath string, data []byte, mode os.FileMode) error {
 		_ = f.Close()
 		return fmt.Errorf("chmod temp %q: %w", tmpPath, err)
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("sync temp %q: %w", tmpPath, err)
+	if !testing.Testing() || !skipSyncForTesting.Load() {
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("sync temp %q: %w", tmpPath, err)
+		}
 	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close temp %q: %w", tmpPath, err)

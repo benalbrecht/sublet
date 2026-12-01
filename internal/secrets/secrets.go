@@ -3,7 +3,9 @@ package secrets
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,6 +18,10 @@ import (
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/validate"
 )
+
+// DigestLabel is the Podman secret label storing the full domain-separated SHA-256
+// hex digest of (app, key, value) so existing secrets are verified before reuse.
+const DigestLabel = "sublet.digest"
 
 // SecretValue wraps a sensitive secret value so fmt, slog, and JSON marshaling
 // automatically redact it instead of accidentally leaking plaintext.
@@ -62,8 +68,22 @@ func NewManager(b backend.Backend, r backend.Runner) *Manager {
 	return &Manager{backend: b, runner: r}
 }
 
-// VersionedName computes the deterministic content-addressed podman secret name
-// "<app>_<KEY>_<8-char-sha256>" so blue/green cutovers never mutate running containers.
+// secretDigest computes the domain-separated SHA-256 digest of (app, key, value)
+// so neither meta.toml nor `podman secret ls` exposes an unsalted cross-app value oracle.
+func secretDigest(app, key string, value SecretValue) [32]byte {
+	h := sha256.New()
+	h.Write([]byte(app))
+	h.Write([]byte{0})
+	h.Write([]byte(key))
+	h.Write([]byte{0})
+	h.Write([]byte(value.Reveal()))
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+// VersionedName computes the deterministic, domain-separated content-addressed podman secret name
+// "<app>_<KEY>_<16-hex-sha256>" so blue/green cutovers never mutate running containers.
 func VersionedName(app, key string, value SecretValue) (string, error) {
 	if err := validate.AppName(app); err != nil {
 		return "", err
@@ -71,8 +91,8 @@ func VersionedName(app, key string, value SecretValue) (string, error) {
 	if err := validate.EnvKey(key); err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256([]byte(value.Reveal()))
-	short := hex.EncodeToString(sum[:4])
+	sum := secretDigest(app, key, value)
+	short := hex.EncodeToString(sum[:8])
 	return fmt.Sprintf("%s_%s_%s", app, key, short), nil
 }
 
@@ -83,18 +103,25 @@ func (m *Manager) Set(ctx context.Context, meta *state.Meta, key string, value S
 	if err != nil {
 		return "", "", err
 	}
+	sum := secretDigest(meta.App, key, value)
+	wantDigest := hex.EncodeToString(sum[:])
 	prevName = meta.ActiveSecrets[key]
 	env := m.backend.Systemd().Env
 
-	// Always verify the secret exists in Podman (repairs if manually deleted while still in meta.toml).
+	// Always verify the secret exists in Podman (repairs if manually deleted while still in meta.toml),
+	// and fail closed if an existing secret lacks a matching sublet.digest label.
 	if _, existsErr := m.runner.Run(ctx, backend.Cmd{
 		Name: "podman",
 		Args: []string{"secret", "exists", newName},
 		Env:  env,
-	}); existsErr != nil {
+	}); existsErr == nil {
+		if err := m.verifyExistingDigest(ctx, env, newName, wantDigest); err != nil {
+			return "", "", err
+		}
+	} else {
 		if _, err := m.runner.Run(ctx, backend.Cmd{
 			Name:  "podman",
-			Args:  []string{"secret", "create", newName, "-"},
+			Args:  []string{"secret", "create", "--label", DigestLabel + "=" + wantDigest, newName, "-"},
 			Env:   env,
 			Stdin: strings.NewReader(value.Reveal()),
 		}); err != nil {
@@ -115,6 +142,38 @@ func (m *Manager) Set(ctx context.Context, meta *state.Meta, key string, value S
 	meta.ActiveSecrets[key] = newName
 	meta.SecretUpdated[key] = time.Now().UTC().Format(time.RFC3339)
 	return newName, prevName, nil
+}
+
+type secretInspectEntry struct {
+	Spec struct {
+		Labels map[string]string `json:"Labels"`
+	} `json:"Spec"`
+}
+
+func (m *Manager) verifyExistingDigest(ctx context.Context, env []string, name, wantDigest string) error {
+	res, err := m.runner.Run(ctx, backend.Cmd{
+		Name: "podman",
+		Args: []string{"secret", "inspect", name},
+		Env:  env,
+	})
+	if err != nil {
+		return fmt.Errorf("inspect existing podman secret %q: %w", name, err)
+	}
+	var entries []secretInspectEntry
+	if err := json.Unmarshal([]byte(res.Stdout), &entries); err != nil {
+		return fmt.Errorf("parse podman secret inspect for %q: %w", name, err)
+	}
+	if len(entries) != 1 {
+		return fmt.Errorf("unexpected podman secret inspect result count (%d) for %q", len(entries), name)
+	}
+	got := entries[0].Spec.Labels[DigestLabel]
+	if got == "" {
+		return fmt.Errorf("existing podman secret %q is missing required %s label", name, DigestLabel)
+	}
+	if subtle.ConstantTimeCompare([]byte(got), []byte(wantDigest)) != 1 {
+		return fmt.Errorf("existing podman secret %q failed %s verification", name, DigestLabel)
+	}
+	return nil
 }
 
 // Unset removes key from meta.ActiveSecrets and returns the old versioned secret name for post-drain pruning.

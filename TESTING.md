@@ -55,51 +55,56 @@ Must remain 100% deterministic, race-clean (`-race`), and runnable on macOS with
 
 > **Hegel vs. regression tests:** Don't duplicate high-probability branches or single-step inputs that Hegel already hits on every run. Add a small deterministic regression test (or pin the reproduction blob) only for **rare multi-step bug chains** that 40 random draws might miss in CI — it guarantees 100% determinism and documents why subtle recovery guards exist.
 
-- **`internal/validate`**: Rejects path traversal (`..`, `/`, `\x00`), leading `-`, uppercase/invalid app names, newline/YAML/INI injection in domains, env keys, and volume specs. Includes Hegel property tests (`validate_hegel_test.go`) verifying generated valid identifiers, safety invariants on arbitrary Unicode inputs, and prefix-disjoint app secret namespaces.
+- **`internal/validate`**: Rejects path traversal (`..`, `/`, `\x00`), leading `-`, uppercase/invalid app names, newline/YAML/INI injection in domains, env keys, and volume specs. Includes Hegel property tests (`validate_hegel_test.go`) verifying generated valid identifiers and safety invariants on arbitrary Unicode inputs.
 - **`internal/manifest`**: Parses minimal single-container and full multi-container `sublet.toml`, applies defaults (`blue-green`, `30s` timeouts), parses `:uid=U,gid=G` volume overrides, rejects invalid manifests.
 - **`internal/state`**:
-  - Exercises `*os.Root` sandboxing against traversal attempts.
+  - Exercises `*os.Root` sandboxing against traversal attempts, canonical release ring (`meta.Releases`, `meta.ActiveReleaseID`), two-phase domain lease claims, and `StatusPurging` admission guards.
   - Concurrency test (`-race`): multiple goroutines concurrently allocating and purging apps against `.alloc.lock` must receive strictly unique `(id, uid_offset, port_a, port_b)` tuples and keep `/var/lib/sublet/egress/uidmap.json` consistent with `ListApps()`.
   - Monotonic ID cursor wraparound (`1..1000`), decoupled `PortA`/`PortB` bind-probe skipping occupied loopback ports, atomic `meta.toml` read/write, and release snapshot retention.
-  - Hegel stateful model test (`state_hegel_test.go`) driving multi-app allocation, volume creation, metadata updates, purges, and manifest saves while asserting disjoint IDs, non-overlapping 65k UID slices, disjoint port pairs, sorted `ListApps()` parity, and live `uidmap.json` consistency.
+  - Hegel stateful model test (`state_hegel_test.go`) driving multi-app allocation, domain lease claims/aborts, volume creation, release commits, purges, and metadata updates while asserting disjoint IDs, non-overlapping 65k UID slices, disjoint port pairs, zero leaked pending domain claims, canonical release order, sorted `ListApps()` parity, and live `uidmap.json` consistency.
 - **`internal/egress`**:
-  - Strict `egress.toml` parsing/conflict validation (including cloud metadata & Traefik admin API target blocking) and connect-time `net.Dialer.Control` SSRF checks.
-  - Pure-stdlib TLS `ClientHello` SNI peeking (TLS 1.2/1.3, fragmented writes, wire-level trailing-dot rejection, missing SNI, plaintext, oversized garbage).
-  - `UIDResolver` subuid-bounds/overlap validation and same-tick equal-size UID reuse regression test (inode check prevents stale-cache impersonation).
+  - Strict `egress.toml` parsing/conflict validation with typed `TargetSpec` (IP vs loopback vs DNS host), cloud metadata & Traefik admin API blocking, and connect-time `net.Dialer.Control` SSRF checks.
+  - Pure-stdlib TLS `ClientHello` SNI peeking (TLS 1.2/1.3, fragmented writes, wire-level trailing-dot rejection, missing SNI, plaintext, oversized garbage) plus pre-peek `SO_PEERCRED` admission and global connection cap (`maxGlobalConns`).
+  - `UIDResolver` subuid-bounds/overlap validation and same-tick equal-size UID reuse regression test (inode check prevents stale-cache impersonation) plus Hegel property tests (`egress_hegel_test.go`).
   - End-to-end UDS daemon tests (`-race`): TLS SNI + raw TCP forwarding, `SO_PEERCRED` denial, per-app connection limits, `sd_notify` (`READY=1`/`RELOADING=1`/`MONOTONIC_USEC=`), two-phase atomic reload preserving policy on error, active-session revocation (including concurrent attach/revoke race), and preserved socket-directory survival across `Shutdown()`.
-- **`internal/backend`**: Verifies `RootlessBackend` generates `--user` systemd commands with `XDG_RUNTIME_DIR` + `DBUS_SESSION_BUS_ADDRESS`, `podman unshare chown <offset+uid>:<offset+gid>`, `pasta:--no-map-gw` vs `app_<app>_net.network`, and build `systemd-run --user --scope` args.
-- **`internal/secrets`**: Verifies deterministic versioned names (`<app>_<KEY>_<hash>`), ensures `List()` never leaks secret values, and verifies `PruneUnused` only removes unreferenced secret versions.
-- **`internal/quadlet`**: Golden assertions for single-container, multi-container, and egress-sidecar Quadlets (`Pull=never`, `Rootfs=`, `ReadOnly=true`, `UIDMap=`, `GIDMap=`, `NoNewPrivileges=true`, `Options=isolate=strict`, preserved per-socket directory mounts, addon/egress alias conflict rejection, `Wants=`/`After=` egress & addons, `PartOf=` workers, active-only `[Install]`) plus stale unit pruning and `ReadAllTargetUnits` snapshots.
+- **`internal/backend`**: Verifies `RootlessBackend` generates `--user` systemd commands with `XDG_RUNTIME_DIR` + `DBUS_SESSION_BUS_ADDRESS`, `podman unshare chown <offset+uid>:<offset+gid>`, `pasta:--no-map-gw` vs `app_<app>_net.network`, `RunReleaseHook`, `ExecContainer`, `RunOneOff`, and build `systemd-run --user --scope` args.
+- **`internal/secrets`**: Verifies 16-hex domain-separated versioned names (`sha256(app + "\x00" + key + "\x00" + value)`), strict `sublet.digest` label verification on `podman secret exists` hits (failing closed on missing or mismatched labels), non-leaking `List()` and error redaction, and Hegel property tests (`secrets_hegel_test.go`) executing `PruneUnused` across arbitrary validated app names.
+- **`internal/prune`**: Verifies builder stage/container/image pruning and fail-closed runtime keep-set construction (skipping `os.ErrNotExist`/`ErrAppPurging` apps while aborting image deletion on unreadable or corrupt app/release metadata).
+- **`internal/hostsync` & `internal/probe`**: Verifies canonical `nftables` `table inet sublet_egress` rendering/sync (matching `packaging/nftables/sublet-egress.nft.tmpl` and `doctor` expectations) and hardened `_egress-probe` error classification.
+- **`internal/sshclient`**: Verifies `ControlMaster` directory ownership/mode/symlink verification via `os.Lstat`, private `0700` fallback directory creation, target validation, and `rsync` quoting/ignore handling.
+- **`internal/quadlet`**: Golden assertions for single-container, multi-container, and egress-sidecar Quadlets (`Pull=never`, `Rootfs=`, `ReadOnly=true`, `UIDMap=`, `GIDMap=`, `NoNewPrivileges=true`, `Options=isolate=strict`, preserved per-socket directory mounts, addon/egress alias conflict rejection, `Wants=`/`After=` egress & addons, decoupled worker/cron units without `PartOf=web`, active-only `[Install]`) plus stale unit pruning and `ReadAllTargetUnits` snapshots.
 - **`internal/traefik`**: Verifies atomic `0640` YAML writes under `*os.Root`, upstream switching, `sublet-internal` + per-app `tls.options` (`snicheck` 421) for `internal_egress = true` apps, `recreate` retry middleware, `max_body_size` buffering middleware, and `503` maintenance mode.
-- **`internal/deploy`**: Uses real `httptest.Server` healthcheck endpoints + a fake `Runner`:
-  - Healthy blue/green cutover switches Traefik, stops/drains old slot, removes old slot `.container` unit (reboot safety), prunes superseded secret versions, leaves unchanged egress sidecars running (zero-drop), and flips `active_slot`.
-  - Failing healthcheck aborts cleanly via transactional unit-snapshot rollback (cleaning up newly added egress/network units or restoring prior egress units) and leaves Traefik and active slot untouched.
-  - `recreate` strategy writes retry middleware, bounces single slot, restores previous release on `auto_rollback = true`, and removes all auto-booting units (including egress) on `auto_rollback = false` (`StatusFailed`).
-  - Concurrent egress `Deploy` + `Remove --purge-data` lock-ordering regression test (proving zero AB-BA deadlock) and deployed-topology `sublet run` check.
-  - Hegel stateful model test (`deploy_hegel_test.go`) driving multi-step secret rotations/unsets, `blue-green` ↔ `recreate` strategy switches, addon/worker/cron/volume/release-hook combinations, and fault injection (healthcheck, release hook, web start failures) while asserting reboot-safe single-slot Quadlets, Traefik port consistency, zero leaked secret values, and post-deploy secret pruning.
+- **`internal/deploy`**: Uses real `httptest.Server` healthcheck endpoints + a fake `Runner` (with test-only `f.Sync()` bypass in high-iteration deploy/Hegel tests while `atomicfile_test.go`, `telemetry_test.go`, and `state_test.go` exercise real `f.Sync()`):
+  - Healthy blue/green cutover switches Traefik, stops/drains old slot (retaining old unit without `[Install]` + warning on drain failure so secrets stay protected), removes old slot `.container` unit (reboot safety), prunes superseded secret versions, leaves unchanged egress sidecars running (zero-drop), and flips `active_slot`.
+  - Failing healthcheck or `SaveMeta` failure aborts cleanly via transactional unit-snapshot rollback and domain-lease release, leaving Traefik and active slot untouched.
+  - Exclusive `recreate` strategy stops old web, workers, and cron before running `deploy.release`, writes retry middleware, bounces single slot, restores previous release on `auto_rollback = true`, and removes auto-booting units on `auto_rollback = false` (`StatusFailed`).
+  - `Rollback` skips `deploy.release` by default (`--run-release-hook` opt-in) and re-claims target release domains cleanly.
+  - `EnsureAppNetwork` detects and repairs `RemainAfterExit=yes` network drift (`podman network exists`).
+  - Hegel stateful model test (`deploy_hegel_test.go`, 40 cases) driving multi-step secret rotations/unsets, `blue-green` ↔ `recreate` strategy switches, addon/worker/cron/volume/release-hook combinations, and fault injection (healthcheck, release hook, web start, worker restart, drain, network drift).
 - **`internal/archtest` & `internal/doctor`**: Enforces backend boundary, `*os.Root` sandboxing, lifecycle state-machine boundary, control-plane vs. app port-range disjointness (`17443`/`18000` outside `18002..20001`), and local `egress.toml` permissions, daemon status, missing `sublet-internal` entrypoint, and `:443` fronting warnings.
 
 ---
 
 ## 4. Tier 2: Linux Podman, Quadlet & Traefik Integration Tests (`-tags=podman`)
 
-Planned for v0.1 Linux verification on Debian 13:
-1. **Zero-copy UID shifting**: Deploy two apps sharing a base image; verify `overlay` storage size does not duplicate image layers and both containers run under distinct host subuids.
-2. **Hitless blue/green switch**: Sustain concurrent HTTP + WebSocket connections through live Traefik v3 (`User=sublet-ingress`) while running `sublet deploy <app>`; assert **0 failed HTTP requests** and existing WebSockets on another app remain unbroken.
-3. **Reboot-safe active slot**: Assert only one `app_<app>_web-<slot>.container` exists in `~/.config/containers/systemd/` after deploy completes.
-4. **Non-root image volumes**: Deploy a `USER 1000` container with a bind volume; verify auto-detected `offset+1000` ownership allows writes across restarts.
-5. **Blue/green secret rotation**: Rotate a secret while serving traffic; verify old slot stays intact during drain, new slot receives new value, and old secret version is pruned afterward.
+Verified live on Debian 13 (`test/podman/podman_test.go` + `-tags=client_e2e`):
+1. **Zero-copy UID shifting & host subuid verification**: Deploys two apps sharing a base image; verifies `fuse-overlayfs` storage does not duplicate image layers and both containers run under distinct host subuids.
+2. **Hitless blue/green switch & untouched sibling WebSocket**: Sustains concurrent HTTP requests (25ms poll) plus a live WebSocket on an untouched sibling app through live Traefik v3 (`User=sublet-ingress`) while running `sublet deploy <app>`; asserts **0 failed HTTP requests** and unbroken sibling WebSocket.
+3. **Reboot-safe active slot**: Asserts only one `app_<app>_web-<slot>.container` exists in `~/.config/containers/systemd/` after deploy completes.
+4. **Non-root image volumes**: Deploys a `USER 1000` container with a bind volume; verifies auto-detected `offset+1000` ownership allows writes across restarts.
+5. **Blue/green secret rotation, rollback, maintenance, stop/start**: Rotates versioned secrets (`16-hex` domain-separated + `sublet.digest`), verifies old secret pruning, rollback, `503` maintenance toggle, and stop/start restoration.
 
 ---
 
 ## 5. Tier 3: Isolation, SSRF & Crash-Recovery Tests (`-tags=isolation`)
 
-Planned for v0.1 Linux security verification on Debian 13:
-1. **Cross-app filesystem isolation**: Container root in `app2` cannot read `0600` files in `app1`'s volume.
+Verified live on Debian 13 (`test/isolation/isolation_test.go` + `egress_isolation_test.go`):
+1. **Cross-app filesystem isolation**: Container root in `app2` receives `EACCES` on `0600` files in `app1`'s volume.
 2. **Loopback & gateway SSRF isolation**: Neither single-container (`pasta:--no-map-gw`) nor multi-container (`isolate=strict`) apps can connect to another app's `127.0.0.1:<port>`, host `127.0.0.1` services, or `169.254.1.2:22` (host SSH / `0.0.0.0` listeners).
-3. **Cross-bridge & LAN egress isolation**: `app1` on `app_app1_net` cannot reach `app2`'s bridge IP or RFC1918 LAN targets, while same-app DNS, host DNS `:53`, external internet, and `sublet-runtime` healthchecks to `127.0.0.1:<port>` succeed.
-4. **Traefik privilege separation**: Verify `sublet-ingress` can read `/var/lib/sublet/traefik/apps.d/*.yml` (`0640`) and cannot read `/var/lib/sublet/apps/` or `~sublet-runtime/.local/share/containers/storage/secrets/`.
+3. **4-app cross-bridge & LAN egress isolation**: Deploys 4 `isolate=strict` apps and verifies pairwise cross-bridge isolation, RFC1918 + IPv6 ULA/link-local blocking, live `nft -n list table inet sublet_egress` reject packet counter increment, and working same-app DNS + host DNS `:53` + `sublet-runtime` healthchecks.
+4. **Privilege separation (`sublet-ingress` & `sublet-stats`)**: Verifies `sublet-ingress` can read `/var/lib/sublet/traefik/apps.d/*.yml` (`0640`) and cannot read `/var/lib/sublet/apps/` or `sublet-runtime` secrets; verifies `sublet-stats` runs in its fail-closed mount namespace with access only to `/var/lib/sublet/telemetry`, `/sys/fs/cgroup`, and `/var/lib/sublet/telemetry/stats`.
 5. **Per-app SNI-allowlisted UDS egress & anti-fronting (`egress_isolation_test.go`)**:
+   - Fail-closed assertions (never skips silently when `sublet-egress.service` or `127.0.0.1:17443` is missing).
    - Authorized app reaches allowed TLS SNI service and raw TCP service through its read-only egress sidecar + `sublet-egress.service`, while direct LAN IP dials remain blocked by `nftables` and `aardvark-dns` leaks no upstream `AAAA` records.
    - Restarting `sublet-egress.service` without touching the app leaves egress working immediately (verifying preserved per-socket directory mounts + `RuntimeDirectoryPreserve=yes`).
    - Disallowed SNI is rejected; unauthorized sibling UID slice connecting directly to `/run/sublet-egress/sni/sni.sock` is rejected by kernel `SO_PEERCRED`; `sublet-builder` and `sublet-ingress` cannot read `0640` `/etc/sublet/egress.toml`.
@@ -110,22 +115,22 @@ Planned for v0.1 Linux security verification on Debian 13:
 
 ## 6. Overnight Tier 2/3 Hegel Soak Suite ("Mini-Jepsen", `-tags=podman,soak`)
 
-Because Sublet is a single-host PaaS with a ~0.5–2s deploy loop, an overnight soak run on the Debian 13 VM can exercise thousands of real Podman/Quadlet/Traefik lifecycle transitions. Rather than using Jepsen itself (built for multi-node distributed consensus and linearizability in Clojure/JVM), Sublet adopts Jepsen's **Generator + Nemesis + Checker** pattern directly in Go + `hegel.dev/go/hegel` under `test/soak/`, reusing the same Go types and Tier 1 stateful model against the real `RootlessBackend` and live Traefik v3.
+Because Sublet is a single-host PaaS with a ~0.5–2s deploy loop, an overnight soak run on the Debian 13 VM exercises real Podman/Quadlet/Traefik lifecycle transitions continuously. Sublet adopts Jepsen's **Generator + Nemesis + Checker** pattern directly in Go + `hegel.dev/go/hegel` under `test/soak/`, with two entrypoints: `TestSoakHegelLifecycle` (stateful Hegel shrinking) and `TestSoakChaosDuration` (wall-clock duration soak).
 
 ### Architecture
-- **Generator (`hegel.RunStateful`):** Drives stateful 5–15 step sequences across 2–3 `soak-*` apps combining `deploy` (`blue-green` and `recreate`), `rollback`, `secret set|unset`, `maintenance on|off`, `stop`/`start`, `sublet _prune`, `rm`, and **concurrent contention bursts** (firing overlapping same-app or sibling-app operations simultaneously to stress `flock` and `.alloc.lock` under live Podman/systemd).
-- **Nemesis (fault injector):** Randomly `SIGKILL`s a candidate container, aborts `sublet _server` mid-deploy or `sublet _prune` mid-GC, triggers `systemctl --user daemon-reload`, injects healthcheck or `deploy.release` failures, or restarts Traefik.
-- **Checker (invariants + live prober):**
-  - **Live hitless cutover:** Background HTTP + WebSocket prober asserts **0 HTTP 5xx** on `blue-green` cutovers and **0 dropped WebSockets** on untouched sibling apps.
+- **Generator (`hegel.RunStateful` & `TestSoakChaosDuration`):** Drives multi-step sequences across `soak-*` apps combining `deploy` (`blue-green` and `recreate`), `rollback`, `secret set|unset`, `maintenance on|off`, `stop`/`start`, `sublet _prune`, `rm`, and **concurrent contention bursts** (overlapping same-app or sibling-app operations to stress `flock` and `.alloc.lock` under live Podman/systemd).
+- **Nemesis (fault injector):** Randomly `SIGKILL`s candidate containers, aborts `sublet _server` or `sublet _prune` mid-flight, triggers `systemctl --user daemon-reload`, injects healthcheck or `deploy.release` failures, or restarts Traefik.
+- **Checker (invariants + live probers):**
+  - **Live hitless cutover:** Background HTTP + WebSocket probers run across both `TestSoakHegelLifecycle` and `TestSoakChaosDuration`, asserting **0 HTTP 5xx** on `blue-green` cutovers and **0 dropped WebSockets** on untouched sibling apps.
   - **Crash-recovery & reboot safety:** After any aborted/failed step, `.lock` recovers cleanly, Traefik never routes to a dead port, active/rollback images survive interrupted pruning, and at most one `app_<app>_web-<slot>.container` exists on disk.
-  - **Live secret-leak sweep:** Assert sentinel secret values never appear in CLI stdout/stderr, `/var/lib/sublet/telemetry/deploys.jsonl`, Quadlet units, Traefik `apps.d/` YAML, or app k8s-file logs.
-  - **Zero-leak end-of-case sweep:** After cleaning up `soak-*` apps, assert zero leaked `podman ps -a` containers, `podman secret`s, `netavark` networks, `fuse-overlayfs` mounts, `/var/lib/sublet/oci-stage/*` dirs, Quadlet unit files, or `apps.d/` routes.
-  - **Isolation under churn (Tier 3):** After multi-app create/delete/network churn, assert `appB` still receives `EACCES` on `appA`'s volumes and remains blocked from `127.0.0.1:<appA_port>`, `169.254.1.2:22`, RFC1918 LAN, and IPv6 ULA/link-local (`fc00::/7`, `fe80::/10`), while positive DNS resolution and host healthchecks succeed.
-  - **Telemetry stability under churn (when `sublet-stats` is running):** Assert `sublet-stats.service` stays active with bounded RSS/disk, clean Parquet archival, and zero ingestion/query errors across live deploy and access-log volume.
+  - **Live secret-leak sweep:** Asserts sentinel secret values never appear in CLI stdout/stderr, `/var/lib/sublet/telemetry/deploys.jsonl`, Quadlet units, Traefik `apps.d/` YAML, or app k8s-file logs.
+  - **Zero-leak end-of-case sweep:** After cleaning up `soak-*` apps, asserts zero leaked `podman ps -a` containers, `podman secret`s, `netavark` networks, `fuse-overlayfs` mounts, `/var/lib/sublet/oci-stage/*` dirs, Quadlet unit files, or `apps.d/` routes.
+  - **Isolation under churn (Tier 3):** Periodically runs cross-app UID/volume `EACCES`, loopback/gateway SSRF, RFC1918 LAN, IPv6 ULA/link-local, and DNS `:53` checks across live churn.
+  - **Telemetry stability under churn (when `sublet-stats` is running):** Asserts `sublet-stats.service` stays active with bounded RSS/disk and zero ingestion/query errors.
 
-### Overnight Guardrails
-1. **Isolated build tag & timeout:** Gated behind `-tags=podman,soak` with a dedicated `make vm-soak` target running `go test -timeout=12h` so regular `make vm-test` stays under 2 minutes.
-2. **Pre-baked fixture images:** Build 4–5 tiny test images once up front (`ok-v1`, `ok-v2`, `nonroot-uid1000`, `fail-healthcheck`, `fail-release`, `isolation-probe`), mixing in a low probability of full `sublet-builder` → `oci-stage` builds so overnight time tests lifecycle seams rather than repeating `podman build`.
-3. **Short, bounded sequences:** 5–15 steps per Hegel test case with mandatory teardown + zero-leak verification between cases.
-4. **Failure snapshot bundles:** Deterministic state/leak/isolation bugs shrink automatically via Hegel; for rare timing races, dump a failure artifact bundle (action log, Hegel seed/blob, `meta.toml`, Quadlets, Traefik YAML, `systemctl --user list-units`) so failures are always actionable.
-5. **Disk/cgroup safety net:** Prune temporary test artifacts/logs between batches so multi-hour runs never fill the Debian VM root partition.
+### Overnight Guardrails & Local Run Ledger
+1. **Isolated build tag & timeout:** Gated behind `-tags=podman,soak` with `make vm-soak` (`SOAK_DURATION`, `SOAK_HEGEL_CASES`, `SOAK_HEGEL_STEPS`) running `go test -timeout=12h` so regular `make vm-test` stays fast.
+2. **Pre-baked fixture images:** Builds tiny test images once up front (`ok-v1`, `ok-v2`, `nonroot-uid1000`, `fail-healthcheck`, `fail-release`, `isolation-probe`), mixing in full `sublet-builder` → `oci-stage` builds so overnight time tests lifecycle seams rather than repeating `podman build`.
+3. **Failure snapshot bundles:** Deterministic bugs shrink via Hegel; timing races dump a failure artifact bundle (action log, Hegel seed/blob, `meta.toml`, Quadlets, Traefik YAML, `systemctl --user list-units`) so failures are always actionable.
+4. **Local run tracking (`.soak/history.jsonl`):** Every soak run appends a structured JSON record to `.soak/history.jsonl` (gitignored, synced back from the VM by `make vm-soak`, excluded from `make vm-sync`). Run `make soak-stats` to inspect total runs, pass rate, and cumulative soak hours.
+5. **Commit trailers for soak-found fixes:** When a fix addresses a bug uncovered by a soak run, include `Soak-Found: <run_id>` (and optional `Soak-Repro: <bundle_or_seed>`) commit trailers so `make soak-stats` and git history track regressions caught by soaking.

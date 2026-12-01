@@ -346,21 +346,24 @@ func pruneRuntimeAt(ctx context.Context, b backend.Backend, runner backend.Runne
 	protected := map[string]struct{}{}
 	secMgr := secrets.NewManager(b, runner)
 
+	var keepSetErrs []error
 	for _, meta := range apps {
 		// Acquire each app's flock to read consistent active/rollback refs and prune orphaned secrets safely.
-		_ = store.WithExistingApp(meta.App, func(tx *state.AppTx) error {
+		wErr := store.WithExistingApp(meta.App, func(tx *state.AppTx) error {
 			latest := tx.Meta()
 			if latest.ActiveImage != "" {
 				protected[latest.ActiveImage] = struct{}{}
 			}
-			if rels, err := tx.ListReleases(); err == nil {
-				for i, r := range rels {
-					if i >= keepRollbackN {
-						break
-					}
-					if r.Image != "" {
-						protected[r.Image] = struct{}{}
-					}
+			rels, rErr := tx.ListReleases()
+			if rErr != nil {
+				return fmt.Errorf("list releases for %q: %w", meta.App, rErr)
+			}
+			for i, r := range rels {
+				if i >= keepRollbackN {
+					break
+				}
+				if r.Image != "" {
+					protected[r.Image] = struct{}{}
 				}
 			}
 			if unitSecs, uErr := quadlet.ReferencedSecrets(b.Systemd().UnitDir, latest.App); uErr == nil {
@@ -370,8 +373,19 @@ func pruneRuntimeAt(ctx context.Context, b backend.Backend, runner backend.Runne
 			}
 			return nil
 		})
+		if wErr != nil {
+			if errors.Is(wErr, os.ErrNotExist) || errors.Is(wErr, state.ErrAppPurging) {
+				continue
+			}
+			keepSetErrs = append(keepSetErrs, fmt.Errorf("app %q keep-set: %w", meta.App, wErr))
+		}
 	}
 	slices.Sort(rep.PrunedSecrets)
+
+	if len(keepSetErrs) > 0 {
+		rep.DurationMS = time.Since(started).Milliseconds()
+		return rep, errors.Join(keepSetErrs...)
+	}
 
 	images, err := listSubletImages(ctx, b, runner)
 	if err != nil {

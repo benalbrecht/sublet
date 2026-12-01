@@ -94,3 +94,55 @@ func TestSyncSourceAndRun(t *testing.T) {
 		t.Errorf("rsync must skip --exclude-from when .dockerignore has '!' negation rules: %v", rr.cmds[1].Args)
 	}
 }
+
+func TestResolveControlDirVerifiesOwnershipModeAndRejectsSymlinks(t *testing.T) {
+	t.Run("safe default dir", func(t *testing.T) {
+		base := t.TempDir()
+		got := resolveControlDir(base, "", nil)
+		want := filepath.Join(base, "sublet-ssh-"+strings.TrimPrefix(filepath.Base(got), "sublet-ssh-"))
+		if got != want || !isSafeControlDir(got) {
+			t.Fatalf("resolveControlDir = %q, expected safe dir", got)
+		}
+	})
+
+	t.Run("rejects symlink and falls back to private temp dir", func(t *testing.T) {
+		base := t.TempDir()
+		target := t.TempDir()
+		planted := filepath.Join(base, filepath.Base(resolveControlDir(t.TempDir(), "", nil)))
+		if err := os.Symlink(target, planted); err != nil {
+			t.Fatal(err)
+		}
+		got := resolveControlDir(base, "", nil)
+		if got == planted || got == target || got == os.TempDir() {
+			t.Fatalf("resolveControlDir accepted symlink or raw TempDir: %q", got)
+		}
+		if !isSafeControlDir(got) {
+			t.Fatalf("fallback control dir %q is not a safe 0700 dir", got)
+		}
+		if !strings.HasPrefix(filepath.Base(got), "sublet-ssh-") {
+			t.Fatalf("unexpected fallback dir name: %q", got)
+		}
+	})
+
+	t.Run("rejects world-readable dir and unsafe XDG", func(t *testing.T) {
+		base := t.TempDir()
+		badXDG := filepath.Join(base, "xdg")
+		if err := os.Mkdir(badXDG, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(badXDG, 0o755)
+		badShort := filepath.Join(base, filepath.Base(resolveControlDir(t.TempDir(), "", nil)))
+		if err := os.Mkdir(badShort, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(badShort, 0o755)
+
+		got := resolveControlDir(base, badXDG, nil)
+		if got == badXDG || got == badShort || got == os.TempDir() {
+			t.Fatalf("resolveControlDir accepted unsafe dir: %q", got)
+		}
+		if !isSafeControlDir(got) {
+			t.Fatalf("fallback control dir %q is not safe 0700", got)
+		}
+	})
+}

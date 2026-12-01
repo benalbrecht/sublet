@@ -11,7 +11,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
+	"testing"
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/validate"
@@ -24,6 +26,22 @@ const (
 	EventRemove    = "sublet.rm"
 	maxErrorLength = 512
 )
+
+var skipSyncForTesting atomic.Bool
+
+// SetSkipSyncForTesting toggles fsync skipping in RecordDeploy during high-iteration
+// tests (such as Hegel stateful suites). It is a no-op outside `go test` binaries
+// (guarded by testing.Testing()) and restores the previous value via tb.Cleanup.
+func SetSkipSyncForTesting(tb testing.TB, skip bool) {
+	tb.Helper()
+	if !testing.Testing() {
+		return
+	}
+	prev := skipSyncForTesting.Swap(skip)
+	tb.Cleanup(func() {
+		skipSyncForTesting.Store(prev)
+	})
+}
 
 // DeployEvent is the canonical wide event written to /var/lib/sublet/telemetry/deploys.jsonl
 // for every deploy, rollback, or removal lifecycle operation.
@@ -222,6 +240,9 @@ func (s *Store) RecordDeploy(ev DeployEvent) error {
 
 	if _, err := f.Write(line); err != nil {
 		return fmt.Errorf("append %s: %w", DeploysFile, err)
+	}
+	if testing.Testing() && skipSyncForTesting.Load() {
+		return nil
 	}
 	return f.Sync()
 }

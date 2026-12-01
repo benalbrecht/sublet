@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"hegel.dev/go/hegel"
+
+	"github.com/benalbrecht/sublet/internal/atomicfile"
 )
 
 type appModel struct {
@@ -513,6 +515,7 @@ func (m *storeStateMachine) checkDomainInvariants(tc hegel.TestCase) {
 }
 
 func TestHegelStoreStateMachine(t *testing.T) {
+	atomicfile.SetSkipSyncForTesting(t, true)
 	hegel.Test(t, func(ht *hegel.T) {
 		baseDir := t.TempDir()
 		store, err := Open(baseDir)

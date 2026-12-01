@@ -19,6 +19,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/build"
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/doctor"
+	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 )
@@ -182,6 +183,42 @@ func TestSecretLifecycleAndRedaction(t *testing.T) {
 	}
 	if len(runner.cmds) != beforeCount {
 		t.Fatalf("expected no podman calls on validation error, got %d new calls", len(runner.cmds)-beforeCount)
+	}
+
+	// Set single secret via --stdin (value never appears in argv or output; single trailing newline stripped).
+	stdout.Reset()
+	stderr.Reset()
+	const stdinSecretVal = "stdin-only-token-line1\nline2"
+	c.stdin = strings.NewReader(stdinSecretVal + "\n")
+	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "--stdin", "myapp", "STDIN_KEY"}); err != nil {
+		t.Fatalf("secret set --stdin: %v", err)
+	}
+	if strings.Contains(stdout.String(), "stdin-only-token") || strings.Contains(stderr.String(), "stdin-only-token") {
+		t.Fatalf("--stdin secret leaked in output: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	// Verify stored secret name matches exact value with trailing newline stripped.
+	wantStdinName, err := secrets.VersionedName("myapp", "STDIN_KEY", secrets.NewSecretValue(stdinSecretVal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stCheck, err := state.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaCheck, err := stCheck.LoadMeta("myapp")
+	_ = stCheck.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := metaCheck.ActiveSecrets["STDIN_KEY"]; got != wantStdinName {
+		t.Fatalf("STDIN_KEY active secret = %q, want %q", got, wantStdinName)
+	}
+	// --stdin with wrong arg count or non-set subcommand fails cleanly.
+	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "--stdin", "myapp", "K1", "K2"}); err == nil {
+		t.Fatal("expected error for --stdin with extra positional args")
+	}
+	if err := c.run(ctx, []string{"secret", "unset", "--dir", baseDir, "--stdin", "myapp", "STDIN_KEY"}); err == nil {
+		t.Fatal("expected error for --stdin on secret unset")
 	}
 
 	// Import via stdin.

@@ -188,8 +188,8 @@ func TestPurgingAdmissionFinalizeAndConcurrentLockSafety(t *testing.T) {
 	if err := store.CommitDomains("keepme", "", []string{"keepme.example.com"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.FinalizePurge("keepme"); err == nil {
-		t.Fatal("expected FinalizePurge to reject non-purging app")
+	if err := store.FinalizePurge("keepme"); !errors.Is(err, ErrNotPurging) {
+		t.Fatalf("expected ErrNotPurging from FinalizePurge on non-purging app, got %v", err)
 	}
 
 	sentinel := errors.New("stop failed")
@@ -294,7 +294,9 @@ func TestPurgingAdmissionFinalizeAndConcurrentLockSafety(t *testing.T) {
 					}
 					continue
 				}
-				if fErr := store.FinalizePurge("race-app"); fErr != nil && !errors.Is(fErr, os.ErrNotExist) {
+				// If a sibling purge goroutine finalized and WithEnsuredApp recreated "race-app"
+				// before we reached FinalizePurge, FinalizePurge must refuse with ErrNotPurging.
+				if fErr := store.FinalizePurge("race-app"); fErr != nil && !errors.Is(fErr, os.ErrNotExist) && !errors.Is(fErr, ErrNotPurging) {
 					t.Errorf("FinalizePurge unexpected error: %v", fErr)
 				}
 			}

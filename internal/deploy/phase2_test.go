@@ -32,10 +32,31 @@ func TestPhase2FailedBlueGreenDrainPreservesUnitStripsInstallProtectsSecretsAndW
 		}
 		return nil
 	}
+	secretDigests := map[string]string{}
 	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
-		if cmd.Name == "podman" && len(cmd.Args) >= 3 && cmd.Args[0] == "secret" && cmd.Args[1] == "create" {
-			fr.secrets[cmd.Args[2]] = struct{}{}
-			return backend.Result{}, true
+		if cmd.Name == "podman" && len(cmd.Args) >= 3 && cmd.Args[0] == "secret" {
+			switch cmd.Args[1] {
+			case "create":
+				var name, digest string
+				for i := 2; i < len(cmd.Args); i++ {
+					if cmd.Args[i] == "--label" && i+1 < len(cmd.Args) {
+						i++
+						if k, v, ok := strings.Cut(cmd.Args[i], "="); ok && k == secrets.DigestLabel {
+							digest = v
+						}
+						continue
+					}
+					if cmd.Args[i] != "-" && name == "" {
+						name = cmd.Args[i]
+					}
+				}
+				fr.secrets[name] = struct{}{}
+				secretDigests[name] = digest
+				return backend.Result{}, true
+			case "inspect":
+				name := cmd.Args[2]
+				return backend.Result{Stdout: fmt.Sprintf(`[{"Spec":{"Labels":{"%s":"%s"}}}]`, secrets.DigestLabel, secretDigests[name])}, true
+			}
 		}
 		return backend.Result{}, false
 	}

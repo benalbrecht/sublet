@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
@@ -72,6 +73,8 @@ func (f *fakeRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, er
 
 func newTestEngine(t *testing.T, fr *fakeRunner, rt roundTripFunc) (*Engine, string, string) {
 	t.Helper()
+	atomicfile.SetSkipSyncForTesting(t, true)
+	telemetry.SetSkipSyncForTesting(t, true)
 	baseDir := t.TempDir()
 	homeDir := t.TempDir()
 	traefikDir := filepath.Join(baseDir, "traefik", "apps.d")

@@ -333,8 +333,12 @@ func (c *cli) runSecret(ctx context.Context, args []string) error {
 	sub := args[0]
 	fs := c.newFlagSet("secret " + sub)
 	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
-	if err := fs.Parse(args[1:]); err != nil {
+	fromStdin := fs.Bool("stdin", false, "read single secret value from stdin (with: secret set --stdin <app> <KEY>)")
+	if err := fs.Parse(reorderFlagsFirst(args[1:], map[string]bool{"stdin": true})); err != nil {
 		return err
+	}
+	if *fromStdin && sub != "set" {
+		return fmt.Errorf("--stdin is only supported with `sublet secret set`")
 	}
 	rest := fs.Args()
 	if len(rest) < 1 {
@@ -372,35 +376,11 @@ func (c *cli) runSecret(ctx context.Context, args []string) error {
 		return nil
 
 	case "set":
-		if len(rest) < 2 {
-			return fmt.Errorf("usage: sublet secret set <app> KEY=VALUE [KEY2=VALUE2...]")
+		entries, err := parseSecretSetEntries(rest[1:], *fromStdin, c.stdin)
+		if err != nil {
+			return err
 		}
-		entries := make([]secrets.Entry, 0, len(rest)-1)
-		for i, pair := range rest[1:] {
-			k, v, ok := strings.Cut(pair, "=")
-			if !ok {
-				return fmt.Errorf("invalid secret argument at position %d: expected KEY=VALUE", i+1)
-			}
-			if err := validate.EnvKey(k); err != nil {
-				return err
-			}
-			entries = append(entries, secrets.Entry{Key: k, Value: secrets.NewSecretValue(v)})
-		}
-		return store.WithEnsuredApp(app, b.UIDOffsetForApp, func(tx *state.AppTx) error {
-			meta := tx.Meta()
-			dirty := false
-			for _, e := range entries {
-				if _, _, err := mgr.Set(ctx, meta, e.Key, e.Value); err != nil {
-					if dirty {
-						_ = tx.SaveMeta(meta)
-					}
-					return err
-				}
-				dirty = true
-				fmt.Fprintf(c.stdout, "Set %s (run `sublet deploy <app>` to roll containers)\n", e.Key)
-			}
-			return tx.SaveMeta(meta)
-		})
+		return c.applySecretEntries(ctx, store, b, mgr, app, entries, true)
 
 	case "unset":
 		if len(rest) < 2 {
@@ -426,21 +406,7 @@ func (c *cli) runSecret(ctx context.Context, args []string) error {
 			fmt.Fprintln(c.stdout, "No secrets found on stdin.")
 			return nil
 		}
-		if err := store.WithEnsuredApp(app, b.UIDOffsetForApp, func(tx *state.AppTx) error {
-			meta := tx.Meta()
-			dirty := false
-			for _, e := range entries {
-				if _, _, err := mgr.Set(ctx, meta, e.Key, e.Value); err != nil {
-					if dirty {
-						_ = tx.SaveMeta(meta)
-					}
-					return err
-				}
-				dirty = true
-				fmt.Fprintf(c.stdout, "Set %s\n", e.Key)
-			}
-			return tx.SaveMeta(meta)
-		}); err != nil {
+		if err := c.applySecretEntries(ctx, store, b, mgr, app, entries, false); err != nil {
 			return err
 		}
 		fmt.Fprintf(c.stdout, "Imported %d secret(s) for %s (run `sublet deploy <app>` to roll containers)\n", len(entries), app)
@@ -451,16 +417,86 @@ func (c *cli) runSecret(ctx context.Context, args []string) error {
 	}
 }
 
+func parseSecretSetEntries(args []string, fromStdin bool, stdin io.Reader) ([]secrets.Entry, error) {
+	if fromStdin {
+		if len(args) != 1 {
+			return nil, fmt.Errorf("usage: sublet secret set --stdin <app> <KEY>")
+		}
+		key := args[0]
+		if err := validate.EnvKey(key); err != nil {
+			return nil, err
+		}
+		const maxStdinSecretBytes = 1 << 20
+		raw, err := io.ReadAll(io.LimitReader(stdin, maxStdinSecretBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("read secret from stdin: %w", err)
+		}
+		if len(raw) > maxStdinSecretBytes {
+			return nil, fmt.Errorf("secret input exceeds %d byte limit", maxStdinSecretBytes)
+		}
+		val := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
+		return []secrets.Entry{{Key: key, Value: secrets.NewSecretValue(val)}}, nil
+	}
+	if len(args) < 1 {
+		return nil, fmt.Errorf("usage: sublet secret set <app> KEY=VALUE [KEY2=VALUE2...]")
+	}
+	entries := make([]secrets.Entry, 0, len(args))
+	for i, pair := range args {
+		k, v, ok := strings.Cut(pair, "=")
+		if !ok {
+			return nil, fmt.Errorf("invalid secret argument at position %d: expected KEY=VALUE", i+1)
+		}
+		if err := validate.EnvKey(k); err != nil {
+			return nil, err
+		}
+		entries = append(entries, secrets.Entry{Key: k, Value: secrets.NewSecretValue(v)})
+	}
+	return entries, nil
+}
+
+func (c *cli) applySecretEntries(ctx context.Context, store *state.Store, b backend.Backend, mgr *secrets.Manager, app string, entries []secrets.Entry, printDeployHint bool) error {
+	return store.WithEnsuredApp(app, b.UIDOffsetForApp, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		dirty := false
+		for _, e := range entries {
+			if _, _, err := mgr.Set(ctx, meta, e.Key, e.Value); err != nil {
+				if dirty {
+					_ = tx.SaveMeta(meta)
+				}
+				return err
+			}
+			dirty = true
+			if printDeployHint {
+				fmt.Fprintf(c.stdout, "Set %s (run `sublet deploy <app>` to roll containers)\n", e.Key)
+			} else {
+				fmt.Fprintf(c.stdout, "Set %s\n", e.Key)
+			}
+		}
+		return tx.SaveMeta(meta)
+	})
+}
+
 // reorderFlagsFirst moves flags before positional arguments so callers may pass
 // flags either before or after `<app>` (e.g. `sublet deploy myapp --host h` or
 // `sublet deploy --host h myapp`) with Go's standard flag.FlagSet.
 func reorderFlagsFirst(args []string, boolFlags map[string]bool) []string {
 	var flags, positional []string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
+	expectValue := false
+	afterEndOfFlags := false
+	for _, arg := range args {
+		if afterEndOfFlags {
+			positional = append(positional, arg)
+			continue
+		}
+		if expectValue {
+			flags = append(flags, arg)
+			expectValue = false
+			continue
+		}
 		if arg == "--" {
-			positional = append(positional, args[i:]...)
-			break
+			positional = append(positional, arg)
+			afterEndOfFlags = true
+			continue
 		}
 		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			flags = append(flags, arg)
@@ -468,9 +504,8 @@ func reorderFlagsFirst(args []string, boolFlags map[string]bool) []string {
 				continue
 			}
 			name := strings.TrimLeft(arg, "-")
-			if !boolFlags[name] && i+1 < len(args) {
-				i++
-				flags = append(flags, args[i])
+			if !boolFlags[name] {
+				expectValue = true
 			}
 			continue
 		}
@@ -1569,7 +1604,7 @@ Commands:
   logs         Read container k8s-file logs for an app
   diagnose     Run hop-by-hop diagnostics for an app (state, units, volumes, loopback, Traefik, egress)
   rm           Stop and remove an app (--purge-data to delete volumes)
-  secret       Manage versioned podman secrets (set, unset, ls, import < .env)
+  secret       Manage versioned podman secrets (set [--stdin], unset, ls, import < .env)
   registry     Authenticate Podman against private OCI registries (login, logout)
   doctor       Verify host prerequisites (--json for automation)
   mcp          Start the agent-safe stdio MCP server
