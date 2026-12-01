@@ -35,25 +35,25 @@ type failureRecord struct {
 }
 
 type soakHistoryRecord struct {
-	TS              string  `json:"ts"`
-	RunID           string  `json:"run_id"`
-	GitSHA          string  `json:"git_sha"`
-	Suite           string  `json:"suite"`
-	Seed            int64   `json:"seed"`
-	DurationS       float64 `json:"duration_s"`
-	Batches         int64   `json:"batches,omitzero"`
-	Cases           int64   `json:"cases,omitzero"`
-	OpsTotal        int64   `json:"ops_total"`
-	Deploys         int64   `json:"deploys"`
-	Rollbacks       int64   `json:"rollbacks"`
-	SecretImports   int64   `json:"secret_imports,omitzero"`
-	CrossAppBursts   int64   `json:"cross_app_bursts,omitzero"`
-	BodyAssertions   int64   `json:"body_assertions,omitzero"`
-	AddonChecks      int64   `json:"addon_checks,omitzero"`
-	WorkerChecks     int64   `json:"worker_checks,omitzero"`
-	CronChecks       int64   `json:"cron_checks,omitzero"`
-	VolWritesAcked   int64   `json:"vol_writes_acked,omitzero"`
-	SlowInFlightOK   int64   `json:"slow_inflight_ok,omitzero"`
+	TS                    string  `json:"ts"`
+	RunID                 string  `json:"run_id"`
+	GitSHA                string  `json:"git_sha"`
+	Suite                 string  `json:"suite"`
+	Seed                  int64   `json:"seed"`
+	DurationS             float64 `json:"duration_s"`
+	Batches               int64   `json:"batches,omitzero"`
+	Cases                 int64   `json:"cases,omitzero"`
+	OpsTotal              int64   `json:"ops_total"`
+	Deploys               int64   `json:"deploys"`
+	Rollbacks             int64   `json:"rollbacks"`
+	SecretImports         int64   `json:"secret_imports,omitzero"`
+	CrossAppBursts        int64   `json:"cross_app_bursts,omitzero"`
+	BodyAssertions        int64   `json:"body_assertions,omitzero"`
+	AddonChecks           int64   `json:"addon_checks,omitzero"`
+	WorkerChecks          int64   `json:"worker_checks,omitzero"`
+	CronChecks            int64   `json:"cron_checks,omitzero"`
+	VolWritesAcked        int64   `json:"vol_writes_acked,omitzero"`
+	SlowInFlightOK        int64   `json:"slow_inflight_ok,omitzero"`
 	SwapWSReconnects      int64   `json:"swap_ws_reconnects,omitzero"`
 	FaultBootDelayOK      int64   `json:"fault_boot_delay_ok,omitzero"`
 	FaultBootDelayTimeout int64   `json:"fault_boot_delay_timeout,omitzero"`
@@ -65,35 +65,35 @@ type soakHistoryRecord struct {
 	BuildMultiLayer       int64   `json:"build_multi_layer,omitzero"`
 	BuildFail             int64   `json:"build_fail,omitzero"`
 	NemesisTotal          int64   `json:"nemesis_total"`
-	IsolationChecks int64   `json:"isolation_checks"`
-	HTTPReqs        int64   `json:"http_reqs"`
-	HTTP5xx         int64   `json:"http_5xx"`
-	HTTPBodyErrs    int64   `json:"http_body_errs,omitzero"`
-	WSDrops         int64   `json:"ws_drops"`
-	PeakStatsRSSKB  int64   `json:"peak_stats_rss_kb"`
-	Failures        int     `json:"failures"`
-	Result          string  `json:"result"`
+	IsolationChecks       int64   `json:"isolation_checks"`
+	HTTPReqs              int64   `json:"http_reqs"`
+	HTTP5xx               int64   `json:"http_5xx"`
+	HTTPBodyErrs          int64   `json:"http_body_errs,omitzero"`
+	WSDrops               int64   `json:"ws_drops"`
+	PeakStatsRSSKB        int64   `json:"peak_stats_rss_kb"`
+	Failures              int     `json:"failures"`
+	Result                string  `json:"result"`
 }
 
 type soakMetrics struct {
-	Batches           atomic.Int64
-	OpsTotal          atomic.Int64
-	Deploys           atomic.Int64
-	Rollbacks         atomic.Int64
-	Secrets           atomic.Int64
-	SecretImports     atomic.Int64
-	Maintenance       atomic.Int64
-	StopStart         atomic.Int64
-	Prunes            atomic.Int64
-	Removes           atomic.Int64
-	ContentionBursts  atomic.Int64
-	CrossAppBursts    atomic.Int64
-	BodyAssertions    atomic.Int64
-	AddonChecks       atomic.Int64
-	WorkerChecks      atomic.Int64
-	CronChecks        atomic.Int64
-	VolWritesAcked    atomic.Int64
-	SlowInFlightOK    atomic.Int64
+	Batches               atomic.Int64
+	OpsTotal              atomic.Int64
+	Deploys               atomic.Int64
+	Rollbacks             atomic.Int64
+	Secrets               atomic.Int64
+	SecretImports         atomic.Int64
+	Maintenance           atomic.Int64
+	StopStart             atomic.Int64
+	Prunes                atomic.Int64
+	Removes               atomic.Int64
+	ContentionBursts      atomic.Int64
+	CrossAppBursts        atomic.Int64
+	BodyAssertions        atomic.Int64
+	AddonChecks           atomic.Int64
+	WorkerChecks          atomic.Int64
+	CronChecks            atomic.Int64
+	VolWritesAcked        atomic.Int64
+	SlowInFlightOK        atomic.Int64
 	SwapWSReconnects      atomic.Int64
 	FaultBootDelayOK      atomic.Int64
 	FaultBootDelayTimeout atomic.Int64
@@ -105,23 +105,23 @@ type soakMetrics struct {
 	BuildMultiLayer       atomic.Int64
 	BuildFail             atomic.Int64
 	NemesisKillSrv        atomic.Int64
-	NemesisKillCtr    atomic.Int64
-	NemesisKillPrune  atomic.Int64
-	NemesisKillBuild  atomic.Int64
-	NemesisReload     atomic.Int64
-	NemesisTraefik    atomic.Int64
-	NemesisDriftCheck atomic.Int64
-	NemesisNFTables   atomic.Int64
-	NemesisEgress     atomic.Int64
-	NemesisUserMgr    atomic.Int64
-	BuilderRebuilds   atomic.Int64
-	BuilderPrunes     atomic.Int64
-	IsolationChecks   atomic.Int64
-	SecurityChecks    atomic.Int64
-	AdversarialChecks atomic.Int64
-	ZeroLeakSweeps    atomic.Int64
-	StatsChecks       atomic.Int64
-	PeakStatsRSSKB    atomic.Int64
+	NemesisKillCtr        atomic.Int64
+	NemesisKillPrune      atomic.Int64
+	NemesisKillBuild      atomic.Int64
+	NemesisReload         atomic.Int64
+	NemesisTraefik        atomic.Int64
+	NemesisDriftCheck     atomic.Int64
+	NemesisNFTables       atomic.Int64
+	NemesisEgress         atomic.Int64
+	NemesisUserMgr        atomic.Int64
+	BuilderRebuilds       atomic.Int64
+	BuilderPrunes         atomic.Int64
+	IsolationChecks       atomic.Int64
+	SecurityChecks        atomic.Int64
+	AdversarialChecks     atomic.Int64
+	ZeroLeakSweeps        atomic.Int64
+	StatsChecks           atomic.Int64
+	PeakStatsRSSKB        atomic.Int64
 }
 
 func (m *soakMetrics) nemesisTotal() int64 {
@@ -340,25 +340,25 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 		wsDrops = prober.wsUnexpectedDrops.Load()
 	}
 	rec := soakHistoryRecord{
-		TS:              time.Now().UTC().Format(time.RFC3339),
-		RunID:           e.runID,
-		GitSHA:          resolveGitSHA(),
-		Suite:           suite,
-		Seed:            e.seed,
-		DurationS:       math.Round(elapsed.Seconds()*100) / 100,
-		Batches:         batches,
-		Cases:           cases,
-		OpsTotal:        e.metrics.OpsTotal.Load(),
-		Deploys:         e.metrics.Deploys.Load(),
-		Rollbacks:       e.metrics.Rollbacks.Load(),
-		SecretImports:   e.metrics.SecretImports.Load(),
-		CrossAppBursts:   e.metrics.CrossAppBursts.Load(),
-		BodyAssertions:   e.metrics.BodyAssertions.Load(),
-		AddonChecks:      e.metrics.AddonChecks.Load(),
-		WorkerChecks:     e.metrics.WorkerChecks.Load(),
-		CronChecks:       e.metrics.CronChecks.Load(),
-		VolWritesAcked:   e.metrics.VolWritesAcked.Load(),
-		SlowInFlightOK:   e.metrics.SlowInFlightOK.Load(),
+		TS:                    time.Now().UTC().Format(time.RFC3339),
+		RunID:                 e.runID,
+		GitSHA:                resolveGitSHA(),
+		Suite:                 suite,
+		Seed:                  e.seed,
+		DurationS:             math.Round(elapsed.Seconds()*100) / 100,
+		Batches:               batches,
+		Cases:                 cases,
+		OpsTotal:              e.metrics.OpsTotal.Load(),
+		Deploys:               e.metrics.Deploys.Load(),
+		Rollbacks:             e.metrics.Rollbacks.Load(),
+		SecretImports:         e.metrics.SecretImports.Load(),
+		CrossAppBursts:        e.metrics.CrossAppBursts.Load(),
+		BodyAssertions:        e.metrics.BodyAssertions.Load(),
+		AddonChecks:           e.metrics.AddonChecks.Load(),
+		WorkerChecks:          e.metrics.WorkerChecks.Load(),
+		CronChecks:            e.metrics.CronChecks.Load(),
+		VolWritesAcked:        e.metrics.VolWritesAcked.Load(),
+		SlowInFlightOK:        e.metrics.SlowInFlightOK.Load(),
 		SwapWSReconnects:      e.metrics.SwapWSReconnects.Load(),
 		FaultBootDelayOK:      e.metrics.FaultBootDelayOK.Load(),
 		FaultBootDelayTimeout: e.metrics.FaultBootDelayTimeout.Load(),
@@ -370,14 +370,14 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 		BuildMultiLayer:       e.metrics.BuildMultiLayer.Load(),
 		BuildFail:             e.metrics.BuildFail.Load(),
 		NemesisTotal:          e.metrics.nemesisTotal(),
-		IsolationChecks: e.metrics.IsolationChecks.Load(),
-		HTTPReqs:        httpReqs,
-		HTTP5xx:         http5xx,
-		HTTPBodyErrs:    httpBodyErrs,
-		WSDrops:         wsDrops,
-		PeakStatsRSSKB:  e.metrics.PeakStatsRSSKB.Load(),
-		Failures:        totalFailures,
-		Result:          result,
+		IsolationChecks:       e.metrics.IsolationChecks.Load(),
+		HTTPReqs:              httpReqs,
+		HTTP5xx:               http5xx,
+		HTTPBodyErrs:          httpBodyErrs,
+		WSDrops:               wsDrops,
+		PeakStatsRSSKB:        e.metrics.PeakStatsRSSKB.Load(),
+		Failures:              totalFailures,
+		Result:                result,
 	}
 	if err := os.MkdirAll(e.soakDir, 0o755); err != nil {
 		e.t.Logf("warning: mkdir soak ledger dir %s: %v", e.soakDir, err)
@@ -496,13 +496,13 @@ func (e *soakEnv) countFuseMounts(ctx context.Context) int {
 	return n
 }
 
-func (e *soakEnv) hostHasSwap(ctx context.Context) bool {
-	out, _, err := e.runAs(ctx, "root", "", "cat", "/proc/swaps")
+func (e *soakEnv) hostHasSwap() bool {
+	data, err := os.ReadFile("/proc/swaps")
 	if err != nil {
 		return false
 	}
 	lines := 0
-	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(data)), "\n") {
 		if strings.TrimSpace(line) != "" {
 			lines++
 		}
