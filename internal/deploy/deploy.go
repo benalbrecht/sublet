@@ -578,9 +578,10 @@ func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
 		detachErr = errors.Join(detachWriteErr, detachReloadErr)
 	}
 
+	toStop := unitsToStopOnRestore(p, added)
 	var stopErr error
-	if len(added) > 0 {
-		_, stopErr = e.stopUnitFilesOrdered(ctx, p.sd, added, defaultCmdTimeout)
+	if len(toStop) > 0 {
+		_, stopErr = e.stopUnitFilesOrdered(ctx, p.sd, toStop, defaultCmdTimeout)
 	}
 
 	_, syncErr := quadlet.SyncTargetUnits(p.sd, p.m.App, p.prevUnits, nil)
@@ -614,6 +615,23 @@ func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
 		}
 	}
 	return errors.Join(append([]error{detachErr, stopErr, syncErr, reloadErr, netErr}, restartErrs...)...)
+}
+
+func unitsToStopOnRestore(p *deployPlan, added []string) []string {
+	toStop := slices.Clone(added)
+	if p.prior != priorStopped {
+		return toStop
+	}
+	for name := range p.stagedUnits {
+		if _, existed := p.prevUnits[name]; !existed {
+			continue
+		}
+		if u, ok := quadlet.ParseUnitFile(name); ok && (u.Role == "egress" || u.Role == "addon") {
+			toStop = append(toStop, name)
+		}
+	}
+	slices.Sort(toStop)
+	return toStop
 }
 
 func (e *Engine) rollbackPreStart(ctx context.Context, p *deployPlan) {

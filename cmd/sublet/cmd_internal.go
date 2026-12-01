@@ -90,6 +90,16 @@ func (cmd *internalBuildCmd) Execute(ctx context.Context, c *cli) error {
 	return nil
 }
 
+type internalHealDNSCmd struct{}
+
+func (cmd *internalHealDNSCmd) Execute(ctx context.Context, c *cli) error {
+	b, err := c.backendFactory()
+	if err != nil {
+		return err
+	}
+	return b.HealNetworkDNS(ctx)
+}
+
 type internalPruneCmd struct {
 	Role        string        `name:"role" help:"Prune role: builder or runtime."`
 	Dir         string        `name:"dir" default:"${default_dir}" help:"Sublet state directory (runtime role)."`

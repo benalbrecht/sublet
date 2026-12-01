@@ -129,6 +129,41 @@ func TestVolumeOwnerHintNoFalsePositiveWhenMatching(t *testing.T) {
 	}
 }
 
+func TestLogsIndicateOOMPatterns(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		lines []string
+		want  bool
+	}{
+		{
+			name:  "debian systemd",
+			lines: []string{"app_x_web-blue.service: A process of this unit has been killed by the OOM killer."},
+			want:  true,
+		},
+		{
+			name:  "ubuntu 26.04 systemd",
+			lines: []string{"app_x_web-green.service: The kernel OOM killer killed some processes in this unit."},
+			want:  true,
+		},
+		{
+			name:  "result oom-kill",
+			lines: []string{"Failed with result 'oom-kill'."},
+			want:  true,
+		},
+		{
+			name:  "normal exit",
+			lines: []string{"Main process exited, code=exited, status=1/FAILURE"},
+			want:  false,
+		},
+	}
+	for _, tc := range cases {
+		if got := logsIndicateOOM(tc.lines); got != tc.want {
+			t.Errorf("%s: logsIndicateOOM(%q) = %v, want %v", tc.name, tc.lines, got, tc.want)
+		}
+	}
+}
+
 func TestTraefikCutoverRejectionRollsBackBeforeSaveMeta(t *testing.T) {
 	fr := &fakeRunner{}
 	var rejectRouter atomic.Bool

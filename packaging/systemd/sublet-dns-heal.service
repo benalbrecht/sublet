@@ -1,0 +1,8 @@
+[Unit]
+Description=Heal orphaned rootless Podman aardvark-dns before app startup
+ConditionUser=sublet-runtime
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/sublet _heal-dns

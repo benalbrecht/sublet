@@ -78,6 +78,9 @@ func (e *Engine) ensureAppNetwork(ctx context.Context, sd backend.SystemdTarget,
 	if !hasNetwork {
 		return nil
 	}
+	if err := e.Backend.HealNetworkDNS(ctx); err != nil {
+		return fmt.Errorf("heal network DNS for %q: %w", app, err)
+	}
 	exists, err := e.Backend.NetworkExists(ctx, app)
 	if err != nil {
 		return fmt.Errorf("check app network for %q: %w", app, err)

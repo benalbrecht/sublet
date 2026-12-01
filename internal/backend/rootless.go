@@ -56,6 +56,7 @@ type Rootless struct {
 	runner               Runner
 	stat                 func(string) (fs.FileInfo, error)
 	quadletGeneratorPath string
+	dnsOps               *dnsHealOps
 }
 
 // NewRootless creates a rootless backend.

@@ -78,6 +78,7 @@ type rootCLI struct {
 	InternalEgressSidecar internalEgressSidecarCmd `cmd:"" name:"_egress-sidecar" hidden:""`
 	InternalNFTablesSync  internalNFTablesSyncCmd  `cmd:"" name:"_nftables-sync" hidden:""`
 	InternalEgressProbe   internalEgressProbeCmd   `cmd:"" name:"_egress-probe" hidden:""`
+	InternalHealDNS       internalHealDNSCmd       `cmd:"" name:"_heal-dns" hidden:""`
 }
 
 type cli struct {
