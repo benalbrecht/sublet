@@ -11,40 +11,39 @@ import (
 	"github.com/benalbrecht/sublet/internal/sshclient"
 )
 
-func (c *cli) runDoctor(ctx context.Context, args []string) error {
-	fs := c.newFlagSet("doctor")
-	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
-	asJSON := fs.Bool("json", false, "emit preflight report as JSON")
-	probe := fs.Bool("probe", false, "run live synthetic probes (linger bus, podman unshare, quadlet dryrun, Traefik API, egress block)")
-	scope := fs.String("scope", "all", "check scope: all, runtime, or builder")
-	fix := fs.Bool("fix", false, "run safe idempotent host repairs (requires root)")
-	dryRun := fs.Bool("dry-run", false, "preview --fix actions without modifying the host")
-	host := fs.String("host", "", "run client-side SSH/rsync + remote host doctor preflight against <host>")
-	port := fs.Int("port", 0, "optional SSH port when using --host")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	switch *scope {
+type doctorCmd struct {
+	Dir    string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	JSON   bool   `name:"json" help:"Emit preflight report as JSON."`
+	Probe  bool   `name:"probe" help:"Run live synthetic probes (linger bus, podman unshare, quadlet dryrun, Traefik API, egress block)."`
+	Scope  string `name:"scope" default:"all" help:"Check scope: all, runtime, or builder."`
+	Fix    bool   `name:"fix" help:"Run safe idempotent host repairs (requires root)."`
+	DryRun bool   `name:"dry-run" help:"Preview --fix actions without modifying the host."`
+	Host   string `name:"host" help:"Run client-side SSH/rsync + remote host doctor preflight against <host>."`
+	Port   int    `name:"port" default:"0" help:"Optional SSH port when using --host."`
+}
+
+func (cmd *doctorCmd) Execute(ctx context.Context, c *cli) error {
+	switch cmd.Scope {
 	case "", "all", "runtime", "builder":
 	default:
-		return fmt.Errorf("invalid --scope %q (must be all, runtime, or builder)", *scope)
+		return fmt.Errorf("invalid --scope %q (must be all, runtime, or builder)", cmd.Scope)
 	}
 
-	if *fix {
-		if *host != "" {
+	if cmd.Fix {
+		if cmd.Host != "" {
 			return fmt.Errorf("--fix cannot be combined with --host; run `sudo sublet doctor --fix` directly on the target host")
 		}
-		return c.runDoctorFix(ctx, *baseDir, *dryRun, *asJSON)
+		return c.runDoctorFix(ctx, cmd.Dir, cmd.DryRun, cmd.JSON)
 	}
 
 	var rep doctor.Report
-	if *host != "" {
-		rep = c.runDoctorRemote(ctx, *host, *port, *baseDir, *probe)
+	if cmd.Host != "" {
+		rep = c.runDoctorRemote(ctx, cmd.Host, cmd.Port, cmd.Dir, cmd.Probe)
 	} else {
-		rep = c.doctorRunner(ctx, *baseDir, *probe, *scope)
+		rep = c.doctorRunner(ctx, cmd.Dir, cmd.Probe, cmd.Scope)
 	}
 
-	if err := c.printDoctorReport(rep, *asJSON); err != nil {
+	if err := c.printDoctorReport(rep, cmd.JSON); err != nil {
 		return err
 	}
 	if !rep.OK() {
@@ -207,15 +206,4 @@ func checkRemoteVersionParity(bldVer, rtVer string) doctor.CheckResult {
 		Status:  doctor.StatusOK,
 		Message: fmt.Sprintf("local and remote versions match (%s)", localVer),
 	}
-}
-
-// runInternalEgressProbe delegates to doctor.ProbeEgressBlocked so root `doctor --probe`
-// (via runuser) and direct unprivileged `doctor --probe` share one single implementation.
-func (c *cli) runInternalEgressProbe(ctx context.Context, args []string) error {
-	fs := c.newFlagSet("_egress-probe")
-	target := fs.String("target", doctor.DefaultEgressProbeTarget, "blocked link-local UDP address to probe")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	return doctor.ProbeEgressBlocked(ctx, *target)
 }

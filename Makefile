@@ -24,7 +24,7 @@ TRAEFIK_PKG_SRCS := packaging/nfpm-traefik.yaml packaging/systemd/sublet-traefik
 STATS_GO_SRCS    := $(shell find stats -type f -name '*.go') stats/go.mod stats/go.sum
 STATS_PKG_SRCS   := packaging/nfpm-stats.yaml packaging/systemd/sublet-stats.service $(wildcard packaging/scripts/stats-*.sh) $(shell find packaging/stats -type f)
 
-.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-client vm-test-lifecycle vm-soak clean print-nfpm-version
+.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-client vm-test-lifecycle vm-soak clean print-nfpm-version
 
 ## Print the nfpm version pinned for Debian package builds.
 print-nfpm-version:
@@ -95,8 +95,13 @@ deb-stats: $(DIST_DIR)/sublet-stats_$(VERSION)_amd64.deb
 ## Build both sublet and sublet-traefik Debian packages.
 debs: deb deb-traefik
 
-## Run static Go analysis.
-vet:
+## Cross-compile and vet Linux packages and Linux-tagged test suites (podman, isolation, soak, client_e2e).
+vet-linux:
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) vet ./...
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) vet -tags=podman,isolation,soak,client_e2e ./test/...
+
+## Run static Go analysis for host and linux/amd64 (including Linux build-tagged test suites).
+vet: vet-linux
 	$(GO) vet ./...
 
 ## Run golangci-lint and cccc complexity checks across root and stats modules.

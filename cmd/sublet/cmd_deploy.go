@@ -1,0 +1,352 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/build"
+	"github.com/benalbrecht/sublet/internal/deploy"
+	"github.com/benalbrecht/sublet/internal/manifest"
+	"github.com/benalbrecht/sublet/internal/sshclient"
+	"github.com/benalbrecht/sublet/internal/validate"
+)
+
+type deployCmd struct {
+	Dir         string `name:"dir" default:"${default_dir}" help:"Sublet state directory (local mode)."`
+	Host        string `name:"host" default:"${default_host}" help:"Remote Sublet server host (enables SSH rsync + _build + _server)."`
+	BuilderUser string `name:"builder-user" default:"sublet-builder" help:"Remote SSH user for builds."`
+	RuntimeUser string `name:"runtime-user" default:"sublet-runtime" help:"Remote SSH user for runtime deploys."`
+	SSHPort     int    `name:"ssh-port" default:"0" help:"Optional SSH port."`
+	File        string `name:"file" default:"sublet.toml" help:"Path to sublet.toml."`
+	Image       string `name:"image" help:"Pre-built OCI image tag or digest (skips remote build when set)."`
+	Tag         string `name:"tag" help:"Release image tag / git sha (auto-generated when empty)."`
+	Local       bool   `name:"local" help:"Treat image as locally built (emits Pull=never)."`
+	App         string `arg:"" name:"app" help:"Target app name (must match sublet.toml)."`
+}
+
+func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
+	if err := validate.AppName(cmd.App); err != nil {
+		return err
+	}
+
+	absManifest, err := filepath.Abs(cmd.File)
+	if err != nil {
+		return err
+	}
+	srcDir := filepath.Dir(absManifest)
+	manifestRoot, err := os.OpenRoot(srcDir)
+	if err != nil {
+		return err
+	}
+	defer manifestRoot.Close()
+
+	raw, err := manifestRoot.ReadFile(filepath.Base(absManifest))
+	if err != nil {
+		return err
+	}
+	m, err := manifest.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if m.App != cmd.App {
+		return fmt.Errorf("manifest app %q does not match requested app %q", m.App, cmd.App)
+	}
+
+	if cmd.Host != "" {
+		return c.runRemoteDeploy(ctx, remoteDeployOptions{
+			Host:        cmd.Host,
+			BuilderUser: cmd.BuilderUser,
+			RuntimeUser: cmd.RuntimeUser,
+			SSHPort:     cmd.SSHPort,
+			SrcDir:      srcDir,
+			Manifest:    m,
+			ManifestRaw: raw,
+			Image:       cmd.Image,
+			Tag:         cmd.Tag,
+		})
+	}
+
+	img := cmp.Or(cmd.Image, m.Build.Image)
+	if img == "" {
+		return fmt.Errorf("either --host (remote build & deploy) or --image / [build].image (local deploy) is required")
+	}
+
+	eng, cleanup, err := c.openEngine(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	uid, gid, known := c.inspectOrPullImageUser(ctx, eng.Backend, img, cmd.Local)
+	res, err := eng.Deploy(ctx, deploy.Request{
+		ManifestRaw:    raw,
+		Manifest:       m,
+		Image:          img,
+		LocalImage:     cmd.Local,
+		ImageUID:       uid,
+		ImageGID:       gid,
+		ImageUserKnown: known,
+	})
+	if err != nil {
+		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
+			r := wErr.Result
+			fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, %dms)\n", r.App, r.Strategy, r.ActiveSlot, r.ActivePort, r.Event.DurationMS)
+			return wErr
+		}
+		return err
+	}
+	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, %dms)\n", res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.DurationMS)
+	return nil
+}
+
+type remoteDeployOptions struct {
+	Host        string
+	BuilderUser string
+	RuntimeUser string
+	SSHPort     int
+	SrcDir      string
+	Manifest    *manifest.Manifest
+	ManifestRaw []byte
+	Image       string
+	Tag         string
+}
+
+func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) error {
+	client := c.sshFactory(opts.SSHPort)
+	runtimeTarget, err := sshclient.Target(opts.RuntimeUser, opts.Host)
+	if err != nil {
+		return err
+	}
+
+	releaseTag := opts.Tag
+	if releaseTag == "" {
+		releaseTag = c.gitSHADetector(ctx, opts.SrcDir)
+	}
+	if releaseTag == "" {
+		releaseTag = fmt.Sprintf("r%d", time.Now().UTC().Unix())
+	}
+
+	var (
+		rsyncMS   int64
+		buildMS   int64
+		stageName string
+		image     = cmp.Or(opts.Image, opts.Manifest.Build.Image)
+		localImg  bool
+	)
+
+	if image == "" {
+		builderTarget, err := sshclient.Target(opts.BuilderUser, opts.Host)
+		if err != nil {
+			return err
+		}
+		remoteSrc := path.Join("src", opts.Manifest.App)
+		rsyncMS, err = client.SyncSource(ctx, builderTarget, opts.SrcDir, remoteSrc)
+		if err != nil {
+			return err
+		}
+
+		buildArgs := []string{
+			"sublet", "_build",
+			"--app", opts.Manifest.App,
+			"--tag", releaseTag,
+			"--src", remoteSrc,
+			"--dockerfile", cmp.Or(opts.Manifest.Build.Dockerfile, "Dockerfile"),
+		}
+		if opts.Manifest.Build.Target != "" {
+			buildArgs = append(buildArgs, "--target", opts.Manifest.Build.Target)
+		}
+		buildOut, err := client.Run(ctx, builderTarget, nil, buildArgs...)
+		if err != nil {
+			return fmt.Errorf("remote _build failed: %w", err)
+		}
+		var bres build.Result
+		if err := json.Unmarshal([]byte(strings.TrimSpace(buildOut.Stdout)), &bres); err != nil {
+			return fmt.Errorf("decode remote _build response: %w (output: %s)", err, buildOut.Stdout)
+		}
+		image = bres.Image
+		stageName = bres.StageName
+		buildMS = bres.BuildMS
+		localImg = true
+
+		defer func() {
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			_, _ = client.Run(cleanCtx, builderTarget, nil, "sublet", "_build", "--cleanup", stageName)
+		}()
+	}
+
+	serverArgs := []string{
+		"sublet", "_server", "deploy",
+		"--app", opts.Manifest.App,
+		"--image", image,
+		"--git-sha", releaseTag,
+		"--rsync-ms", strconv.FormatInt(rsyncMS, 10),
+		"--build-ms", strconv.FormatInt(buildMS, 10),
+	}
+	if localImg {
+		serverArgs = append(serverArgs, "--local")
+	}
+	if stageName != "" {
+		serverArgs = append(serverArgs, "--stage", stageName)
+	}
+
+	srvOut, err := client.Run(ctx, runtimeTarget, bytes.NewReader(opts.ManifestRaw), serverArgs...)
+	if err != nil {
+		var dres deploy.Result
+		if trimmed := strings.TrimSpace(srvOut.Stdout); trimmed != "" && json.Unmarshal([]byte(trimmed), &dres) == nil && dres.App != "" && dres.Warning != "" {
+			fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, total=%dms rsync=%dms build=%dms transfer=%dms)\n",
+				dres.App, dres.Strategy, dres.ActiveSlot, dres.ActivePort,
+				dres.Event.DurationMS, dres.Event.RsyncMS, dres.Event.BuildMS, dres.Event.StageTransferMS)
+			return &deploy.PostCommitWarningError{
+				Result: &dres,
+				Stage:  dres.WarningStage,
+				Err:    errors.New(dres.Warning),
+			}
+		}
+		return fmt.Errorf("remote _server deploy failed: %w", err)
+	}
+	var dres deploy.Result
+	if err := json.Unmarshal([]byte(strings.TrimSpace(srvOut.Stdout)), &dres); err != nil {
+		return fmt.Errorf("decode remote _server deploy response: %w (output: %s)", err, srvOut.Stdout)
+	}
+	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, total=%dms rsync=%dms build=%dms transfer=%dms)\n",
+		dres.App, dres.Strategy, dres.ActiveSlot, dres.ActivePort,
+		dres.Event.DurationMS, dres.Event.RsyncMS, dres.Event.BuildMS, dres.Event.StageTransferMS)
+	return nil
+}
+
+func (c *cli) inspectOrPullImageUser(ctx context.Context, b backend.Backend, img string, local bool) (uid, gid int, known bool) {
+	uid, gid, err := build.InspectImageUser(ctx, b, c.runner, img)
+	if err == nil {
+		return uid, gid, true
+	}
+	if !local {
+		if pullErr := build.PullImage(ctx, b, c.runner, img); pullErr == nil {
+			if uid, gid, err = build.InspectImageUser(ctx, b, c.runner, img); err == nil {
+				return uid, gid, true
+			}
+		}
+	}
+	fmt.Fprintf(c.stderr, "sublet: warning: inspect image user for %s failed: %v (defaulting to uid=0 gid=0)\n", img, err)
+	return 0, 0, false
+}
+
+type serverDeployCmd struct {
+	App       string `name:"app" help:"Expected app name (must match manifest app)."`
+	Dir       string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	StageRoot string `name:"stage-root" default:"${default_stage_root}" help:"Ephemeral oci-stage directory."`
+	Stage     string `name:"stage" help:"Staged OCI directory name under stage-root."`
+	Image     string `name:"image" help:"Image tag to deploy."`
+	Local     bool   `name:"local" help:"Emit Pull=never."`
+	GitSHA    string `name:"git-sha" help:"Git sha / release tag."`
+	RsyncMS   int64  `name:"rsync-ms" default:"0" help:"Client rsync duration in ms."`
+	BuildMS   int64  `name:"build-ms" default:"0" help:"Builder build duration in ms."`
+}
+
+func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
+	if err := validate.AppName(cmd.App); err != nil {
+		return fmt.Errorf("_server deploy requires valid --app: %w", err)
+	}
+
+	raw, err := io.ReadAll(c.stdin)
+	if err != nil {
+		return fmt.Errorf("read manifest from stdin: %w", err)
+	}
+	m, err := manifest.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if m.App != cmd.App {
+		return fmt.Errorf("manifest app %q does not match --app %q", m.App, cmd.App)
+	}
+
+	img := cmp.Or(cmd.Image, m.Build.Image)
+	eng, cleanup, err := c.openEngine(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	var transferMS int64
+	if cmd.Stage != "" {
+		transferMS, err = build.PullStagedImage(ctx, eng.Backend, eng.Runner, cmd.StageRoot, cmd.Stage, img)
+		if err != nil {
+			return err
+		}
+	}
+
+	isLocal := cmd.Local || cmd.Stage != ""
+	uid, gid, known := c.inspectOrPullImageUser(ctx, eng.Backend, img, isLocal)
+	res, err := eng.Deploy(ctx, deploy.Request{
+		ManifestRaw:     raw,
+		Manifest:        m,
+		Image:           img,
+		LocalImage:      isLocal,
+		ImageUID:        uid,
+		ImageGID:        gid,
+		ImageUserKnown:  known,
+		GitSHA:          cmd.GitSHA,
+		RsyncMS:         cmd.RsyncMS,
+		BuildMS:         cmd.BuildMS,
+		StageTransferMS: transferMS,
+	})
+	if err != nil {
+		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
+			if out, mErr := json.Marshal(wErr.Result); mErr == nil {
+				fmt.Fprintln(c.stdout, string(out))
+			}
+			return wErr
+		}
+		return err
+	}
+
+	out, err := json.Marshal(res)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(c.stdout, string(out))
+	return nil
+}
+
+type rollbackCmd struct {
+	Dir            string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	Release        string `name:"release" help:"Specific release ID to restore (defaults to previous release)."`
+	RunReleaseHook bool   `name:"run-release-hook" help:"Run manifest deploy.release hook during rollback (default skips it)."`
+	App            string `arg:"" name:"app" help:"App name."`
+}
+
+func (cmd *rollbackCmd) Execute(ctx context.Context, c *cli) error {
+	eng, cleanup, err := c.openEngine(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	res, err := eng.Rollback(ctx, cmd.App, cmd.Release, deploy.RollbackOptions{
+		RunReleaseHook: cmd.RunReleaseHook,
+	})
+	if err != nil {
+		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
+			r := wErr.Result
+			fmt.Fprintf(c.stdout, "Rolled back %s (%s -> slot=%s port=%d image=%s, %dms)\n",
+				r.App, r.Strategy, r.ActiveSlot, r.ActivePort, r.Event.Image, r.Event.DurationMS)
+			return wErr
+		}
+		return err
+	}
+	fmt.Fprintf(c.stdout, "Rolled back %s (%s -> slot=%s port=%d image=%s, %dms)\n",
+		res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.Image, res.Event.DurationMS)
+	return nil
+}

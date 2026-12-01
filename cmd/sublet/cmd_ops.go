@@ -1,0 +1,433 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/benalbrecht/sublet/internal/deploy"
+	"github.com/benalbrecht/sublet/internal/egress"
+	"github.com/benalbrecht/sublet/internal/mcp"
+	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/telemetry"
+	"github.com/benalbrecht/sublet/internal/validate"
+)
+
+type versionCmd struct{}
+
+func (*versionCmd) Execute(_ context.Context, c *cli) error {
+	_, err := fmt.Fprintf(c.stdout, "sublet %s\n", version)
+	return err
+}
+
+type statusCmd struct {
+	Dir string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+}
+
+func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
+	store, err := state.Open(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	apps, err := store.ListApps()
+	if err != nil {
+		return err
+	}
+	if len(apps) == 0 {
+		fmt.Fprintln(c.stdout, "No apps deployed.")
+		return nil
+	}
+
+	var live map[string]deploy.LiveStatus
+	if b, bErr := c.backendFactory(); bErr == nil {
+		live = deploy.QueryLiveStatus(ctx, b.Systemd(), c.runner, apps)
+	}
+
+	var egCfg *egress.Config
+	if cfgPath := cmp.Or(c.egressConfigPath, egress.DefaultConfigPath); cfgPath != "" {
+		if loaded, egErr := egress.LoadConfig(cfgPath); egErr == nil {
+			egCfg = loaded
+		}
+	}
+	hasAnyEgress := false
+	egressByApp := make(map[string]string, len(apps))
+	if egCfg != nil {
+		for _, a := range apps {
+			if spec := egCfg.SpecForApp(a.App); spec != nil && len(spec.Services) > 0 {
+				hasAnyEgress = true
+				names := make([]string, 0, len(spec.Services))
+				for _, svc := range spec.Services {
+					names = append(names, svc.Name)
+				}
+				egressByApp[a.App] = strings.Join(names, ",")
+			}
+		}
+	}
+
+	if hasAnyEgress {
+		fmt.Fprintf(c.stdout, "%-20s %-6s %-11s %-24s %-8s %-10s %-18s %s\n", "APP", "ID", "DESIRED", "LIVE", "SLOT", "PORT", "EGRESS", "IMAGE")
+	} else {
+		fmt.Fprintf(c.stdout, "%-20s %-6s %-11s %-24s %-8s %-10s %s\n", "APP", "ID", "DESIRED", "LIVE", "SLOT", "PORT", "IMAGE")
+	}
+	for _, a := range apps {
+		liveStr := "unknown"
+		if ls, ok := live[a.App]; ok && ls.Display != "" {
+			liveStr = ls.Display
+			if ls.Drifted {
+				liveStr += " !"
+			}
+		}
+		if hasAnyEgress {
+			fmt.Fprintf(c.stdout, "%-20s %-6d %-11s %-24s %-8s %-10d %-18s %s\n",
+				a.App, a.ID, a.EffectiveStatus(), liveStr, a.ActiveSlot, a.ActivePort(), cmp.Or(egressByApp[a.App], "-"), cmp.Or(a.ActiveImage, "-"))
+		} else {
+			fmt.Fprintf(c.stdout, "%-20s %-6d %-11s %-24s %-8s %-10d %s\n",
+				a.App, a.ID, a.EffectiveStatus(), liveStr, a.ActiveSlot, a.ActivePort(), cmp.Or(a.ActiveImage, "-"))
+		}
+	}
+	return nil
+}
+
+type maintenanceCmd struct {
+	Dir   string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	App   string `arg:"" name:"app" help:"App name."`
+	State string `arg:"" name:"state" help:"Maintenance mode state: on or off."`
+}
+
+func (cmd *maintenanceCmd) Execute(ctx context.Context, c *cli) error {
+	var on bool
+	switch cmd.State {
+	case "on":
+		on = true
+	case "off":
+		on = false
+	default:
+		return fmt.Errorf("invalid maintenance state %q: expected on or off", cmd.State)
+	}
+
+	eng, cleanup, err := c.openEngine(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	if err := eng.SetMaintenance(ctx, cmd.App, on); err != nil {
+		return err
+	}
+	if on {
+		fmt.Fprintf(c.stdout, "Maintenance mode ON for %s (Traefik serving 503)\n", cmd.App)
+	} else {
+		fmt.Fprintf(c.stdout, "Maintenance mode OFF for %s (traffic restored)\n", cmd.App)
+	}
+	return nil
+}
+
+type stopCmd struct {
+	Dir string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	App string `arg:"" name:"app" help:"App name."`
+}
+
+func (cmd *stopCmd) Execute(ctx context.Context, c *cli) error {
+	eng, cleanup, err := c.openEngine(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	if err := eng.Stop(ctx, cmd.App); err != nil {
+		return err
+	}
+	fmt.Fprintf(c.stdout, "Stopped %s\n", cmd.App)
+	return nil
+}
+
+type startCmd struct {
+	Dir string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	App string `arg:"" name:"app" help:"App name."`
+}
+
+func (cmd *startCmd) Execute(ctx context.Context, c *cli) error {
+	eng, cleanup, err := c.openEngine(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	if err := eng.Start(ctx, cmd.App); err != nil {
+		return err
+	}
+	fmt.Fprintf(c.stdout, "Started %s\n", cmd.App)
+	return nil
+}
+
+type rmCmd struct {
+	Dir       string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	PurgeData bool   `name:"purge-data" help:"Permanently delete /var/lib/sublet/apps/<app> including persistent volumes."`
+	App       string `arg:"" name:"app" help:"App name."`
+}
+
+func (cmd *rmCmd) Execute(ctx context.Context, c *cli) error {
+	eng, cleanup, err := c.openEngine(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	if err := eng.Remove(ctx, cmd.App, cmd.PurgeData); err != nil {
+		return err
+	}
+	if cmd.PurgeData {
+		fmt.Fprintf(c.stdout, "Removed %s (data purged)\n", cmd.App)
+	} else {
+		fmt.Fprintf(c.stdout, "Removed %s (volumes preserved under %s/apps/%s/volumes)\n", cmd.App, cmd.Dir, cmd.App)
+	}
+	return nil
+}
+
+type logsCmd struct {
+	Dir     string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	Service string `name:"service" help:"Service log name without .log (defaults to active web slot, e.g. web-blue, worker-default, addon-redis)."`
+	Lines   int    `name:"lines" default:"100" help:"Number of trailing log lines to print."`
+	App     string `arg:"" name:"app" help:"App name."`
+}
+
+func (cmd *logsCmd) Execute(_ context.Context, c *cli) error {
+	if cmd.Lines < 0 {
+		return fmt.Errorf("--lines must be >= 0 (got %d)", cmd.Lines)
+	}
+	if err := validate.AppName(cmd.App); err != nil {
+		return err
+	}
+
+	logName := cmd.Service
+	if logName == "" {
+		store, err := state.Open(cmd.Dir)
+		if err != nil {
+			return err
+		}
+		meta, err := store.LoadMeta(cmd.App)
+		_ = store.Close()
+		if err != nil {
+			return err
+		}
+		logName = "web-" + string(cmp.Or(meta.ActiveSlot, state.SlotBlue))
+	}
+
+	if cmd.Lines == 0 {
+		return nil
+	}
+
+	tel, err := telemetry.Open(filepath.Join(cmd.Dir, "telemetry"))
+	if err != nil {
+		return err
+	}
+	defer tel.Close()
+
+	logLines, err := tel.ReadAppLogs(cmd.App, logName, cmd.Lines)
+	if err != nil {
+		return err
+	}
+	for _, line := range logLines {
+		fmt.Fprintln(c.stdout, line)
+	}
+	return nil
+}
+
+type historyCmd struct {
+	Dir   string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	Limit int    `name:"limit" default:"20" help:"Maximum number of deploy events to show."`
+	JSON  bool   `name:"json" help:"Emit canonical deploy wide events as JSON."`
+	App   string `arg:"" optional:"" name:"app" help:"Optional app name filter."`
+}
+
+func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
+	tel, err := telemetry.Open(filepath.Join(cmd.Dir, "telemetry"))
+	if err != nil {
+		return err
+	}
+	defer tel.Close()
+
+	events, err := tel.ReadDeploys(cmd.App, cmd.Limit)
+	if err != nil {
+		return err
+	}
+	if cmd.JSON {
+		if events == nil {
+			events = []telemetry.DeployEvent{}
+		}
+		out, err := json.Marshal(events)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(c.stdout, string(out))
+		return nil
+	}
+	if len(events) == 0 {
+		fmt.Fprintln(c.stdout, "No deploy history.")
+		return nil
+	}
+	fmt.Fprintf(c.stdout, "%-20s %-16s %-8s %-11s %-12s %-8s %s\n", "TIMESTAMP", "APP", "RESULT", "STRATEGY", "SLOTS", "DURATION", "IMAGE/ERROR")
+	for _, ev := range events {
+		slots := ev.SlotTo
+		if ev.SlotFrom != "" && ev.SlotTo != "" {
+			slots = ev.SlotFrom + "->" + ev.SlotTo
+		}
+		detail := cmp.Or(ev.Image, "-")
+		if ev.Result != "ok" {
+			detail = fmt.Sprintf("[%s] %s", cmp.Or(ev.ErrorStage, "error"), ev.Error)
+		}
+		fmt.Fprintf(c.stdout, "%-20s %-16s %-8s %-11s %-12s %-8s %s\n",
+			ev.Timestamp.Format("2006-01-02 15:04:05"),
+			ev.App,
+			ev.Result,
+			cmp.Or(ev.Strategy, "-"),
+			cmp.Or(slots, "-"),
+			fmt.Sprintf("%dms", ev.DurationMS),
+			detail,
+		)
+	}
+	return nil
+}
+
+type execCmd struct {
+	Dir         string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	Interactive bool     `name:"it" help:"Allocate interactive TTY (-it)."`
+	Args        []string `arg:"" optional:"" passthrough:"" name:"args" help:"<app> [web|worker-<name>|addon-<name>] -- <cmd...>"`
+}
+
+func (cmd *execCmd) Execute(ctx context.Context, c *cli) error {
+	rest := cmd.Args
+	dashIdx := -1
+	for i, a := range rest {
+		if a == "--" {
+			dashIdx = i
+			break
+		}
+	}
+	var app, svc string
+	var cmdArgs []string
+	if dashIdx >= 0 {
+		before := rest[:dashIdx]
+		cmdArgs = rest[dashIdx+1:]
+		if len(before) < 1 || len(before) > 2 || len(cmdArgs) == 0 {
+			return fmt.Errorf("usage: sublet exec [--it] <app> [web|worker-<name>|addon-<name>] -- <cmd...>")
+		}
+		app = before[0]
+		if len(before) == 2 {
+			svc = before[1]
+		}
+	} else {
+		if len(rest) < 2 {
+			return fmt.Errorf("usage: sublet exec [--it] <app> [web|worker-<name>|addon-<name>] -- <cmd...>")
+		}
+		app = rest[0]
+		cmdArgs = rest[1:]
+	}
+
+	eng, cleanup, err := c.openEngine(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	cmdSpec, err := eng.ExecCommand(app, svc, cmd.Interactive, cmdArgs)
+	if err != nil {
+		return err
+	}
+	return c.passthrough(ctx, cmdSpec)
+}
+
+type runCmd struct {
+	Dir         string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	Interactive bool     `name:"it" help:"Allocate interactive TTY (-it)."`
+	Args        []string `arg:"" optional:"" passthrough:"" name:"args" help:"<app> -- <cmd...>"`
+}
+
+func (cmd *runCmd) Execute(ctx context.Context, c *cli) error {
+	rest := cmd.Args
+	if len(rest) < 2 {
+		return fmt.Errorf("usage: sublet run [--it] <app> -- <cmd...>")
+	}
+	app := rest[0]
+	cmdArgs := rest[1:]
+	if cmdArgs[0] == "--" {
+		cmdArgs = cmdArgs[1:]
+	}
+	if len(cmdArgs) == 0 {
+		return fmt.Errorf("usage: sublet run [--it] <app> -- <cmd...>")
+	}
+
+	eng, cleanup, err := c.openEngine(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	cmdSpec, err := eng.RunCommand(app, cmd.Interactive, cmdArgs)
+	if err != nil {
+		return err
+	}
+	return c.passthrough(ctx, cmdSpec)
+}
+
+type egressCmd struct {
+	Ls egressLsCmd `cmd:"" help:"List host-authorized internal egress services."`
+}
+
+type egressLsCmd struct {
+	Config string `name:"config" default:"${default_egress_config}" help:"Path to egress.toml."`
+}
+
+func (cmd *egressLsCmd) Execute(_ context.Context, c *cli) error {
+	cfg, err := egress.LoadConfig(cmd.Config)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintln(c.stdout, "No egress services configured.")
+			return nil
+		}
+		return err
+	}
+	svcs := cfg.ResolvedServices()
+	if len(svcs) == 0 {
+		fmt.Fprintln(c.stdout, "No egress services configured.")
+		return nil
+	}
+	fmt.Fprintf(c.stdout, "%-16s %-5s %-24s %-6s %-22s %-24s %s\n", "SERVICE", "MODE", "ALIAS", "PORT", "TARGET", "SNI", "ALLOW_APPS")
+	for _, s := range svcs {
+		mode := "tcp"
+		sni := "-"
+		if s.IsTLS() {
+			mode = "tls"
+			sni = strings.Join(s.SNI, ",")
+		}
+		fmt.Fprintf(c.stdout, "%-16s %-5s %-24s %-6d %-22s %-24s %s\n",
+			s.Name, mode, s.Alias, s.Port, s.Target, sni, strings.Join(s.AllowApps, ","))
+	}
+	return nil
+}
+
+type mcpCmd struct {
+	Dir string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+}
+
+func (cmd *mcpCmd) Execute(ctx context.Context, c *cli) error {
+	eng, cleanup, err := c.openEngine(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	srv := &mcp.Server{
+		Version: version,
+		BaseDir: cmd.Dir,
+		Engine:  eng,
+	}
+	return srv.ServeStdio(ctx, c.stdin, c.stdout)
+}

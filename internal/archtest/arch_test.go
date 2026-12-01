@@ -312,3 +312,44 @@ func TestNFTablesNeverCombinesLimitAndReject(t *testing.T) {
 		t.Fatal("VerifyPolicyText accepted a fail-open policy combining limit and reject")
 	}
 }
+
+func TestNoBlankDiscardedStateErrors(t *testing.T) {
+	// Guard against `_ = store.WithExistingApp(...)` / `_ = tx.ListReleases()` style
+	// silent error swallowing on critical state-store operations that errcheck ignores
+	// unless check-blank is enabled.
+	criticalMethods := map[string]bool{
+		"WithExistingApp": true,
+		"WithEnsuredApp":  true,
+		"ListApps":        true,
+		"ListReleases":    true,
+		"LoadMeta":        true,
+		"SaveRelease":     true,
+	}
+	for _, pkg := range []string{"cmd", "internal"} {
+		walkProdGoFiles(t, pkg, func(rel string, fset *token.FileSet, file *ast.File) {
+			ast.Inspect(file, func(n ast.Node) bool {
+				assign, ok := n.(*ast.AssignStmt)
+				if !ok || len(assign.Rhs) != 1 || len(assign.Lhs) == 0 {
+					return true
+				}
+				lastLHS, ok := assign.Lhs[len(assign.Lhs)-1].(*ast.Ident)
+				if !ok || lastLHS.Name != "_" {
+					return true
+				}
+				call, ok := assign.Rhs[0].(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				if criticalMethods[sel.Sel.Name] {
+					pos := fset.Position(call.Pos())
+					t.Errorf("%s:%d: error from %s() must not be discarded with _", rel, pos.Line, sel.Sel.Name)
+				}
+				return true
+			})
+		})
+	}
+}

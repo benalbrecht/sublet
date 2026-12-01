@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/backend/backendtest"
 	"github.com/benalbrecht/sublet/internal/build"
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/doctor"
@@ -23,19 +24,6 @@ import (
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 )
-
-type fakeRunner struct {
-	cmds    []backend.Cmd
-	handler func(cmd backend.Cmd) (backend.Result, error)
-}
-
-func (f *fakeRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, error) {
-	f.cmds = append(f.cmds, cmd)
-	if f.handler != nil {
-		return f.handler(cmd)
-	}
-	return backend.Result{}, nil
-}
 
 type fakeSSHCall struct {
 	kind      string // "sync" or "run"
@@ -84,11 +72,11 @@ func (okRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	}, nil
 }
 
-func newTestCLI(t *testing.T) (*cli, string, *fakeRunner, *bytes.Buffer, *bytes.Buffer) {
+func newTestCLI(t *testing.T) (*cli, string, *backendtest.Runner, *bytes.Buffer, *bytes.Buffer) {
 	t.Helper()
 	baseDir := t.TempDir()
 	homeDir := t.TempDir()
-	runner := &fakeRunner{}
+	runner := backendtest.NewRunner()
 	var stdout, stderr bytes.Buffer
 
 	b := backend.NewRootless(backend.RootlessConfig{
@@ -154,14 +142,6 @@ func TestSecretLifecycleAndRedaction(t *testing.T) {
 	c, baseDir, runner, stdout, stderr := newTestCLI(t)
 	ctx := context.Background()
 
-	// Simulate `podman secret exists` returning non-zero so `podman secret create` runs.
-	runner.handler = func(cmd backend.Cmd) (backend.Result, error) {
-		if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "secret" && cmd.Args[1] == "exists" {
-			return backend.Result{}, errors.New("not found")
-		}
-		return backend.Result{}, nil
-	}
-
 	// Usage check includes import.
 	if err := c.run(ctx, []string{"secret"}); err == nil || !strings.Contains(err.Error(), "import") {
 		t.Fatalf("expected secret usage mentioning import, got %v", err)
@@ -176,13 +156,13 @@ func TestSecretLifecycleAndRedaction(t *testing.T) {
 	}
 
 	// Invalid pair rejected cleanly before mutating Podman.
-	beforeCount := len(runner.cmds)
+	beforeCount := len(runner.SnapshotCmds())
 	err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "myapp", "VALID=1", "MALFORMED_TOKEN"})
 	if err == nil {
 		t.Fatal("expected error for malformed secret arg")
 	}
-	if len(runner.cmds) != beforeCount {
-		t.Fatalf("expected no podman calls on validation error, got %d new calls", len(runner.cmds)-beforeCount)
+	if got := len(runner.SnapshotCmds()); got != beforeCount {
+		t.Fatalf("expected no podman calls on validation error, got %d new calls", got-beforeCount)
 	}
 
 	// Set single secret via --stdin (value never appears in argv or output; single trailing newline stripped).
@@ -260,18 +240,18 @@ func TestLocalDeployLifecycleStatusLogsHistory(t *testing.T) {
 	// Make both InspectImageUser and PullImage fail on v1 to verify warning fallback,
 	// while v2 succeeds after pulling.
 	inspectWarned := false
-	runner.handler = func(cmd backend.Cmd) (backend.Result, error) {
+	runner.Handle = func(cmd backend.Cmd) (backend.Result, bool, error) {
 		if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "pull" && !inspectWarned {
 			inspectWarned = true
-			return backend.Result{}, errors.New("registry unreachable")
+			return backend.Result{}, true, errors.New("registry unreachable")
 		}
 		if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "image" && cmd.Args[1] == "inspect" {
 			if !inspectWarned {
-				return backend.Result{}, errors.New("image not local yet")
+				return backend.Result{}, true, errors.New("image not local yet")
 			}
-			return backend.Result{Stdout: "1000:1000\n"}, nil
+			return backend.Result{Stdout: "1000:1000\n"}, true, nil
 		}
-		return backend.Result{}, nil
+		return backend.Result{}, false, nil
 	}
 
 	var domainHooks []string
@@ -499,8 +479,8 @@ func TestRegistryLocalAndRemote(t *testing.T) {
 	if strings.Contains(stdout.String(), pw) {
 		t.Fatalf("password leaked in stdout: %q", stdout.String())
 	}
-	if len(runner.cmds) != 1 || runner.cmds[0].Name != "podman" {
-		t.Fatalf("expected podman login cmd, got %+v", runner.cmds)
+	if cmds := runner.SnapshotCmds(); len(cmds) != 1 || cmds[0].Name != "podman" {
+		t.Fatalf("expected podman login cmd, got %+v", cmds)
 	}
 
 	// Remote login/logout passes --host= and returns errors on logout failure.
@@ -541,11 +521,11 @@ func TestInternalBuildPruneServerDoctorAndMCP(t *testing.T) {
 	if err := c.run(ctx, []string{"_prune", "--role", "bogus"}); err == nil {
 		t.Fatal("expected error for invalid prune role")
 	}
-	runner.handler = func(cmd backend.Cmd) (backend.Result, error) {
+	runner.Handle = func(cmd backend.Cmd) (backend.Result, bool, error) {
 		if cmd.Name == "podman" && len(cmd.Args) >= 1 && cmd.Args[0] == "images" {
-			return backend.Result{Stdout: "[]"}, nil
+			return backend.Result{Stdout: "[]"}, true, nil
 		}
-		return backend.Result{}, nil
+		return backend.Result{}, false, nil
 	}
 	stdout.Reset()
 	if err := c.run(ctx, []string{"_prune", "--role", "runtime", "--dir", baseDir}); err != nil {
@@ -625,7 +605,7 @@ func TestDeployAppArgValidationAndMismatchRejection(t *testing.T) {
 	}
 
 	// Missing <app> positional argument.
-	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile}); err == nil || !strings.Contains(err.Error(), "usage: sublet deploy <app>") {
+	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile}); err == nil || !strings.Contains(err.Error(), "<app>") {
 		t.Fatalf("expected missing <app> error, got %v", err)
 	}
 	// Invalid <app> name.
@@ -683,14 +663,14 @@ image = "ghcr.io/org/warn:v1"
 	// Inject old-slot drain failure on v2 local deploy -> prints Deployed summary + warning AND exits non-zero!
 	failDrain := true
 	sawRelease := false
-	runner.handler = func(cmd backend.Cmd) (backend.Result, error) {
+	runner.Handle = func(cmd backend.Cmd) (backend.Result, bool, error) {
 		if cmd.Name == "systemd-run" && strings.Contains(strings.Join(cmd.Args, " "), "app_warnapp_release_") {
 			sawRelease = true
 		}
 		if failDrain && cmd.Name == "systemctl" && slices.Contains(cmd.Args, "stop") && slices.Contains(cmd.Args, "app_warnapp_web-blue.service") {
-			return backend.Result{}, errors.New("old slot stuck draining")
+			return backend.Result{}, true, errors.New("old slot stuck draining")
 		}
-		return backend.Result{}, nil
+		return backend.Result{}, false, nil
 	}
 	stdout.Reset()
 	stderr.Reset()
@@ -704,11 +684,11 @@ image = "ghcr.io/org/warn:v1"
 
 	// _server deploy prints JSON Result with warning fields to stdout AND returns non-zero!
 	failDrain = true
-	runner.handler = func(cmd backend.Cmd) (backend.Result, error) {
+	runner.Handle = func(cmd backend.Cmd) (backend.Result, bool, error) {
 		if failDrain && cmd.Name == "systemctl" && slices.Contains(cmd.Args, "stop") && slices.Contains(cmd.Args, "app_warnapp_web-green.service") {
-			return backend.Result{}, errors.New("green slot stuck")
+			return backend.Result{}, true, errors.New("green slot stuck")
 		}
-		return backend.Result{}, nil
+		return backend.Result{}, false, nil
 	}
 	stdout.Reset()
 	c.stdin = strings.NewReader(manifestContent)
@@ -727,11 +707,11 @@ image = "ghcr.io/org/warn:v1"
 	// Rollback default skips deploy.release, --run-release-hook runs it.
 	failDrain = false
 	sawRelease = false
-	runner.handler = func(cmd backend.Cmd) (backend.Result, error) {
+	runner.Handle = func(cmd backend.Cmd) (backend.Result, bool, error) {
 		if cmd.Name == "systemd-run" && strings.Contains(strings.Join(cmd.Args, " "), "app_warnapp_release_") {
 			sawRelease = true
 		}
-		return backend.Result{}, nil
+		return backend.Result{}, false, nil
 	}
 	if err := c.run(ctx, []string{"rollback", "warnapp", "--dir", baseDir}); err != nil {
 		t.Fatalf("default rollback: %v", err)
@@ -770,5 +750,101 @@ image = "ghcr.io/org/warn:v1"
 	}
 	if !strings.Contains(rOut.String(), "Deployed warnapp (blue-green -> slot=green port=18003") {
 		t.Fatalf("expected remote deploy to decode and print committed cutover, got stdout=%q stderr=%q", rOut.String(), rErr.String())
+	}
+}
+
+func TestKongSchemaAndEdgeCases(t *testing.T) {
+	c, baseDir, runner, stdout, _ := newTestCLI(t)
+	ctx := t.Context()
+
+	// Every leaf command in the Kong grammar must implement command.Execute (no DI reflection).
+	var root rootCLI
+	parser, err := c.newParser(&root)
+	if err != nil {
+		t.Fatalf("kong.New failed: %v", err)
+	}
+	leaves := parser.Model.Leaves(false)
+	if len(leaves) == 0 {
+		t.Fatal("expected non-empty Kong leaf command list")
+	}
+	for _, leaf := range leaves {
+		if _, ok := resolveCommand(leaf.Target); !ok {
+			t.Errorf("leaf command %q does not implement command interface", leaf.FullPath())
+		}
+	}
+
+	// --version, -v, and version all print `sublet <version>` and return nil.
+	for _, argv := range [][]string{{"version"}, {"--version"}, {"-v"}} {
+		stdout.Reset()
+		if err := c.run(ctx, argv); err != nil {
+			t.Fatalf("%v failed: %v", argv, err)
+		}
+		if got := strings.TrimSpace(stdout.String()); got != "sublet "+version {
+			t.Fatalf("%v output = %q, want %q", argv, got, "sublet "+version)
+		}
+	}
+
+	// Help output hides internal _* commands.
+	for _, argv := range [][]string{nil, {"--help"}, {"-h"}, {"help"}} {
+		stdout.Reset()
+		if err := c.run(ctx, argv); err != nil {
+			t.Fatalf("%v failed: %v", argv, err)
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "Usage:") || !strings.Contains(out, "deploy") {
+			t.Fatalf("%v missing usage/deploy:\n%s", argv, out)
+		}
+		for _, hidden := range []string{"_build", "_prune", "_server", "_egress-daemon", "_egress-sidecar", "_nftables-sync", "_egress-probe"} {
+			if strings.Contains(out, hidden) {
+				t.Errorf("%v leaked hidden command %q:\n%s", argv, hidden, out)
+			}
+		}
+	}
+
+	// Subcommand help does not execute the command.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"help", "deploy"}); err != nil {
+		t.Fatalf("help deploy: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "--host") {
+		t.Fatalf("help deploy missing --host:\n%s", stdout.String())
+	}
+
+	// --host= (empty) overrides SUBLET_HOST env so remote SSH re-invocation runs locally.
+	c.getenv = func(k string) string {
+		switch k {
+		case "SUBLET_DIR":
+			return baseDir
+		case "SUBLET_HOST":
+			return "should-not-use.example.com"
+		default:
+			return ""
+		}
+	}
+	c.sshFactory = func(int) sshRunner {
+		t.Fatal("sshFactory must not be called when --host= overrides SUBLET_HOST")
+		return nil
+	}
+	c.stdin = strings.NewReader("tok\n")
+	runner.ResetCmds()
+	if err := c.run(ctx, []string{"registry", "login", "--host=", "--username", "octocat", "ghcr.io"}); err != nil {
+		t.Fatalf("registry login --host= failed: %v", err)
+	}
+	if cmds := runner.SnapshotCmds(); len(cmds) != 1 || cmds[0].Name != "podman" {
+		t.Fatalf("expected local podman login when --host= set, got %+v", cmds)
+	}
+
+	// Repeatable --route flags on _egress-sidecar parse without comma splitting.
+	var sidecarRoot rootCLI
+	sp, err := c.newParser(&sidecarRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sp.Parse([]string{"_egress-sidecar", "--route", "5432=/run/a,1.sock", "--route", "6379=/run/b.sock"}); err != nil {
+		t.Fatalf("parse _egress-sidecar routes: %v", err)
+	}
+	wantRoutes := []string{"5432=/run/a,1.sock", "6379=/run/b.sock"}
+	if !slices.Equal(sidecarRoot.InternalEgressSidecar.Routes, wantRoutes) {
+		t.Fatalf("routes = %v, want %v", sidecarRoot.InternalEgressSidecar.Routes, wantRoutes)
 	}
 }

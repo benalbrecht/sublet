@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"os"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/backend/backendtest"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
@@ -39,8 +39,7 @@ const (
 )
 
 type statefulRunner struct {
-	secrets          map[string]string // secret name -> raw value
-	secretDigests    map[string]string // secret name -> sublet.digest label
+	*backendtest.Runner
 	failRelease      bool
 	failStartWeb     bool
 	failWorkerRes    bool
@@ -49,50 +48,9 @@ type statefulRunner struct {
 	restartedNetwork bool
 }
 
-func (r *statefulRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, error) {
+func (r *statefulRunner) Run(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
 	if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "secret" {
-		switch cmd.Args[1] {
-		case "exists":
-			if _, ok := r.secrets[cmd.Args[2]]; ok {
-				return backend.Result{}, nil
-			}
-			return backend.Result{}, errors.New("secret not found")
-		case "inspect":
-			name := cmd.Args[2]
-			if _, ok := r.secrets[name]; !ok {
-				return backend.Result{}, errors.New("secret not found")
-			}
-			digest := r.secretDigests[name]
-			return backend.Result{Stdout: fmt.Sprintf(`[{"Spec":{"Labels":{"%s":"%s"}}}]`, secrets.DigestLabel, digest)}, nil
-		case "create":
-			raw, _ := io.ReadAll(cmd.Stdin)
-			var name, digest string
-			for i := 2; i < len(cmd.Args); i++ {
-				if cmd.Args[i] == "--label" && i+1 < len(cmd.Args) {
-					i++
-					if k, v, ok := strings.Cut(cmd.Args[i], "="); ok && k == secrets.DigestLabel {
-						digest = v
-					}
-					continue
-				}
-				if cmd.Args[i] != "-" && name == "" {
-					name = cmd.Args[i]
-				}
-			}
-			r.secrets[name] = string(raw)
-			if r.secretDigests == nil {
-				r.secretDigests = map[string]string{}
-			}
-			r.secretDigests[name] = digest
-			return backend.Result{}, nil
-		case "ls":
-			out := slices.Sorted(maps.Keys(r.secrets))
-			return backend.Result{Stdout: strings.Join(out, "\n") + "\n"}, nil
-		case "rm":
-			delete(r.secrets, cmd.Args[2])
-			delete(r.secretDigests, cmd.Args[2])
-			return backend.Result{}, nil
-		}
+		return r.Runner.Run(ctx, cmd)
 	}
 	if (cmd.Name == "podman" && len(cmd.Args) > 0 && cmd.Args[0] == "run" ||
 		cmd.Name == "systemd-run" && slices.Contains(cmd.Args, "podman") && slices.Contains(cmd.Args, "run")) && r.failRelease {
@@ -580,7 +538,7 @@ func (m *deployStateMachine) InvariantDeploySafety(tc hegel.TestCase) {
 
 		// 4. Secret store integrity & hygiene.
 		for k, secName := range meta.ActiveSecrets {
-			if _, exists := m.runner.secrets[secName]; !exists {
+			if !m.runner.HasSecret(secName) {
 				tc.Errorf("%q active secret %s (%s) missing from podman secret store", app, k, secName)
 			}
 		}
@@ -589,7 +547,7 @@ func (m *deployStateMachine) InvariantDeploySafety(tc hegel.TestCase) {
 			for _, secName := range meta.ActiveSecrets {
 				activeSet[secName] = struct{}{}
 			}
-			for secName := range m.runner.secrets {
+			for _, secName := range m.runner.SecretNames() {
 				if strings.HasPrefix(secName, app+"_") {
 					if _, keep := activeSet[secName]; !keep {
 						tc.Errorf("%q obsolete secret %q was not pruned after successful deploy", app, secName)
@@ -626,7 +584,7 @@ func TestHegelDeployStateMachine(t *testing.T) {
 	atomicfile.SetSkipSyncForTesting(t, true)
 	telemetry.SetSkipSyncForTesting(t, true)
 	hegel.Test(t, func(ht *hegel.T) {
-		runner := &statefulRunner{secrets: map[string]string{}}
+		runner := &statefulRunner{Runner: backendtest.NewRunner()}
 		apps := []string{"api", "api-v2"}
 		sm := &deployStateMachine{
 			t:    t,
