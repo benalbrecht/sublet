@@ -16,6 +16,7 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/backend/backendtest"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
@@ -37,13 +38,24 @@ func httpResp(status int) *http.Response {
 }
 
 type fakeRunner struct {
+	inner     *backendtest.Runner
 	cmds      []string
 	secrets   map[string]struct{}
 	failWhen  func(cmd backend.Cmd) error
 	respondTo func(cmd backend.Cmd) (backend.Result, bool)
 }
 
-func (f *fakeRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, error) {
+func (f *fakeRunner) ensureInner() *backendtest.Runner {
+	if f.inner == nil {
+		f.inner = backendtest.NewRunner()
+		for k := range f.secrets {
+			f.inner.SeedSecret(k, "", nil)
+		}
+	}
+	return f.inner
+}
+
+func (f *fakeRunner) Run(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
 	f.cmds = append(f.cmds, DescribeCmd(cmd))
 	if f.failWhen != nil {
 		if err := f.failWhen(cmd); err != nil {
@@ -55,20 +67,20 @@ func (f *fakeRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, er
 			return res, nil
 		}
 	}
-	if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "secret" {
-		switch cmd.Args[1] {
-		case "ls":
-			var out []string
-			for k := range f.secrets {
-				out = append(out, k)
-			}
-			slices.Sort(out)
-			return backend.Result{Stdout: strings.Join(out, "\n") + "\n"}, nil
-		case "rm":
-			delete(f.secrets, cmd.Args[2])
+	inner := f.ensureInner()
+	for k := range f.secrets {
+		if !inner.HasSecret(k) {
+			inner.SeedSecret(k, "", nil)
 		}
 	}
-	return backend.Result{}, nil
+	res, err := inner.Run(ctx, cmd)
+	if f.secrets != nil && cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "secret" {
+		clear(f.secrets)
+		for _, name := range inner.SecretNames() {
+			f.secrets[name] = struct{}{}
+		}
+	}
+	return res, err
 }
 
 func newTestEngine(t *testing.T, fr *fakeRunner, rt roundTripFunc) (*Engine, string, string) {

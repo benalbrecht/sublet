@@ -11,32 +11,28 @@ import (
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
-func (c *cli) runDiagnose(ctx context.Context, args []string) error {
-	fs := c.newFlagSet("diagnose")
-	baseDir := fs.String("dir", c.defaultBaseDir(), "sublet state directory")
-	asJSON := fs.Bool("json", false, "emit diagnostic report as JSON")
-	host := fs.String("host", "", "run remote diagnose against <host> via SSH")
-	port := fs.Int("port", 0, "optional SSH port when using --host")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: sublet diagnose [--json] [--host <host>] <app>")
-	}
-	app := fs.Arg(0)
-	if err := validate.AppName(app); err != nil {
+type diagnoseCmd struct {
+	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	JSON bool   `name:"json" help:"Emit diagnostic report as JSON."`
+	Host string `name:"host" help:"Run remote diagnose against <host> via SSH."`
+	Port int    `name:"port" default:"0" help:"Optional SSH port when using --host."`
+	App  string `arg:"" name:"app" help:"App name."`
+}
+
+func (cmd *diagnoseCmd) Execute(ctx context.Context, c *cli) error {
+	if err := validate.AppName(cmd.App); err != nil {
 		return err
 	}
 
 	var rep *diagnose.Report
-	if *host != "" {
+	if cmd.Host != "" {
 		var err error
-		rep, err = c.runDiagnoseRemote(ctx, *host, *port, *baseDir, app)
+		rep, err = c.runDiagnoseRemote(ctx, cmd.Host, cmd.Port, cmd.Dir, cmd.App)
 		if err != nil {
 			return err
 		}
 	} else {
-		eng, cleanup, err := c.openEngine(*baseDir)
+		eng, cleanup, err := c.openEngine(cmd.Dir)
 		if err != nil {
 			return err
 		}
@@ -51,13 +47,13 @@ func (c *cli) runDiagnose(ctx context.Context, args []string) error {
 			EgressConfigPath: eng.EgressConfigPath,
 			HealthURLFunc:    eng.HealthURLFunc,
 		}
-		rep, err = diag.Run(ctx, app)
+		rep, err = diag.Run(ctx, cmd.App)
 		if err != nil {
 			return err
 		}
 	}
 
-	if *asJSON {
+	if cmd.JSON {
 		out, err := json.Marshal(rep)
 		if err != nil {
 			return err
@@ -67,7 +63,7 @@ func (c *cli) runDiagnose(ctx context.Context, args []string) error {
 		c.printDiagnoseReport(rep)
 	}
 	if !rep.OK {
-		return fmt.Errorf("diagnostics detected unhealthy hop(s) for %q", app)
+		return fmt.Errorf("diagnostics detected unhealthy hop(s) for %q", cmd.App)
 	}
 	return nil
 }

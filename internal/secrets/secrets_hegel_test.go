@@ -8,6 +8,7 @@ import (
 	"hegel.dev/go/hegel"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/backend/backendtest"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/validate"
 )
@@ -30,7 +31,7 @@ func TestHegelAppSecretPrefixesNeverCollide(t *testing.T) {
 		valA := hegel.Draw(ht, hegel.Text().MinSize(1).MaxSize(48))
 		valB := hegel.Draw(ht, hegel.Text().MinSize(1).MaxSize(48))
 
-		fr := &fakeSecretRunner{existing: map[string]storedSecret{}}
+		fr := backendtest.NewRunner()
 		b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: "/home/sublet-runtime", Runner: fr})
 		mgr := NewManager(b, fr)
 
@@ -56,7 +57,7 @@ func TestHegelAppSecretPrefixesNeverCollide(t *testing.T) {
 		if !slices.Equal(pruned, []string{oldA}) {
 			ht.Fatalf("PruneUnused(%q) pruned %v, want [%s]", rawA, pruned, oldA)
 		}
-		if _, ok := fr.existing[secB]; !ok {
+		if !fr.HasSecret(secB) {
 			ht.Fatalf("PruneUnused(%q) deleted app %q secret %q", rawA, rawB, secB)
 		}
 	})

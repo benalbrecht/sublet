@@ -1,0 +1,310 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/registry"
+	"github.com/benalbrecht/sublet/internal/secrets"
+	"github.com/benalbrecht/sublet/internal/sshclient"
+	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/validate"
+)
+
+type secretCmd struct {
+	Set    secretSetCmd    `cmd:"" help:"Set one or more versioned secrets (KEY=VALUE or --stdin KEY)."`
+	Unset  secretUnsetCmd  `cmd:"" help:"Remove one or more secrets from an app."`
+	Ls     secretLsCmd     `cmd:"" help:"List configured secret keys without revealing values."`
+	Import secretImportCmd `cmd:"" help:"Import KEY=VALUE secrets from stdin (.env format)."`
+}
+
+type secretSetCmd struct {
+	Dir   string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	Stdin bool     `name:"stdin" help:"Read single secret value from stdin (with: secret set --stdin <app> <KEY>)."`
+	App   string   `arg:"" name:"app" help:"App name."`
+	Items []string `arg:"" optional:"" name:"items" help:"KEY=VALUE pairs, or single KEY when --stdin is set."`
+}
+
+func (cmd *secretSetCmd) Execute(ctx context.Context, c *cli) error {
+	entries, err := parseSecretSetEntries(cmd.Items, cmd.Stdin, c.stdin)
+	if err != nil {
+		return err
+	}
+	store, err := state.Open(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	b, err := c.backendFactory()
+	if err != nil {
+		return err
+	}
+	mgr := secrets.NewManager(b, c.runner)
+	return c.applySecretEntries(ctx, store, b, mgr, cmd.App, entries, true)
+}
+
+type secretUnsetCmd struct {
+	Dir  string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	App  string   `arg:"" name:"app" help:"App name."`
+	Keys []string `arg:"" name:"keys" help:"Secret keys to unset."`
+}
+
+func (cmd *secretUnsetCmd) Execute(_ context.Context, c *cli) error {
+	store, err := state.Open(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	b, err := c.backendFactory()
+	if err != nil {
+		return err
+	}
+	mgr := secrets.NewManager(b, c.runner)
+	return store.WithExistingApp(cmd.App, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		for _, k := range cmd.Keys {
+			if _, err := mgr.Unset(meta, k); err != nil {
+				return err
+			}
+			fmt.Fprintf(c.stdout, "Unset %s (run `sublet deploy <app>` to roll containers and prune)\n", k)
+		}
+		return tx.SaveMeta(meta)
+	})
+}
+
+type secretLsCmd struct {
+	Dir string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	App string `arg:"" name:"app" help:"App name."`
+}
+
+func (cmd *secretLsCmd) Execute(_ context.Context, c *cli) error {
+	store, err := state.Open(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	b, err := c.backendFactory()
+	if err != nil {
+		return err
+	}
+	mgr := secrets.NewManager(b, c.runner)
+	meta, err := store.LoadMeta(cmd.App)
+	if err != nil {
+		return err
+	}
+	items := mgr.List(meta)
+	if len(items) == 0 {
+		fmt.Fprintln(c.stdout, "No secrets configured.")
+		return nil
+	}
+	fmt.Fprintf(c.stdout, "%-24s %s\n", "KEY", "UPDATED")
+	for _, it := range items {
+		fmt.Fprintf(c.stdout, "%-24s %s\n", it.Key, cmp.Or(it.UpdatedAt, "-"))
+	}
+	return nil
+}
+
+type secretImportCmd struct {
+	Dir string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	App string `arg:"" name:"app" help:"App name."`
+}
+
+func (cmd *secretImportCmd) Execute(ctx context.Context, c *cli) error {
+	entries, err := secrets.ParseDotEnv(c.stdin)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		fmt.Fprintln(c.stdout, "No secrets found on stdin.")
+		return nil
+	}
+	store, err := state.Open(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	b, err := c.backendFactory()
+	if err != nil {
+		return err
+	}
+	mgr := secrets.NewManager(b, c.runner)
+	if err := c.applySecretEntries(ctx, store, b, mgr, cmd.App, entries, false); err != nil {
+		return err
+	}
+	fmt.Fprintf(c.stdout, "Imported %d secret(s) for %s (run `sublet deploy <app>` to roll containers)\n", len(entries), cmd.App)
+	return nil
+}
+
+func parseSecretSetEntries(args []string, fromStdin bool, stdin io.Reader) ([]secrets.Entry, error) {
+	if fromStdin {
+		if len(args) != 1 {
+			return nil, fmt.Errorf("usage: sublet secret set --stdin <app> <KEY>")
+		}
+		key := args[0]
+		if err := validate.EnvKey(key); err != nil {
+			return nil, err
+		}
+		const maxStdinSecretBytes = 1 << 20
+		raw, err := io.ReadAll(io.LimitReader(stdin, maxStdinSecretBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("read secret from stdin: %w", err)
+		}
+		if len(raw) > maxStdinSecretBytes {
+			return nil, fmt.Errorf("secret input exceeds %d byte limit", maxStdinSecretBytes)
+		}
+		val := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
+		return []secrets.Entry{{Key: key, Value: secrets.NewSecretValue(val)}}, nil
+	}
+	if len(args) < 1 {
+		return nil, fmt.Errorf("usage: sublet secret set <app> KEY=VALUE [KEY2=VALUE2...]")
+	}
+	entries := make([]secrets.Entry, 0, len(args))
+	for i, pair := range args {
+		k, v, ok := strings.Cut(pair, "=")
+		if !ok {
+			return nil, fmt.Errorf("invalid secret argument at position %d: expected KEY=VALUE", i+1)
+		}
+		if err := validate.EnvKey(k); err != nil {
+			return nil, err
+		}
+		entries = append(entries, secrets.Entry{Key: k, Value: secrets.NewSecretValue(v)})
+	}
+	return entries, nil
+}
+
+func (c *cli) applySecretEntries(ctx context.Context, store *state.Store, b backend.Backend, mgr *secrets.Manager, app string, entries []secrets.Entry, printDeployHint bool) error {
+	return store.WithEnsuredApp(app, b.UIDOffsetForApp, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		dirty := false
+		for _, e := range entries {
+			if _, _, err := mgr.Set(ctx, meta, e.Key, e.Value); err != nil {
+				if dirty {
+					_ = tx.SaveMeta(meta)
+				}
+				return err
+			}
+			dirty = true
+			if printDeployHint {
+				fmt.Fprintf(c.stdout, "Set %s (run `sublet deploy <app>` to roll containers)\n", e.Key)
+			} else {
+				fmt.Fprintf(c.stdout, "Set %s\n", e.Key)
+			}
+		}
+		return tx.SaveMeta(meta)
+	})
+}
+
+type registryCmd struct {
+	Login  registryLoginCmd  `cmd:"" help:"Log in to an OCI registry (reads password from stdin)."`
+	Logout registryLogoutCmd `cmd:"" help:"Log out of an OCI registry."`
+}
+
+type registryRemoteFlags struct {
+	Host        string `name:"host" default:"${default_host}" help:"Remote Sublet host (configures both sublet-builder and sublet-runtime)."`
+	BuilderUser string `name:"builder-user" default:"sublet-builder" help:"Remote SSH user for builds."`
+	RuntimeUser string `name:"runtime-user" default:"sublet-runtime" help:"Remote SSH user for runtime."`
+	SSHPort     int    `name:"ssh-port" default:"0" help:"Optional SSH port."`
+}
+
+type registryLoginCmd struct {
+	registryRemoteFlags
+	Username string `name:"username" help:"Registry username (required for login)."`
+	Registry string `arg:"" name:"registry" help:"OCI registry hostname."`
+}
+
+func (cmd *registryLoginCmd) Execute(ctx context.Context, c *cli) error {
+	reg, err := registry.ParseRegistry(cmd.Registry)
+	if err != nil {
+		return err
+	}
+	if cmd.Username == "" {
+		return fmt.Errorf("--username is required (pipe password on stdin)")
+	}
+	userName, err := registry.ParseUsername(cmd.Username)
+	if err != nil {
+		return err
+	}
+	pwBytes, err := io.ReadAll(c.stdin)
+	if err != nil {
+		return fmt.Errorf("read registry password from stdin: %w", err)
+	}
+	password := secrets.NewSecretValue(strings.TrimRight(string(pwBytes), "\r\n"))
+	if password.IsEmpty() {
+		return fmt.Errorf("registry password must be provided via stdin (e.g. echo \"$TOKEN\" | sublet registry login --username USER %s)", reg)
+	}
+	if cmd.Host != "" {
+		if err := c.runRegistryRemote(ctx, cmd.registryRemoteFlags, "login",
+			func() io.Reader { return strings.NewReader(password.Reveal() + "\n") },
+			"sublet", "registry", "login", "--host=", "--username", string(userName), string(reg),
+		); err != nil {
+			return err
+		}
+		fmt.Fprintf(c.stdout, "Logged in to %s on %s (builder + runtime)\n", reg, cmd.Host)
+		return nil
+	}
+	b, err := c.backendFactory()
+	if err != nil {
+		return err
+	}
+	if err := registry.Login(ctx, b, c.runner, string(reg), string(userName), password); err != nil {
+		return err
+	}
+	fmt.Fprintf(c.stdout, "Logged in to %s as %s\n", reg, userName)
+	return nil
+}
+
+type registryLogoutCmd struct {
+	registryRemoteFlags
+	Registry string `arg:"" name:"registry" help:"OCI registry hostname."`
+}
+
+func (cmd *registryLogoutCmd) Execute(ctx context.Context, c *cli) error {
+	reg, err := registry.ParseRegistry(cmd.Registry)
+	if err != nil {
+		return err
+	}
+	if cmd.Host != "" {
+		if err := c.runRegistryRemote(ctx, cmd.registryRemoteFlags, "logout", nil,
+			"sublet", "registry", "logout", "--host=", string(reg),
+		); err != nil {
+			return err
+		}
+		fmt.Fprintf(c.stdout, "Logged out of %s on %s (builder + runtime)\n", reg, cmd.Host)
+		return nil
+	}
+	b, err := c.backendFactory()
+	if err != nil {
+		return err
+	}
+	if err := registry.Logout(ctx, b, c.runner, string(reg)); err != nil {
+		return err
+	}
+	fmt.Fprintf(c.stdout, "Logged out of %s\n", reg)
+	return nil
+}
+
+func (c *cli) runRegistryRemote(ctx context.Context, remote registryRemoteFlags, op string, stdinPayload func() io.Reader, remoteArgs ...string) error {
+	client := c.sshFactory(remote.SSHPort)
+	for _, u := range []string{remote.BuilderUser, remote.RuntimeUser} {
+		target, err := sshclient.Target(u, remote.Host)
+		if err != nil {
+			return err
+		}
+		var stdin io.Reader
+		if stdinPayload != nil {
+			stdin = stdinPayload()
+		}
+		if _, err := client.Run(ctx, target, stdin, remoteArgs...); err != nil {
+			return fmt.Errorf("remote registry %s for %s: %w", op, u, err)
+		}
+	}
+	return nil
+}

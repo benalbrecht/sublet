@@ -24,42 +24,6 @@ func TestPhase2FailedBlueGreenDrainPreservesUnitStripsInstallProtectsSecretsAndW
 	eng, unitDir, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
 		return httpResp(http.StatusOK), nil
 	})
-	fr.failWhen = func(cmd backend.Cmd) error {
-		if cmd.Name == "podman" && len(cmd.Args) >= 3 && cmd.Args[0] == "secret" && cmd.Args[1] == "exists" {
-			if _, ok := fr.secrets[cmd.Args[2]]; !ok {
-				return errors.New("secret not found")
-			}
-		}
-		return nil
-	}
-	secretDigests := map[string]string{}
-	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
-		if cmd.Name == "podman" && len(cmd.Args) >= 3 && cmd.Args[0] == "secret" {
-			switch cmd.Args[1] {
-			case "create":
-				var name, digest string
-				for i := 2; i < len(cmd.Args); i++ {
-					if cmd.Args[i] == "--label" && i+1 < len(cmd.Args) {
-						i++
-						if k, v, ok := strings.Cut(cmd.Args[i], "="); ok && k == secrets.DigestLabel {
-							digest = v
-						}
-						continue
-					}
-					if cmd.Args[i] != "-" && name == "" {
-						name = cmd.Args[i]
-					}
-				}
-				fr.secrets[name] = struct{}{}
-				secretDigests[name] = digest
-				return backend.Result{}, true
-			case "inspect":
-				name := cmd.Args[2]
-				return backend.Result{Stdout: fmt.Sprintf(`[{"Spec":{"Labels":{"%s":"%s"}}}]`, secrets.DigestLabel, secretDigests[name])}, true
-			}
-		}
-		return backend.Result{}, false
-	}
 
 	// Pre-set secret V1_KEY before deploy v1.
 	var oldSecName string
@@ -113,12 +77,11 @@ command = "cleanup"
 	}
 
 	// Inject stop failure on old blue slot during v2 deploy.
-	baseFailWhen := fr.failWhen
 	fr.failWhen = func(cmd backend.Cmd) error {
 		if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "stop") && slices.Contains(cmd.Args, "app_demo_web-blue.service") {
 			return errors.New("systemd timeout stopping old blue slot")
 		}
-		return baseFailWhen(cmd)
+		return nil
 	}
 
 	res2, err := eng.Deploy(t.Context(), Request{
@@ -180,8 +143,7 @@ command = "cleanup"
 	}
 
 	// QueryLiveStatus MUST batch-query BOTH web-blue and web-green and flag the stray active inactive slot.
-	fr.failWhen = baseFailWhen
-	prevRespond := fr.respondTo
+	fr.failWhen = nil
 	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
 		if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "show") {
 			var b strings.Builder
@@ -192,7 +154,7 @@ command = "cleanup"
 			}
 			return backend.Result{Stdout: b.String()}, true
 		}
-		return prevRespond(cmd)
+		return backend.Result{}, false
 	}
 	metaDemo, err := eng.Store.LoadMeta("demo")
 	if err != nil {
@@ -206,7 +168,7 @@ command = "cleanup"
 
 	// Next deploy (v3 back to blue) MUST use `restart` on candidate web-blue and succeed cleanly!
 	fr.cmds = nil
-	fr.respondTo = prevRespond
+	fr.respondTo = nil
 	res3, err := eng.Deploy(t.Context(), Request{
 		ManifestRaw: manifestV1,
 		Image:       "localhost/sublet-demo:v3",
