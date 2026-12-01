@@ -1,6 +1,8 @@
 [Unit]
-Description=Heal orphaned rootless Podman aardvark-dns before app startup
+Description=Heal rootless Podman pause process and orphaned aardvark-dns before app startup
 ConditionUser=sublet-runtime
+Wants=dbus.socket
+After=dbus.socket
 
 [Service]
 Type=oneshot

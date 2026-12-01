@@ -175,7 +175,8 @@ image = "docker.io/library/redis:7-alpine"
 		"Environment=NODE_ENV=production",
 		"Secret=api_DB_PASS_deadbeef,type=env,target=DB_PASS",
 		"Volume=/var/lib/sublet/apps/api/volumes/uploads:/app/uploads",
-		"Wants=app_api_addon-redis.service",
+		"Wants=sublet-dns-heal.service app_api_addon-redis.service",
+		"After=network-online.target sublet-dns-heal.service app_api_addon-redis.service",
 		"MemoryMax=1G",
 		"CPUQuota=200%",
 		"WantedBy=default.target",
@@ -192,7 +193,8 @@ image = "docker.io/library/redis:7-alpine"
 		t.Errorf("worker unit must not couple to web via PartOf=:\n%s", wk)
 	}
 	for _, needle := range []string{
-		"Wants=app_api_addon-redis.service",
+		"Wants=sublet-dns-heal.service app_api_addon-redis.service",
+		"After=network-online.target sublet-dns-heal.service app_api_addon-redis.service",
 		"[Install]",
 		"WantedBy=default.target",
 	} {
@@ -355,8 +357,8 @@ allow_apps = ["sso-app"]
 		}
 	}
 	webUnit := units[WebUnitFile("sso-app", state.SlotBlue)]
-	if !strings.Contains(webUnit, "After=network-online.target app_sso-app_egress.service") ||
-		!strings.Contains(webUnit, "Wants=app_sso-app_egress.service") ||
+	if !strings.Contains(webUnit, "After=network-online.target sublet-dns-heal.service app_sso-app_egress.service") ||
+		!strings.Contains(webUnit, "Wants=sublet-dns-heal.service app_sso-app_egress.service") ||
 		!strings.Contains(webUnit, "Network=app_sso-app_net.network") {
 		t.Errorf("web unit did not wire egress dependency/network:\n%s", webUnit)
 	}
