@@ -46,6 +46,7 @@ type soakHistoryRecord struct {
 	OpsTotal        int64   `json:"ops_total"`
 	Deploys         int64   `json:"deploys"`
 	Rollbacks       int64   `json:"rollbacks"`
+	SecretImports   int64   `json:"secret_imports,omitzero"`
 	NemesisTotal    int64   `json:"nemesis_total"`
 	IsolationChecks int64   `json:"isolation_checks"`
 	HTTPReqs        int64   `json:"http_reqs"`
@@ -62,6 +63,7 @@ type soakMetrics struct {
 	Deploys           atomic.Int64
 	Rollbacks         atomic.Int64
 	Secrets           atomic.Int64
+	SecretImports     atomic.Int64
 	Maintenance       atomic.Int64
 	StopStart         atomic.Int64
 	Prunes            atomic.Int64
@@ -313,6 +315,7 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 		OpsTotal:        e.metrics.OpsTotal.Load(),
 		Deploys:         e.metrics.Deploys.Load(),
 		Rollbacks:       e.metrics.Rollbacks.Load(),
+		SecretImports:   e.metrics.SecretImports.Load(),
 		NemesisTotal:    e.metrics.nemesisTotal(),
 		IsolationChecks: e.metrics.IsolationChecks.Load(),
 		HTTPReqs:        httpReqs,
@@ -439,6 +442,20 @@ func (e *soakEnv) countFuseMounts(ctx context.Context) int {
 	return n
 }
 
+func (e *soakEnv) checkCoverageGates(t *testing.T, gates map[string]int64) {
+	t.Helper()
+	var missing []string
+	for _, name := range slices.Sorted(maps.Keys(gates)) {
+		if gates[name] <= 0 {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		e.recordFailure(int(e.metrics.Batches.Load()), "coverage_zero_hit",
+			"enabled soak feature(s) recorded 0 executions: %s", strings.Join(missing, ", "))
+	}
+}
+
 func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
 	e.mu.Lock()
 	failures := slices.Clone(e.failures)
@@ -455,9 +472,9 @@ func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
 	fmt.Fprintf(&b, "Seed:              %d\n", e.seed)
 	fmt.Fprintf(&b, "Elapsed:           %s\n", elapsed.Round(time.Millisecond))
 	fmt.Fprintf(&b, "Batches:           %d\n", e.metrics.Batches.Load())
-	fmt.Fprintf(&b, "Operations:        %d (deploy=%d rollback=%d secret=%d maint=%d stop/start=%d prune=%d rm=%d)\n",
+	fmt.Fprintf(&b, "Operations:        %d (deploy=%d rollback=%d secret=%d secret_import=%d maint=%d stop/start=%d prune=%d rm=%d)\n",
 		e.metrics.OpsTotal.Load(), e.metrics.Deploys.Load(), e.metrics.Rollbacks.Load(),
-		e.metrics.Secrets.Load(), e.metrics.Maintenance.Load(), e.metrics.StopStart.Load(),
+		e.metrics.Secrets.Load(), e.metrics.SecretImports.Load(), e.metrics.Maintenance.Load(), e.metrics.StopStart.Load(),
 		e.metrics.Prunes.Load(), e.metrics.Removes.Load())
 	fmt.Fprintf(&b, "Contention bursts: %d | Full builder rebuilds: %d | Builder prunes: %d\n",
 		e.metrics.ContentionBursts.Load(), e.metrics.BuilderRebuilds.Load(), e.metrics.BuilderPrunes.Load())

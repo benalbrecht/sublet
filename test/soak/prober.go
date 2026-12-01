@@ -40,6 +40,8 @@ type liveProber struct {
 	mu           sync.RWMutex
 	strictApps   map[string]bool // app -> true when expecting 0 HTTP 5xx (live blue-green steady/cutover)
 	traefikPause atomic.Bool     // true during intentional Traefik restart Nemesis
+	httpGen      atomic.Uint64   // monotonic generation bumped on any strict/pause transition
+	wsGen        atomic.Uint64   // monotonic generation bumped on Traefik pause transitions
 
 	httpTotal         atomic.Int64
 	httpUnexpected5xx atomic.Int64
@@ -65,10 +67,15 @@ func (p *liveProber) SetStrictHTTP(app string, strict bool) {
 	} else {
 		delete(p.strictApps, app)
 	}
+	p.httpGen.Add(1)
 }
 
 func (p *liveProber) SetTraefikPaused(paused bool) {
+	p.mu.Lock()
 	p.traefikPause.Store(paused)
+	p.httpGen.Add(1)
+	p.wsGen.Add(1)
+	p.mu.Unlock()
 }
 
 func (p *liveProber) StrictApps() []string {
@@ -100,13 +107,14 @@ func (p *liveProber) Stop() {
 	p.wg.Wait()
 }
 
-func (p *liveProber) isStrict(app string) bool {
-	if p.traefikPause.Load() {
-		return false
-	}
+func (p *liveProber) strictState(app string) (bool, uint64) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return p.strictApps[app]
+	gen := p.httpGen.Load()
+	if p.traefikPause.Load() {
+		return false, gen
+	}
+	return p.strictApps[app], gen
 }
 
 func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
@@ -120,7 +128,8 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if !p.isStrict(app) {
+			strict, startGen := p.strictState(app)
+			if !strict {
 				continue
 			}
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/", nil)
@@ -129,10 +138,12 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 			}
 			p.httpTotal.Add(1)
 			resp, err := client.Do(req)
-			// Re-check strictness after request completes in case state changed mid-flight.
-			stillStrict := p.isStrict(app)
+			// Re-check strictness and generation after request completes so an in-flight probe
+			// started before a pause/disable transition cannot falsely trip after it resumes.
+			stillStrict, endGen := p.strictState(app)
+			sameGen := stillStrict && endGen == startGen
 			if err != nil {
-				if stillStrict && ctx.Err() == nil {
+				if sameGen && ctx.Err() == nil {
 					n := p.httpUnexpected5xx.Add(1)
 					if n <= 10 {
 						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_probe_err",
@@ -143,7 +154,7 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 			}
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
-			if resp.StatusCode >= 500 && stillStrict {
+			if resp.StatusCode >= 500 && sameGen {
 				n := p.httpUnexpected5xx.Add(1)
 				if n <= 10 {
 					p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_5xx",
@@ -170,10 +181,12 @@ func (p *liveProber) runWSProbe(ctx context.Context, wsApp string) {
 		}
 
 		dropped := false
+		startGen := p.wsGen.Load()
 		for ctx.Err() == nil {
 			if p.traefikPause.Load() {
 				break
 			}
+			startGen = p.wsGen.Load()
 			seq++
 			msg := fmt.Sprintf("ping-%d", seq)
 			_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
@@ -196,7 +209,7 @@ func (p *liveProber) runWSProbe(ctx context.Context, wsApp string) {
 		}
 		_ = conn.Close()
 
-		if dropped && !p.traefikPause.Load() && ctx.Err() == nil {
+		if dropped && !p.traefikPause.Load() && p.wsGen.Load() == startGen && ctx.Err() == nil {
 			n := p.wsUnexpectedDrops.Add(1)
 			if n <= 10 {
 				p.env.recordFailure(int(p.env.metrics.Batches.Load()), "ws_drop",

@@ -223,8 +223,7 @@ vm-soak:
 	@git_sha="$$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"; \
 	rc=0; \
 	ssh $(SUBLET_VM) "export PATH=\"$(VM_PATH)\" SOAK_GIT_SHA=\"$$git_sha\" SOAK_SEED=\"$(SOAK_SEED)\" && cd $(VM_SOAK_DIR) && make test-soak SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS) SOAK_TIMEOUT=$(SOAK_TIMEOUT) SOAK_RUN='$(SOAK_RUN)'" || rc=$$?; \
-	mkdir -p .soak; \
-	rsync -az $(SUBLET_VM):$(VM_SOAK_DIR)/.soak/ .soak/ 2>/dev/null || true; \
+	SUBLET_VM="$(SUBLET_VM)" VM_SOAK_DIR="$(VM_SOAK_DIR)" bash ./test/soak/vm_soak.sh sync-artifacts || true; \
 	exit $$rc
 
 ## Start a detached background soak via systemd-run on the Debian 13 VM in $(VM_SOAK_DIR) (survives SSH disconnect).

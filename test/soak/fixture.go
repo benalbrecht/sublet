@@ -33,6 +33,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -136,6 +137,67 @@ func main() {
 				os.Exit(1)
 			}
 			fmt.Printf("DNS_OK: ns=%s udp_rcode=%d tcp_rcode=%d\n", ns, udpRC, tcpRC)
+			os.Exit(0)
+		case "probe-net":
+			if len(os.Args) < 4 {
+				fmt.Fprintln(os.Stderr, "usage: probe-net <qname> <name>=<addr>...")
+				os.Exit(2)
+			}
+			qname := strings.TrimSpace(os.Args[2])
+			specs := os.Args[3:]
+			dialResults := make([]string, len(specs))
+			dialOK := make([]bool, len(specs))
+			var dnsLine string
+			var dnsOK bool
+			var wg sync.WaitGroup
+			for i, spec := range specs {
+				wg.Go(func() {
+					name, addr, ok := strings.Cut(spec, "=")
+					if !ok || name == "" || addr == "" {
+						dialResults[i] = fmt.Sprintf("DIAL %s INVALID: %s", spec, spec)
+						return
+					}
+					c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+					if err != nil {
+						dialOK[i] = true
+						dialResults[i] = fmt.Sprintf("DIAL %s BLOCKED: %v", name, err)
+						return
+					}
+					_ = c.Close()
+					dialResults[i] = fmt.Sprintf("DIAL %s REACHABLE: %s", name, addr)
+				})
+			}
+			wg.Go(func() {
+				ns, err := firstResolvNameserver()
+				if err != nil {
+					dnsLine = fmt.Sprintf("DNS_FAIL: %v", err)
+					return
+				}
+				udpRC, err := probeDNSUDP(ns, qname)
+				if err != nil {
+					dnsLine = fmt.Sprintf("DNS_FAIL: udp: %v", err)
+					return
+				}
+				tcpRC, err := probeDNSTCP(ns, qname)
+				if err != nil {
+					dnsLine = fmt.Sprintf("DNS_FAIL: tcp: %v", err)
+					return
+				}
+				dnsOK = true
+				dnsLine = fmt.Sprintf("DNS_OK: ns=%s udp_rcode=%d tcp_rcode=%d", ns, udpRC, tcpRC)
+			})
+			wg.Wait()
+			allOK := dnsOK
+			for i, line := range dialResults {
+				fmt.Println(line)
+				if !dialOK[i] {
+					allOK = false
+				}
+			}
+			fmt.Println(dnsLine)
+			if !allOK {
+				os.Exit(1)
+			}
 			os.Exit(0)
 		}
 	}

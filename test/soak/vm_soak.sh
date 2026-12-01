@@ -88,7 +88,8 @@ cmd_start() {
 set -euo pipefail
 
 soak_user="$(id -un)"
-soak_dir="$(eval cd "$vm_soak_dir" && pwd)"
+soak_dir="${vm_soak_dir/#\~/$HOME}"
+soak_dir="$(cd "$soak_dir" && pwd)"
 log_abs="${soak_dir}/${log_rel}"
 mkdir -p "$(dirname "$log_abs")"
 
@@ -144,7 +145,7 @@ cmd_status() {
 set -euo pipefail
 vm_soak_dir="$1"
 soak_unit="$2"
-soak_dir="$(eval echo "$vm_soak_dir")"
+soak_dir="${vm_soak_dir/#\~/$HOME}"
 
 echo "=== systemd unit: ${soak_unit}.service ==="
 systemctl show "${soak_unit}.service" \
@@ -176,9 +177,65 @@ cmd_stop() {
 	echo "Stopped ${SOAK_UNIT}.service on ${SUBLET_VM}. Run 'make vm-soak-collect' to sync logs/results."
 }
 
-cmd_collect() {
+merge_history_file() {
+	local local_hist="$1"
+	local remote_hist="$2"
+	python3 - "$local_hist" "$remote_hist" <<'PY'
+import json, os, sys
+
+local_path, remote_path = sys.argv[1], sys.argv[2]
+records = []
+by_id = {}
+seen_raw = set()
+
+def ingest(path):
+    if not os.path.exists(path):
+        return
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+                run_id = obj.get("run_id") if isinstance(obj, dict) else None
+            except Exception:
+                run_id = None
+            if run_id:
+                if run_id in by_id:
+                    records[by_id[run_id]] = raw
+                else:
+                    by_id[run_id] = len(records)
+                    records.append(raw)
+            else:
+                if raw not in seen_raw:
+                    seen_raw.add(raw)
+                    records.append(raw)
+
+ingest(local_path)
+ingest(remote_path)
+
+if records:
+    tmp_path = local_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as out:
+        for r in records:
+            out.write(r + "\n")
+    os.replace(tmp_path, local_path)
+PY
+}
+
+sync_soak_artifacts() {
 	mkdir -p .soak
-	rsync -az "${SUBLET_VM}:${VM_SOAK_DIR}/.soak/" .soak/
+	rsync -az --exclude 'history.jsonl' "${SUBLET_VM}:${VM_SOAK_DIR}/.soak/" .soak/ 2>/dev/null || true
+	local tmp_hist=".soak/.history.remote.$$.jsonl"
+	if rsync -az "${SUBLET_VM}:${VM_SOAK_DIR}/.soak/history.jsonl" "$tmp_hist" 2>/dev/null; then
+		merge_history_file ".soak/history.jsonl" "$tmp_hist"
+		rm -f "$tmp_hist"
+	fi
+}
+
+cmd_collect() {
+	sync_soak_artifacts
 
 	local active result status
 	active="$(ssh "$SUBLET_VM" systemctl show -p ActiveState --value "${SOAK_UNIT}.service" 2>/dev/null || echo unknown)"
@@ -208,10 +265,11 @@ case "${1:-}" in
 	start)   cmd_start ;;
 	status)  cmd_status ;;
 	logs)    cmd_logs ;;
-	stop)    cmd_stop ;;
-	collect) cmd_collect ;;
+	stop)          cmd_stop ;;
+	collect)       cmd_collect ;;
+	sync-artifacts) sync_soak_artifacts ;;
 	*)
-		echo "usage: $0 {guard|start|status|logs|stop|collect}" >&2
+		echo "usage: $0 {guard|start|status|logs|stop|collect|sync-artifacts}" >&2
 		exit 2
 		;;
 esac
