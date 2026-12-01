@@ -71,6 +71,9 @@ const (
 // ErrAppPurging is returned when a non-purge mutation targets an app in StatusPurging.
 var ErrAppPurging = errors.New("app is currently being purged")
 
+// ErrNotPurging is returned by FinalizePurge when the target app exists but is not in StatusPurging.
+var ErrNotPurging = errors.New("app is not in purging state")
+
 // Meta stores immutable per-app allocations plus active slot, status, release ring,
 // volume owners, and secret versions.
 type Meta struct {
@@ -617,7 +620,7 @@ func (s *Store) FinalizePurge(app string) error {
 		return err
 	}
 	if meta.EffectiveStatus() != StatusPurging {
-		return fmt.Errorf("cannot finalize purge for %q: status is %q, want %q", app, meta.EffectiveStatus(), StatusPurging)
+		return fmt.Errorf("%w: cannot finalize purge for %q: status is %q", ErrNotPurging, app, meta.EffectiveStatus())
 	}
 	if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
 		return fmt.Errorf("purge app %q: %w", app, err)

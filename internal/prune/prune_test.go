@@ -340,3 +340,110 @@ func TestPruneBuilderImagePruneRetryUsesFreshClock(t *testing.T) {
 		t.Fatal("expected podman image prune -f to succeed after container retry")
 	}
 }
+
+func TestPruneRuntimeFailsClosedOnCorruptKeepSet(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := state.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if err := store.WithEnsuredApp("healthy", func(id int) int { return (id-1)*65536 + 1 }, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		meta.ActiveImage = "localhost/sublet-healthy:v1"
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WithEnsuredApp("broken", func(id int) int { return (id-1)*65536 + 1 }, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		meta.ActiveImage = "localhost/sublet-broken:v1"
+		snap, sErr := tx.StageRelease(state.ReleaseSnapshot{
+			Image: "localhost/sublet-broken:v1",
+		}, []byte("app = \"broken\"\ndomains = [\"broken.example.com\"]\n[web]\nport = 3000\n"))
+		if sErr != nil {
+			return sErr
+		}
+		meta.RecordRelease(snap.ID, 5)
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt broken's release snapshot JSON so tx.ListReleases() fails inside WithExistingApp.
+	relsDir := filepath.Join(baseDir, "apps", "broken", "releases")
+	entries, err := os.ReadDir(relsDir)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("read releases dir: entries=%v err=%v", entries, err)
+	}
+	if err := os.WriteFile(filepath.Join(relsDir, entries[0].Name(), "release.json"), []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Unix(10000, 0)
+	fr := &fakePruneRunner{
+		imagesStdout: `[
+			{"Names":["localhost/sublet-healthy:v1"],"Created":1000},
+			{"Names":["localhost/sublet-broken:v1"],"Created":1000},
+			{"Names":["localhost/sublet-orphan:v1"],"Created":1000}
+		]`,
+		secretsStdout: "healthy_OLD_0000000000000000\n",
+	}
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir()})
+
+	rep, err := pruneRuntimeAt(t.Context(), b, fr, store, 2, now, DefaultImageGraceWindow)
+	if err == nil {
+		t.Fatal("expected pruneRuntimeAt to fail closed when an app keep-set cannot be read")
+	}
+	if rep == nil {
+		t.Fatal("expected partial Report alongside fail-closed keep-set error")
+	}
+	if len(fr.removedImages) != 0 || len(rep.RemovedImages) != 0 {
+		t.Fatalf("fail-closed prune must not delete any images, removed=%v report=%v", fr.removedImages, rep.RemovedImages)
+	}
+	if fr.prunedDangle {
+		t.Fatal("fail-closed prune must not run podman image prune -f")
+	}
+}
+
+func TestPruneRuntimeSkipsPurgingApps(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if err := store.WithEnsuredApp("dying", func(id int) int { return (id-1)*65536 + 1 }, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		meta.ActiveImage = "localhost/sublet-dying:v1"
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WithAppForPurge("dying", func(tx *state.AppTx) error {
+		if err := tx.Meta().Apply(state.EventPurgeBegin); err != nil {
+			return err
+		}
+		return tx.SaveMeta(tx.Meta())
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Unix(10000, 0)
+	fr := &fakePruneRunner{
+		imagesStdout: `[{"Names":["localhost/sublet-deleted:v1"],"Created":1000}]`,
+	}
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir()})
+
+	rep, err := pruneRuntimeAt(t.Context(), b, fr, store, 2, now, 0)
+	if err != nil {
+		t.Fatalf("pruneRuntimeAt should ignore ErrAppPurging, got: %v", err)
+	}
+	if !slices.Equal(rep.RemovedImages, []string{"localhost/sublet-deleted:v1"}) {
+		t.Fatalf("RemovedImages = %v, want [localhost/sublet-deleted:v1]", rep.RemovedImages)
+	}
+	if !fr.prunedDangle {
+		t.Fatal("expected podman image prune -f to run when only purging apps were skipped")
+	}
+}

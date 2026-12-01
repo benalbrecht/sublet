@@ -41,3 +41,18 @@ func TestWriteAtomicConcurrentAndMode(t *testing.T) {
 		t.Fatalf("leftover temp files in dir: %v", entries)
 	}
 }
+
+func TestSetSkipSyncForTestingRestoresOnCleanup(t *testing.T) {
+	if skipSyncForTesting.Load() {
+		t.Fatal("expected skipSyncForTesting default false")
+	}
+	t.Run("scoped", func(t *testing.T) {
+		SetSkipSyncForTesting(t, true)
+		if !skipSyncForTesting.Load() {
+			t.Fatal("expected skipSyncForTesting true inside subtest")
+		}
+	})
+	if skipSyncForTesting.Load() {
+		t.Fatal("expected skipSyncForTesting restored to false after subtest cleanup")
+	}
+}

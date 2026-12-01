@@ -16,6 +16,7 @@ import (
 
 	"hegel.dev/go/hegel"
 
+	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
@@ -39,6 +40,7 @@ const (
 
 type statefulRunner struct {
 	secrets          map[string]string // secret name -> raw value
+	secretDigests    map[string]string // secret name -> sublet.digest label
 	failRelease      bool
 	failStartWeb     bool
 	failWorkerRes    bool
@@ -55,15 +57,40 @@ func (r *statefulRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result
 				return backend.Result{}, nil
 			}
 			return backend.Result{}, errors.New("secret not found")
+		case "inspect":
+			name := cmd.Args[2]
+			if _, ok := r.secrets[name]; !ok {
+				return backend.Result{}, errors.New("secret not found")
+			}
+			digest := r.secretDigests[name]
+			return backend.Result{Stdout: fmt.Sprintf(`[{"Spec":{"Labels":{"%s":"%s"}}}]`, secrets.DigestLabel, digest)}, nil
 		case "create":
 			raw, _ := io.ReadAll(cmd.Stdin)
-			r.secrets[cmd.Args[2]] = string(raw)
+			var name, digest string
+			for i := 2; i < len(cmd.Args); i++ {
+				if cmd.Args[i] == "--label" && i+1 < len(cmd.Args) {
+					i++
+					if k, v, ok := strings.Cut(cmd.Args[i], "="); ok && k == secrets.DigestLabel {
+						digest = v
+					}
+					continue
+				}
+				if cmd.Args[i] != "-" && name == "" {
+					name = cmd.Args[i]
+				}
+			}
+			r.secrets[name] = string(raw)
+			if r.secretDigests == nil {
+				r.secretDigests = map[string]string{}
+			}
+			r.secretDigests[name] = digest
 			return backend.Result{}, nil
 		case "ls":
 			out := slices.Sorted(maps.Keys(r.secrets))
 			return backend.Result{Stdout: strings.Join(out, "\n") + "\n"}, nil
 		case "rm":
 			delete(r.secrets, cmd.Args[2])
+			delete(r.secretDigests, cmd.Args[2])
 			return backend.Result{}, nil
 		}
 	}
@@ -596,6 +623,8 @@ func (m *deployStateMachine) InvariantDeploySafety(tc hegel.TestCase) {
 }
 
 func TestHegelDeployStateMachine(t *testing.T) {
+	atomicfile.SetSkipSyncForTesting(t, true)
+	telemetry.SetSkipSyncForTesting(t, true)
 	hegel.Test(t, func(ht *hegel.T) {
 		runner := &statefulRunner{secrets: map[string]string{}}
 		apps := []string{"api", "api-v2"}

@@ -7,8 +7,8 @@
 ### Why it exists
 - **Docker-based PaaS tools** (Dokku, Coolify, Dokploy, Kamal, Uncloud) run containers under a shared root Docker daemon without per-app UID namespaces or loopback/LAN SSRF isolation — and Dokku's shell-plugin architecture has a ~14s deploy floor.
 - **Per-app Linux user Quadlets** give strong isolation, but create `/etc/passwd` churn, `sudo`/Polkit complexity, and per-user `systemd` RAM overhead.
-- **Sublet** ships **rootless-first** with a **3-user privilege-separated model** — `sublet-builder` (native kernel `overlayfs` builds, zero FUSE), `sublet-runtime` (per-app 65k `--uidmap` slices + `fuse-overlayfs` + versioned `podman secret`s), and `sublet-ingress` (Traefik v3 with read-only route access) — plus loopback + LAN egress isolation and zero daemon/registry overhead.
-- **Dual-mode ready**: All mode-specific behavior lives behind `internal/backend.Backend` (4 methods) so **v0.1 ships rootless** (native kernel `overlayfs` builds + `fuse-overlayfs` runtime), while **v0.3** can add an opt-in **rootful runtime** backend (`overlay` idmapped mounts) using the exact same deterministic `UIDMap` model (~300–400 LOC).
+- **Sublet** ships **rootless-first** with a **5-user privilege-separated model** — `sublet-builder` (native kernel `overlayfs` builds, zero FUSE), `sublet-runtime` (per-app 65k `--uidmap` slices + `fuse-overlayfs` + versioned `podman secret`s), `sublet-ingress` (Traefik v3 with read-only route access), `sublet-egress` (opt-in `SO_PEERCRED` + SNI UDS egress bridge), and `sublet-stats` (optional DuckDB + Parquet telemetry in a fail-closed mount namespace) — plus loopback + LAN egress isolation and zero daemon/registry overhead.
+- **Dual-mode ready**: All mode-specific behavior lives behind `internal/backend.Backend` (`Systemd`, `UIDOffsetForApp`, `NetworkMode`, `RootfsStorage`, `BuildScopeArgs`, `ChownVolume`, `RunReleaseHook`, `ExecContainer`, `RunOneOff`, `StopUnits`, `PodmanEnv`, etc.) so **v0.1/v0.2 ship rootless** (native kernel `overlayfs` builds + `fuse-overlayfs` runtime), while **v0.3** can add an opt-in **rootful runtime** backend (`overlay` idmapped mounts) using the exact same deterministic `UIDMap` model.
 
 ### Supported Operating Envelope
 - **Single-host policy envelope:** **1–50 apps per Linux host** (Debian 13 / Debian Sid / Ubuntu 26.04+ with `podman >= 5.4`, `passt`, `fuse-overlayfs`, `nftables`, cgroup v2).
@@ -135,12 +135,13 @@ internal_egress = true               # optional: also expose on Traefik `sublet-
     stats/                          # owned by sublet-stats (hot .duckdb + closed-day Parquet archive)
   apps/                             # strictly private (0750 sublet-runtime:sublet-runtime)
     .alloc.lock                     # global flock (strictly ordered before apps/.locks/<app>.lock)
-    .alloc.state                    # monotonic ID/port wraparound cursors + uidmap generation
+    .alloc.state                    # monotonic ID/port wraparound cursors + domain leases + uidmap generation
     .locks/<app>.lock               # per-app flock serializing deploy/secret/rm (outside apps/<app> for purge safety)
     <app>/
-      meta.toml                     # id, uid_offset, port_a, port_b, active_slot, active_secrets
-      sublet.toml                   # last deployed manifest
-      releases/                     # last N release snapshots for rollback
+      meta.toml                     # id, uid_offset, port_a, port_b, active_slot, active_release_id, releases ring, active_secrets
+      releases/<id>/
+        release.json                # committed release metadata (image, git_sha, slot, secrets)
+        sublet.toml                 # immutable manifest snapshot for this release
       volumes/<name>/               # chowned to <uid_offset + app_uid>:<uid_offset + app_gid>
       src/                          # rsync build context
 ~/.config/containers/systemd/
@@ -153,9 +154,11 @@ internal_egress = true               # optional: also expose on Traefik `sublet-
 ```
 
 ### Secrets
-- Immutable versioned names: `<app>_<KEY>_<8-char-sha256>` (verified in spike that Podman `5.4.2` `--replace` mutates in-place, so versioned names are required for blue/green immutability and clean rollbacks).
-- Stored via `podman secret create` (`0600` owned by `sublet-runtime`, unreachable by `sublet-ingress` and all container UID slices).
+- Immutable, domain-separated versioned names: `<app>_<KEY>_<16-char-sha256>` computed from `sha256(app + "\x00" + key + "\x00" + value)` (`sum[:8]`) so neither `meta.toml` nor `podman secret ls` acts as an unsalted cross-app value oracle, and blue/green cutovers/rollbacks never mutate running containers' secrets in place.
+- Created via `podman secret create --label sublet.digest=<full-sha256> <name> -` (`0600` owned by `sublet-runtime`, unreachable by `sublet-ingress` and all container UID slices). On `podman secret exists` hits, `sublet` inspects and strictly verifies `sublet.digest` in constant time, failing closed if missing or mismatched.
+- CLI input: use `sublet secret set --stdin <app> <KEY>` or `sublet secret import <app> < .env` so secret values never appear in argv, `ps`, or shell history.
 - Active key→version map tracked in `meta.toml`; superseded secret versions are pruned after old slot drain.
+- **Container log caveat:** Sublet never prints secret values in CLI output, telemetry, or errors, but does not scrub container `stdout`/`stderr` `k8s-file` logs — apps must not print their own secrets to stdout/stderr.
 
 ---
 
@@ -165,27 +168,29 @@ Sublet keeps its **data plane** (`sublet` CLI, Traefik, Podman/Quadlets) strictl
 
 ```text
 Traefik access.log (rotated via USR1) ──┐
-telemetry/apps/*/*.log (k8s-file)     ──┼──▶  sublet-stats (tail + batch Appender)  ──▶  DuckDB + Parquet  ──▶  /stats HTML UI + /query
+telemetry/apps/*/*.log (k8s-file)     ──┼──▶  sublet-stats (tail + txn batch)  ──▶  DuckDB + Parquet  ──▶  / + /stream + /filter + /api/stats + /healthz
 telemetry/deploys.jsonl               ──┤
 /sys/fs/cgroup (15-30s poll)          ──┘
 ```
 
 ### Security & Isolation Boundaries
-- **Dedicated 4th unprivileged user (`sublet-stats`):** Mirrors `sublet-ingress` — jailed in a **fail-closed whitelist systemd mount namespace** (`ProtectHome=true`, `ProtectSystem=strict`, `TemporaryFileSystem=/srv:ro /etc:ro` + explicit `BindReadOnlyPaths=/var/lib/sublet/telemetry /sys/fs/cgroup/user.slice/user-<runtime_uid>.slice /etc/resolv.conf /etc/ssl` + `BindPaths=/var/lib/sublet/telemetry/stats`, or `RootDirectory=`) with `CAP_DAC_READ_SEARCH` scoped strictly to that namespace so it can read `conmon`'s `0600` `k8s-file` logs across `max-size=10mb` rollovers while `/var/lib/sublet/apps/`, `/home/`, `/etc/shadow`, and certs do not exist in its view.
-- **Zero `nftables` holes for hosted apps:** Containers stay 100% blocked from RFC1918 LAN. `sublet-stats` (and `sublet-ingress` for Traefik traces) handle any optional outbound OTLP mirroring to external backends (e.g. VictoriaMetrics / Honeycomb / Grafana).
+- **Dedicated 5th unprivileged user (`sublet-stats`):** Mirrors `sublet-ingress` — jailed in a **fail-closed whitelist systemd mount namespace** (`ProtectHome=true`, `ProtectSystem=strict`, `TemporaryFileSystem=/srv:ro /etc:ro` + explicit `BindReadOnlyPaths=/var/lib/sublet/telemetry /sys/fs/cgroup/user.slice/user-<runtime_uid>.slice /etc/resolv.conf /etc/ssl` + `BindPaths=/var/lib/sublet/telemetry/stats`) with `CAP_DAC_READ_SEARCH` scoped strictly to that namespace so it can read `conmon`'s `0600` `k8s-file` logs across `max-size=10mb` rollovers while `/var/lib/sublet/apps/`, `/home/`, `/etc/shadow`, and certs do not exist in its view.
+- **Loopback-only HTTP boundary (no built-in auth):** `sublet-stats` binds strictly to `127.0.0.1:9090` and serves `/` (HTML dashboard), `/stream` (Datastar SSE), `/filter` (filter updates), `/api/stats` (JSON stats API), and `/healthz` (health probe) with no built-in authentication. Access it via an SSH tunnel (`ssh -L 9090:127.0.0.1:9090 ...`) or place an authenticating reverse proxy in front of it.
+- **`sublet mcp` privilege boundary:** `sublet mcp` is a local stdio JSON-RPC 2.0 server that runs as the invoking OS user (typically `sublet-runtime` over SSH). It constrains exposed tools to read-only inspection (`sublet_status`, `sublet_history`, `sublet_logs`, `sublet_secret_ls`, `sublet_doctor`, `sublet_diagnose`) plus bounded lifecycle toggles (`sublet_rollback`, `sublet_maintenance`), and never exposes raw secret values; treat anyone able to spawn `sublet mcp` as trusted at that OS user's boundary.
+- **Zero `nftables` holes for hosted apps:** Containers stay 100% blocked from RFC1918 LAN (except UDP/TCP `:53` for host/DHCP/VPC DNS resolution). `sublet-stats` (and `sublet-ingress` for Traefik traces) handle any optional outbound OTLP mirroring to external backends.
 - **Unforgeable app identity:** Container `stdout`/`stderr` is written from the host side by `conmon` (`LogDriver=k8s-file`, `--log-opt=max-size=10mb`, `UMask=0027` in Quadlet `[Service]`), so `app`, `role`, and `slot` come strictly from the host file path — a compromised container cannot spoof another app's telemetry or evict another app's logs.
-- **PII & secret hygiene:** `sublet-stats` hashes client IPs with a daily rotating salt (never persisting raw IPs), strips query strings from request paths so tokens/OAuth codes are never archived, and deploy wide events never include raw secret values or env dumps.
+- **PII & secret hygiene:** `sublet-stats` hashes client IPs with a daily rotating salt (never persisting raw IPs), strips query strings from request paths so tokens/OAuth codes are never archived, and deploy wide events never include raw secret values or env dumps (container stdout/stderr itself is not scrubbed if an app logs its own secrets).
 
 ### Data Sources & DuckDB Guardrails
-1. **Traefik v3 JSON access logs** (`telemetry/traefik/access.log`, rotated by `logrotate` + `kill -USR1`): Per-app request counts, bot/human filtering, top paths, referrers, user agents, status codes, p50/p95/p99 latency, and blue/green slot breakdown (via `app-<app>-<slot>` service name or deterministic `PortA`/`PortB` parity) — zero JS, zero app middleware.
+1. **Traefik v3 JSON access logs** (`telemetry/traefik/access.log`, rotated by `logrotate` + `kill -USR1`, configured with `fields.headers.defaultMode: drop` and explicit `User-Agent`/`Referer` retention): Per-app request counts, bot/human filtering, top paths, referrers, user agents, status codes, p50/p95/p99 latency, and blue/green slot breakdown (via `app-<app>-<slot>` service name or deterministic `PortA`/`PortB` parity) — zero JS, zero app middleware.
 2. **Canonical deploy wide events** (`telemetry/deploys.jsonl`): One JSON line per deploy/rollback/rm with phase timings (`rsync_ms`, `build_ms`, `stage_transfer_ms`, `release_hook_ms`, `daemon_reload_ms`, `healthcheck_ms`, `drain_ms`, `slot_from`→`slot_to`, `result`, `error_stage`). Powers both `sublet history --json` for AI agents and vertical deploy markers on latency/error charts.
-3. **App JSON wide events** (`telemetry/apps/<app>/<role>-<slot_or_svc>.log`): Apps emit 1 JSON line per request/job to `stdout` (correlating via Traefik's injected W3C `traceparent`). Non-JSON lines (startup banners, crash traces) fall back cleanly to plain log entries. The tailer persists `(path, inode, offset)` in DuckDB to handle `k8s-file` in-place truncation cleanly.
+3. **App JSON wide events** (`telemetry/apps/<app>/<role>-<slot_or_svc>.log`): Apps emit 1 JSON line per request/job to `stdout` (correlating via Traefik's injected W3C `traceparent`). Non-JSON lines (startup banners, crash traces) fall back cleanly to plain log entries. The tailer persists `(path, inode, offset)` atomically in the same DuckDB transaction as ingested rows to handle `k8s-file` in-place truncation cleanly.
 4. **Cgroup v2 resource metrics:** Polls `memory.current`, `memory.events` (`oom` / `oom_kill`), and `cpu.stat` for `app_<app>_*.service` every 15–30s (zero privileges, aggregates child `libpod-*.scope` automatically).
 5. **Single-writer DuckDB guardrails:**
-   - One `sublet-stats` process owns the DuckDB handle exclusively and serves the zero-JS HTML dashboard (routed on `stats.paas.<domain>`) + JSON/MCP query endpoint from the same process.
-   - Micro-batch writes via DuckDB `Appender` every 5–10s (or ~1,000 rows).
+   - One `sublet-stats` process owns the single-connection DuckDB handle exclusively (`MaxOpenConns(1)`) and serves `/`, `/stream`, `/filter`, `/api/stats`, and `/healthz` from `127.0.0.1:9090`.
+   - Micro-batch writes run inside explicit SQL transactions committing rows + tailer cursor offsets together every 5–10s (or ~1,000 rows).
    - Hard caps: `SET memory_limit = '256MB'` and `SET threads = 2` so queries never starve hosted apps.
-   - **Hot DuckDB + closed-day Parquet archive:** Keep active data in one hot `.duckdb` file, roll closed UTC days to `YYYY-MM-DD.parquet` with atomic `archived_days` tracking (merging late catch-up logs safely), date-prune Parquet reads via `hot UNION ALL read_parquet(..., union_by_name = true)`, and enforce retention with `rm` (`PruneArchiveBefore`).
+   - **Hot DuckDB + closed-day Parquet archive:** Keep active data in one hot `.duckdb` file, roll closed UTC days to `YYYY-MM-DD.parquet` inside a transaction with atomic temp-file rename and `archived_days` tracking (merging late catch-up logs safely), date-prune Parquet reads via `hot UNION ALL read_parquet(..., union_by_name = true)`, and enforce retention with `rm` (`PruneArchiveBefore`).
 
 ### Managed Sidecar / Plugin Primitive (v0.2+)
 For apps that opt into full SDK telemetry or managed helpers (beyond zero-overhead `stdout` wide events), Sublet generalizes `[addons.*]` into runtime-managed sidecars rendered into Quadlets on `app_<app>_net`:
@@ -198,33 +203,36 @@ For apps that opt into full SDK telemetry or managed helpers (beyond zero-overhe
 
 ```text
 cmd/
-  sublet/               # CGO_ENABLED=0 CLI entrypoint + hidden `_build` / `_server` / `_prune` / `_egress-daemon` / `_egress-sidecar`
+  sublet/               # CGO_ENABLED=0 CLI entrypoint + hidden `_build` / `_server` / `_prune` / `_egress-daemon` / `_egress-sidecar` / `_nftables-sync` / `_egress-probe`
 internal/
   atomicfile/           # Collision-free dot-prefixed atomic file writer inside *os.Root
   archtest/             # Zero-dependency AST & port-disjointness architectural invariant tests
-  subid/                # Shared /etc/subuid & /etc/subgid parser (reused by doctor and egress)
+  subid/                # Shared /etc/subuid & /etc/subgid parser (reused by state, doctor, and egress)
   validate/             # Strict identifier, domain, env key, and path validators
   manifest/             # sublet.toml parsing, defaults, volume specs, auto_rollback, internal_egress, validation
   backend/              # Backend interface + Runner + RootlessBackend (v0.3: RootfulBackend)
-  state/                # os.Root-sandboxed meta.toml, monotonic/wraparound ID & bind-probed port allocator, transactional uidmap.json, *AppTx
-  egress/               # Host UDS egress daemon (state machine, SO_PEERCRED, raw SNI peek, sd_notify, revocation) + TCP->UDS sidecar
-  secrets/              # Redact-by-construction SecretValue + versioned podman secret manager
+  state/                # os.Root-sandboxed meta.toml, canonical release ring, domain leases, purging guard, monotonic/wraparound ID & bind-probed port allocator, transactional uidmap.json, *AppTx
+  egress/               # Host UDS egress daemon (typed TargetSpec, SO_PEERCRED, raw SNI peek, sd_notify, revocation) + TCP->UDS sidecar
+  hostsync/             # Canonical nftables inet sublet_egress renderer & atomic apply (`_nftables-sync`, doctor, packaging)
+  probe/                # Hardened synthetic egress/DNS/isolation probe (`_egress-probe`, doctor --probe, Tier 3)
+  secrets/              # Redact-by-construction SecretValue + 16-hex domain-separated versioned podman secret manager with sublet.digest verification
   quadlet/              # Injective app_<app>_* renderer (web/egress/addon/worker/cron), sink-typed systemdWriter & os.Root unit sync/snapshot
   traefik/              # os.Root atomic apps.d/<app>.yml writer (live, sublet-internal + per-app tls.options, retry, buffering, maintenance)
-  deploy/               # 4-phase blue/green & recreate orchestrator, zero-drop egress & unit-snapshot rollback, healthcheck poller, remove
+  deploy/               # Atomic blue/green & exclusive recreate orchestrator, converge helpers, healthcheck poller, rollback, remove
   build/                # sublet-builder native-overlayfs build + uncompressed oci-stage handoff + Config.User inspect
   telemetry/            # Canonical deploy wide-event writer (deploys.jsonl via os.Root) + ring-buffered log reader
-  sshclient/            # Client-side SSH ControlMaster + rsync transport
-  doctor/               # Host preflight validator (`sublet doctor [--json]`, including local egress & Traefik fronting checks)
-  mcp/                  # Agent-safe stdio JSON-RPC 2.0 MCP server (`sublet mcp`)
+  sshclient/            # Client-side SSH ControlMaster (Lstat-verified dir) + rsync transport
+  doctor/               # Host preflight validator (`sublet doctor [--json] [--probe] [--fix] [--host]`)
+  diagnose/             # Hop-by-hop app diagnostics (`sublet diagnose [--host] <app>` and MCP `sublet_diagnose`)
+  mcp/                  # Agent-safe stdio JSON-RPC 2.0 MCP server (`sublet mcp`, local-user privilege boundary)
   registry/             # Password-stdin OCI registry login/logout (`sublet registry`)
-  prune/                # Builder & runtime image/stage/secret GC (`sublet _prune`, N=3 rollback tags)
-stats/                  # Dedicated Go module for optional `sublet-stats` DuckDB + Parquet + Datastar UI service
+  prune/                # Fail-closed builder & runtime image/stage/secret GC (`sublet _prune`, N=3 rollback tags)
+stats/                  # Dedicated Go module for optional `sublet-stats` DuckDB + Parquet + Datastar UI service (127.0.0.1:9090)
 test/
   packaging/            # Layer 1 pure-Go .deb/nfpm/shellcheck tests + Layer 2 multi-distro container matrix
-  podman/               # Tier 2 live rootless Podman, Quadlet & Traefik integration suite (-tags=podman)
-  isolation/            # Tier 3 SSRF/UID/LAN nftables & privilege-separation suite (-tags=isolation)
-  soak/                 # (v0.2) Overnight Tier 2/3 Hegel mini-Jepsen soak suite (-tags=podman,soak)
+  podman/               # Tier 2 live rootless Podman, Quadlet & Traefik integration suite (-tags=podman) + client_e2e
+  isolation/            # Tier 3 SSRF/UID/LAN nftables, egress & privilege-separation suite (-tags=isolation)
+  soak/                 # Overnight Tier 2/3 Hegel + chaos soak suite (-tags=podman,soak) with local .soak/history.jsonl ledger
 ```
 
 ---
@@ -274,7 +282,7 @@ test/
 - [x] `stats/cmd/sublet-stats`: Dedicated companion Go module & `sublet-stats.deb` platform service (`User=sublet-stats`, fail-closed whitelist systemd mount namespace + `CAP_DAC_READ_SEARCH`, per-UID cgroup drop-in) with uniform `(path, inode, offset)` file tailer (`access.log`, `0600` `k8s-file` app logs, `deploys.jsonl`), rootless cgroup v2 poller (`memory.current`, `memory.events`, `cpu.stat`), micro-batched DuckDB `Appender` (`memory_limit=256MB`, `threads=2`), atomic ZSTD Parquet rollover + `UNION ALL read_parquet(..., union_by_name = true)`, `templ` + Datastar Fat Morph SSE dashboard with inline SVG charts & deploy markers, and `/api/stats` JSON endpoint (optional OTLP mirroring to VictoriaMetrics deferred to v0.2+)
 - [x] Per-app SNI-allowlisted UDS egress bridge (`sublet-egress.service`, `Type=notify-reload`, `RuntimeDirectoryPreserve=yes`): host-managed `/etc/sublet/egress.toml` (`0640 root:sublet-egress`), Store-owned `/var/lib/sublet/egress/uidmap.json` with monotonic IDs & bind-probed loopback ports, read-only scratch sidecar (`app_<app>_egress.container`) over preserved per-socket directory mounts, kernel `SO_PEERCRED` + wire-level SNI verification, connect-time dialer SSRF blocklist, per-app connection limits & reload session revocation, Traefik `sublet-internal` (`127.0.0.1:17443`) with per-app `tls.options` (`421` `snicheck`), `sublet egress ls` / `sublet status` integration, and `sublet doctor` egress checks
 - [ ] Managed sidecar/plugin primitive in `internal/quadlet`: opt-in UDS-bridged OTLP (`http://otel:4318`) + private `/metrics` sidecar on `app_<app>_net` with kernel-verified app identity
-- [ ] Overnight Tier 2/3 Hegel soak suite (`test/soak`, `-tags=podman,soak`, `make vm-soak` with `12h` timeout): Go + Hegel mini-Jepsen (Generator + Nemesis + Checker) reusing the Tier 1 stateful model against live Podman/Quadlets/Traefik/nftables with pre-baked fixture images, background HTTP+WS prober, concurrent contention bursts, interrupted `_prune` + `daemon-reload` churn, live secret-leak sweeps, IPv6/DNS isolation probes, `sublet-stats` stability checks, zero-leak sweeps, and failure snapshot bundles
+- [x] Overnight Tier 2/3 Hegel + chaos soak suite (`test/soak`, `-tags=podman,soak`, `make vm-soak` with `12h` timeout): Go + Hegel stateful lifecycle (`TestSoakHegelLifecycle`) + duration chaos driver (`TestSoakChaosDuration`) against live Podman/Quadlets/Traefik/nftables with pre-baked fixture images, background HTTP+WS probers, concurrent contention bursts, interrupted `_prune` + `daemon-reload` churn, live secret-leak sweeps, periodic Tier 3 isolation checks, `sublet-stats` stability checks, zero-leak sweeps, failure snapshot bundles, and local `.soak/history.jsonl` run tracking (`make soak-stats`)
 
 ### v0.3 — Performance, Dual-Mode & Ops
 - [ ] Opt-in `RootfulBackend` (`--mode=rootful`) for zero-FUSE *runtime* container rootfs: system systemd, native `os.Chown(host_offset)`, kernel `overlay` idmapped mounts with deterministic `UIDMap=0:<host_offset>:65536` (NOT `--userns=auto`), rootful `netavark` `isolate=strict`, restricted `ForceCommand`/`sudo` SSH entrypoint

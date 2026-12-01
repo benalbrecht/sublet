@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
@@ -68,23 +70,59 @@ func (c *Client) runner() backend.Runner {
 	return backend.ExecRunner{}
 }
 
-func defaultControlDir() string {
-	// Keep the ControlPath directory short so "<dir>/sublet-ssh-%C.<16-char-tmp>"
-	// stays under macOS's 104-byte Unix domain socket sun_path limit.
-	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" && len(xdg) <= 32 {
-		return xdg
+var (
+	fallbackCtrlOnce sync.Once
+	fallbackCtrlDir  string
+)
+
+func isSafeControlDir(dir string) bool {
+	//nolint:gosec // G703: dir is restricted to XDG_RUNTIME_DIR or /tmp/sublet-ssh-<uid> and verified below
+	fi, err := os.Lstat(dir)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		return false
 	}
-	shortDir := filepath.Join("/tmp", fmt.Sprintf("sublet-ssh-%d", os.Getuid()))
-	if os.MkdirAll(shortDir, 0o700) == nil {
-		return shortDir
-	}
-	if cacheDir, err := os.UserCacheDir(); err == nil {
-		sub := filepath.Join(cacheDir, "sublet", "ssh")
-		if os.MkdirAll(sub, 0o700) == nil {
-			return sub
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Getuid()
+}
+
+func makeFallbackControlDir(tmpBase string) string {
+	if tmpBase != "" {
+		if dir, err := os.MkdirTemp(tmpBase, "sublet-ssh-*"); err == nil && isSafeControlDir(dir) {
+			return dir
 		}
 	}
-	return os.TempDir()
+	if dir, err := os.MkdirTemp("", "sublet-ssh-*"); err == nil && isSafeControlDir(dir) {
+		return dir
+	}
+	return ""
+}
+
+func resolveControlDir(tmpBase, xdg string, cachedFallback func() string) string {
+	// Keep the ControlPath directory short so "<dir>/sublet-ssh-%C.<16-char-tmp>"
+	// stays under macOS's 104-byte Unix domain socket sun_path limit.
+	if xdg != "" && len(xdg) <= 32 && isSafeControlDir(xdg) {
+		return xdg
+	}
+	if tmpBase != "" {
+		shortDir := filepath.Join(tmpBase, fmt.Sprintf("sublet-ssh-%d", os.Getuid()))
+		_ = os.MkdirAll(shortDir, 0o700)
+		if isSafeControlDir(shortDir) {
+			return shortDir
+		}
+	}
+	if cachedFallback != nil {
+		return cachedFallback()
+	}
+	return makeFallbackControlDir(tmpBase)
+}
+
+func defaultControlDir() string {
+	return resolveControlDir("/tmp", os.Getenv("XDG_RUNTIME_DIR"), func() string {
+		fallbackCtrlOnce.Do(func() {
+			fallbackCtrlDir = makeFallbackControlDir("/tmp")
+		})
+		return fallbackCtrlDir
+	})
 }
 
 // SSHOptions returns the reusable ControlMaster options for ssh and rsync -e.

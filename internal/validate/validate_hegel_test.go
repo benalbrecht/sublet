@@ -70,17 +70,3 @@ func TestHegelArbitraryInputsNeverBypassSafetyInvariants(t *testing.T) {
 		}
 	})
 }
-
-func TestHegelAppSecretPrefixesNeverCollide(t *testing.T) {
-	hegel.Test(t, func(ht *hegel.T) {
-		a := hegel.Draw(ht, hegel.FromRegex(`^[a-z0-9][a-z0-9-]{0,20}$`, true))
-		b := hegel.Draw(ht, hegel.FromRegex(`^[a-z0-9][a-z0-9-]{0,20}$`, true))
-		ht.Assume(a != b)
-
-		// secrets.PruneUnused matches secrets by prefix "<app>_".
-		// Since valid app names cannot contain '_', one app's prefix can never match another app's secret.
-		if strings.HasPrefix(b+"_KEY_01234567", a+"_") {
-			ht.Fatalf("app %q secret prefix collided with app %q", a, b)
-		}
-	})
-}

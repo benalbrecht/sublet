@@ -207,15 +207,15 @@ func (s *Store) ListReleases(app string) ([]ReleaseSnapshot, error) {
 	out := make([]ReleaseSnapshot, 0, len(meta.Releases))
 	for _, id := range meta.Releases {
 		if !releaseIDRe.MatchString(id) {
-			continue
+			return nil, fmt.Errorf("invalid release id %q in meta for %q", id, app)
 		}
 		raw, err := s.root.ReadFile(filepath.Join(relRoot, id, "release.json"))
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("read release %q for %q: %w", id, app, err)
 		}
 		var snap ReleaseSnapshot
 		if err := json.Unmarshal(raw, &snap); err != nil {
-			continue
+			return nil, fmt.Errorf("decode release %q for %q: %w", id, app, err)
 		}
 		out = append(out, snap)
 	}

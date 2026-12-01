@@ -5,9 +5,9 @@ A single-host Linux PaaS engine written in Go — built for fast server-side dep
 ## Why Sublet
 
 - **Fast server-side builds (~3–8s cached):** Syncs source over SSH (`rsync`) and builds directly on the host with native kernel `overlayfs` — no external registry daemon or remote CI required.
-- **Safe cutovers and instant rollbacks:** Hitless blue/green switching (Traefik v3 per-app file watch, zero global reloads, WebSocket-safe) and SQLite-safe `recreate` deploys with `auto_rollback`, healthcheck gating, and immutable release snapshots (`sublet rollback`).
+- **Safe cutovers and instant rollbacks:** Hitless blue/green switching (`sublet deploy <app>`, Traefik v3 per-app file watch, zero global reloads, WebSocket-safe) and exclusive `recreate` deploys (stops old web, workers, and cron before running `deploy.release` for SQLite/exclusive-lock migrations, with `auto_rollback` recovery) plus immutable release snapshots (`sublet rollback <app>`, which skips `deploy.release` by default unless `--run-release-hook` is passed).
 - **Low-control-plane operation:** One static Go binary (`CGO_ENABLED=0`), SSH, and native `systemd` Quadlets — no web UI daemon, metadata database, or cluster orchestrator to maintain.
-- **Agent-native ergonomics:** Declarative `sublet.toml` manifests, immutable versioned `podman secret`s that never print values, structured `sublet history --json` wide events, and a built-in stdio MCP server (`sublet mcp`).
+- **Agent-native ergonomics:** Declarative `sublet.toml` manifests, immutable domain-separated `podman secret`s (`sublet secret set --stdin <app> <KEY>` / `sublet secret import <app> < .env`, never printing values; note container stdout/stderr logs are not scrubbed if an app prints its own secrets), structured `sublet history --json` wide events, and a built-in stdio MCP server (`sublet mcp`, running at the invoking OS user's privilege boundary). Optional `sublet-stats` binds strictly to `127.0.0.1:9090` with no built-in auth (front with SSH tunneling or an authenticating proxy).
 - **Strict isolation between apps, host, and LAN:** Separate unprivileged users for builds (`sublet-builder`), runtime (`sublet-runtime`), ingress (`sublet-ingress`), optional per-app egress bridging (`sublet-egress`), and optional telemetry (`sublet-stats`), deterministic 65k `--uidmap` slices per app, isolated per-app networks (`isolate=strict`), loopback blocking (`pasta:--no-map-gw`), and host `nftables` egress filtering.
 - **Zero-hole internal egress allowlisting (`sublet-egress`):** Grant specific apps access to internal services (such as a Sublet-hosted Keycloak or a LAN/Tailscale Postgres) without punching `nftables` holes — using a host-managed `/etc/sublet/egress.toml` (`0640 root:sublet-egress`), kernel `SO_PEERCRED` UID-slice verification, TLS `ClientHello` SNI inspection (no TLS MITM), and Traefik `sublet-internal` anti-domain-fronting (`421 Misdirected Request`).
 
@@ -78,5 +78,8 @@ make vet                # Static analysis
 make test-unit          # Tier 1 pure-Go race tests + Layer 1 packaging checks (macOS & Linux)
 make test-stats         # sublet-stats module tests (DuckDB, tailer, UI)
 make test-deb-container # Layer 2 .deb install/upgrade/purge matrix (Debian 13, Sid, Ubuntu 26.04)
-make vm-test            # Sync to Debian 13 test VM and run Tiers 1, 2, and 3
+make vm-install-all-debs # Build and install sublet, sublet-traefik, and sublet-stats .debs on Debian 13 VM
+make vm-test            # Sync to Debian 13 test VM and run Tiers 1, stats, 2, and 3
+make vm-soak            # Run Tier 2/3 Hegel + chaos soak suite on Debian 13 VM and sync .soak/history.jsonl
+make soak-stats         # Summarize local .soak/history.jsonl soak history
 ```
