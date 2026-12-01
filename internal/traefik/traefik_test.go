@@ -45,6 +45,7 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 	s := string(raw)
 	for _, needle := range []string{
 		"Host(`myapp.app.example.com`) || Host(`alt.app.example.com`)",
+		"priority: 1",
 		"service: app-myapp-green",
 		"app-myapp-green:",
 		"tls: {}",
@@ -126,6 +127,7 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 		t.Fatalf("RenderYAML internal_egress failed: %v", err)
 	}
 	for _, want := range []string{
+		"priority: 1",
 		"- websecure",
 		"- sublet-internal",
 		"options: app-keycloak",

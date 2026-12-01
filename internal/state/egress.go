@@ -35,11 +35,13 @@ type UIDMapFile struct {
 // the host's /etc/subuid & /etc/subgid start offsets under .alloc.lock so drift
 // underneath existing volumes fails fast.
 type allocState struct {
-	NextID      int    `toml:"next_id"`
-	NextPort    int    `toml:"next_port"`
-	UIDGen      uint64 `toml:"uid_gen"`
-	SubUIDStart int    `toml:"subuid_start,omitempty"`
-	SubGIDStart int    `toml:"subgid_start,omitempty"`
+	NextID        int                    `toml:"next_id"`
+	NextPort      int                    `toml:"next_port"`
+	UIDGen        uint64                 `toml:"uid_gen"`
+	SubUIDStart   int                    `toml:"subuid_start,omitempty"`
+	SubGIDStart   int                    `toml:"subgid_start,omitempty"`
+	Domains       map[string]string      `toml:"domains,omitempty"`
+	PendingClaims map[string]DomainClaim `toml:"pending_claims,omitempty"`
 }
 
 // AllocSubIDStarts returns the persisted subordinate UID/GID start offsets recorded
@@ -107,8 +109,10 @@ func checkSubIDDrift(recordedUID, recordedGID, liveUID, liveGID int) error {
 
 func (s *Store) loadAllocStateLocked() (allocState, error) {
 	st := allocState{
-		NextID:   1,
-		NextPort: MinAppPort,
+		NextID:        1,
+		NextPort:      MinAppPort,
+		Domains:       map[string]string{},
+		PendingClaims: map[string]DomainClaim{},
 	}
 	raw, err := s.root.ReadFile(allocStateFile)
 	if err != nil {
@@ -125,6 +129,12 @@ func (s *Store) loadAllocStateLocked() (allocState, error) {
 	}
 	if st.NextPort < MinAppPort || st.NextPort > MaxAppPort-1 || st.NextPort%2 != 0 {
 		st.NextPort = MinAppPort
+	}
+	if st.Domains == nil {
+		st.Domains = map[string]string{}
+	}
+	if st.PendingClaims == nil {
+		st.PendingClaims = map[string]DomainClaim{}
 	}
 	return st, nil
 }
@@ -149,30 +159,24 @@ func (s *Store) SyncEgressUIDMap() error {
 	return s.bumpAndWriteUIDMapLocked()
 }
 
-// ensureUIDMapExists backfills uidmap.json (under .alloc.lock, before any per-app lock is held)
-// when an upgraded host has existing apps allocated before Store maintained uidmap.json.
-func (s *Store) ensureUIDMapExists() error {
-	if s.EgressUIDMapDir == "" {
-		if _, err := s.root.Stat(filepath.Join(EgressUIDMapDirName, UIDMapFileName)); err == nil {
-			return nil
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	} else {
-		if _, err := os.Stat(filepath.Join(s.EgressUIDMapDir, UIDMapFileName)); err == nil {
-			return nil
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	return s.SyncEgressUIDMap()
-}
-
 func (s *Store) bumpAndWriteUIDMapLocked() error {
 	st, err := s.loadAllocStateLocked()
 	if err != nil {
 		return err
 	}
+	st.UIDGen++
+	if err := s.saveAllocStateLocked(st); err != nil {
+		return err
+	}
+	return s.writeUIDMapLocked(st.UIDGen)
+}
+
+func (s *Store) clearDomainsAndWriteUIDMapLocked(app string) error {
+	st, err := s.loadAllocStateLocked()
+	if err != nil {
+		return err
+	}
+	clearAppDomainsFromState(&st, app, true)
 	st.UIDGen++
 	if err := s.saveAllocStateLocked(st); err != nil {
 		return err

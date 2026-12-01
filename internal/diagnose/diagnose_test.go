@@ -73,15 +73,16 @@ volumes = ["redis-data:/data"]
 		meta := tx.Meta()
 		meta.ActiveSlot = state.SlotBlue
 		meta.ActiveImage = "localhost/sublet-shop:v1"
+		snap, err := tx.StageRelease(state.ReleaseSnapshot{Image: meta.ActiveImage, ImageUID: 1000, ImageGID: 1000}, manifestRaw)
+		if err != nil {
+			return err
+		}
+		meta.RecordRelease(snap.ID, 5)
 		_ = meta.Apply(state.EventDeployOK)
 		if err := tx.SaveMeta(meta); err != nil {
 			return err
 		}
-		if err := tx.SaveManifest(manifestRaw); err != nil {
-			return err
-		}
-		_, err := tx.SaveRelease(state.ReleaseSnapshot{Image: meta.ActiveImage, ImageUID: 1000, ImageGID: 1000}, manifestRaw, 5)
-		return err
+		return tx.PruneReleases()
 	}); err != nil {
 		t.Fatal(err)
 	}

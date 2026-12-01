@@ -123,17 +123,19 @@ func TestPruneRuntimeKeepsRollbackTagsGraceWindowAndPrunesOrphanedSecrets(t *tes
 		meta := tx.Meta()
 		meta.ActiveImage = "localhost/sublet-myapp:v4"
 		meta.ActiveSecrets["API_KEY"] = "myapp_API_KEY_new22222"
+		for _, tag := range []string{"v1", "v2", "v3", "v4"} {
+			snap, err := tx.StageRelease(state.ReleaseSnapshot{
+				Image: "localhost/sublet-myapp:" + tag,
+			}, []byte("app = \"myapp\"\ndomains = [\"myapp.example.com\"]\n[web]\nport = 3000\n"))
+			if err != nil {
+				return err
+			}
+			meta.RecordRelease(snap.ID, 5)
+		}
 		if err := tx.SaveMeta(meta); err != nil {
 			return err
 		}
-		for _, tag := range []string{"v1", "v2", "v3", "v4"} {
-			if _, err := tx.SaveRelease(state.ReleaseSnapshot{
-				Image: "localhost/sublet-myapp:" + tag,
-			}, []byte("app = \"myapp\"\ndomains = [\"myapp.example.com\"]\n[web]\nport = 3000\n"), 5); err != nil {
-				return err
-			}
-		}
-		return nil
+		return tx.PruneReleases()
 	}); err != nil {
 		t.Fatal(err)
 	}

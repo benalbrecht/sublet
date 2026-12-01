@@ -115,7 +115,13 @@ func TestWithExistingAppDoesNotCreateOrphanDirAndStrayDirsIgnored(t *testing.T) 
 		if otherSlot != SlotGreen || otherPort != tx.Meta().PortB {
 			t.Fatalf("unexpected InactiveSlot: %s/%d", otherSlot, otherPort)
 		}
-		return tx.SaveManifest([]byte("app = \"valid-app\"\n"))
+		snap, err := tx.StageRelease(ReleaseSnapshot{Image: "localhost/sublet-valid-app:v1"}, []byte("app = \"valid-app\"\n"))
+		if err != nil {
+			return err
+		}
+		meta := tx.Meta()
+		meta.RecordRelease(snap.ID, DefaultReleaseRetention)
+		return tx.SaveMeta(meta)
 	}); err != nil {
 		t.Fatalf("WithEnsuredApp with stray dir failed: %v", err)
 	}
@@ -163,7 +169,7 @@ func TestTraversalRejected(t *testing.T) {
 	}
 }
 
-func TestWithPurgingAppAndConcurrentLockInodeSafety(t *testing.T) {
+func TestPurgingAdmissionFinalizeAndConcurrentLockSafety(t *testing.T) {
 	store, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -172,33 +178,67 @@ func TestWithPurgingAppAndConcurrentLockInodeSafety(t *testing.T) {
 
 	uidFn := func(id int) int { return (id-1)*65536 + 1 }
 
-	// 1. If WithPurgingApp callback fails, apps/<app> must NOT be deleted.
+	// 1. Non-purging app cannot be finalized, and StatusPurging rejects non-purge Store mutations.
 	if err := store.WithEnsuredApp("keepme", uidFn, func(tx *AppTx) error {
 		tx.Meta().ActiveImage = "img:v1"
 		return tx.SaveMeta(tx.Meta())
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.CommitDomains("keepme", "", []string{"keepme.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinalizePurge("keepme"); err == nil {
+		t.Fatal("expected FinalizePurge to reject non-purging app")
+	}
+
 	sentinel := errors.New("stop failed")
-	if err := store.WithPurgingApp("keepme", func(_ *AppTx) error {
+	if err := store.WithAppForPurge("keepme", func(tx *AppTx) error {
+		if err := tx.Meta().Apply(EventPurgeBegin); err != nil {
+			return err
+		}
+		if err := tx.SaveMeta(tx.Meta()); err != nil {
+			return err
+		}
 		return sentinel
 	}); !errors.Is(err, sentinel) {
 		t.Fatalf("expected sentinel error, got %v", err)
 	}
-	if _, err := store.LoadMeta("keepme"); err != nil {
-		t.Fatalf("expected app to remain intact after failed purge callback: %v", err)
+
+	// Non-purge mutations must fail fast with ErrAppPurging while StatusPurging is set.
+	if err := store.WithExistingApp("keepme", func(_ *AppTx) error {
+		t.Fatal("WithExistingApp must not run on StatusPurging app")
+		return nil
+	}); !errors.Is(err, ErrAppPurging) {
+		t.Fatalf("expected ErrAppPurging from WithExistingApp, got %v", err)
 	}
-	// Successful WithPurgingApp deletes apps/<app> atomically under lock.
-	if err := store.WithPurgingApp("keepme", func(_ *AppTx) error { return nil }); err != nil {
-		t.Fatalf("WithPurgingApp failed: %v", err)
-	}
-	if _, err := store.LoadMeta("keepme"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected ErrNotExist after WithPurgingApp, got %v", err)
+	if err := store.WithEnsuredApp("keepme", uidFn, func(_ *AppTx) error {
+		t.Fatal("WithEnsuredApp must not run on StatusPurging app")
+		return nil
+	}); !errors.Is(err, ErrAppPurging) {
+		t.Fatalf("expected ErrAppPurging from WithEnsuredApp, got %v", err)
 	}
 
-	// 2. Hammer concurrent WithEnsuredApp, WithExistingApp, and WithPurgingApp on the same app name.
-	// Invariant: at most one callback holds the live lock for "race-app" at any instant, and
-	// SaveMeta never fails or writes into an unlinked directory.
+	// Retryable purge via WithAppForPurge + FinalizePurge deletes apps/<app> and clears domains.
+	if err := store.WithAppForPurge("keepme", func(tx *AppTx) error {
+		return tx.Meta().Apply(EventPurgeBegin)
+	}); err != nil {
+		t.Fatalf("retry WithAppForPurge failed: %v", err)
+	}
+	if err := store.FinalizePurge("keepme"); err != nil {
+		t.Fatalf("FinalizePurge failed: %v", err)
+	}
+	if err := store.FinalizePurge("keepme"); err != nil {
+		t.Fatalf("idempotent FinalizePurge failed: %v", err)
+	}
+	if _, err := store.LoadMeta("keepme"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ErrNotExist after FinalizePurge, got %v", err)
+	}
+	if domains, err := store.CommittedDomains(); err != nil || len(domains) != 0 {
+		t.Fatalf("expected domains cleared after FinalizePurge, got %v err=%v", domains, err)
+	}
+
+	// 2. Hammer concurrent WithEnsuredApp, WithExistingApp, and WithAppForPurge + FinalizePurge on the same app name.
 	var active atomic.Int32
 	var wg sync.WaitGroup
 	for range 4 {
@@ -213,8 +253,8 @@ func TestWithPurgingAppAndConcurrentLockInodeSafety(t *testing.T) {
 					m.ActiveImage = fmt.Sprintf("img:v%d", i)
 					return tx.SaveMeta(m)
 				})
-				if err != nil {
-					t.Errorf("WithEnsuredApp failed: %v", err)
+				if err != nil && !errors.Is(err, ErrAppPurging) {
+					t.Errorf("WithEnsuredApp unexpected error: %v", err)
 				}
 			}
 		})
@@ -229,7 +269,7 @@ func TestWithPurgingAppAndConcurrentLockInodeSafety(t *testing.T) {
 					defer active.Add(-1)
 					return tx.SaveMeta(tx.Meta())
 				})
-				if err != nil && !errors.Is(err, os.ErrNotExist) {
+				if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrAppPurging) {
 					t.Errorf("WithExistingApp unexpected error: %v", err)
 				}
 			}
@@ -238,15 +278,24 @@ func TestWithPurgingAppAndConcurrentLockInodeSafety(t *testing.T) {
 	for range 2 {
 		wg.Go(func() {
 			for range 25 {
-				err := store.WithPurgingApp("race-app", func(_ *AppTx) error {
+				err := store.WithAppForPurge("race-app", func(tx *AppTx) error {
 					if active.Add(1) != 1 {
-						return fmt.Errorf("concurrent lock overlap detected in WithPurgingApp")
+						return fmt.Errorf("concurrent lock overlap detected in WithAppForPurge")
 					}
 					defer active.Add(-1)
-					return nil
+					if err := tx.Meta().Apply(EventPurgeBegin); err != nil {
+						return err
+					}
+					return tx.SaveMeta(tx.Meta())
 				})
-				if err != nil && !errors.Is(err, os.ErrNotExist) {
-					t.Errorf("WithPurgingApp unexpected error: %v", err)
+				if err != nil {
+					if !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("WithAppForPurge unexpected error: %v", err)
+					}
+					continue
+				}
+				if fErr := store.FinalizePurge("race-app"); fErr != nil && !errors.Is(fErr, os.ErrNotExist) {
+					t.Errorf("FinalizePurge unexpected error: %v", fErr)
 				}
 			}
 		})

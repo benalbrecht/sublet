@@ -147,7 +147,7 @@ func reconcileLiveStatus(desired state.AppStatus, unit string, raw rawUnitProps)
 		ls.Drifted = ls.Active != "active"
 	case state.StatusStopped:
 		ls.Drifted = ls.Active == "active" || raw.load == "not-found"
-	case state.StatusFailed:
+	case state.StatusFailed, state.StatusPurging:
 		ls.Drifted = ls.Active == "active"
 	}
 	return ls

@@ -1,7 +1,6 @@
 package state
 
 import (
-	"cmp"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -34,36 +33,52 @@ type ReleaseSnapshot struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
-// LoadManifest reads apps/<app>/sublet.toml through *os.Root.
+// LoadManifest reads the committed active release's sublet.toml through *os.Root.
 func (s *Store) LoadManifest(app string) ([]byte, error) {
-	if err := validate.AppName(app); err != nil {
-		return nil, err
-	}
-	return s.root.ReadFile(filepath.Join("apps", app, "sublet.toml"))
-}
-
-// SaveRelease records a monotonic release snapshot under apps/<app>/releases/<id>/
-// while holding the per-app flock, and prunes old snapshots beyond keepN.
-func (tx *AppTx) SaveRelease(snap ReleaseSnapshot, manifestRaw []byte, keepN int) (*ReleaseSnapshot, error) {
-	if len(manifestRaw) == 0 {
-		return nil, fmt.Errorf("release snapshot for %q requires non-empty manifest", tx.app)
-	}
-	if keepN <= 0 {
-		keepN = DefaultReleaseRetention
-	}
-
-	existing, err := tx.store.ListReleases(tx.app)
+	meta, err := s.LoadMeta(app)
 	if err != nil {
 		return nil, err
 	}
-	nextNum := 1
-	if len(existing) > 0 {
-		if n, err := strconv.Atoi(existing[0].ID); err == nil {
-			nextNum = n + 1
+	if meta.ActiveReleaseID == "" {
+		return nil, fmt.Errorf("app %q has no active release manifest: %w", app, os.ErrNotExist)
+	}
+	if !releaseIDRe.MatchString(meta.ActiveReleaseID) {
+		return nil, fmt.Errorf("invalid active release id %q for %q", meta.ActiveReleaseID, app)
+	}
+	return s.root.ReadFile(filepath.Join("apps", app, "releases", meta.ActiveReleaseID, "sublet.toml"))
+}
+
+// RecordRelease updates ActiveReleaseID and prepends id to the bounded Releases ring (newest first).
+func (m *Meta) RecordRelease(id string, keepN int) {
+	if keepN <= 0 {
+		keepN = DefaultReleaseRetention
+	}
+	m.ActiveReleaseID = id
+	ring := make([]string, 0, min(len(m.Releases)+1, keepN))
+	ring = append(ring, id)
+	for _, existing := range m.Releases {
+		if existing == id || len(ring) >= keepN {
+			continue
 		}
+		ring = append(ring, existing)
+	}
+	m.Releases = ring
+}
+
+// StageRelease writes an immutable release snapshot under apps/<app>/releases/<id>/
+// using a strictly monotonic ID above both on-disk directories and meta.Releases.
+// The staged release stays invisible to LoadManifest, ListReleases, and PreviousRelease
+// until the caller updates meta (RecordRelease) and commits it with SaveMeta.
+func (tx *AppTx) StageRelease(snap ReleaseSnapshot, manifestRaw []byte) (*ReleaseSnapshot, error) {
+	if len(manifestRaw) == 0 {
+		return nil, fmt.Errorf("release snapshot for %q requires non-empty manifest", tx.app)
 	}
 
-	snap.ID = fmt.Sprintf("%06d", nextNum)
+	maxNum, err := tx.maxReleaseNumber()
+	if err != nil {
+		return nil, err
+	}
+	snap.ID = fmt.Sprintf("%06d", maxNum+1)
 	snap.App = tx.app
 	if snap.CreatedAt.IsZero() {
 		snap.CreatedAt = time.Now().UTC()
@@ -85,18 +100,86 @@ func (tx *AppTx) SaveRelease(snap ReleaseSnapshot, manifestRaw []byte, keepN int
 	if err := atomicfile.Write(tx.store.root, filepath.Join(relDir, "release.json"), metaJSON, 0o600); err != nil {
 		return nil, err
 	}
-
-	// Prune releases older than keepN.
-	updated, err := tx.store.ListReleases(tx.app)
-	if err == nil && len(updated) > keepN {
-		for _, old := range updated[keepN:] {
-			_ = tx.store.root.RemoveAll(filepath.Join("apps", tx.app, "releases", old.ID))
-		}
-	}
 	return &snap, nil
 }
 
-// ListReleases returns all release snapshots for the locked app, newest first.
+// PruneReleases deletes any directory under apps/<app>/releases/ that is not referenced
+// by meta.Releases (or meta.ActiveReleaseID), cleaning up both aged-out releases and
+// uncommitted crash orphans.
+func (tx *AppTx) PruneReleases() error {
+	relRoot := filepath.Join("apps", tx.app, "releases")
+	f, err := tx.store.root.Open(relRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("open releases dir: %w", err)
+	}
+	defer f.Close()
+
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	keep := make(map[string]struct{}, len(tx.meta.Releases)+1)
+	for _, id := range tx.meta.Releases {
+		keep[id] = struct{}{}
+	}
+	if tx.meta.ActiveReleaseID != "" {
+		keep[tx.meta.ActiveReleaseID] = struct{}{}
+	}
+
+	var pruneErrs []error
+	for _, e := range entries {
+		if _, ok := keep[e.Name()]; ok {
+			continue
+		}
+		if err := tx.store.root.RemoveAll(filepath.Join(relRoot, e.Name())); err != nil {
+			pruneErrs = append(pruneErrs, fmt.Errorf("remove release %q: %w", e.Name(), err))
+		}
+	}
+	return errors.Join(pruneErrs...)
+}
+
+func (tx *AppTx) maxReleaseNumber() (int, error) {
+	maxNum := 0
+	for _, id := range tx.meta.Releases {
+		if n, err := strconv.Atoi(id); err == nil && n > maxNum {
+			maxNum = n
+		}
+	}
+	if tx.meta.ActiveReleaseID != "" {
+		if n, err := strconv.Atoi(tx.meta.ActiveReleaseID); err == nil && n > maxNum {
+			maxNum = n
+		}
+	}
+
+	relRoot := filepath.Join("apps", tx.app, "releases")
+	f, err := tx.store.root.Open(relRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return maxNum, nil
+		}
+		return 0, fmt.Errorf("open releases dir: %w", err)
+	}
+	defer f.Close()
+
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return 0, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !releaseIDRe.MatchString(e.Name()) {
+			continue
+		}
+		if n, err := strconv.Atoi(e.Name()); err == nil && n > maxNum {
+			maxNum = n
+		}
+	}
+	return maxNum, nil
+}
+
+// ListReleases returns all committed release snapshots for the locked app, newest first.
 func (tx *AppTx) ListReleases() ([]ReleaseSnapshot, error) {
 	return tx.store.ListReleases(tx.app)
 }
@@ -106,54 +189,27 @@ func (tx *AppTx) LoadRelease(id string) (*ReleaseSnapshot, []byte, error) {
 	return tx.store.LoadRelease(tx.app, id)
 }
 
-// PreviousRelease returns the release snapshot immediately preceding the latest release under the lock.
+// PreviousRelease returns the release snapshot immediately preceding the active release under the lock.
 func (tx *AppTx) PreviousRelease() (*ReleaseSnapshot, []byte, error) {
 	return tx.store.PreviousRelease(tx.app)
 }
 
-// ListReleases returns all release snapshots for app, ordered numerically newest first.
+// ListReleases returns all committed release snapshots for app in meta.Releases order (newest first).
 func (s *Store) ListReleases(app string) ([]ReleaseSnapshot, error) {
-	if err := validate.AppName(app); err != nil {
+	meta, err := s.LoadMeta(app)
+	if err != nil {
 		return nil, err
+	}
+	if len(meta.Releases) == 0 {
+		return nil, nil
 	}
 	relRoot := filepath.Join("apps", app, "releases")
-	f, err := s.root.Open(relRoot)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+	out := make([]ReleaseSnapshot, 0, len(meta.Releases))
+	for _, id := range meta.Releases {
+		if !releaseIDRe.MatchString(id) {
+			continue
 		}
-		return nil, fmt.Errorf("open releases dir: %w", err)
-	}
-	defer f.Close()
-
-	entries, err := f.ReadDir(-1)
-	if err != nil {
-		return nil, err
-	}
-	type numberedID struct {
-		num int
-		raw string
-	}
-	var ids []numberedID
-	for _, e := range entries {
-		if e.IsDir() && releaseIDRe.MatchString(e.Name()) {
-			n, err := strconv.Atoi(e.Name())
-			if err != nil {
-				continue
-			}
-			ids = append(ids, numberedID{num: n, raw: e.Name()})
-		}
-	}
-	slices.SortFunc(ids, func(a, b numberedID) int {
-		if c := cmp.Compare(b.num, a.num); c != 0 {
-			return c
-		}
-		return cmp.Compare(b.raw, a.raw)
-	})
-
-	out := make([]ReleaseSnapshot, 0, len(ids))
-	for _, id := range ids {
-		raw, err := s.root.ReadFile(filepath.Join(relRoot, id.raw, "release.json"))
+		raw, err := s.root.ReadFile(filepath.Join(relRoot, id, "release.json"))
 		if err != nil {
 			continue
 		}
@@ -163,7 +219,7 @@ func (s *Store) ListReleases(app string) ([]ReleaseSnapshot, error) {
 		}
 		out = append(out, snap)
 	}
-	return out, nil
+	return slices.Clip(out), nil
 }
 
 // LoadRelease loads a specific release snapshot and its manifest bytes.
@@ -190,14 +246,14 @@ func (s *Store) LoadRelease(app, id string) (*ReleaseSnapshot, []byte, error) {
 	return &snap, manifestRaw, nil
 }
 
-// PreviousRelease returns the release snapshot immediately preceding the latest release.
+// PreviousRelease returns the committed release snapshot immediately preceding the active release.
 func (s *Store) PreviousRelease(app string) (*ReleaseSnapshot, []byte, error) {
-	list, err := s.ListReleases(app)
+	meta, err := s.LoadMeta(app)
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(list) < 2 {
-		return nil, nil, fmt.Errorf("app %q has no previous release to roll back to (found %d releases)", app, len(list))
+	if len(meta.Releases) < 2 {
+		return nil, nil, fmt.Errorf("app %q has no previous release to roll back to (found %d releases)", app, len(meta.Releases))
 	}
-	return s.LoadRelease(app, list[1].ID)
+	return s.LoadRelease(app, meta.Releases[1])
 }

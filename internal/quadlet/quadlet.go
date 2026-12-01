@@ -118,20 +118,21 @@ func SystemdUnitFromFile(filename string) (unitName string, isTimer bool, ok boo
 
 // RenderOptions supplies all inputs needed to deterministically generate Quadlet units for an app.
 type RenderOptions struct {
-	Manifest        *manifest.Manifest
-	Meta            *state.Meta
-	Backend         backend.Backend
-	Image           string                 // e.g. "localhost/sublet-myapp:<sha>" or "ghcr.io/..."
-	LocalImage      bool                   // emits Pull=never when true
-	Slot            state.Slot             // SlotBlue or SlotGreen
-	HostPort        int                    // 127.0.0.1:<HostPort> -> web.port
-	VolumeDir       string                 // host directory containing <volName>/ dirs (e.g. /var/lib/sublet/apps/<app>/volumes)
-	LogDir          string                 // optional host directory for k8s-file logs (e.g. /var/lib/sublet/telemetry/apps/<app>)
-	LogMaxSize      string                 // optional max-size for k8s-file logs (defaults to "10mb")
-	EgressSpec      *egress.AppSidecarSpec // optional host-authorized egress sidecar spec
-	EgressSocketDir string                 // optional override for host UDS directory (defaults to egress.DefaultSocketDir)
-	EgressRootfsDir string                 // optional override for sidecar empty rootfs (defaults to egress.DefaultRootfsDir)
-	EgressSubletBin string                 // optional override for static sublet binary (defaults to egress.DefaultSubletBin)
+	Manifest         *manifest.Manifest
+	Meta             *state.Meta
+	Backend          backend.Backend
+	Image            string                 // e.g. "localhost/sublet-myapp:<sha>" or "ghcr.io/..."
+	LocalImage       bool                   // emits Pull=never when true
+	Slot             state.Slot             // SlotBlue or SlotGreen
+	HostPort         int                    // 127.0.0.1:<HostPort> -> web.port
+	VolumeDir        string                 // host directory containing <volName>/ dirs (e.g. /var/lib/sublet/apps/<app>/volumes)
+	LogDir           string                 // optional host directory for k8s-file logs (e.g. /var/lib/sublet/telemetry/apps/<app>)
+	LogMaxSize       string                 // optional max-size for k8s-file logs (defaults to "10mb")
+	EgressSpec       *egress.AppSidecarSpec // optional host-authorized egress sidecar spec
+	EgressSocketDir  string                 // optional override for host UDS directory (defaults to egress.DefaultSocketDir)
+	EgressRootfsDir  string                 // optional override for sidecar empty rootfs (defaults to egress.DefaultRootfsDir)
+	EgressSubletBin  string                 // optional override for static sublet binary (defaults to egress.DefaultSubletBin)
+	OmitWebAutostart bool                   // omits [Install] WantedBy=default.target on the rendered web unit (for blue/green candidate staging)
 }
 
 // HasEgress reports whether RenderOptions includes a host-authorized egress sidecar.
@@ -223,7 +224,6 @@ func RenderCandidate(opts RenderOptions) (map[string]string, error) {
 	uidMap := fmt.Sprintf("0:%d:%d", opts.Meta.UIDOffset, backend.UIDSliceSize)
 	netLines := opts.Backend.NetworkDirectives(m.App, multi)
 	addonNames := slices.Sorted(maps.Keys(m.Addons))
-	workerNames := slices.Sorted(maps.Keys(m.Workers))
 
 	if hasEgress {
 		egUnit, err := renderEgress(opts, uidMap, netLines)
@@ -242,7 +242,7 @@ func RenderCandidate(opts RenderOptions) (map[string]string, error) {
 		units[AddonUnitFile(m.App, name)] = u
 	}
 
-	webUnit, err := renderWeb(opts, uidMap, netLines, addonNames, workerNames)
+	webUnit, err := renderWeb(opts, uidMap, netLines, addonNames)
 	if err != nil {
 		return nil, err
 	}
@@ -494,7 +494,7 @@ func renderEgress(opts RenderOptions, uidMap string, netLines []string) (string,
 	return w.result()
 }
 
-func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames, workerNames []string) (string, error) {
+func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string) (string, error) {
 	m := opts.Manifest
 	var w systemdWriter
 	w.section("Unit")
@@ -510,9 +510,6 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames, workerNa
 		svc := AddonServiceName(m.App, a)
 		after = append(after, svc)
 		wants = append(wants, svc)
-	}
-	for _, wk := range workerNames {
-		wants = append(wants, WorkerServiceName(m.App, wk))
 	}
 	w.kv("After", strings.Join(after, " "))
 	if len(wants) > 0 {
@@ -544,8 +541,10 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames, workerNa
 	w.kv("TimeoutStopSec", fmt.Sprintf("%d", max(1, int(m.DrainTimeoutDuration().Seconds()))))
 	writeResources(&w, m.Resources)
 
-	w.section("Install")
-	w.kv("WantedBy", "default.target")
+	if !opts.OmitWebAutostart {
+		w.section("Install")
+		w.kv("WantedBy", "default.target")
+	}
 	return w.result()
 }
 
@@ -588,7 +587,6 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 	var w systemdWriter
 	w.section("Unit")
 	w.kv("Description", fmt.Sprintf("Sublet worker (%s/%s)", m.App, name))
-	w.kv("PartOf", WebServiceName(m.App, opts.Slot))
 	after := []string{"network-online.target"}
 	var wants []string
 	if opts.HasEgress() {
@@ -628,6 +626,9 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 		w.kv("UMask", "0027")
 	}
 	writeResources(&w, m.Resources)
+
+	w.section("Install")
+	w.kv("WantedBy", "default.target")
 	return w.result()
 }
 
@@ -994,12 +995,31 @@ func ReadAllTargetUnits(sd backend.SystemdTarget, app string) (map[string]string
 	return out, nil
 }
 
-// SetAppAutostart enables or disables the `[Install] WantedBy=default.target` section on
-// app's boot-activated `.container` Quadlet units (`web`, `addon`, `egress`) via *os.Root.
-// Disabling autostart on `sublet stop` prevents `podman-system-generator` from recreating
-// `default.target.wants/` symlinks and resurrecting stopped apps on host reboot or
-// `user@<uid>.service` restart. Returns true if any unit file was modified on disk.
-func SetAppAutostart(unitDir, app string, enabled bool) (bool, error) {
+// EnableAppAutostart adds `[Install] WantedBy=default.target` to app's boot-activated
+// `.container` Quadlet units (`addon`, `egress`, `worker`, and ONLY `web-<activeSlot>`)
+// via *os.Root so an orphaned inactive web slot is never re-enabled on `sublet start`.
+func EnableAppAutostart(unitDir, app string, activeSlot state.Slot) (bool, error) {
+	if !activeSlot.Valid() {
+		return false, fmt.Errorf("invalid active slot %q", activeSlot)
+	}
+	return updateAppAutostart(unitDir, app, true, func(u UnitMeta) bool {
+		if u.Role == "web" {
+			return u.Name == string(activeSlot)
+		}
+		return u.Role == "addon" || u.Role == "egress" || u.Role == "worker"
+	})
+}
+
+// DisableAppAutostart strips `[Install]` from all of app's `.container` Quadlet units
+// (`web`, `addon`, `egress`, `worker`) via *os.Root so `podman-system-generator` cannot
+// resurrect a stopped app on host reboot or `user@<uid>.service` restart.
+func DisableAppAutostart(unitDir, app string) (bool, error) {
+	return updateAppAutostart(unitDir, app, false, func(u UnitMeta) bool {
+		return u.Role == "web" || u.Role == "addon" || u.Role == "egress" || u.Role == "worker"
+	})
+}
+
+func updateAppAutostart(unitDir, app string, enabled bool, match func(UnitMeta) bool) (bool, error) {
 	if err := validate.AppName(app); err != nil {
 		return false, err
 	}
@@ -1022,10 +1042,7 @@ func SetAppAutostart(unitDir, app string, enabled bool) (bool, error) {
 	changed := false
 	for _, name := range names {
 		u, ok := ParseUnitFile(name)
-		if !ok || u.Ext != ".container" {
-			continue
-		}
-		if u.Role != "web" && u.Role != "addon" && u.Role != "egress" {
+		if !ok || u.Ext != ".container" || !match(u) {
 			continue
 		}
 		raw, err := root.ReadFile(name)

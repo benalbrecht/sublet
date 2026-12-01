@@ -175,13 +175,29 @@ image = "docker.io/library/redis:7-alpine"
 		"Environment=NODE_ENV=production",
 		"Secret=api_DB_PASS_deadbeef,type=env,target=DB_PASS",
 		"Volume=/var/lib/sublet/apps/api/volumes/uploads:/app/uploads",
-		"Wants=app_api_addon-redis.service app_api_worker-default.service",
+		"Wants=app_api_addon-redis.service",
 		"MemoryMax=1G",
 		"CPUQuota=200%",
 		"WantedBy=default.target",
 	} {
 		if !strings.Contains(web, needle) {
 			t.Errorf("web unit missing %q:\n%s", needle, web)
+		}
+	}
+	if strings.Contains(web, "worker-default") {
+		t.Errorf("web unit must not couple to worker via Wants=:\n%s", web)
+	}
+	wk := units["app_api_worker-default.container"]
+	if strings.Contains(wk, "PartOf=") {
+		t.Errorf("worker unit must not couple to web via PartOf=:\n%s", wk)
+	}
+	for _, needle := range []string{
+		"Wants=app_api_addon-redis.service",
+		"[Install]",
+		"WantedBy=default.target",
+	} {
+		if !strings.Contains(wk, needle) {
+			t.Errorf("worker unit missing %q:\n%s", needle, wk)
 		}
 	}
 
@@ -370,7 +386,7 @@ allow_apps = ["sso-app"]
 	}
 }
 
-func TestSetAppAutostart(t *testing.T) {
+func TestOmitWebAutostartAndEnableDisableAppAutostart(t *testing.T) {
 	unitDir := t.TempDir()
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
 	m, err := manifest.Parse([]byte(`
@@ -389,6 +405,29 @@ command = "./nightly"
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// 1. OmitWebAutostart omits [Install] on candidate web unit while keeping it on addon.
+	candUnits, err := RenderCandidate(RenderOptions{
+		Manifest:         m,
+		Meta:             &state.Meta{App: "demo", UIDOffset: 1},
+		Backend:          b,
+		Image:            "localhost/sublet-demo:v1",
+		LocalImage:       true,
+		Slot:             state.SlotGreen,
+		HostPort:         18003,
+		OmitWebAutostart: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(candUnits[WebUnitFile("demo", state.SlotGreen)], "[Install]") {
+		t.Fatalf("OmitWebAutostart web unit must not contain [Install]:\n%s", candUnits[WebUnitFile("demo", state.SlotGreen)])
+	}
+	if !strings.Contains(candUnits[AddonUnitFile("demo", "redis")], "WantedBy=default.target") {
+		t.Fatalf("OmitWebAutostart must preserve [Install] on addon:\n%s", candUnits[AddonUnitFile("demo", "redis")])
+	}
+
+	// 2. Write active blue slot + orphaned green slot (no [Install]) + addon + worker + cron.
 	units, err := RenderApp(RenderOptions{
 		Manifest:   m,
 		Meta:       &state.Meta{App: "demo", UIDOffset: 1},
@@ -402,20 +441,27 @@ command = "./nightly"
 		t.Fatal(err)
 	}
 	quadlets, _ := SplitUnits(units)
+	quadlets[WebUnitFile("demo", state.SlotGreen)] = candUnits[WebUnitFile("demo", state.SlotGreen)]
 	if err := WriteUnits(unitDir, "demo", quadlets); err != nil {
 		t.Fatal(err)
 	}
 
-	changed, err := SetAppAutostart(unitDir, "demo", false)
+	changed, err := DisableAppAutostart(unitDir, "demo")
 	if err != nil || !changed {
-		t.Fatalf("SetAppAutostart(false) = (%v, %v), want (true, nil)", changed, err)
+		t.Fatalf("DisableAppAutostart = (%v, %v), want (true, nil)", changed, err)
 	}
 	// Idempotent second call reports changed=false.
-	changed, err = SetAppAutostart(unitDir, "demo", false)
+	changed, err = DisableAppAutostart(unitDir, "demo")
 	if err != nil || changed {
-		t.Fatalf("second SetAppAutostart(false) = (%v, %v), want (false, nil)", changed, err)
+		t.Fatalf("second DisableAppAutostart = (%v, %v), want (false, nil)", changed, err)
 	}
-	for _, f := range []string{WebUnitFile("demo", state.SlotBlue), AddonUnitFile("demo", "redis")} {
+	for _, f := range []string{
+		WebUnitFile("demo", state.SlotBlue),
+		WebUnitFile("demo", state.SlotGreen),
+		AddonUnitFile("demo", "redis"),
+		WorkerUnitFile("demo", "bg"),
+		CronUnitFile("demo", "nightly"),
+	} {
 		raw, err := ReadUnit(unitDir, f)
 		if err != nil {
 			t.Fatalf("ReadUnit(%s): %v", f, err)
@@ -424,29 +470,29 @@ command = "./nightly"
 			t.Fatalf("%s still contains [Install] after disable:\n%s", f, raw)
 		}
 	}
-	// Worker and cron units never had [Install] and remain unchanged.
-	for _, f := range []string{WorkerUnitFile("demo", "bg"), CronUnitFile("demo", "nightly")} {
-		raw, err := ReadUnit(unitDir, f)
-		if err != nil {
-			t.Fatalf("ReadUnit(%s): %v", f, err)
-		}
-		if strings.Contains(string(raw), "[Install]") {
-			t.Fatalf("%s should not gain [Install]:\n%s", f, raw)
-		}
-	}
 
-	// Re-enabling restores exact original rendered bytes for web and addon.
-	changed, err = SetAppAutostart(unitDir, "demo", true)
+	// 3. Re-enabling restores exact original rendered bytes for active web-blue, addon, and worker,
+	// while leaving orphaned web-green and cron WITHOUT [Install].
+	changed, err = EnableAppAutostart(unitDir, "demo", state.SlotBlue)
 	if err != nil || !changed {
-		t.Fatalf("SetAppAutostart(true) = (%v, %v), want (true, nil)", changed, err)
+		t.Fatalf("EnableAppAutostart = (%v, %v), want (true, nil)", changed, err)
 	}
-	for _, f := range []string{WebUnitFile("demo", state.SlotBlue), AddonUnitFile("demo", "redis")} {
+	for _, f := range []string{WebUnitFile("demo", state.SlotBlue), AddonUnitFile("demo", "redis"), WorkerUnitFile("demo", "bg")} {
 		raw, err := ReadUnit(unitDir, f)
 		if err != nil {
 			t.Fatalf("ReadUnit(%s): %v", f, err)
 		}
 		if string(raw) != quadlets[f] {
 			t.Fatalf("%s mismatch after re-enable:\ngot:\n%s\nwant:\n%s", f, raw, quadlets[f])
+		}
+	}
+	for _, f := range []string{WebUnitFile("demo", state.SlotGreen), CronUnitFile("demo", "nightly")} {
+		raw, err := ReadUnit(unitDir, f)
+		if err != nil {
+			t.Fatalf("ReadUnit(%s): %v", f, err)
+		}
+		if strings.Contains(string(raw), "[Install]") {
+			t.Fatalf("%s must NOT gain [Install] on EnableAppAutostart(blue):\n%s", f, raw)
 		}
 	}
 }
