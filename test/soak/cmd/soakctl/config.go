@@ -40,14 +40,16 @@ type soakConfig struct {
 	KeepRemote         bool
 	SkipStats          bool
 
-	Duration      string
-	HegelDuration string
-	HegelCases    int
-	HegelSteps    int
-	ScaleApps     int
-	Seed          string
-	Timeout       string
-	Run           string
+	Duration             string
+	HegelDuration        string
+	HegelCases           int
+	HegelSteps           int
+	ScaleApps            int
+	Seed                 string
+	Timeout              string
+	Run                  string
+	AsyncNemesisInterval string
+	KeepEvents           bool
 
 	hasDuration      bool
 	hasHegelDuration bool
@@ -62,29 +64,31 @@ func configFromEnv(getenv func(string) string, lookupEnv func(string) (string, b
 	scaleRaw, hasScale := lookupEnv("SOAK_SCALE_APPS")
 
 	return soakConfig{
-		VM:                 cmp.Or(strings.TrimSpace(getenv("SUBLET_VM")), defaultVM),
-		VMSoakDir:          cmp.Or(strings.TrimSpace(getenv("VM_SOAK_DIR")), defaultVMSoakDir),
-		Unit:               cmp.Or(strings.TrimSpace(getenv("SOAK_UNIT")), defaultSoakUnit),
-		Host:               strings.TrimSpace(getenv("SOAK_HOST")),
-		Profile:            cmp.Or(strings.TrimSpace(getenv("SOAK_PROFILE")), "default"),
-		Loop:               strings.TrimSpace(getenv("SOAK_LOOP")) == "1",
-		OnFail:             cmp.Or(strings.TrimSpace(getenv("SOAK_ON_FAIL")), "continue"),
-		MaxConsecutiveFail: parseEnvInt(getenv("SOAK_MAX_CONSECUTIVE_FAILS"), defaultMaxConsecutiveFail),
-		MaxDiskPct:         parseEnvInt(getenv("SOAK_MAX_DISK_PCT"), defaultMaxDiskPct),
-		KeepRemote:         strings.TrimSpace(getenv("SOAK_KEEP_REMOTE")) == "1",
-		SkipStats:          strings.TrimSpace(getenv("SOAK_SKIP_STATS")) == "1",
-		Duration:           strings.TrimSpace(dur),
-		HegelDuration:      strings.TrimSpace(hegelDur),
-		HegelCases:         parseEnvInt(getenv("SOAK_HEGEL_CASES"), defaultHegelCases),
-		HegelSteps:         parseEnvInt(getenv("SOAK_HEGEL_STEPS"), defaultHegelSteps),
-		ScaleApps:          parseEnvInt(scaleRaw, 0),
-		Seed:               strings.TrimSpace(getenv("SOAK_SEED")),
-		Timeout:            strings.TrimSpace(getenv("SOAK_TIMEOUT")),
-		Run:                strings.TrimSpace(runExpr),
-		hasDuration:        hasDur,
-		hasHegelDuration:   hasHegelDur,
-		hasRun:             hasRun,
-		hasScaleApps:       hasScale,
+		VM:                   cmp.Or(strings.TrimSpace(getenv("SUBLET_VM")), defaultVM),
+		VMSoakDir:            cmp.Or(strings.TrimSpace(getenv("VM_SOAK_DIR")), defaultVMSoakDir),
+		Unit:                 cmp.Or(strings.TrimSpace(getenv("SOAK_UNIT")), defaultSoakUnit),
+		Host:                 strings.TrimSpace(getenv("SOAK_HOST")),
+		Profile:              cmp.Or(strings.TrimSpace(getenv("SOAK_PROFILE")), "default"),
+		Loop:                 strings.TrimSpace(getenv("SOAK_LOOP")) == "1",
+		OnFail:               cmp.Or(strings.TrimSpace(getenv("SOAK_ON_FAIL")), "continue"),
+		MaxConsecutiveFail:   parseEnvInt(getenv("SOAK_MAX_CONSECUTIVE_FAILS"), defaultMaxConsecutiveFail),
+		MaxDiskPct:           parseEnvInt(getenv("SOAK_MAX_DISK_PCT"), defaultMaxDiskPct),
+		KeepRemote:           strings.TrimSpace(getenv("SOAK_KEEP_REMOTE")) == "1",
+		SkipStats:            strings.TrimSpace(getenv("SOAK_SKIP_STATS")) == "1",
+		Duration:             strings.TrimSpace(dur),
+		HegelDuration:        strings.TrimSpace(hegelDur),
+		HegelCases:           parseEnvInt(getenv("SOAK_HEGEL_CASES"), defaultHegelCases),
+		HegelSteps:           parseEnvInt(getenv("SOAK_HEGEL_STEPS"), defaultHegelSteps),
+		ScaleApps:            parseEnvInt(scaleRaw, 0),
+		Seed:                 strings.TrimSpace(getenv("SOAK_SEED")),
+		Timeout:              strings.TrimSpace(getenv("SOAK_TIMEOUT")),
+		Run:                  strings.TrimSpace(runExpr),
+		AsyncNemesisInterval: strings.TrimSpace(getenv("SOAK_ASYNC_NEMESIS_INTERVAL")),
+		KeepEvents:           strings.TrimSpace(getenv("SOAK_KEEP_EVENTS")) == "1",
+		hasDuration:          hasDur,
+		hasHegelDuration:     hasHegelDur,
+		hasRun:               hasRun,
+		hasScaleApps:         hasScale,
 	}
 }
 

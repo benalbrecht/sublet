@@ -30,6 +30,10 @@ type historyRecord struct {
 	Deploys               int64   `json:"deploys"`
 	Rollbacks             int64   `json:"rollbacks"`
 	NemesisTotal          int64   `json:"nemesis_total"`
+	PauseSameApp          int64   `json:"pause_same_app,omitzero"`
+	PauseDomainClaim      int64   `json:"pause_domain_claim,omitzero"`
+	PauseEgress           int64   `json:"pause_egress,omitzero"`
+	AsyncOverlaps         int64   `json:"async_overlaps,omitzero"`
 	IsolationChecks       int64   `json:"isolation_checks"`
 	HTTPReqs              int64   `json:"http_reqs"`
 	HTTP5xx               int64   `json:"http_5xx"`
@@ -203,6 +207,7 @@ func printStats(w io.Writer, path string) error {
 		dur                                                         float64
 		passed                                                      int
 		ops, deploys, rollbacks, nemesis, iso                       int64
+		pauseSameApp, pauseDomainClaim, pauseEgress, asyncOverlaps  int64
 		httpReqs, http5xx, httpBodyErrs, wsDrops, peakStatsRSSBytes int64
 	)
 	byHost := make(map[string]*hostAggregate)
@@ -219,6 +224,10 @@ func printStats(w io.Writer, path string) error {
 		deploys += r.Deploys
 		rollbacks += r.Rollbacks
 		nemesis += r.NemesisTotal
+		pauseSameApp += r.PauseSameApp
+		pauseDomainClaim += r.PauseDomainClaim
+		pauseEgress += r.PauseEgress
+		asyncOverlaps += r.AsyncOverlaps
 		iso += r.IsolationChecks
 		httpReqs += r.HTTPReqs
 		http5xx += r.HTTP5xx
@@ -269,6 +278,10 @@ func printStats(w io.Writer, path string) error {
 	_, _ = fmt.Fprintf(w, "Soak runs:        %d (%d pass, %d fail)\n", len(rows), passed, failed)
 	_, _ = fmt.Fprintf(w, "Cumulative time:  %.2f h (%.1f s)\n", dur/3600.0, dur)
 	_, _ = fmt.Fprintf(w, "Operations:       %d (deploys=%d, rollbacks=%d, nemesis=%d, isolation=%d)\n", ops, deploys, rollbacks, nemesis, iso)
+	if pauseSameApp > 0 || pauseDomainClaim > 0 || pauseEgress > 0 || asyncOverlaps > 0 {
+		_, _ = fmt.Fprintf(w, "Jepsen nemeses:   pause_same_app=%d, pause_domain_claim=%d, pause_egress=%d, async_overlaps=%d\n",
+			pauseSameApp, pauseDomainClaim, pauseEgress, asyncOverlaps)
+	}
 	_, _ = fmt.Fprintf(w, "Live prober:      http_reqs=%d, http_5xx=%d, body_errs=%d, ws_drops=%d, peak_stats_rss=%d KB\n",
 		httpReqs, http5xx, httpBodyErrs, wsDrops, peakStatsRSSBytes)
 
