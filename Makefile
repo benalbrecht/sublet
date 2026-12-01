@@ -28,7 +28,7 @@ TRAEFIK_PKG_SRCS := packaging/nfpm-traefik.yaml packaging/systemd/sublet-traefik
 STATS_GO_SRCS    := $(shell find stats -type f -name '*.go') stats/go.mod stats/go.sum
 STATS_PKG_SRCS   := packaging/nfpm-stats.yaml packaging/systemd/sublet-stats.service $(wildcard packaging/scripts/stats-*.sh) $(shell find packaging/stats -type f)
 
-.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-unit vm-test-client vm-test-lifecycle vm-soak vm-soak-start vm-soak-status vm-soak-logs vm-soak-stop vm-soak-collect vm-doctor vm-runtime vm-builder clean print-nfpm-version
+.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-unit vm-test-client vm-test-lifecycle vm-soak vm-soak-start vm-soak-status vm-soak-logs vm-soak-stop vm-soak-collect fleet-status fleet-start fleet-stop fleet-roll fleet-collect fleet-doctor vm-doctor vm-runtime vm-builder clean print-nfpm-version
 
 ## Print the nfpm version pinned for Debian package builds.
 print-nfpm-version:
@@ -152,9 +152,36 @@ test-soak:
 
 define _vm_soak_env
 	SUBLET_VM="$(SUBLET_VM)" VM_SOAK_DIR="$(VM_SOAK_DIR)" SOAK_UNIT="$(SOAK_UNIT)" \
-	SOAK_DURATION="$(SOAK_DURATION)" SOAK_HEGEL_DURATION="$(SOAK_HEGEL_DURATION)" \
 	SOAK_HEGEL_CASES="$(SOAK_HEGEL_CASES)" SOAK_HEGEL_STEPS="$(SOAK_HEGEL_STEPS)" \
-	SOAK_SEED="$(SOAK_SEED)" SOAK_RUN="$(SOAK_RUN)" \
+	SOAK_SEED="$(SOAK_SEED)" \
+	$(if $(filter command line environment,$(origin SOAK_HOST)),SOAK_HOST="$(SOAK_HOST)",) \
+	$(if $(filter command line environment,$(origin SOAK_PROFILE)),SOAK_PROFILE="$(SOAK_PROFILE)",) \
+	$(if $(filter command line environment,$(origin SOAK_LOOP)),SOAK_LOOP="$(SOAK_LOOP)",) \
+	$(if $(filter command line environment,$(origin SOAK_ON_FAIL)),SOAK_ON_FAIL="$(SOAK_ON_FAIL)",) \
+	$(if $(filter command line environment,$(origin SOAK_MAX_CONSECUTIVE_FAILS)),SOAK_MAX_CONSECUTIVE_FAILS="$(SOAK_MAX_CONSECUTIVE_FAILS)",) \
+	$(if $(filter command line environment,$(origin SOAK_MAX_DISK_PCT)),SOAK_MAX_DISK_PCT="$(SOAK_MAX_DISK_PCT)",) \
+	$(if $(filter command line environment,$(origin SOAK_KEEP_REMOTE)),SOAK_KEEP_REMOTE="$(SOAK_KEEP_REMOTE)",) \
+	$(if $(filter command line environment,$(origin SOAK_DURATION)),SOAK_DURATION="$(SOAK_DURATION)",) \
+	$(if $(filter command line environment,$(origin SOAK_HEGEL_DURATION)),SOAK_HEGEL_DURATION="$(SOAK_HEGEL_DURATION)",) \
+	$(if $(filter command line environment,$(origin SOAK_RUN)),SOAK_RUN="$(SOAK_RUN)",) \
+	$(if $(filter command line environment,$(origin SOAK_TIMEOUT)),SOAK_TIMEOUT="$(SOAK_TIMEOUT)",)
+endef
+
+define _fleet_env
+	VM_SOAK_DIR="$(VM_SOAK_DIR)" SOAK_UNIT="$(SOAK_UNIT)" \
+	SOAK_HEGEL_CASES="$(SOAK_HEGEL_CASES)" SOAK_HEGEL_STEPS="$(SOAK_HEGEL_STEPS)" \
+	$(if $(filter command line environment,$(origin FLEET_CONF)),FLEET_CONF="$(FLEET_CONF)",) \
+	$(if $(filter command line environment,$(origin FLEET_HOST)),FLEET_HOST="$(FLEET_HOST)",) \
+	$(if $(filter command line environment,$(origin ROLL_DEBS)),ROLL_DEBS="$(ROLL_DEBS)",) \
+	$(if $(filter command line environment,$(origin FORCE)),FORCE="$(FORCE)",) \
+	$(if $(filter command line environment,$(origin SOAK_LOOP)),SOAK_LOOP="$(SOAK_LOOP)",) \
+	$(if $(filter command line environment,$(origin SOAK_ON_FAIL)),SOAK_ON_FAIL="$(SOAK_ON_FAIL)",) \
+	$(if $(filter command line environment,$(origin SOAK_MAX_CONSECUTIVE_FAILS)),SOAK_MAX_CONSECUTIVE_FAILS="$(SOAK_MAX_CONSECUTIVE_FAILS)",) \
+	$(if $(filter command line environment,$(origin SOAK_MAX_DISK_PCT)),SOAK_MAX_DISK_PCT="$(SOAK_MAX_DISK_PCT)",) \
+	$(if $(filter command line environment,$(origin SOAK_KEEP_REMOTE)),SOAK_KEEP_REMOTE="$(SOAK_KEEP_REMOTE)",) \
+	$(if $(filter command line environment,$(origin SOAK_DURATION)),SOAK_DURATION="$(SOAK_DURATION)",) \
+	$(if $(filter command line environment,$(origin SOAK_HEGEL_DURATION)),SOAK_HEGEL_DURATION="$(SOAK_HEGEL_DURATION)",) \
+	$(if $(filter command line environment,$(origin SOAK_RUN)),SOAK_RUN="$(SOAK_RUN)",) \
 	$(if $(filter command line environment,$(origin SOAK_TIMEOUT)),SOAK_TIMEOUT="$(SOAK_TIMEOUT)",)
 endef
 
@@ -243,33 +270,37 @@ vm-soak-logs:
 vm-soak-stop:
 	@$(_vm_soak_env) bash ./test/soak/vm_soak.sh stop
 
-## Sync .soak/ ledger, failure bundles, and run logs back from the Debian 13 VM and print soak-stats.
+## Sync .soak/ ledger, failure bundles, and run logs back from the Debian 13 VM, clear collected remote logs/bundles, and print soak-stats.
 vm-soak-collect:
 	@$(_vm_soak_env) bash ./test/soak/vm_soak.sh collect
 
-## Print cumulative soak hours, operation totals, and pass/fail breakdown from .soak/history.jsonl.
+## Print live status table across all soak fleet VMs defined in .soak/fleet.conf.
+fleet-status:
+	@$(_fleet_env) bash ./test/soak/fleet.sh status
+
+## Start always-on soak loops on all idle fleet VMs (pass FLEET_HOST=<name> for one, FORCE=1 to restart active).
+fleet-start:
+	@$(_fleet_env) bash ./test/soak/fleet.sh start
+
+## Stop sublet-soak.service across all fleet VMs (or a single FLEET_HOST=<name>).
+fleet-stop:
+	@$(_fleet_env) bash ./test/soak/fleet.sh stop
+
+## Zero-gap rolling update across the soak fleet: stop -> collect -> install debs (ROLL_DEBS=1) -> doctor -> start loop.
+fleet-roll:
+	@$(_fleet_env) bash ./test/soak/fleet.sh roll
+
+## Collect and merge .soak/ artifacts from all fleet VMs, clear completed remote logs/bundles, highlight new failures, and print soak-stats.
+fleet-collect:
+	@$(_fleet_env) bash ./test/soak/fleet.sh collect
+
+## Run `sudo sublet doctor --probe` across all soak fleet VMs in parallel.
+fleet-doctor:
+	@$(_fleet_env) bash ./test/soak/fleet.sh doctor
+
+## Print cumulative soak hours, per-host/OS/SHA breakdown, and recent runs from .soak/history.jsonl.
 soak-stats:
-	@python3 -c 'import json, os, sys; p = ".soak/history.jsonl"; \
-		(sys.exit("No soak history found at " + p) if not os.path.exists(p) else None); \
-		rows = [json.loads(l) for l in open(p) if l.strip()]; \
-		dur = sum(r.get("duration_s", 0) for r in rows); \
-		passed = sum(1 for r in rows if r.get("result") == "pass"); \
-		failed = len(rows) - passed; \
-		ops = sum(r.get("ops_total", 0) for r in rows); \
-		deploys = sum(r.get("deploys", 0) for r in rows); \
-		rollbacks = sum(r.get("rollbacks", 0) for r in rows); \
-		nemesis = sum(r.get("nemesis_total", 0) for r in rows); \
-		iso = sum(r.get("isolation_checks", 0) for r in rows); \
-		http_reqs = sum(r.get("http_reqs", 0) for r in rows); \
-		http_5xx = sum(r.get("http_5xx", 0) for r in rows); \
-		ws_drops = sum(r.get("ws_drops", 0) for r in rows); \
-		peak_rss = max((r.get("peak_stats_rss_kb", 0) for r in rows), default=0); \
-		print("Soak runs:        {} ({} pass, {} fail)".format(len(rows), passed, failed)); \
-		print("Cumulative time:  {:.2f} h ({:.1f} s)".format(dur/3600.0, dur)); \
-		print("Operations:       {} (deploys={}, rollbacks={}, nemesis={}, isolation={})".format(ops, deploys, rollbacks, nemesis, iso)); \
-		print("Live prober:      http_reqs={}, http_5xx={}, ws_drops={}, peak_stats_rss={} KB".format(http_reqs, http_5xx, ws_drops, peak_rss)); \
-		print("Recent runs:"); \
-		[print("  {}  {:5s}  {:4s}  {:6.1f}s  sha={}  seed={}  ops={}  fail={}".format(r.get("ts","?"), r.get("suite","?"), r.get("result","?"), r.get("duration_s",0), r.get("git_sha","?"), r.get("seed",0), r.get("ops_total",0), r.get("failures",0))) for r in rows[-10:]]'
+	@python3 ./test/soak/soak_stats.py .soak/history.jsonl
 
 clean:
 	rm -rf $(BIN_DIR) $(DIST_DIR)
