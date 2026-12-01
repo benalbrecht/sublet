@@ -23,6 +23,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/hostsync"
 	"github.com/benalbrecht/sublet/internal/manifest"
+	"github.com/benalbrecht/sublet/internal/probe"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/subid"
@@ -529,26 +530,16 @@ func (d *Diagnoser) checkLoopback(ctx context.Context, meta *state.Meta, m *mani
 	}
 	urlFn := d.HealthURLFunc
 	if urlFn == nil {
-		urlFn = func(p int, path string) string {
-			return fmt.Sprintf("http://127.0.0.1:%d%s", p, path)
-		}
+		urlFn = probe.LoopbackURL
 	}
-	target := urlFn(meta.ActivePort(), healthPath)
-	client := d.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Second}
-	}
+	port := meta.ActivePort()
+	target := urlFn(port, healthPath)
+	client := probe.NewLoopbackClient(port, d.HTTPClient, d.HealthURLFunc == nil)
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	start := time.Now()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target, nil)
-	if err != nil {
-		return LoopbackHop{URL: target, OK: false, Message: err.Error()}
-	}
-	resp, err := client.Do(req)
-	lat := time.Since(start).Milliseconds()
-	if err != nil {
+	code, lat, ok, err := probe.HTTPOnce(reqCtx, client, target)
+	if err != nil && code == 0 {
 		return LoopbackHop{
 			URL:       target,
 			LatencyMS: lat,
@@ -556,16 +547,12 @@ func (d *Diagnoser) checkLoopback(ctx context.Context, meta *state.Meta, m *mani
 			Message:   fmt.Sprintf("loopback probe failed: %v", err),
 		}
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
-
-	ok := resp.StatusCode >= 200 && resp.StatusCode < 400
 	return LoopbackHop{
 		URL:        target,
-		StatusCode: resp.StatusCode,
+		StatusCode: code,
 		LatencyMS:  lat,
 		OK:         ok,
-		Message:    fmt.Sprintf("HTTP %d in %dms", resp.StatusCode, lat),
+		Message:    fmt.Sprintf("HTTP %d in %dms", code, lat),
 	}
 }
 

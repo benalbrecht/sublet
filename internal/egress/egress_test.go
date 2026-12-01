@@ -764,31 +764,253 @@ allow_apps = ["app-b"]
 	}
 }
 
-func TestDefaultDialerControlBlocksMetadataAndTraefikAPI(t *testing.T) {
-	blocked := []string{
+func TestTargetSpecStaticAndHostnameDialControl(t *testing.T) {
+	// Static literal control: blocks unspecified, link-local, AWS IPv6 IMDS, Traefik API 18000, app loopback [18002..20001].
+	staticCtrl := makeDialControl(TargetSpec{IsStatic: true})
+	staticBlocked := []string{
+		"0.0.0.0:443",
+		"0.1.2.3:443",
+		"[::]:443",
 		"169.254.169.254:80",
+		"169.254.1.2:443",
 		"[::ffff:169.254.169.254]:80",
+		"[fe80::1]:443",
 		"[fd00:ec2::254]:80",
 		"127.0.0.1:18000",
+		"[::ffff:127.0.0.1]:18000",
 		"[::1]:18000",
+		"127.0.0.1:18002",
+		"127.0.0.1:20001",
 		"0.0.0.0:18000",
 		"[::]:18000",
 	}
-	for _, addr := range blocked {
-		if err := defaultDialerControl("tcp", addr, nil); err == nil {
-			t.Errorf("defaultDialerControl(%q) = nil, want error", addr)
+	for _, addr := range staticBlocked {
+		if err := staticCtrl("tcp", addr, nil); err == nil {
+			t.Errorf("static dial control(%q) = nil, want error", addr)
+		}
+		if _, err := ParseTargetSpec(addr, false); err == nil {
+			t.Errorf("ParseTargetSpec(%q) = nil, want error", addr)
 		}
 	}
-	allowed := []string{
+	staticAllowed := []string{
 		"127.0.0.1:17443",
+		"127.0.0.1:5432",
 		"192.168.10.50:443",
 		"192.168.10.20:5432",
 		"[fd12:3456::1]:443",
 	}
-	for _, addr := range allowed {
-		if err := defaultDialerControl("tcp", addr, nil); err != nil {
-			t.Errorf("defaultDialerControl(%q) = %v, want nil", addr, err)
+	for _, addr := range staticAllowed {
+		if err := staticCtrl("tcp", addr, nil); err != nil {
+			t.Errorf("static dial control(%q) = %v, want nil", addr, err)
 		}
+		spec, err := ParseTargetSpec(addr, false)
+		if err != nil || !spec.IsStatic {
+			t.Errorf("ParseTargetSpec(%q) = (%+v, %v), want static ok", addr, spec, err)
+		}
+	}
+
+	// Hostname control (allow_private_dns = false, default): blocks loopback, RFC1918, CGNAT, ULA, link-local, IMDS, unspecified, reserved ports.
+	hostCtrlDefault := makeDialControl(TargetSpec{IsStatic: false, Host: "api.internal", Port: 443, AllowPrivateDNS: false})
+	hostBlockedDefault := []string{
+		"127.0.0.1:443",
+		"[::1]:443",
+		"[::ffff:127.0.0.1]:443",
+		"0.0.0.0:443",
+		"0.10.20.30:443",
+		"[::]:443",
+		"169.254.169.254:443",
+		"[::ffff:169.254.169.254]:443",
+		"[fe80::1]:443",
+		"[fd00:ec2::254]:443",
+		"10.0.0.5:443",
+		"172.16.5.4:443",
+		"192.168.1.50:443",
+		"100.64.0.10:443",
+		"[fc00::1]:443",
+		"[fd12:3456::1]:443",
+		"93.184.216.34:18000",
+		"93.184.216.34:18002",
+	}
+	for _, addr := range hostBlockedDefault {
+		if err := hostCtrlDefault("tcp", addr, nil); err == nil {
+			t.Errorf("hostname default dial control(%q) = nil, want error", addr)
+		}
+	}
+	for _, addr := range []string{"93.184.216.34:443", "[2606:2800:220:1:248:1893:25c8:1946]:443"} {
+		if err := hostCtrlDefault("tcp", addr, nil); err != nil {
+			t.Errorf("hostname default dial control(%q) = %v, want nil", addr, err)
+		}
+	}
+
+	// Hostname control (allow_private_dns = true): allows RFC1918/CGNAT/ULA, STILL blocks loopback, unspecified, link-local, fd00:ec2::254, reserved ports.
+	hostCtrlPriv := makeDialControl(TargetSpec{IsStatic: false, Host: "db.internal", Port: 5432, AllowPrivateDNS: true})
+	for _, addr := range []string{"10.0.0.5:5432", "172.16.5.4:5432", "192.168.1.50:5432", "100.64.0.10:5432", "[fd12:3456::1]:5432"} {
+		if err := hostCtrlPriv("tcp", addr, nil); err != nil {
+			t.Errorf("hostname allow_private_dns dial control(%q) = %v, want nil", addr, err)
+		}
+	}
+	for _, addr := range []string{"127.0.0.1:5432", "[::ffff:127.0.0.1]:5432", "[::1]:5432", "169.254.169.254:5432", "[fd00:ec2::254]:5432", "0.0.0.0:5432", "10.0.0.5:18000", "10.0.0.5:18002"} {
+		if err := hostCtrlPriv("tcp", addr, nil); err == nil {
+			t.Errorf("hostname allow_private_dns dial control(%q) = nil, want error", addr)
+		}
+	}
+
+	// Real connect-time DNS rebinding defense: dialing "localhost:<ephemeralPort>" as a hostname target MUST fail at connect(2).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	d := &Daemon{DialTimeout: 2 * time.Second}
+	spec, err := ParseTargetSpec("localhost:"+portStr, true)
+	if err != nil {
+		t.Fatalf("ParseTargetSpec localhost: %v", err)
+	}
+	if conn, err := d.dialUpstream(t.Context(), spec); err == nil {
+		_ = conn.Close()
+		t.Fatal("expected connect-time Dialer.Control to block hostname resolving to 127.0.0.1")
+	}
+}
+
+func TestPrePeekAppQuotaPreventsStarvationAndInstantShutdown(t *testing.T) {
+	// Live TLS backend for app-b to prove app-a stalling ClientHellos cannot starve app-b.
+	cert, pool := makeSelfSignedCert(t, "svc.example.com")
+	backendLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backendLn.Close()
+	go func() {
+		for {
+			c, err := backendLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = conn.Write([]byte("PONG\n"))
+			}(c)
+		}
+	}()
+
+	//nolint:usetesting // t.TempDir() on macOS exceeds the 104-byte sockaddr_un path limit.
+	dir, err := os.MkdirTemp("/tmp", "sublet-eg-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	cfgPath := filepath.Join(dir, "egress.toml")
+	cfgBody := `
+[services.svc]
+target     = "` + backendLn.Addr().String() + `"
+sni        = ["svc.example.com"]
+alias      = "svc.example.com"
+port       = 443
+allow_apps = ["app-a", "app-b"]
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	var nextUID atomic.Uint32
+	nextUID.Store(1000000) // app-a
+	d := &Daemon{
+		ConfigPath:     cfgPath,
+		SocketDir:      filepath.Join(dir, "socks"),
+		MaxTotalConns:  4,
+		MaxConnsPerApp: 2,
+		SNITimeout:     10 * time.Second,
+		PeerUIDFunc:    func(*net.UnixConn) (uint32, error) { return nextUID.Load(), nil },
+		ResolveUID: func(uid uint32) (string, bool) {
+			switch uid {
+			case 1000000:
+				return "app-a", true
+			case 1065536:
+				return "app-b", true
+			default:
+				return "", false
+			}
+		},
+		NotifyFunc: func(string) error { return nil },
+		Logger:     slog.New(slog.DiscardHandler),
+	}
+	if err := d.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	sockPath := filepath.Join(d.SocketDir, SNISocketDirName, SNISocketName)
+
+	// Open 2 stalled connections as app-a (never send ClientHello -> stuck in PeekClientHelloSNI).
+	var stalled []net.Conn
+	for range 2 {
+		c, err := net.Dial("unix", sockPath)
+		if err != nil {
+			t.Fatalf("dial stalled app-a: %v", err)
+		}
+		stalled = append(stalled, c)
+	}
+	defer func() {
+		for _, c := range stalled {
+			_ = c.Close()
+		}
+	}()
+
+	// Wait until daemon admitted both pre-peek sessions for app-a.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		d.mu.Lock()
+		n := d.appConnCounts["app-a"]
+		d.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 3rd connection from app-a MUST be rejected immediately on accept (closed before peeking).
+	extra, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatalf("dial 3rd app-a: %v", err)
+	}
+	_ = extra.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	buf := make([]byte, 16)
+	if _, rErr := extra.Read(buf); rErr == nil {
+		t.Fatal("expected 3rd connection from app-a to be closed immediately by MaxConnsPerApp")
+	}
+	_ = extra.Close()
+
+	// Unknown UID MUST be rejected synchronously on accept.
+	nextUID.Store(999999)
+	unk, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatalf("dial unknown uid: %v", err)
+	}
+	_ = unk.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	if _, rErr := unk.Read(buf); rErr == nil {
+		t.Fatal("expected unknown UID connection to be closed immediately")
+	}
+	_ = unk.Close()
+
+	// App-b MUST still succeed because app-a only holds 2/4 global slots!
+	nextUID.Store(1065536)
+	rawB, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatalf("dial app-b: %v", err)
+	}
+	tlsB := tls.Client(rawB, &tls.Config{ServerName: "svc.example.com", RootCAs: pool})
+	_ = tlsB.SetDeadline(time.Now().Add(2 * time.Second))
+	got, err := io.ReadAll(tlsB)
+	_ = tlsB.Close()
+	if err != nil || string(got) != "PONG\n" {
+		t.Fatalf("app-b request = (%q, %v), want (PONG\\n, nil)", string(got), err)
+	}
+
+	// Shutdown MUST close the 2 stalled pre-peek sockets immediately (<< 10s SNITimeout).
+	start := time.Now()
+	d.Shutdown()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Shutdown blocked for %s on stalled ClientHello sockets (expected < 2s)", elapsed)
 	}
 }
 
@@ -815,12 +1037,12 @@ allow_apps = ["app-a"]
 	for range 32 {
 		c1, c2 := net.Pipe()
 		u1, u2 := net.Pipe()
-		sess, ok, _ := d.registerSession(TCPSocketPrefix+"pg", c1)
+		sess, ok, _ := d.admitSession(TCPSocketPrefix+"pg", "app-a", c1)
 		if !ok {
-			t.Fatal("registerSession failed")
+			t.Fatal("admitSession failed")
 		}
-		if ok, _ := d.authorizeSession(sess, "app-a", "pg", "", "192.168.10.20:5432"); !ok {
-			t.Fatal("authorizeSession failed")
+		if ok, _ := d.bindSessionRoute(sess, "pg", "", "192.168.10.20:5432"); !ok {
+			t.Fatal("bindSessionRoute failed")
 		}
 		wg.Go(func() {
 			defer func() {

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/hostsync"
 	"github.com/benalbrecht/sublet/internal/state"
 )
 
@@ -102,9 +104,17 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 )
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "worker" {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+		<-sig
+		os.Exit(0)
+	}
 	if len(os.Args) >= 3 && os.Args[1] == "dial" {
 		c, err := net.DialTimeout("tcp", os.Args[2], 2*time.Second)
 		if err != nil {
@@ -177,17 +187,47 @@ func readAppUIDOffset(t *testing.T, app string) int {
 	return 0
 }
 
+func lookupHostUID(t *testing.T, username string) uint32 {
+	t.Helper()
+	out, err := exec.CommandContext(t.Context(), "id", "-u", username).CombinedOutput()
+	if err != nil {
+		t.Fatalf("id -u %s: %v (%s)", username, err, out)
+	}
+	id, err := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 32)
+	if err != nil {
+		t.Fatalf("parse uid for %s (%q): %v", username, string(out), err)
+	}
+	return uint32(id)
+}
+
+func readLiveNFTables(t *testing.T) string {
+	t.Helper()
+	out, err := exec.CommandContext(t.Context(), "sudo", "-n", "nft", "-n", "list", "table", "inet", "sublet_egress").CombinedOutput()
+	if err != nil {
+		t.Fatalf("nft -n list table inet sublet_egress failed: %v\n%s", err, out)
+	}
+	return string(out)
+}
+
 func TestCrossAppVolumeLoopbackAndLANEgressIsolation(t *testing.T) {
 	subletBin := buildSubletBinary(t)
-	const appA = "iso-a"
-	const tag = "v1"
+	const (
+		appA = "iso-a"
+		appB = "iso-b"
+		appC = "iso-c"
+		appD = "iso-d"
+		tag  = "v1"
+	)
 	imgA := fmt.Sprintf("localhost/sublet-%s:%s", appA, tag)
+	allApps := []string{appA, appB, appC, appD}
 
 	cleanup := func() {
-		runAsBestEffort("sublet-runtime", subletBin, "rm", "--purge-data", appA)
+		for _, app := range allApps {
+			runAsBestEffort("sublet-runtime", subletBin, "rm", "--purge-data", app)
+			_ = exec.Command("sudo", "-n", "rm", "-rf", filepath.Join("/var/lib/sublet/telemetry/apps", app)).Run()
+		}
 		runAsBestEffort("sublet-runtime", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", imgA))
 		runAsBestEffort("sublet-builder", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", imgA))
-		_ = exec.Command("sudo", "-n", "rm", "-rf", filepath.Join("/var/lib/sublet/telemetry/apps", appA)).Run()
 	}
 	cleanup()
 	t.Cleanup(cleanup)
@@ -210,8 +250,52 @@ volumes = ["vault:/vault"]
 	if err := json.Unmarshal([]byte(strings.TrimSpace(deployOut)), &dres); err != nil {
 		t.Fatalf("parse deploy result: %v (%s)", err, deployOut)
 	}
-	if dres.ActivePort < 18000 {
+	if dres.ActivePort < state.MinAppPort {
 		t.Fatalf("unexpected active port %d", dres.ActivePort)
+	}
+
+	// Deploy a real second single-container app (iso-b) and a multi-container isolate=strict pair (iso-c, iso-d).
+	manifestB := `
+app = "iso-b"
+domains = ["iso-b.sublet.test"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+`
+	_ = runAs(t, "sublet-runtime", manifestB, subletBin, "_server", "deploy", "--app", appB, "--local", "--image", builtImg)
+
+	manifestC := `
+app = "iso-c"
+domains = ["iso-c.sublet.test"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+[workers.bg]
+command = ["/probe", "worker"]
+`
+	_ = runAs(t, "sublet-runtime", manifestC, subletBin, "_server", "deploy", "--app", appC, "--local", "--image", builtImg)
+
+	manifestD := `
+app = "iso-d"
+domains = ["iso-d.sublet.test"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+[workers.bg]
+command = ["/probe", "worker"]
+`
+	_ = runAs(t, "sublet-runtime", manifestD, subletBin, "_server", "deploy", "--app", appD, "--local", "--image", builtImg)
+
+	// Verify all four deployed apps received strictly distinct UID slices.
+	seenOffsets := map[int]string{}
+	offsets := map[string]int{}
+	for _, app := range allApps {
+		off := readAppUIDOffset(t, app)
+		if prev, dup := seenOffsets[off]; dup {
+			t.Fatalf("apps %s and %s share identical uid_offset %d", prev, app, off)
+		}
+		seenOffsets[off] = app
+		offsets[app] = off
 	}
 
 	// Positive control: host can reach iso-a's published 127.0.0.1:<ActivePort>/healthz.
@@ -224,45 +308,75 @@ volumes = ["vault:/vault"]
 		t.Fatalf("positive control status = %d, want 200", resp.StatusCode)
 	}
 
-	// Derive a strictly disjoint 65k UID slice from iso-a's actual allocated offset,
-	// wrapping within [1, state.MaxAppID*backend.UIDSliceSize].
-	isoOffset := readAppUIDOffset(t, appA)
-	otherOffset := disjointUIDOffset(isoOffset)
+	// Inspect iso-c's container IP on its isolate=strict Podman bridge network (app_iso-c_net).
+	ipCOut := strings.TrimSpace(runAs(t, "sublet-runtime", "", "bash", "-c",
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' systemd-app_iso-c_web-blue`))
+	if net.ParseIP(ipCOut) == nil {
+		t.Fatalf("could not determine valid bridge IP for iso-c container, got %q", ipCOut)
+	}
 
 	// 1. Cross-app volume UID-slice isolation:
-	// Container running under a strictly disjoint 65k UID slice EVEN AS CONTAINER ROOT (UID 0)
-	// must receive EACCES when attempting to read iso-a's 0700/0600 volume file.
-	outVol := runAsExpectFail(t, "sublet-runtime", "bash", "-c", fmt.Sprintf(
-		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /var/lib/sublet/apps/%s/volumes/vault:/stolen:ro %s read /stolen/secret.txt`,
-		otherOffset, otherOffset, appA, builtImg,
-	))
-	if !strings.Contains(outVol, "EACCES:") || !strings.Contains(strings.ToLower(outVol), "permission denied") {
-		t.Fatalf("expected EACCES permission denied reading cross-app volume, got:\n%s", outVol)
+	// Use iso-b's and iso-d's real allocated 65k UID slices; even as container root (UID 0),
+	// reading iso-a's 0700/0600 volume file MUST fail with EACCES.
+	for _, otherApp := range []string{appB, appD} {
+		otherOffset := offsets[otherApp]
+		outVol := runAsExpectFail(t, "sublet-runtime", "bash", "-c", fmt.Sprintf(
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /var/lib/sublet/apps/%s/volumes/vault:/stolen:ro %s read /stolen/secret.txt`,
+			otherOffset, otherOffset, appA, builtImg,
+		))
+		if !strings.Contains(outVol, "EACCES:") || !strings.Contains(strings.ToLower(outVol), "permission denied") {
+			t.Fatalf("expected EACCES reading %s volume under %s UID slice %d, got:\n%s", appA, otherApp, otherOffset, outVol)
+		}
 	}
 
-	// 2. Loopback SSRF isolation: sibling container cannot reach iso-a's published 127.0.0.1:<port>.
-	outLoop := runAsExpectFail(t, "sublet-runtime", "bash", "-c", fmt.Sprintf(
-		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw %s dial 127.0.0.1:%d`,
-		otherOffset, otherOffset, builtImg, dres.ActivePort,
-	))
-	if !strings.Contains(outLoop, "BLOCKED:") {
-		t.Fatalf("expected probe BLOCKED output for loopback SSRF check (not a podman error), got:\n%s", outLoop)
+	// 2. Live container-to-host loopback & control-plane isolation from BOTH single-container (iso-b)
+	// and multi-container isolate=strict (iso-d) live containers.
+	execBlocked := func(container, target, label string) {
+		t.Helper()
+		out := runAsExpectFail(t, "sublet-runtime", "bash", "-c", fmt.Sprintf(
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman exec %s /probe dial %s`,
+			container, target,
+		))
+		if !strings.Contains(out, "BLOCKED:") {
+			t.Fatalf("expected probe BLOCKED output for %s (%s from %s), got:\n%s", label, target, container, out)
+		}
 	}
 
-	// 3. Host gateway (169.254.1.2:22) and RFC1918 LAN (192.168.0.1:80) blocked by nftables.
-	outGW := runAsExpectFail(t, "sublet-runtime", "bash", "-c", fmt.Sprintf(
-		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw %s dial 169.254.1.2:22`,
-		otherOffset, otherOffset, builtImg,
-	))
-	if !strings.Contains(outGW, "BLOCKED:") {
-		t.Fatalf("expected probe BLOCKED output for 169.254.1.2:22 (not a podman error), got:\n%s", outGW)
+	isoAPortAddr := fmt.Sprintf("127.0.0.1:%d", dres.ActivePort)
+	for _, ctr := range []string{"systemd-app_iso-b_web-blue", "systemd-app_iso-d_web-blue"} {
+		execBlocked(ctr, isoAPortAddr, "loopback SSRF to iso-a")
+		execBlocked(ctr, "127.0.0.1:18000", "Traefik loopback API :18000")
+		execBlocked(ctr, "127.0.0.1:17443", "Traefik internal listener :17443")
 	}
-	outLAN := runAsExpectFail(t, "sublet-runtime", "bash", "-c", fmt.Sprintf(
-		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw %s dial 192.168.0.1:80`,
-		otherOffset, otherOffset, builtImg,
-	))
-	if !strings.Contains(outLAN, "BLOCKED:") {
-		t.Fatalf("expected probe BLOCKED output for 192.168.0.1:80 (not a podman error), got:\n%s", outLAN)
+
+	// 3. Cross-bridge isolate=strict isolation: live iso-d container cannot reach iso-c's bridge IP.
+	execBlocked("systemd-app_iso-d_web-blue", net.JoinHostPort(ipCOut, "3000"), "cross-bridge isolate=strict to iso-c")
+
+	// 4. Live nftables policy verification + counter proof across LAN/gateway probes.
+	rtUID := lookupHostUID(t, "sublet-runtime")
+	bldUID := lookupHostUID(t, "sublet-builder")
+	beforeNFT := readLiveNFTables(t)
+	if err := hostsync.VerifyPolicyText(beforeNFT, rtUID, bldUID, true); err != nil {
+		t.Fatalf("live inet sublet_egress policy verification failed: %v\n%s", err, beforeNFT)
+	}
+	beforePkts, _, foundBefore := hostsync.ParseLiveRejectCounters(beforeNFT)
+	if !foundBefore {
+		t.Fatalf("could not parse live nftables reject counters before probes:\n%s", beforeNFT)
+	}
+
+	for _, ctr := range []string{"systemd-app_iso-b_web-blue", "systemd-app_iso-d_web-blue"} {
+		execBlocked(ctr, "169.254.1.2:22", "host gateway 169.254.1.2:22")
+		execBlocked(ctr, "192.168.0.1:80", "RFC1918 LAN 192.168.0.1:80")
+	}
+
+	afterNFT := readLiveNFTables(t)
+	afterPkts, _, foundAfter := hostsync.ParseLiveRejectCounters(afterNFT)
+	if !foundAfter {
+		t.Fatalf("could not parse live nftables reject counters after probes:\n%s", afterNFT)
+	}
+	if afterPkts <= beforePkts {
+		t.Fatalf("expected live nftables reject packet counter to strictly increase across LAN/gateway probes: before=%d after=%d\n%s",
+			beforePkts, afterPkts, afterNFT)
 	}
 }
 
@@ -276,6 +390,17 @@ func TestTraefikAndBuilderPrivilegeSeparation(t *testing.T) {
 	// sublet-builder cannot access runtime state, volumes, or secrets.
 	runAsExpectFail(t, "sublet-builder", "ls", "/var/lib/sublet/apps")
 	runAsExpectFail(t, "sublet-builder", "ls", "/var/lib/sublet/runtime/.local/share/containers/storage/secrets")
+
+	// sublet-stats cannot access /var/lib/sublet/apps, runtime secrets, or /etc/sublet/egress.toml.
+	if err := exec.CommandContext(t.Context(), "id", "-u", "sublet-stats").Run(); err != nil {
+		if os.Getenv("SUBLET_ALLOW_SKIP_STATS") == "1" {
+			t.Skipf("sublet-stats user not present (SUBLET_ALLOW_SKIP_STATS=1): %v", err)
+		}
+		t.Fatalf("sublet-stats user missing (set SUBLET_ALLOW_SKIP_STATS=1 to skip): %v", err)
+	}
+	runAsExpectFail(t, "sublet-stats", "ls", "/var/lib/sublet/apps")
+	runAsExpectFail(t, "sublet-stats", "ls", "/var/lib/sublet/runtime/.local/share/containers/storage/secrets")
+	runAsExpectFail(t, "sublet-stats", "cat", "/etc/sublet/egress.toml")
 }
 
 func TestDoctorPassesOnLiveHost(t *testing.T) {

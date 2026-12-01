@@ -5,8 +5,10 @@ package soak_test
 import (
 	"bytes"
 	"context"
+	"encoding/json/v2"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +32,28 @@ type failureRecord struct {
 	Category  string
 	Message   string
 	BundleDir string
+}
+
+type soakHistoryRecord struct {
+	TS              string  `json:"ts"`
+	RunID           string  `json:"run_id"`
+	GitSHA          string  `json:"git_sha"`
+	Suite           string  `json:"suite"`
+	Seed            int64   `json:"seed"`
+	DurationS       float64 `json:"duration_s"`
+	Batches         int64   `json:"batches,omitzero"`
+	Cases           int64   `json:"cases,omitzero"`
+	OpsTotal        int64   `json:"ops_total"`
+	Deploys         int64   `json:"deploys"`
+	Rollbacks       int64   `json:"rollbacks"`
+	NemesisTotal    int64   `json:"nemesis_total"`
+	IsolationChecks int64   `json:"isolation_checks"`
+	HTTPReqs        int64   `json:"http_reqs"`
+	HTTP5xx         int64   `json:"http_5xx"`
+	WSDrops         int64   `json:"ws_drops"`
+	PeakStatsRSSKB  int64   `json:"peak_stats_rss_kb"`
+	Failures        int     `json:"failures"`
+	Result          string  `json:"result"`
 }
 
 type soakMetrics struct {
@@ -63,9 +87,23 @@ type soakMetrics struct {
 	PeakStatsRSSKB    atomic.Int64
 }
 
+func (m *soakMetrics) nemesisTotal() int64 {
+	return m.NemesisKillSrv.Load() +
+		m.NemesisKillCtr.Load() +
+		m.NemesisKillPrune.Load() +
+		m.NemesisKillBuild.Load() +
+		m.NemesisReload.Load() +
+		m.NemesisTraefik.Load() +
+		m.NemesisDriftCheck.Load() +
+		m.NemesisNFTables.Load() +
+		m.NemesisEgress.Load() +
+		m.NemesisUserMgr.Load()
+}
+
 type soakEnv struct {
 	t         *testing.T
 	runID     string
+	soakDir   string
 	seed      int64
 	subletBin string
 	binDir    string
@@ -82,7 +120,33 @@ type soakEnv struct {
 	metrics       soakMetrics
 }
 
-func newSoakEnv(t *testing.T, seed int64, soakApps []string, wsApp string) *soakEnv {
+func resolveSoakDir() string {
+	if env := strings.TrimSpace(os.Getenv("SOAK_DIR")); env != "" {
+		if abs, err := filepath.Abs(env); err == nil {
+			return abs
+		}
+		return env
+	}
+	if abs, err := filepath.Abs(filepath.Join("..", "..", ".soak")); err == nil {
+		return abs
+	}
+	return filepath.Join("..", "..", ".soak")
+}
+
+func resolveGitSHA() string {
+	if env := strings.TrimSpace(os.Getenv("SOAK_GIT_SHA")); env != "" {
+		return env
+	}
+	out, err := exec.Command("git", "rev-parse", "--short", "HEAD").Output()
+	if err == nil {
+		if sha := strings.TrimSpace(string(out)); sha != "" {
+			return sha
+		}
+	}
+	return "unknown"
+}
+
+func newSoakEnv(t *testing.T, suite string, seed int64, soakApps []string, wsApp string) *soakEnv {
 	t.Helper()
 	binDir, err := os.MkdirTemp("", "sublet-soak-bin-*")
 	if err != nil {
@@ -102,7 +166,8 @@ func newSoakEnv(t *testing.T, seed int64, soakApps []string, wsApp string) *soak
 
 	env := &soakEnv{
 		t:         t,
-		runID:     time.Now().UTC().Format("20060102-150405"),
+		runID:     fmt.Sprintf("%s-%s", time.Now().UTC().Format("20060102-150405"), suite),
+		soakDir:   resolveSoakDir(),
 		seed:      seed,
 		subletBin: bin,
 		binDir:    binDir,
@@ -117,6 +182,21 @@ func newSoakEnv(t *testing.T, seed int64, soakApps []string, wsApp string) *soak
 		_ = os.RemoveAll(binDir)
 	})
 	return env
+}
+
+func (e *soakEnv) failureCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.failures)
+}
+
+func (e *soakEnv) lastFailure() (failureRecord, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.failures) == 0 {
+		return failureRecord{}, false
+	}
+	return e.failures[len(e.failures)-1], true
 }
 
 func (e *soakEnv) logAction(format string, args ...any) {
@@ -169,7 +249,7 @@ func (e *soakEnv) recordFailure(batch int, category, format string, args ...any)
 
 func (e *soakEnv) captureBundle(idx, batch int, category, msg string) string {
 	safeCat := strings.NewReplacer("/", "_", " ", "_", ":", "_").Replace(category)
-	dir := filepath.Join("/tmp", fmt.Sprintf("sublet-soak-fail-%s", e.runID), fmt.Sprintf("bundle-%02d-%s", idx, safeCat))
+	dir := filepath.Join(e.soakDir, "runs", e.runID, fmt.Sprintf("bundle-%02d-%s", idx, safeCat))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return ""
 	}
@@ -207,6 +287,62 @@ func (e *soakEnv) captureBundle(idx, batch int, category, msg string) string {
 	dumpCmd("deploys-tail.jsonl", "sublet-runtime", "bash", "-c", `tail -n 50 /var/lib/sublet/telemetry/deploys.jsonl 2>&1`)
 	dumpCmd("mounts.txt", "root", "bash", "-c", `grep fuse-overlayfs /proc/mounts || true`)
 	return dir
+}
+
+func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, cases int64, prober *liveProber, extraFailures int) {
+	totalFailures := e.failureCount() + extraFailures
+	result := "pass"
+	if totalFailures > 0 || e.t.Failed() {
+		result = "fail"
+	}
+	var httpReqs, http5xx, wsDrops int64
+	if prober != nil {
+		httpReqs = prober.httpTotal.Load()
+		http5xx = prober.httpUnexpected5xx.Load()
+		wsDrops = prober.wsUnexpectedDrops.Load()
+	}
+	rec := soakHistoryRecord{
+		TS:              time.Now().UTC().Format(time.RFC3339),
+		RunID:           e.runID,
+		GitSHA:          resolveGitSHA(),
+		Suite:           suite,
+		Seed:            e.seed,
+		DurationS:       math.Round(elapsed.Seconds()*100) / 100,
+		Batches:         batches,
+		Cases:           cases,
+		OpsTotal:        e.metrics.OpsTotal.Load(),
+		Deploys:         e.metrics.Deploys.Load(),
+		Rollbacks:       e.metrics.Rollbacks.Load(),
+		NemesisTotal:    e.metrics.nemesisTotal(),
+		IsolationChecks: e.metrics.IsolationChecks.Load(),
+		HTTPReqs:        httpReqs,
+		HTTP5xx:         http5xx,
+		WSDrops:         wsDrops,
+		PeakStatsRSSKB:  e.metrics.PeakStatsRSSKB.Load(),
+		Failures:        totalFailures,
+		Result:          result,
+	}
+	if err := os.MkdirAll(e.soakDir, 0o755); err != nil {
+		e.t.Logf("warning: mkdir soak ledger dir %s: %v", e.soakDir, err)
+		return
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		e.t.Logf("warning: marshal soak history record: %v", err)
+		return
+	}
+	histPath := filepath.Join(e.soakDir, "history.jsonl")
+	f, err := os.OpenFile(histPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		e.t.Logf("warning: open soak history %s: %v", histPath, err)
+		return
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := f.Write(append(raw, '\n')); err != nil {
+		e.t.Logf("warning: append soak history %s: %v", histPath, err)
+		return
+	}
+	e.t.Logf("Appended soak history record to %s (suite=%s result=%s run_id=%s)", histPath, suite, result, e.runID)
 }
 
 func (e *soakEnv) runAs(ctx context.Context, user, stdin string, args ...string) (string, string, error) {

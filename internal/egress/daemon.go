@@ -53,7 +53,7 @@ type policySnapshot struct {
 
 type routeTarget struct {
 	service string
-	target  string
+	spec    TargetSpec
 }
 
 func compilePolicy(cfg *Config) *policySnapshot {
@@ -68,7 +68,7 @@ func compilePolicy(cfg *Config) *policySnapshot {
 	for _, svc := range cfg.ResolvedServices() {
 		dirName := svc.SocketDirName()
 		snap.neededDirs[dirName] = svc.SocketFileName()
-		rt := routeTarget{service: svc.Name, target: svc.Target}
+		rt := routeTarget{service: svc.Name, spec: svc.TargetSpec}
 		if svc.IsTLS() {
 			for _, app := range svc.AllowApps {
 				m := snap.sniRoutes[app]
@@ -103,10 +103,10 @@ func (s *policySnapshot) allowsSession(sess *activeSession) bool {
 			return false
 		}
 		rt, ok := s.sniRoutes[sess.app][sess.sni]
-		return ok && rt.service == sess.service && rt.target == sess.target
+		return ok && rt.service == sess.service && rt.spec.Raw == sess.target
 	}
 	rt, ok := s.tcpRoutes[sess.sockDir][sess.app]
-	return ok && rt.service == sess.service && rt.target == sess.target
+	return ok && rt.service == sess.service && rt.spec.Raw == sess.target
 }
 
 type activeListener struct {
@@ -156,14 +156,6 @@ type Daemon struct {
 	wg            sync.WaitGroup
 }
 
-func defaultDialerControl(_, address string, _ syscall.RawConn) error {
-	ap, err := netip.ParseAddrPort(address)
-	if err != nil {
-		return fmt.Errorf("egress dial control: invalid address %q: %w", address, err)
-	}
-	return checkAllowedDialAddr(ap)
-}
-
 func (d *Daemon) initDefaultsLocked() {
 	d.ConfigPath = cmp.Or(d.ConfigPath, DefaultConfigPath)
 	d.SocketDir = cmp.Or(d.SocketDir, DefaultSocketDir)
@@ -171,13 +163,6 @@ func (d *Daemon) initDefaultsLocked() {
 		d.PeerUIDFunc = PeerUID
 	}
 	d.DialTimeout = cmp.Or(d.DialTimeout, defaultDialTimeout)
-	if d.DialContext == nil {
-		dialer := &net.Dialer{
-			Timeout: d.DialTimeout,
-			Control: defaultDialerControl,
-		}
-		d.DialContext = dialer.DialContext
-	}
 	d.SNITimeout = cmp.Or(d.SNITimeout, defaultSNITimeout)
 	d.MaxTotalConns = cmp.Or(d.MaxTotalConns, defaultMaxTotalConns)
 	d.MaxConnsPerApp = cmp.Or(d.MaxConnsPerApp, defaultMaxConnsPerApp)
@@ -477,11 +462,6 @@ func (d *Daemon) pruneStaleDiskSockets(snap *policySnapshot) {
 	}
 	for _, ent := range entries {
 		name := ent.Name()
-		// Clean up legacy flat *.sock files from pre-v2 layout.
-		if !ent.IsDir() && strings.HasSuffix(name, ".sock") {
-			_ = os.Remove(filepath.Join(d.SocketDir, name))
-			continue
-		}
 		if !ent.IsDir() {
 			continue
 		}
@@ -522,9 +502,16 @@ func (d *Daemon) collectSessionConnsLocked(match func(*activeSession) bool) (con
 func (d *Daemon) revokeDisallowedSessions(snap *policySnapshot) int {
 	d.mu.Lock()
 	toClose, revokedCount := d.collectSessionConnsLocked(func(s *activeSession) bool {
-		// Only revoke sessions that have already completed authorization (s.service != "").
-		// In-flight handshakes will check snap when they read policy.
-		return s.service != "" && !snap.allowsSession(s)
+		if s.service != "" {
+			return !snap.allowsSession(s)
+		}
+		// Pre-route session (e.g. peeking TLS ClientHello): close immediately if the app
+		// no longer has any authorized route on this socket directory.
+		if s.sockDir == SNISocketDirName {
+			return len(snap.sniRoutes[s.app]) == 0
+		}
+		_, ok := snap.tcpRoutes[s.sockDir][s.app]
+		return !ok
 	})
 	d.mu.Unlock()
 
@@ -534,7 +521,9 @@ func (d *Daemon) revokeDisallowedSessions(snap *policySnapshot) int {
 	return revokedCount
 }
 
-func (d *Daemon) registerSession(sockDir string, conn net.Conn) (*activeSession, bool, string) {
+// admitSession atomically charges both MaxTotalConns and appConnCounts[app] and registers
+// the client socket in d.sessions BEFORE spawning a handler goroutine or reading TLS ClientHello.
+func (d *Daemon) admitSession(sockDir, app string, conn net.Conn) (*activeSession, bool, string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.state >= stateStopping {
@@ -543,22 +532,21 @@ func (d *Daemon) registerSession(sockDir string, conn net.Conn) (*activeSession,
 	if len(d.sessions) >= d.MaxTotalConns {
 		return nil, false, "total_conn_limit"
 	}
-	s := &activeSession{sockDir: sockDir, client: conn}
+	if d.appConnCounts[app] >= d.MaxConnsPerApp {
+		return nil, false, "app_conn_limit"
+	}
+	s := &activeSession{sockDir: sockDir, app: app, client: conn}
 	d.sessions[s] = struct{}{}
+	d.appConnCounts[app]++
 	return s, true, ""
 }
 
-func (d *Daemon) authorizeSession(s *activeSession, app, service, sni, target string) (bool, string) {
+func (d *Daemon) bindSessionRoute(s *activeSession, service, sni, target string) (bool, string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.state >= stateStopping {
 		return false, "stopping"
 	}
-	if d.appConnCounts[app] >= d.MaxConnsPerApp {
-		return false, "app_conn_limit"
-	}
-	d.appConnCounts[app]++
-	s.app = app
 	s.service = service
 	s.sni = sni
 	s.target = target
@@ -592,6 +580,30 @@ func (d *Daemon) unregisterSession(s *activeSession) {
 	d.mu.Unlock()
 }
 
+func (d *Daemon) dialUpstream(ctx context.Context, spec TargetSpec) (net.Conn, error) {
+	if d.DialContext != nil {
+		return d.DialContext(ctx, "tcp", spec.DialAddr())
+	}
+	dialer := &net.Dialer{
+		Timeout: d.DialTimeout,
+		Control: makeDialControl(spec),
+	}
+	return dialer.DialContext(ctx, "tcp", spec.DialAddr())
+}
+
+func makeDialControl(spec TargetSpec) func(network, address string, c syscall.RawConn) error {
+	return func(_, address string, _ syscall.RawConn) error {
+		ap, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return fmt.Errorf("egress dial control: invalid address %q: %w", address, err)
+		}
+		if spec.IsStatic {
+			return checkStaticDialAddr(ap)
+		}
+		return checkHostnameDialAddr(ap, spec.AllowPrivateDNS)
+	}
+}
+
 func (d *Daemon) acceptLoop(ctx context.Context, sockDir string, ln *net.UnixListener) {
 	backoff := initialAcceptBackoff
 	for {
@@ -613,10 +625,24 @@ func (d *Daemon) acceptLoop(ctx context.Context, sockDir string, ln *net.UnixLis
 		}
 		backoff = initialAcceptBackoff
 
-		sess, ok, reason := d.registerSession(sockDir, conn)
+		// Synchronous SO_PEERCRED + UID slice resolution before goroutine spawn or ClientHello peek.
+		uid, err := d.PeerUIDFunc(conn)
+		if err != nil {
+			d.Logger.Warn("egress denied", "socket_dir", sockDir, "reason", "peercred_error", "err", err)
+			_ = conn.Close()
+			continue
+		}
+		app, ok := d.ResolveUID(uid)
+		if !ok {
+			d.Logger.Warn("egress denied", "socket_dir", sockDir, "uid", uid, "reason", "unknown_uid")
+			_ = conn.Close()
+			continue
+		}
+
+		sess, ok, reason := d.admitSession(sockDir, app, conn)
 		if !ok {
 			if reason != "stopping" {
-				d.Logger.Warn("egress denied", "socket_dir", sockDir, "reason", reason)
+				d.Logger.Warn("egress denied", "socket_dir", sockDir, "app", app, "uid", uid, "reason", reason)
 			}
 			_ = conn.Close()
 			continue
@@ -626,23 +652,14 @@ func (d *Daemon) acceptLoop(ctx context.Context, sockDir string, ln *net.UnixLis
 				d.unregisterSession(sess)
 				_ = conn.Close()
 			}()
-			d.handleConn(ctx, sess, conn)
+			d.handleConn(ctx, sess, conn, uid)
 		})
 	}
 }
 
-func (d *Daemon) handleConn(ctx context.Context, sess *activeSession, conn *net.UnixConn) {
+func (d *Daemon) handleConn(ctx context.Context, sess *activeSession, conn *net.UnixConn, uid uint32) {
 	sockDir := sess.sockDir
-	uid, err := d.PeerUIDFunc(conn)
-	if err != nil {
-		d.Logger.Warn("egress denied", "socket_dir", sockDir, "reason", "peercred_error", "err", err)
-		return
-	}
-	app, ok := d.ResolveUID(uid)
-	if !ok {
-		d.Logger.Warn("egress denied", "socket_dir", sockDir, "uid", uid, "reason", "unknown_uid")
-		return
-	}
+	app := sess.app
 
 	snap := d.policy.Load()
 	if snap == nil {
@@ -653,6 +670,7 @@ func (d *Daemon) handleConn(ctx context.Context, sess *activeSession, conn *net.
 	var rt routeTarget
 	var replay []byte
 	var sni string
+	var ok bool
 
 	if sockDir == SNISocketDirName {
 		var peekErr error
@@ -680,7 +698,7 @@ func (d *Daemon) handleConn(ctx context.Context, sess *activeSession, conn *net.
 		}
 	}
 
-	if ok, reason := d.authorizeSession(sess, app, rt.service, sni, rt.target); !ok {
+	if ok, reason := d.bindSessionRoute(sess, rt.service, sni, rt.spec.Raw); !ok {
 		if reason != "stopping" {
 			d.Logger.Warn("egress denied", "socket_dir", sockDir, "app", app, "uid", uid, "service", rt.service, "reason", reason)
 		}
@@ -690,9 +708,9 @@ func (d *Daemon) handleConn(ctx context.Context, sess *activeSession, conn *net.
 	dialCtx, cancel := context.WithTimeout(ctx, d.DialTimeout)
 	defer cancel()
 
-	upstream, err := d.DialContext(dialCtx, "tcp", rt.target)
+	upstream, err := d.dialUpstream(dialCtx, rt.spec)
 	if err != nil {
-		d.Logger.Warn("egress upstream dial failed", "app", app, "service", rt.service, "sni", sni, "target", rt.target, "err", err)
+		d.Logger.Warn("egress upstream dial failed", "app", app, "service", rt.service, "sni", sni, "target", rt.spec.Raw, "err", err)
 		return
 	}
 	if !d.attachUpstream(sess, upstream) {

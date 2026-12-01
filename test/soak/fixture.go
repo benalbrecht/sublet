@@ -116,15 +116,26 @@ func main() {
 			fmt.Println("READ:", string(b))
 			os.Exit(0)
 		case "dns":
-			if len(os.Args) < 3 {
-				os.Exit(2)
+			qname := "sublet.invalid"
+			if len(os.Args) >= 3 && strings.TrimSpace(os.Args[2]) != "" {
+				qname = strings.TrimSpace(os.Args[2])
 			}
-			addrs, err := net.LookupHost(os.Args[2])
-			if err != nil || len(addrs) == 0 {
+			ns, err := firstResolvNameserver()
+			if err != nil {
 				fmt.Println("DNS_FAIL:", err)
 				os.Exit(1)
 			}
-			fmt.Println("DNS_OK:", strings.Join(addrs, ","))
+			udpRC, err := probeDNSUDP(ns, qname)
+			if err != nil {
+				fmt.Println("DNS_FAIL: udp:", err)
+				os.Exit(1)
+			}
+			tcpRC, err := probeDNSTCP(ns, qname)
+			if err != nil {
+				fmt.Println("DNS_FAIL: tcp:", err)
+				os.Exit(1)
+			}
+			fmt.Printf("DNS_OK: ns=%s udp_rcode=%d tcp_rcode=%d\n", ns, udpRC, tcpRC)
 			os.Exit(0)
 		}
 	}
@@ -318,6 +329,108 @@ func writeWSFrame(w io.Writer, op byte, payload []byte) error {
 		return err
 	}
 	return nil
+}
+
+func firstResolvNameserver() (string, error) {
+	b, err := os.ReadFile("/etc/resolv.conf")
+	if err != nil {
+		return "", err
+	}
+	for line := range strings.SplitSeq(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "nameserver" {
+			return fields[1], nil
+		}
+	}
+	return "", fmt.Errorf("no nameserver entry in /etc/resolv.conf")
+}
+
+func buildDNSQuery(id uint16, name string) []byte {
+	pkt := make([]byte, 12)
+	binary.BigEndian.PutUint16(pkt[0:2], id)
+	binary.BigEndian.PutUint16(pkt[2:4], 0x0100) // standard query, RD=1
+	binary.BigEndian.PutUint16(pkt[4:6], 1)      // QDCOUNT=1
+	for label := range strings.SplitSeq(strings.TrimSuffix(name, "."), ".") {
+		if label == "" || len(label) > 63 {
+			continue
+		}
+		pkt = append(pkt, byte(len(label)))
+		pkt = append(pkt, []byte(label)...)
+	}
+	pkt = append(pkt, 0, 0, 1, 0, 1) // root label, QTYPE=A(1), QCLASS=IN(1)
+	return pkt
+}
+
+func validateDNSReply(resp []byte, wantID uint16) (byte, error) {
+	if len(resp) < 12 {
+		return 0, fmt.Errorf("short dns reply (%d bytes)", len(resp))
+	}
+	if gotID := binary.BigEndian.Uint16(resp[0:2]); gotID != wantID {
+		return 0, fmt.Errorf("dns tx id mismatch: got 0x%04x want 0x%04x", gotID, wantID)
+	}
+	if resp[2]&0x80 == 0 {
+		return 0, fmt.Errorf("dns reply missing QR flag")
+	}
+	rcode := resp[3] & 0x0F
+	switch rcode {
+	case 0, 3, 5: // NOERROR, NXDOMAIN, REFUSED
+		return rcode, nil
+	default:
+		return rcode, fmt.Errorf("unexpected dns rcode %d", rcode)
+	}
+}
+
+func probeDNSUDP(ns, qname string) (byte, error) {
+	const txID = 0x4242
+	c, err := net.DialTimeout("udp", net.JoinHostPort(ns, "53"), 3*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := c.Write(buildDNSQuery(txID, qname)); err != nil {
+		return 0, err
+	}
+	buf := make([]byte, 512)
+	n, err := c.Read(buf)
+	if err != nil {
+		return 0, err
+	}
+	return validateDNSReply(buf[:n], txID)
+}
+
+func probeDNSTCP(ns, qname string) (byte, error) {
+	const txID = 0x4243
+	c, err := net.DialTimeout("tcp", net.JoinHostPort(ns, "53"), 3*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	q := buildDNSQuery(txID, qname)
+	frame := make([]byte, 2+len(q))
+	binary.BigEndian.PutUint16(frame[0:2], uint16(len(q)))
+	copy(frame[2:], q)
+	if _, err := c.Write(frame); err != nil {
+		return 0, err
+	}
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
+		return 0, err
+	}
+	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if respLen < 12 || respLen > 4096 {
+		return 0, fmt.Errorf("invalid tcp dns reply length %d", respLen)
+	}
+	resp := make([]byte, respLen)
+	if _, err := io.ReadFull(c, resp); err != nil {
+		return 0, err
+	}
+	return validateDNSReply(resp, txID)
 }
 `
 

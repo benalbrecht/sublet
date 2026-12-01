@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/hostsync"
 )
 
 type fakeFileInfo struct {
@@ -53,7 +54,7 @@ func healthyDoctor() *Doctor {
 		"/usr/lib/systemd/system/user@.service.d/sublet-delegate.conf": "[Service]\nDelegate=cpu cpuset io memory pids\n",
 		"/home/sublet-builder/.config/containers/storage.conf":         "[storage]\ndriver = \"overlay\"\n# mount_program = \"/usr/bin/fuse-overlayfs\"\n",
 		"/home/sublet-runtime/.config/containers/storage.conf":         "[storage]\ndriver = \"overlay\"\n[storage.options.overlay]\nmount_program = \"/usr/bin/fuse-overlayfs\"\n",
-		"/etc/nftables.d/sublet-egress.nft":                            "ip daddr { 10.0.0.0/8, 169.254.0.0/16, 192.168.0.0/16 } reject\n",
+		"/etc/nftables.d/sublet-egress.nft":                            hostsync.RenderNFTablesPolicy(1001, 1002),
 	}
 	stats := map[string]fs.FileInfo{
 		"/var/lib/systemd/linger/sublet-runtime":           fakeFileInfo{name: "sublet-runtime", mode: 0o644},
@@ -68,7 +69,7 @@ func healthyDoctor() *Doctor {
 		BaseDir: "/var/lib/sublet",
 		Runner: &fakeDoctorRunner{
 			results: map[string]backend.Result{
-				"nft list table inet sublet_egress":          {Stdout: "table inet sublet_egress { chain output { meta skuid != { 1001, 1002 } accept; ip daddr { 169.254.0.0/16 } counter packets 0 bytes 0 reject; } }\n"},
+				"nft -n list table inet sublet_egress":       {Stdout: hostsync.RenderNFTablesPolicy(1001, 1002)},
 				"systemctl is-active sublet-traefik.service": {Stdout: "active\n"},
 				"systemctl is-active firewalld.service":      {Stdout: "inactive\n"},
 				"systemctl is-active docker.service":         {Stdout: "inactive\n"},
@@ -172,7 +173,7 @@ func TestDoctorWarnsOnUnprivilegedNFTCheckAndDetectsMissingBinariesAndDirs(t *te
 			"systemctl is-active sublet-traefik.service": {Stdout: "inactive\n"},
 		},
 		errs: map[string]error{
-			"nft list table inet sublet_egress": errors.New("nft failed: operation not permitted"),
+			"nft -n list table inet sublet_egress": errors.New("nft failed: operation not permitted"),
 		},
 	}
 	rep := d.Run(t.Context())
@@ -306,8 +307,8 @@ func TestDoctorEgressChecks(t *testing.T) {
 	if r := base(0o640, 0, 991, frontingLocalLAN, true); r.Status != StatusWarn || !strings.Contains(r.Message, "domain-fronting") {
 		t.Errorf("local LAN IP :443 = %+v, want warn", r)
 	}
-	if r := base(0o640, 0, 991, frontingUnspecified, true); r.Status != StatusWarn || !strings.Contains(r.Message, "domain-fronting") {
-		t.Errorf("local 0.0.0.0:443 = %+v, want warn", r)
+	if r := base(0o640, 0, 991, frontingUnspecified, true); r.Status != StatusFail || !strings.Contains(r.Message, "unspecified") {
+		t.Errorf("local 0.0.0.0:443 = %+v, want fail on unspecified address", r)
 	}
 }
 func TestDoctorTraefikAccessLogHeaderDrift(t *testing.T) {
@@ -377,5 +378,42 @@ accessLog:
 `
 	if r := base(okYAML); r.Status != StatusOK {
 		t.Fatalf("expected StatusOK when User-Agent and Referer are kept, got %+v", r)
+	}
+}
+func TestDoctorRejectsShrunkenFirewallAndPermissiveAppsDir(t *testing.T) {
+	// 1. Live nftables missing 100.64.0.0/10 (shrunken firewall) MUST FAIL.
+	d := healthyDoctor()
+	shrunken := strings.ReplaceAll(hostsync.RenderNFTablesPolicy(1001, 1002), ", 100.64.0.0/10", "")
+	if fr, ok := d.Runner.(*fakeDoctorRunner); ok {
+		fr.results["nft -n list table inet sublet_egress"] = backend.Result{Stdout: shrunken}
+	}
+	if r := d.checkNFTables(t.Context()); r.Status != StatusFail || !strings.Contains(r.Message, "100.64.0.0/10") {
+		t.Fatalf("expected shrunken live nftables to fail, got %+v", r)
+	}
+
+	// 2. Permissive 0755 on /var/lib/sublet/apps MUST FAIL checkDirectories.
+	d2 := healthyDoctor()
+	origStat := d2.Stat
+	d2.Stat = func(p string) (fs.FileInfo, error) {
+		if p == "/var/lib/sublet/apps" {
+			return fakeFileInfo{name: "apps", mode: fs.ModeDir | 0o755}, nil
+		}
+		return origStat(p)
+	}
+	if r := d2.checkDirectories(); r.Status != StatusFail || !strings.Contains(r.Message, "0755") {
+		t.Fatalf("expected 0755 apps/ to fail checkDirectories, got %+v", r)
+	}
+
+	// 3. Group-writable 2770 on /var/lib/sublet/oci-stage MUST FAIL checkDirectories.
+	d3 := healthyDoctor()
+	origStat3 := d3.Stat
+	d3.Stat = func(p string) (fs.FileInfo, error) {
+		if p == "/var/lib/sublet/oci-stage" {
+			return fakeFileInfo{name: "oci-stage", mode: fs.ModeDir | fs.ModeSetgid | 0o770}, nil
+		}
+		return origStat3(p)
+	}
+	if r := d3.checkDirectories(); r.Status != StatusFail || !strings.Contains(r.Message, "0770") {
+		t.Fatalf("expected 2770 oci-stage/ to fail checkDirectories, got %+v", r)
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/probe"
 	"github.com/benalbrecht/sublet/internal/subid"
 )
 
@@ -143,10 +143,7 @@ func (e *Engine) waitCandidateReady(ctx context.Context, sd backend.SystemdTarge
 	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("timed out after %s waiting for %s", timeout, healthPath))
 	defer cancel()
 
-	client := e.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Second}
-	}
+	client := probe.NewLoopbackClient(port, e.HTTPClient, e.HealthURLFunc == nil)
 	poll := cmp.Or(e.PollInterval, 250*time.Millisecond)
 	unitCheckStride := 4
 	if poll < 100*time.Millisecond {
@@ -154,9 +151,7 @@ func (e *Engine) waitCandidateReady(ctx context.Context, sd backend.SystemdTarge
 	}
 	urlFn := e.HealthURLFunc
 	if urlFn == nil {
-		urlFn = func(p int, path string) string {
-			return fmt.Sprintf("http://127.0.0.1:%d%s", p, path)
-		}
+		urlFn = probe.LoopbackURL
 	}
 	targetURL := urlFn(port, healthPath)
 
@@ -167,7 +162,7 @@ func (e *Engine) waitCandidateReady(ctx context.Context, sd backend.SystemdTarge
 
 	for {
 		attempts++
-		ok, probeErr := probeHTTPOnce(ctx, client, targetURL)
+		_, _, ok, probeErr := probe.HTTPOnce(ctx, client, targetURL)
 		if ok {
 			return attempts, nil
 		}
@@ -187,22 +182,6 @@ func (e *Engine) waitCandidateReady(ctx context.Context, sd backend.SystemdTarge
 		case <-ticker.C:
 		}
 	}
-}
-
-func probeHTTPOnce(ctx context.Context, client *http.Client, targetURL string) (bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return false, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false, err
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
-		return true, nil
-	}
-	return false, fmt.Errorf("HTTP %d from %s", resp.StatusCode, targetURL)
 }
 
 // wrapCandidateFailure captures unit status, volume ownership hints, and trailing

@@ -14,6 +14,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
@@ -51,9 +52,36 @@ const (
 
 var (
 	singleLabelAliasRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-	metadataIPv4       = netip.MustParseAddr("169.254.169.254")
 	metadataIPv6       = netip.MustParseAddr("fd00:ec2::254")
+	zeroNetIPv4        = netip.MustParsePrefix("0.0.0.0/8")
+	cgnatIPv4          = netip.MustParsePrefix("100.64.0.0/10")
+	ulaIPv6            = netip.MustParsePrefix("fc00::/7")
+	rfc1918Prefixes    = []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+	}
 )
+
+// TargetSpec is a validated, typed egress upstream target parsed from ServiceConfig.Target.
+// Static IP literals are dialed directly with zero DNS lookup; hostname targets enforce
+// connect-time IP checks via net.Dialer.Control to prevent DNS rebinding.
+type TargetSpec struct {
+	Raw             string
+	IsStatic        bool
+	AddrPort        netip.AddrPort
+	Host            string
+	Port            uint16
+	AllowPrivateDNS bool
+}
+
+// DialAddr returns the canonical host:port string passed to net.Dialer.
+func (t TargetSpec) DialAddr() string {
+	if t.IsStatic {
+		return t.AddrPort.String()
+	}
+	return net.JoinHostPort(t.Host, strconv.Itoa(int(t.Port)))
+}
 
 // Config represents the host-managed /etc/sublet/egress.toml allowlist file.
 type Config struct {
@@ -62,21 +90,24 @@ type Config struct {
 
 // ServiceConfig declares one operator-approved internal egress service.
 type ServiceConfig struct {
-	Target    string   `toml:"target"`
-	SNI       []string `toml:"sni"`
-	Alias     string   `toml:"alias"`
-	Port      int      `toml:"port"`
-	AllowApps []string `toml:"allow_apps"`
+	Target          string   `toml:"target"`
+	SNI             []string `toml:"sni"`
+	Alias           string   `toml:"alias"`
+	Port            int      `toml:"port"`
+	AllowApps       []string `toml:"allow_apps"`
+	AllowPrivateDNS bool     `toml:"allow_private_dns"`
 }
 
 // ResolvedService is a validated, normalized service entry with its map key name.
 type ResolvedService struct {
-	Name      string
-	Target    string
-	SNI       []string // normalized lowercase FQDNs; empty means raw TCP
-	Alias     string
-	Port      int
-	AllowApps []string
+	Name            string
+	Target          string
+	TargetSpec      TargetSpec
+	SNI             []string // normalized lowercase FQDNs; empty means raw TCP
+	Alias           string
+	Port            int
+	AllowApps       []string
+	AllowPrivateDNS bool
 }
 
 // IsTLS reports whether the service enforces TLS ClientHello SNI matching.
@@ -195,9 +226,11 @@ func normalizeServiceConfig(name string, svc ServiceConfig) (ServiceConfig, erro
 		return ServiceConfig{}, fmt.Errorf("services.%s: %w", name, err)
 	}
 	svc.Target = strings.TrimSpace(svc.Target)
-	if err := validateTarget(svc.Target); err != nil {
+	spec, err := ParseTargetSpec(svc.Target, svc.AllowPrivateDNS)
+	if err != nil {
 		return ServiceConfig{}, fmt.Errorf("services.%s.target: %w", name, err)
 	}
+	svc.Target = spec.Raw
 	if svc.Port < 1 || svc.Port > 65535 {
 		return ServiceConfig{}, fmt.Errorf("services.%s.port: must be between 1 and 65535, got %d", name, svc.Port)
 	}
@@ -244,49 +277,115 @@ func normalizeUniqueStrings(items []string, lower bool, kind string, check func(
 	return out, nil
 }
 
-func checkAllowedDialAddr(ap netip.AddrPort) error {
+func isDeniedReservedPort(port uint16) bool {
+	return port == traefikAdminAPIPort || (int(port) >= state.MinAppPort && int(port) <= state.MaxAppPort)
+}
+
+func checkCommonDeniedAddr(ap netip.AddrPort) error {
 	addr := ap.Addr().Unmap()
-	if addr == metadataIPv4 || addr == metadataIPv6 {
+	port := ap.Port()
+	if addr.IsUnspecified() || (addr.Is4() && zeroNetIPv4.Contains(addr)) {
+		return fmt.Errorf("unspecified address %s is disallowed", addr)
+	}
+	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+		return fmt.Errorf("link-local / cloud metadata address %s is disallowed", addr)
+	}
+	if addr == metadataIPv6 {
 		return fmt.Errorf("cloud metadata address %s is disallowed", addr)
 	}
-	if (addr.IsLoopback() || addr.IsUnspecified()) && ap.Port() == traefikAdminAPIPort {
+	if port == traefikAdminAPIPort {
 		return fmt.Errorf("traefik admin API port %d is disallowed", traefikAdminAPIPort)
+	}
+	if int(port) >= state.MinAppPort && int(port) <= state.MaxAppPort {
+		return fmt.Errorf("app loopback port %d in [%d..%d] is disallowed", port, state.MinAppPort, state.MaxAppPort)
 	}
 	return nil
 }
 
-func validateTarget(target string) error {
+// checkStaticDialAddr validates an explicit root-configured IP literal target.
+// Loopback and RFC1918 literals (e.g. 127.0.0.1:17443, 127.0.0.1:5432, 192.168.10.20:5432)
+// are permitted while unspecified, link-local/IMDS, Traefik API, and app loopback ports are denied.
+func checkStaticDialAddr(ap netip.AddrPort) error {
+	return checkCommonDeniedAddr(ap)
+}
+
+// checkHostnameDialAddr validates an IP resolved from a hostname target at connect(2) time.
+// Loopback, unspecified, link-local/IMDS, Traefik API, and app loopback ports are ALWAYS denied;
+// RFC1918, CGNAT (100.64.0.0/10), and IPv6 ULA (fc00::/7) are denied unless allowPrivateDNS is true.
+func checkHostnameDialAddr(ap netip.AddrPort, allowPrivateDNS bool) error {
+	if err := checkCommonDeniedAddr(ap); err != nil {
+		return err
+	}
+	addr := ap.Addr().Unmap()
+	if addr.IsLoopback() {
+		return fmt.Errorf("hostname resolved to loopback address %s (disallowed)", addr)
+	}
+	if !allowPrivateDNS {
+		for _, pfx := range rfc1918Prefixes {
+			if pfx.Contains(addr) {
+				return fmt.Errorf("hostname resolved to private RFC1918 address %s (set allow_private_dns = true to permit)", addr)
+			}
+		}
+		if addr.Is4() && cgnatIPv4.Contains(addr) {
+			return fmt.Errorf("hostname resolved to CGNAT address %s (set allow_private_dns = true to permit)", addr)
+		}
+		if addr.Is6() && ulaIPv6.Contains(addr) {
+			return fmt.Errorf("hostname resolved to IPv6 ULA address %s (set allow_private_dns = true to permit)", addr)
+		}
+	}
+	return nil
+}
+
+// ParseTargetSpec parses and validates a ServiceConfig.Target into a typed TargetSpec.
+func ParseTargetSpec(target string, allowPrivateDNS bool) (TargetSpec, error) {
 	if target == "" {
-		return fmt.Errorf("required (host:port)")
+		return TargetSpec{}, fmt.Errorf("required (host:port)")
 	}
 	if err := validate.NoControlChars(target); err != nil {
-		return err
+		return TargetSpec{}, err
 	}
 	host, portStr, err := net.SplitHostPort(target)
 	if err != nil {
-		return fmt.Errorf("invalid target %q: %w", target, err)
+		return TargetSpec{}, fmt.Errorf("invalid target %q: %w", target, err)
 	}
 	if host == "" || strings.TrimSpace(host) != host {
-		return fmt.Errorf("invalid target %q: empty or padded host", target)
+		return TargetSpec{}, fmt.Errorf("invalid target %q: empty or padded host", target)
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
-		return fmt.Errorf("invalid target %q: port must be 1..65535", target)
+		return TargetSpec{}, fmt.Errorf("invalid target %q: port must be 1..65535", target)
 	}
+	uport := uint16(port)
 	if addr, err := netip.ParseAddr(host); err == nil {
-		if err := checkAllowedDialAddr(netip.AddrPortFrom(addr, uint16(port))); err != nil {
-			return fmt.Errorf("invalid target %q: %w", target, err)
+		ap := netip.AddrPortFrom(addr.Unmap(), uport)
+		if err := checkStaticDialAddr(ap); err != nil {
+			return TargetSpec{}, fmt.Errorf("invalid target %q: %w", target, err)
 		}
-		return nil
+		return TargetSpec{
+			Raw:             ap.String(),
+			IsStatic:        true,
+			AddrPort:        ap,
+			Port:            uport,
+			AllowPrivateDNS: allowPrivateDNS,
+		}, nil
 	}
 	lowerHost := strings.ToLower(host)
-	if lowerHost == "localhost" && port == traefikAdminAPIPort {
-		return fmt.Errorf("invalid target %q: traefik admin API port %d is disallowed", target, traefikAdminAPIPort)
+	if isDeniedReservedPort(uport) {
+		if uport == traefikAdminAPIPort {
+			return TargetSpec{}, fmt.Errorf("invalid target %q: traefik admin API port %d is disallowed", target, traefikAdminAPIPort)
+		}
+		return TargetSpec{}, fmt.Errorf("invalid target %q: app loopback port %d in [%d..%d] is disallowed", target, uport, state.MinAppPort, state.MaxAppPort)
 	}
 	if err := validateAlias(lowerHost); err != nil {
-		return fmt.Errorf("invalid target %q: %w", target, err)
+		return TargetSpec{}, fmt.Errorf("invalid target %q: %w", target, err)
 	}
-	return nil
+	return TargetSpec{
+		Raw:             net.JoinHostPort(lowerHost, strconv.Itoa(port)),
+		IsStatic:        false,
+		Host:            lowerHost,
+		Port:            uport,
+		AllowPrivateDNS: allowPrivateDNS,
+	}, nil
 }
 
 func validateSNI(s string) error {
@@ -329,13 +428,16 @@ func (c *Config) ResolvedServices() []ResolvedService {
 	out := make([]ResolvedService, 0, len(c.Services))
 	for _, name := range slices.Sorted(maps.Keys(c.Services)) {
 		s := c.Services[name]
+		spec, _ := ParseTargetSpec(s.Target, s.AllowPrivateDNS)
 		out = append(out, ResolvedService{
-			Name:      name,
-			Target:    s.Target,
-			SNI:       slices.Clone(s.SNI),
-			Alias:     s.Alias,
-			Port:      s.Port,
-			AllowApps: slices.Clone(s.AllowApps),
+			Name:            name,
+			Target:          s.Target,
+			TargetSpec:      spec,
+			SNI:             slices.Clone(s.SNI),
+			Alias:           s.Alias,
+			Port:            s.Port,
+			AllowApps:       slices.Clone(s.AllowApps),
+			AllowPrivateDNS: s.AllowPrivateDNS,
 		})
 	}
 	return out

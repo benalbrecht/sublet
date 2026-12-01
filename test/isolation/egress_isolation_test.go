@@ -249,9 +249,18 @@ func main() {
 }
 
 func TestEgressBridgeSNIAndSOPEERCREDIsolation(t *testing.T) {
-	// Skip cleanly if the host hasn't installed the sublet-egress systemd unit yet.
+	allowSkip := os.Getenv("SUBLET_ALLOW_SKIP_EGRESS") == "1"
 	if _, err := os.Stat("/usr/lib/systemd/system/sublet-egress.service"); err != nil {
-		t.Skipf("sublet-egress.service not installed on host (install updated sublet.deb first): %v", err)
+		if allowSkip {
+			t.Skipf("sublet-egress.service not installed (SUBLET_ALLOW_SKIP_EGRESS=1): %v", err)
+		}
+		t.Fatalf("sublet-egress.service not installed on host (install sublet.deb or set SUBLET_ALLOW_SKIP_EGRESS=1): %v", err)
+	}
+	if out, err := exec.CommandContext(t.Context(), "systemctl", "is-active", "sublet-egress.service").CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "active" {
+		if allowSkip {
+			t.Skipf("sublet-egress.service not active (SUBLET_ALLOW_SKIP_EGRESS=1): state=%q err=%v", strings.TrimSpace(string(out)), err)
+		}
+		t.Fatalf("sublet-egress.service is not active (state=%q err=%v; set SUBLET_ALLOW_SKIP_EGRESS=1 to skip)", strings.TrimSpace(string(out)), err)
 	}
 
 	subletBin := buildSubletBinary(t)
@@ -340,16 +349,18 @@ func TestEgressBridgeSNIAndSOPEERCREDIsolation(t *testing.T) {
 		t.Cleanup(func() { cleanupApp(appName) })
 	}
 
-	// Check if local Traefik is listening on sublet-internal (127.0.0.1:17443) for the 421 fronting test.
-	hasLocalInternal := false
-	if c, dErr := net.DialTimeout("tcp", "127.0.0.1:17443", 500*time.Millisecond); dErr == nil {
-		_ = c.Close()
-		hasLocalInternal = true
+	// Verify local Traefik is listening on sublet-internal (127.0.0.1:17443) for the 421 fronting test.
+	c, dErr := net.DialTimeout("tcp", "127.0.0.1:17443", 500*time.Millisecond)
+	if dErr != nil {
+		if allowSkip {
+			t.Skipf("Traefik sublet-internal listener 127.0.0.1:17443 unreachable (SUBLET_ALLOW_SKIP_EGRESS=1): %v", dErr)
+		}
+		t.Fatalf("Traefik sublet-internal listener 127.0.0.1:17443 unreachable (set SUBLET_ALLOW_SKIP_EGRESS=1 to skip): %v", dErr)
 	}
+	_ = c.Close()
+	hasLocalInternal := true
 
-	localKCBlock := ""
-	if hasLocalInternal {
-		localKCBlock = fmt.Sprintf(`
+	localKCBlock := fmt.Sprintf(`
 [services.local-kc]
 target     = "127.0.0.1:17443"
 sni        = ["eg-kc.sublet.test"]
@@ -357,7 +368,6 @@ alias      = "eg-kc.sublet.test"
 port       = 443
 allow_apps = [%q]
 `, appOK)
-	}
 
 	testCfg := fmt.Sprintf(`
 [services.keycloak]
