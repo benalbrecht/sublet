@@ -310,15 +310,20 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 		actualTimers[base] = struct{}{}
 	}
 
-	e.metrics.WorkerCronChecks.Add(1)
-
 	wantWorkers := make(map[string]struct{}, len(m.Workers))
+	var liveUnits []string
+	var liveRoles []string
 	for name := range m.Workers {
 		f := quadlet.WorkerUnitFile(app, name)
 		wantWorkers[f] = struct{}{}
 		if _, ok := actualWorkers[f]; !ok {
 			e.recordFailure(batch, "worker_unit_missing", "app %s missing declared worker unit %s", app, f)
 		}
+		liveUnits = append(liveUnits, quadlet.WorkerServiceName(app, name))
+		liveRoles = append(liveRoles, "worker")
+	}
+	if len(m.Workers) > 0 {
+		e.metrics.WorkerChecks.Add(1)
 	}
 	for f := range actualWorkers {
 		if _, ok := wantWorkers[f]; !ok {
@@ -339,6 +344,11 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 		if _, ok := actualTimers[tf]; !ok {
 			e.recordFailure(batch, "cron_timer_missing", "app %s missing declared cron timer unit %s", app, tf)
 		}
+		liveUnits = append(liveUnits, tf)
+		liveRoles = append(liveRoles, "cron")
+	}
+	if len(m.Cron) > 0 {
+		e.metrics.CronChecks.Add(1)
 	}
 	for f := range actualCrons {
 		if _, ok := wantCrons[f]; !ok {
@@ -348,6 +358,31 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 	for f := range actualTimers {
 		if _, ok := wantTimers[f]; !ok {
 			e.recordFailure(batch, "cron_timer_stale", "app %s has stale cron timer unit %s not in active manifest", app, f)
+		}
+	}
+
+	// Verify live systemd active state for all declared workers and cron timers in one batched call.
+	if len(liveUnits) > 0 {
+		quoted := make([]string, len(liveUnits))
+		for i, u := range liveUnits {
+			quoted[i] = fmt.Sprintf("%q", u)
+		}
+		stateOut, _, _ := e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
+			fmt.Sprintf(`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user is-active %s || true`,
+				strings.Join(quoted, " ")))
+		lines := strings.Split(strings.TrimSpace(stateOut), "\n")
+		for i, u := range liveUnits {
+			got := ""
+			if i < len(lines) {
+				got = strings.TrimSpace(lines[i])
+			}
+			if got != "active" {
+				cat := "worker_unit_inactive"
+				if liveRoles[i] == "cron" {
+					cat = "cron_timer_inactive"
+				}
+				e.recordFailure(batch, cat, "app %s declared %s unit %s is %q, want active", app, liveRoles[i], u, got)
+			}
 		}
 	}
 

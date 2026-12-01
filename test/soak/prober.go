@@ -36,10 +36,21 @@ func traefikHTTPClient(host string) *http.Client {
 
 type appProbeState struct {
 	strict        bool
-	gen           uint64
-	strictOffGen  uint64 // bumped only on strict->false or Traefik pause (not allowedBodies updates)
+	windowID      uint64              // bumped whenever a continuous live window breaks (strict->false or Traefik pause)
+	transitionID  uint64              // bumped on every live state/body transition
+	inCutover     bool                // true when allowedBodies spans multiple candidate bodies (blue-green/rollback cutover)
 	allowedBodies map[string]struct{} // immutable set; nil/empty skips body assertion
 	pinnedVer     string              // non-empty when allowedBodies has a single pinned APP_VER
+	pinnedAt      time.Time
+}
+
+type probeSnapshot struct {
+	active        bool
+	windowID      uint64
+	transitionID  uint64
+	inCutover     bool
+	allowedBodies map[string]struct{}
+	pinnedVer     string
 	pinnedAt      time.Time
 }
 
@@ -84,10 +95,12 @@ func (p *liveProber) SetStrictHTTP(app string, strict bool) {
 	st.strict = strict
 	if !strict {
 		st.allowedBodies = nil
+		st.inCutover = false
 		st.pinnedVer = ""
-		st.strictOffGen++
+		st.pinnedAt = time.Time{}
+		st.windowID++
 	}
-	st.gen++
+	st.transitionID++
 }
 
 // SetStrictHTTPBodies enables strict HTTP probing for app and constrains GET / responses
@@ -112,6 +125,7 @@ func (p *liveProber) SetStrictHTTPBodies(app string, bodies ...string) {
 	st := p.ensureAppLocked(app)
 	st.strict = true
 	st.allowedBodies = allowed
+	st.inCutover = len(allowed) > 1
 	if len(allowed) == 1 {
 		if ver, _, ok := strings.Cut(singleBody, ":"); ok && ver != "" {
 			if st.pinnedVer != ver {
@@ -120,19 +134,21 @@ func (p *liveProber) SetStrictHTTPBodies(app string, bodies ...string) {
 			}
 		} else {
 			st.pinnedVer = ""
+			st.pinnedAt = time.Time{}
 		}
 	} else {
 		st.pinnedVer = ""
+		st.pinnedAt = time.Time{}
 	}
-	st.gen++
+	st.transitionID++
 }
 
 func (p *liveProber) SetTraefikPaused(paused bool) {
 	p.mu.Lock()
 	p.traefikPause.Store(paused)
 	for _, st := range p.apps {
-		st.gen++
-		st.strictOffGen++
+		st.windowID++
+		st.transitionID++
 	}
 	p.wsGen.Add(1)
 	p.mu.Unlock()
@@ -188,44 +204,42 @@ func (p *liveProber) Stop() {
 	p.wg.Wait()
 }
 
-func (p *liveProber) strictState(app string) (bool, uint64, map[string]struct{}) {
+func (p *liveProber) snapshot(app string) probeSnapshot {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	st := p.apps[app]
 	if st == nil {
-		return false, 0, nil
+		return probeSnapshot{}
 	}
 	if p.traefikPause.Load() {
-		return false, st.gen, nil
+		return probeSnapshot{
+			windowID:     st.windowID,
+			transitionID: st.transitionID,
+		}
 	}
-	return st.strict, st.gen, st.allowedBodies
-}
-
-func (p *liveProber) strictOffState(app string) (strict bool, offGen uint64, pinnedVer string, pinnedAt time.Time) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	st := p.apps[app]
-	if st == nil {
-		return false, 0, "", time.Time{}
+	return probeSnapshot{
+		active:        st.strict,
+		windowID:      st.windowID,
+		transitionID:  st.transitionID,
+		inCutover:     st.inCutover,
+		allowedBodies: st.allowedBodies,
+		pinnedVer:     st.pinnedVer,
+		pinnedAt:      st.pinnedAt,
 	}
-	if p.traefikPause.Load() {
-		return false, st.strictOffGen, "", time.Time{}
-	}
-	return st.strict, st.strictOffGen, st.pinnedVer, st.pinnedAt
 }
 
 // runSlowHTTPProbe continuously sends 1.5s in-flight GET /slow?ms=1500 requests against app
 // while strict probing is active, asserting that blue-green cutovers drain cleanly with 0 5xx
-// or premature disconnects (using strictOffGen so allowed-set narrowing does not discard requests
-// that genuinely spanned a cutover).
+// or premature disconnects. SlowInFlightOK counts only requests that genuinely spanned a live
+// cutover/rollback transition within the same continuous strict window.
 func (p *liveProber) runSlowHTTPProbe(ctx context.Context, app string) {
 	host := app + ".sublet.test"
 	client := traefikHTTPClient(host)
 	client.Timeout = 10 * time.Second
 
 	for ctx.Err() == nil {
-		strict, startOffGen, _, _ := p.strictOffState(app)
-		if !strict {
+		start := p.snapshot(app)
+		if !start.active {
 			select {
 			case <-ctx.Done():
 				return
@@ -236,8 +250,8 @@ func (p *liveProber) runSlowHTTPProbe(ctx context.Context, app string) {
 
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/slow?ms=1500", nil)
 		resp, err := client.Do(req)
-		stillStrict, endOffGen, _, _ := p.strictOffState(app)
-		sameWindow := stillStrict && endOffGen == startOffGen
+		end := p.snapshot(app)
+		sameWindow := end.active && end.windowID == start.windowID
 		if err != nil {
 			if sameWindow && ctx.Err() == nil {
 				n := p.httpUnexpected5xx.Add(1)
@@ -262,7 +276,9 @@ func (p *liveProber) runSlowHTTPProbe(ctx context.Context, app string) {
 			}
 			continue
 		}
-		p.env.metrics.SlowInFlightOK.Add(1)
+		if start.inCutover || end.inCutover || end.transitionID != start.transitionID {
+			p.env.metrics.SlowInFlightOK.Add(1)
+		}
 
 		select {
 		case <-ctx.Done():
@@ -274,17 +290,20 @@ func (p *liveProber) runSlowHTTPProbe(ctx context.Context, app string) {
 
 // runSwapWSProbe maintains a WebSocket to a blue-green swapped app, asserting that when the
 // old slot drains and closes the connection, the client promptly reconnects to the new APP_VER.
+// SwapWSReconnects counts only version transitions within the same continuous strict window.
 func (p *liveProber) runSwapWSProbe(ctx context.Context, app string) {
 	host := app + ".sublet.test"
+	var lastWindow uint64
 	var lastVer string
 	var disconnectedAt time.Time
-	var disconnectGen uint64
+	var disconnectWindow uint64
 	var reconnectErrs atomic.Int64
 
 	for ctx.Err() == nil {
-		strict, startOffGen, _, _ := p.strictOffState(app)
-		if !strict {
+		start := p.snapshot(app)
+		if !start.active {
 			disconnectedAt = time.Time{}
+			lastVer = ""
 			select {
 			case <-ctx.Done():
 				return
@@ -295,11 +314,11 @@ func (p *liveProber) runSwapWSProbe(ctx context.Context, app string) {
 
 		conn, br, err := dialTraefikWS(ctx, host, "/ws")
 		if err != nil {
-			stillStrict, endOffGen, _, _ := p.strictOffState(app)
-			if stillStrict && endOffGen == startOffGen && ctx.Err() == nil {
-				if disconnectedAt.IsZero() || disconnectGen != startOffGen {
+			end := p.snapshot(app)
+			if end.active && end.windowID == start.windowID && ctx.Err() == nil {
+				if disconnectedAt.IsZero() || disconnectWindow != start.windowID {
 					disconnectedAt = time.Now()
-					disconnectGen = startOffGen
+					disconnectWindow = start.windowID
 				} else if time.Since(disconnectedAt) > 10*time.Second {
 					if reconnectErrs.Add(1) <= 5 {
 						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "swap_ws_reconnect_err",
@@ -319,8 +338,9 @@ func (p *liveProber) runSwapWSProbe(ctx context.Context, app string) {
 
 		staleReported := false
 		for ctx.Err() == nil {
-			stillStrict, curOffGen, pinnedVer, pinnedAt := p.strictOffState(app)
-			if !stillStrict || curOffGen != startOffGen {
+			cur := p.snapshot(app)
+			if !cur.active || cur.windowID != start.windowID {
+				lastVer = ""
 				break
 			}
 			_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
@@ -333,15 +353,16 @@ func (p *liveProber) runSwapWSProbe(ctx context.Context, app string) {
 			}
 			gotVer, ok := strings.CutPrefix(strings.TrimSpace(string(reply)), "ver:")
 			if ok && gotVer != "" {
-				if lastVer != "" && gotVer != lastVer {
+				if lastWindow == start.windowID && lastVer != "" && gotVer != lastVer {
 					p.env.metrics.SwapWSReconnects.Add(1)
 				}
+				lastWindow = start.windowID
 				lastVer = gotVer
-				if pinnedVer != "" && gotVer != pinnedVer && !pinnedAt.IsZero() && time.Since(pinnedAt) > 10*time.Second && !staleReported {
+				if cur.pinnedVer != "" && gotVer != cur.pinnedVer && !cur.pinnedAt.IsZero() && time.Since(cur.pinnedAt) > 10*time.Second && !staleReported {
 					staleReported = true
 					if reconnectErrs.Add(1) <= 5 {
 						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "swap_ws_stale_ver",
-							"swapped-app WebSocket on %s stayed on old APP_VER=%q >10s after pinned APP_VER=%q", app, gotVer, pinnedVer)
+							"swapped-app WebSocket on %s stayed on old APP_VER=%q >10s after pinned APP_VER=%q", app, gotVer, cur.pinnedVer)
 					}
 				}
 			}
@@ -367,6 +388,8 @@ type volWriter struct {
 	batch   int
 	seq     int64
 	acked   []string
+
+	reqMu sync.Mutex // held around each HTTP POST /vol/append; lock order: reqMu before mu
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -394,6 +417,12 @@ func (w *volWriter) Stop() {
 func (w *volWriter) ResetBatch(batch int) {
 	w.mu.Lock()
 	w.enabled = false
+	w.mu.Unlock()
+
+	w.reqMu.Lock()
+	defer w.reqMu.Unlock()
+
+	w.mu.Lock()
 	w.batch = batch
 	w.seq = 0
 	w.acked = nil
@@ -406,7 +435,16 @@ func (w *volWriter) SetEnabled(enabled bool) {
 	w.mu.Unlock()
 }
 
-func (w *volWriter) Acked() []string {
+// Drain disables new writes, waits for any in-flight POST /vol/append to settle,
+// and returns the exact quiescent slice of acknowledged write IDs.
+func (w *volWriter) Drain() []string {
+	w.mu.Lock()
+	w.enabled = false
+	w.mu.Unlock()
+
+	w.reqMu.Lock()
+	defer w.reqMu.Unlock()
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return slices.Clone(w.acked)
@@ -423,9 +461,11 @@ func (w *volWriter) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			w.reqMu.Lock()
 			w.mu.Lock()
 			if !w.enabled {
 				w.mu.Unlock()
+				w.reqMu.Unlock()
 				continue
 			}
 			batch := w.batch
@@ -436,6 +476,7 @@ func (w *volWriter) run(ctx context.Context) {
 			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+host+"/vol/append?seq="+id, nil)
 			resp, err := client.Do(req)
 			if err != nil {
+				w.reqMu.Unlock()
 				continue
 			}
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
@@ -448,6 +489,7 @@ func (w *volWriter) run(ctx context.Context) {
 				}
 				w.mu.Unlock()
 			}
+			w.reqMu.Unlock()
 		}
 	}
 }
@@ -463,8 +505,8 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			strict, startGen, allowed := p.strictState(app)
-			if !strict {
+			start := p.snapshot(app)
+			if !start.active {
 				continue
 			}
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/", nil)
@@ -473,12 +515,12 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 			}
 			p.httpTotal.Add(1)
 			resp, err := client.Do(req)
-			// Re-check strictness and generation after request completes so an in-flight probe
+			// Re-check window and transition after request completes so an in-flight probe
 			// started before a pause/disable/allowed-set transition cannot falsely trip.
-			stillStrict, endGen, _ := p.strictState(app)
-			sameGen := stillStrict && endGen == startGen
+			end := p.snapshot(app)
+			sameTransition := end.active && end.windowID == start.windowID && end.transitionID == start.transitionID
 			if err != nil {
-				if sameGen && ctx.Err() == nil {
+				if sameTransition && ctx.Err() == nil {
 					n := p.httpUnexpected5xx.Add(1)
 					if n <= 10 {
 						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_probe_err",
@@ -489,7 +531,7 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 			}
 			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
-			if !sameGen {
+			if !sameTransition {
 				continue
 			}
 			if resp.StatusCode >= 500 {
@@ -500,7 +542,7 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 				}
 				continue
 			}
-			if len(allowed) > 0 {
+			if len(start.allowedBodies) > 0 {
 				body := strings.TrimSpace(string(bodyBytes))
 				p.env.metrics.BodyAssertions.Add(1)
 				if resp.StatusCode != http.StatusOK {
@@ -508,14 +550,14 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 					if n <= 10 {
 						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_status_mismatch",
 							"unexpected HTTP %d on live app %s (body=%q allowed=%v)",
-							resp.StatusCode, app, body, slices.Sorted(maps.Keys(allowed)))
+							resp.StatusCode, app, body, slices.Sorted(maps.Keys(start.allowedBodies)))
 					}
-				} else if _, ok := allowed[body]; !ok {
+				} else if _, ok := start.allowedBodies[body]; !ok {
 					n := p.httpBodyMismatches.Add(1)
 					if n <= 10 {
 						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_body_mismatch",
 							"unexpected body on live app %s: got=%q allowed=%v",
-							app, body, slices.Sorted(maps.Keys(allowed)))
+							app, body, slices.Sorted(maps.Keys(start.allowedBodies)))
 					}
 				}
 			}
