@@ -144,7 +144,11 @@ func (s *Store) saveAllocStateLocked(st allocState) error {
 	if err := toml.NewEncoder(&buf).Encode(st); err != nil {
 		return fmt.Errorf("encode %s: %w", allocStateFile, err)
 	}
-	return atomicfile.Write(s.root, allocStateFile, buf.Bytes(), 0o600)
+	if err := atomicfile.Write(s.root, allocStateFile, buf.Bytes(), 0o600); err != nil {
+		return err
+	}
+	_ = atomicfile.RemoveTempsFor(s.root, filepath.Dir(allocStateFile), filepath.Base(allocStateFile))
+	return nil
 }
 
 // SyncEgressUIDMap acquires .alloc.lock, increments the UIDMap generation, and atomically
@@ -226,7 +230,11 @@ func (s *Store) writeUIDMapPayload(payload UIDMapFile) error {
 	raw = append(raw, '\n')
 
 	if s.EgressUIDMapDir == "" {
-		return atomicfile.Write(s.root, filepath.Join(EgressUIDMapDirName, UIDMapFileName), raw, 0o640)
+		if err := atomicfile.Write(s.root, filepath.Join(EgressUIDMapDirName, UIDMapFileName), raw, 0o640); err != nil {
+			return err
+		}
+		_ = atomicfile.RemoveTempsFor(s.root, EgressUIDMapDirName, UIDMapFileName)
+		return nil
 	}
 	if err := os.MkdirAll(s.EgressUIDMapDir, 0o750); err != nil {
 		return fmt.Errorf("mkdir egress uidmap dir %q: %w", s.EgressUIDMapDir, err)
@@ -236,5 +244,9 @@ func (s *Store) writeUIDMapPayload(payload UIDMapFile) error {
 		return fmt.Errorf("open egress uidmap dir %q: %w", s.EgressUIDMapDir, err)
 	}
 	defer root.Close()
-	return atomicfile.Write(root, UIDMapFileName, raw, 0o640)
+	if err := atomicfile.Write(root, UIDMapFileName, raw, 0o640); err != nil {
+		return err
+	}
+	_ = atomicfile.RemoveTempsFor(root, ".", UIDMapFileName)
+	return nil
 }

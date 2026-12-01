@@ -260,7 +260,11 @@ func (w *Writer) WriteApp(cfg RouteConfig) error {
 	if err != nil {
 		return err
 	}
-	return atomicfile.Write(w.root, cfg.App+".yml", data, 0o640)
+	if err := atomicfile.Write(w.root, cfg.App+".yml", data, 0o640); err != nil {
+		return err
+	}
+	_ = atomicfile.RemoveTempsFor(w.root, ".", cfg.App+".yml")
+	return nil
 }
 
 // ReadRaw reads the current apps.d/<app>.yml bytes via *os.Root (for rollback snapshotting).
@@ -276,7 +280,11 @@ func (w *Writer) WriteRaw(app string, data []byte) error {
 	if err := validate.AppName(app); err != nil {
 		return err
 	}
-	return atomicfile.Write(w.root, app+".yml", data, 0o640)
+	if err := atomicfile.Write(w.root, app+".yml", data, 0o640); err != nil {
+		return err
+	}
+	_ = atomicfile.RemoveTempsFor(w.root, ".", app+".yml")
+	return nil
 }
 
 // RemoveApp removes apps.d/<app>.yml and any orphaned atomic-write temp files for <app> (idempotent).

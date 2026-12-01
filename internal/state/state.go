@@ -510,7 +510,12 @@ func (s *Store) saveMetaUnlocked(m *Meta) error {
 	if err := toml.NewEncoder(&buf).Encode(m); err != nil {
 		return fmt.Errorf("encode meta.toml: %w", err)
 	}
-	return atomicfile.Write(s.root, filepath.Join("apps", m.App, "meta.toml"), buf.Bytes(), 0o600)
+	if err := atomicfile.Write(s.root, filepath.Join("apps", m.App, "meta.toml"), buf.Bytes(), 0o600); err != nil {
+		return err
+	}
+	// Best-effort sweep of any orphaned .meta.toml.tmp.* left by a prior SIGKILLed writer.
+	_ = atomicfile.RemoveTempsFor(s.root, filepath.Join("apps", m.App), "meta.toml")
+	return nil
 }
 
 // SaveMeta atomically writes apps/<app>/meta.toml while holding the per-app flock.
