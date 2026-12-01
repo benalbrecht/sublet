@@ -18,7 +18,7 @@ VM_PATH          := /usr/local/go/bin:$$HOME/go/bin:$$PATH
 SOAK_DURATION       ?= 2m
 SOAK_HEGEL_DURATION ?=
 SOAK_HEGEL_CASES    ?= 3
-SOAK_HEGEL_STEPS    ?= 8
+SOAK_HEGEL_STEPS    ?= 10
 SOAK_TIMEOUT        ?= 13h
 SOAK_RUN            ?=
 
