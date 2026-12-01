@@ -261,6 +261,62 @@ image = "docker.io/library/redis:7.4-alpine"
 	}
 }
 
+func TestPhase2StoppedAppFailedDeployStopsRestartedAddon(t *testing.T) {
+	failHealth := false
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		if failHealth {
+			return httpResp(http.StatusInternalServerError), nil
+		}
+		return httpResp(http.StatusOK), nil
+	})
+
+	manifestV1 := []byte(`
+app = "stoppedshop"
+domains = ["stoppedshop.example.com"]
+[deploy]
+strategy = "recreate"
+auto_rollback = true
+deploy_timeout = "30ms"
+[web]
+port = 3000
+healthcheck = "/healthz"
+[addons.redis]
+image = "docker.io/library/redis:7-alpine"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestV1,
+		Image:       "localhost/sublet-stoppedshop:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("v1 deploy: %v", err)
+	}
+	if err := eng.Stop(t.Context(), "stoppedshop"); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+
+	fr.cmds = nil
+	failHealth = true
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestV1,
+		Image:       "localhost/sublet-stoppedshop:v2",
+		LocalImage:  true,
+	}); err == nil {
+		t.Fatal("expected v2 deploy on stopped app with failing healthcheck to fail")
+	}
+
+	stoppedAddon := false
+	for _, c := range fr.cmds {
+		if strings.Contains(c, "stop app_stoppedshop_addon-redis.service") {
+			stoppedAddon = true
+			break
+		}
+	}
+	if !stoppedAddon {
+		t.Fatalf("expected rollback of failed deploy on stopped app to stop addon-redis; cmds=%v", fr.cmds)
+	}
+}
+
 func TestPhase2EnsureAppNetworkRepairsDrift(t *testing.T) {
 	networkMissing := false
 	fr := &fakeRunner{}

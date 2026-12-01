@@ -164,6 +164,7 @@ type Backend interface {
 	PurgeVolumeDir(ctx context.Context, hostPath string) error
 	NetworkExists(ctx context.Context, app string) (bool, error)
 	RemoveNetwork(ctx context.Context, app string) error
+	HealNetworkDNS(ctx context.Context) error
 	NetworkDirectives(app string, multiContainer bool) []string
 	OneOffRunCmd(spec OneOffRunSpec) Cmd
 	ExecContainerCmd(unitBase string, interactive bool, cmdArgs []string) Cmd

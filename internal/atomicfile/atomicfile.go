@@ -81,6 +81,24 @@ func Write(root *os.Root, relPath string, data []byte, mode os.FileMode) error {
 		return fmt.Errorf("rename %q -> %q: %w", tmpPath, relPath, err)
 	}
 	cleanup = false
+	if !testing.Testing() || !skipSyncForTesting.Load() {
+		syncDir := dir
+		if syncDir == "" {
+			syncDir = "."
+		}
+		d, err := root.Open(syncDir)
+		if err != nil {
+			return fmt.Errorf("open dir %q for sync: %w", syncDir, err)
+		}
+		syncErr := d.Sync()
+		closeErr := d.Close()
+		if syncErr != nil {
+			return fmt.Errorf("sync dir %q: %w", syncDir, syncErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close dir %q: %w", syncDir, closeErr)
+		}
+	}
 	return nil
 }
 

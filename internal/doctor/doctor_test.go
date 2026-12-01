@@ -76,7 +76,8 @@ func healthyDoctor() *Doctor {
 			},
 			errs: map[string]error{},
 		},
-		LookPath: func(bin string) (string, error) { return "/usr/bin/" + bin, nil },
+		LookPath:        func(bin string) (string, error) { return "/usr/bin/" + bin, nil },
+		CheckNetworkDNS: func(context.Context, int) error { return nil },
 		ReadFile: func(p string) ([]byte, error) {
 			if v, ok := files[p]; ok {
 				return []byte(v), nil

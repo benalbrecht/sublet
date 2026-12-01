@@ -430,6 +430,8 @@ func renderNetwork(app string) string {
 	var w systemdWriter
 	w.section("Unit")
 	w.kv("Description", "Sublet network for "+app)
+	w.kv("Wants", "sublet-dns-heal.service")
+	w.kv("After", "sublet-dns-heal.service")
 	w.section("Network")
 	w.kv("NetworkName", "app_"+app+"_net")
 	w.kv("Options", "isolate=strict")

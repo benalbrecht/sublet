@@ -218,7 +218,9 @@ func (e *Engine) wrapCandidateFailure(ctx context.Context, p *deployPlan, target
 func logsIndicateOOM(lines []string) bool {
 	for _, line := range lines {
 		lower := strings.ToLower(line)
-		if strings.Contains(lower, "killed by the oom killer") || strings.Contains(lower, "oom-kill") {
+		if strings.Contains(lower, "killed by the oom killer") ||
+			strings.Contains(lower, "oom killer killed") ||
+			strings.Contains(lower, "oom-kill") {
 			return true
 		}
 	}

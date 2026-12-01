@@ -3,6 +3,7 @@ package doctor
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -86,6 +87,7 @@ type Doctor struct {
 	HasDefaultACL     func(path string) (bool, error)
 	DialProbe         func(ctx context.Context, network, addr string) error
 	LocalAddrs        func() ([]netip.Addr, error)
+	CheckNetworkDNS   func(ctx context.Context, runtimeUID int) error
 	Now               func() time.Time
 }
 
@@ -142,6 +144,11 @@ func (d *Doctor) initDefaults() {
 	}
 	if d.LocalAddrs == nil {
 		d.LocalAddrs = defaultLocalAddrs
+	}
+	if d.CheckNetworkDNS == nil {
+		d.CheckNetworkDNS = func(ctx context.Context, runtimeUID int) error {
+			return backend.NewRootless(backend.RootlessConfig{RuntimeUID: runtimeUID}).CheckNetworkDNS(ctx)
+		}
 	}
 	if d.Now == nil {
 		d.Now = time.Now
@@ -202,6 +209,7 @@ func (d *Doctor) Run(ctx context.Context) Report {
 		d.checkDiskSpace(),
 		d.checkBuilderStorage(),
 		d.checkRuntimeStorage(),
+		d.checkRuntimeDNS(ctx),
 		d.checkStoragePOSIXACL(),
 		d.checkNFTables(ctx),
 		d.checkFirewallConflicts(ctx),
@@ -552,6 +560,38 @@ func (d *Doctor) checkRuntimeStorage() CheckResult {
 		Name:    "storage-runtime",
 		Status:  StatusOK,
 		Message: "sublet-runtime configured for fuse-overlayfs UID shifting",
+	}
+}
+
+func (d *Doctor) checkRuntimeDNS(ctx context.Context) CheckResult {
+	uid, err := d.LookupUID(d.RuntimeUser)
+	if err != nil {
+		return CheckResult{
+			Name:    "runtime-dns",
+			Status:  StatusWarn,
+			Message: fmt.Sprintf("cannot inspect aardvark-dns: user %s not found (%v)", d.RuntimeUser, err),
+		}
+	}
+	if err := d.CheckNetworkDNS(ctx, int(uid)); err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return CheckResult{
+				Name:    "runtime-dns",
+				Status:  StatusWarn,
+				Message: fmt.Sprintf("cannot inspect /run/user/%d aardvark-dns without root or %s privileges", uid, d.RuntimeUser),
+				Hint:    "Run `sudo sublet doctor` to verify rootless aardvark-dns health.",
+			}
+		}
+		return CheckResult{
+			Name:    "runtime-dns",
+			Status:  StatusFail,
+			Message: err.Error(),
+			Hint:    fmt.Sprintf("Run `sudo -u %s sublet _heal-dns` (or redeploy an app) to reap orphaned aardvark-dns processes.", d.RuntimeUser),
+		}
+	}
+	return CheckResult{
+		Name:    "runtime-dns",
+		Status:  StatusOK,
+		Message: "rootless aardvark-dns healthy (no stale netns orphans)",
 	}
 }
 
