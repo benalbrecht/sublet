@@ -4,6 +4,7 @@ DIST_DIR ?= dist
 VERSION ?= 0.1.0
 TRAEFIK_VERSION ?= 3.8.0
 TRAEFIK_SHA256 ?= 266f4b02a3c9d16880c6d913053c6358df8163e296b6f0899ed4544d0a742bd6
+NFPM_VERSION ?= v2.49.0
 NFPM ?= $(shell command -v nfpm 2>/dev/null || echo $(HOME)/go/bin/nfpm)
 GOLANGCI_LINT ?= $(shell command -v golangci-lint 2>/dev/null || echo $(HOME)/go/bin/golangci-lint)
 GOVULNCHECK ?= $(shell command -v govulncheck 2>/dev/null || echo $(HOME)/go/bin/govulncheck)
@@ -23,7 +24,11 @@ TRAEFIK_PKG_SRCS := packaging/nfpm-traefik.yaml packaging/systemd/sublet-traefik
 STATS_GO_SRCS    := $(shell find stats -type f -name '*.go') stats/go.mod stats/go.sum
 STATS_PKG_SRCS   := packaging/nfpm-stats.yaml packaging/systemd/sublet-stats.service $(wildcard packaging/scripts/stats-*.sh) $(shell find packaging/stats -type f)
 
-.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak vm-sync vm-install-deb vm-test vm-test-client vm-test-lifecycle vm-soak clean
+.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-client vm-test-lifecycle vm-soak clean print-nfpm-version
+
+## Print the nfpm version pinned for Debian package builds.
+print-nfpm-version:
+	@printf '%s\n' '$(NFPM_VERSION)'
 
 ## Compile all Go packages for the current host.
 build:
@@ -138,16 +143,20 @@ test-soak:
 
 ## Sync local repository to the Debian 13 test VM.
 vm-sync:
-	rsync -az --delete --exclude '.git' --exclude '$(BIN_DIR)/' --exclude '$(DIST_DIR)/' ./ $(SUBLET_VM):$(VM_DIR)/
+	rsync -az --delete --exclude '.git' --exclude '.soak/' --exclude '$(BIN_DIR)/' --exclude '$(DIST_DIR)/' ./ $(SUBLET_VM):$(VM_DIR)/
 
 ## Copy and install both .deb packages on the Debian 13 test VM.
 vm-install-deb: debs
 	scp $(DIST_DIR)/sublet_$(VERSION)_amd64.deb $(DIST_DIR)/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb $(SUBLET_VM):/tmp/
 	ssh $(SUBLET_VM) 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/sublet_$(VERSION)_amd64.deb /tmp/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb && rm -f /tmp/sublet_$(VERSION)_amd64.deb /tmp/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb'
 
+## Build and install all three .deb packages (sublet, sublet-traefik, sublet-stats) directly on the Linux VM (CGO + gcc available).
+vm-install-all-debs: vm-sync
+	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && command -v nfpm >/dev/null 2>&1 || go install github.com/goreleaser/nfpm/v2/cmd/nfpm@$(NFPM_VERSION) && cd $(VM_DIR) && make deb deb-traefik deb-stats && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --reinstall ./dist/sublet_$(VERSION)_amd64.deb ./dist/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb ./dist/sublet-stats_$(VERSION)_amd64.deb'
+
 ## Run build, vet, and all test tiers on the Debian 13 test VM.
 vm-test: vm-sync
-	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && cd $(VM_DIR) && make build vet test-unit test-podman test-isolation'
+	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && cd $(VM_DIR) && make build vet test-unit test-stats test-podman test-isolation'
 
 ## Run local client (macOS/Linux) -> Debian 13 VM real SSH/rsync E2E tests (`--host` doctor, deploy, cutover, diagnose).
 vm-test-client:
@@ -157,9 +166,38 @@ vm-test-client:
 vm-test-lifecycle:
 	SUBLET_VM=$(SUBLET_VM) NFPM=$(NFPM) ./test/packaging/vm_upgrade_reboot.sh
 
-## Run the Tier 2/3 Hegel + chaos soak suite on the Debian 13 test VM (override SOAK_DURATION=8h overnight).
+## Run the Tier 2/3 Hegel + chaos soak suite on the Debian 13 test VM and sync .soak/ ledger back locally.
 vm-soak: vm-sync
-	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && cd $(VM_DIR) && make test-soak SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS)'
+	@git_sha="$$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"; \
+	rc=0; \
+	ssh $(SUBLET_VM) "export PATH=\"$(VM_PATH)\" SOAK_GIT_SHA=\"$$git_sha\" SOAK_SEED=\"$(SOAK_SEED)\" && cd $(VM_DIR) && make test-soak SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS)" || rc=$$?; \
+	mkdir -p .soak; \
+	rsync -az $(SUBLET_VM):$(VM_DIR)/.soak/ .soak/ 2>/dev/null || true; \
+	exit $$rc
+
+## Print cumulative soak hours, operation totals, and pass/fail breakdown from .soak/history.jsonl.
+soak-stats:
+	@python3 -c 'import json, os, sys; p = ".soak/history.jsonl"; \
+		(sys.exit("No soak history found at " + p) if not os.path.exists(p) else None); \
+		rows = [json.loads(l) for l in open(p) if l.strip()]; \
+		dur = sum(r.get("duration_s", 0) for r in rows); \
+		passed = sum(1 for r in rows if r.get("result") == "pass"); \
+		failed = len(rows) - passed; \
+		ops = sum(r.get("ops_total", 0) for r in rows); \
+		deploys = sum(r.get("deploys", 0) for r in rows); \
+		rollbacks = sum(r.get("rollbacks", 0) for r in rows); \
+		nemesis = sum(r.get("nemesis_total", 0) for r in rows); \
+		iso = sum(r.get("isolation_checks", 0) for r in rows); \
+		http_reqs = sum(r.get("http_reqs", 0) for r in rows); \
+		http_5xx = sum(r.get("http_5xx", 0) for r in rows); \
+		ws_drops = sum(r.get("ws_drops", 0) for r in rows); \
+		peak_rss = max((r.get("peak_stats_rss_kb", 0) for r in rows), default=0); \
+		print("Soak runs:        {} ({} pass, {} fail)".format(len(rows), passed, failed)); \
+		print("Cumulative time:  {:.2f} h ({:.1f} s)".format(dur/3600.0, dur)); \
+		print("Operations:       {} (deploys={}, rollbacks={}, nemesis={}, isolation={})".format(ops, deploys, rollbacks, nemesis, iso)); \
+		print("Live prober:      http_reqs={}, http_5xx={}, ws_drops={}, peak_stats_rss={} KB".format(http_reqs, http_5xx, ws_drops, peak_rss)); \
+		print("Recent runs:"); \
+		[print("  {}  {:5s}  {:4s}  {:6.1f}s  sha={}  seed={}  ops={}  fail={}".format(r.get("ts","?"), r.get("suite","?"), r.get("result","?"), r.get("duration_s",0), r.get("git_sha","?"), r.get("seed",0), r.get("ops_total",0), r.get("failures",0))) for r in rows[-10:]]'
 
 clean:
 	rm -rf $(BIN_DIR) $(DIST_DIR)

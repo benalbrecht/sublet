@@ -1,0 +1,108 @@
+name: Setup
+description: Install the Go toolchain from go.mod and the pinned CI tools a job asks for.
+
+inputs:
+  nfpm:
+    description: Install nfpm at the version pinned by NFPM_VERSION in the Makefile.
+    required: false
+    default: "false"
+  golangci_lint:
+    description: Install golangci-lint v2.15.0.
+    required: false
+    default: "false"
+  cccc:
+    description: Install cccc v1.10.1 after verifying its published checksum.
+    required: false
+    default: "false"
+  govulncheck:
+    description: Install govulncheck v1.10.0.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    # setup-go sets GOTOOLCHAIN=local and then ignores a toolchain directive,
+    # so go-version-file would install the go 1.27.0 line. Read the directive
+    # here and pass the exact patch.
+    - name: Read Go toolchain
+      id: go
+      shell: bash
+      run: |
+        root="$(sed -n 's/^toolchain go//p' go.mod | head -n 1)"
+        stats="$(sed -n 's/^toolchain go//p' stats/go.mod | head -n 1)"
+        case "$root" in
+          1.[0-9]*.[0-9]*) ;;
+          *)
+            echo "go.mod is missing a toolchain go1.x.y line (got: ${root})" >&2
+            exit 1
+            ;;
+        esac
+        if [ "$root" != "$stats" ]; then
+          echo "toolchain mismatch: go.mod go${root}, stats/go.mod go${stats}" >&2
+          exit 1
+        fi
+        echo "version=${root}" >> "$GITHUB_OUTPUT"
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: ${{ steps.go.outputs.version }}
+        check-latest: false
+        cache-dependency-path: |
+          go.sum
+          stats/go.sum
+
+    - name: Install nfpm
+      if: inputs.nfpm == 'true'
+      shell: bash
+      run: |
+        version="$(make -s print-nfpm-version)"
+        case "$version" in
+          v[0-9]*) ;;
+          *)
+            echo "unexpected nfpm version: ${version}" >&2
+            exit 1
+            ;;
+        esac
+        go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@${version}"
+
+    - name: Install golangci-lint
+      if: inputs.golangci_lint == 'true'
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+      with:
+        version: v2.15.0
+        install-only: true
+
+    - name: Install cccc
+      if: inputs.cccc == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        CCCC_VERSION: v1.10.1
+        CCCC_SHA256: ea3bd2de22be84dff572c1fa7b4bd7b739f0f7cdb61585eb13844b80f61ac610
+      run: |
+        asset="cccc-${CCCC_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+        tmp="$(mktemp -d)"
+        trap 'rm -rf "$tmp"' EXIT
+        gh release download "$CCCC_VERSION" --repo moznion/cccc --pattern "$asset" --dir "$tmp"
+        (
+          cd "$tmp" || exit
+          echo "${CCCC_SHA256}  ${asset}" | sha256sum -c -
+          tar -xzf "$asset"
+        )
+        bin="$(find "$tmp" -type f -name cccc -print -quit)"
+        if [ -z "$bin" ]; then
+          echo "cccc binary not found in ${asset}" >&2
+          exit 1
+        fi
+        install_dir="${HOME}/.local/bin"
+        mkdir -p "$install_dir"
+        install -m 0755 "$bin" "${install_dir}/cccc"
+        echo "$install_dir" >> "$GITHUB_PATH"
+        "${install_dir}/cccc" --version
+
+    - name: Install govulncheck
+      if: inputs.govulncheck == 'true'
+      shell: bash
+      run: go install golang.org/x/vuln/cmd/govulncheck@v1.10.0

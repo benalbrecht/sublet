@@ -11,33 +11,36 @@ on:
         description: "Also run Tier 1 unit and stats tests on macos-latest"
         type: boolean
         default: true
+  workflow_call:
+    inputs:
+      run_macos:
+        description: "Also run Tier 1 unit and stats tests on macos-latest"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# Cancel superseded pull requests only. Pushes to main run to completion.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
-    name: Test (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: Test (ubuntu-26.04)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version: "1.27"
-          check-latest: true
-          cache-dependency-path: |
-            go.sum
-            stats/go.sum
+          persist-credentials: false
 
-      - name: Install nfpm for Layer 1 .deb inspection tests
-        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+      - name: Set up toolchain
+        uses: ./.github/actions/setup
+        with:
+          nfpm: "true"
 
       - name: Build and vet
         run: |
@@ -63,25 +66,25 @@ jobs:
           go test -c -o /dev/null -tags=client_e2e ./test/client/...
           go test -c -o /dev/null -tags=podman,soak ./test/soak/...
 
+  # Opt-in on CI. Pushes and pull requests skip macOS; those tests run locally.
+  # Release calls this workflow with run_macos: true.
   test-macos:
     name: Test (macos-latest)
-    if: github.event_name == 'workflow_dispatch' && inputs.run_macos
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.run_macos) ||
+      (github.event_name == 'workflow_call' && inputs.run_macos)
     runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version: "1.27"
-          check-latest: true
-          cache-dependency-path: |
-            go.sum
-            stats/go.sum
+          persist-credentials: false
 
-      - name: Install nfpm for Layer 1 .deb inspection tests
-        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+      - name: Set up toolchain
+        uses: ./.github/actions/setup
+        with:
+          nfpm: "true"
 
       - name: Build and vet
         run: |
@@ -102,37 +105,19 @@ jobs:
 
   lint:
     name: Lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version: "1.27"
-          check-latest: true
-          cache-dependency-path: |
-            go.sum
-            stats/go.sum
+          persist-credentials: false
 
-      - name: Install golangci-lint
-        uses: golangci/golangci-lint-action@v9
+      - name: Set up toolchain
+        uses: ./.github/actions/setup
         with:
-          version: v2.15
-          install-only: true
-
-      - name: Install cccc
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          tmp="$(mktemp -d)"
-          gh release download --repo moznion/cccc --pattern '*x86_64-unknown-linux-musl.tar.gz' -D "$tmp"
-          tar -xzf "$tmp"/*.tar.gz -C "$tmp"
-          bin="$(find "$tmp" -type f -name cccc | head -n 1)"
-          sudo install -m 0755 "$bin" /usr/local/bin/cccc
-          rm -rf "$tmp"
-          cccc --version
+          golangci_lint: "true"
+          cccc: "true"
 
       - name: Run make lint
         run: make lint
@@ -142,29 +127,26 @@ jobs:
 
   vulncheck:
     name: Vulnerability Check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version: "1.27"
-          check-latest: true
-          cache-dependency-path: |
-            go.sum
-            stats/go.sum
+          persist-credentials: false
 
-      - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: Set up toolchain
+        uses: ./.github/actions/setup
+        with:
+          govulncheck: "true"
 
       - name: Run govulncheck
         run: make vulncheck
 
   packaging-matrix:
     name: Packaging (${{ matrix.distro }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -174,19 +156,14 @@ jobs:
           - ubuntu:26.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version: "1.27"
-          check-latest: true
-          cache-dependency-path: |
-            go.sum
-            stats/go.sum
+          persist-credentials: false
 
-      - name: Install nfpm
-        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+      - name: Set up toolchain
+        uses: ./.github/actions/setup
+        with:
+          nfpm: "true"
 
       - name: Build companion binaries for matrix
         run: |
@@ -204,19 +181,14 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version: "1.27"
-          check-latest: true
-          cache-dependency-path: |
-            go.sum
-            stats/go.sum
+          persist-credentials: false
 
-      - name: Install nfpm
-        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+      - name: Set up toolchain
+        uses: ./.github/actions/setup
+        with:
+          nfpm: "true"
 
       - name: Prepare Ubuntu 26.04 host for Sublet
         run: |
