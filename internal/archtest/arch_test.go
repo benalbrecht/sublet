@@ -318,15 +318,16 @@ func TestNoBlankDiscardedStateErrors(t *testing.T) {
 	// silent error swallowing on critical state-store operations that errcheck ignores
 	// unless check-blank is enabled.
 	criticalMethods := map[string]bool{
-		"WithExistingApp": true,
-		"WithEnsuredApp":  true,
-		"ListApps":        true,
-		"ListReleases":    true,
-		"LoadMeta":        true,
-		"SaveMeta":        true,
-		"StageRelease":    true,
-		"CommitDomains":   true,
-		"FinalizePurge":   true,
+		"WithExistingApp":         true,
+		"WithEnsuredApp":          true,
+		"ListApps":                true,
+		"ListReleases":            true,
+		"LoadMeta":                true,
+		"SaveMeta":                true,
+		"StageRelease":            true,
+		"CommitDomains":           true,
+		"CommitDomainsForRelease": true,
+		"FinalizePurge":           true,
 	}
 	for _, pkg := range []string{"cmd", "internal"} {
 		walkProdGoFiles(t, pkg, func(rel string, fset *token.FileSet, file *ast.File) {

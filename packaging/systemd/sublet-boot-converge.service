@@ -1,0 +1,13 @@
+[Unit]
+Description=Converge committed Sublet app runtimes after boot
+ConditionUser=sublet-runtime
+Requires=sublet-dns-heal.service
+After=dbus.socket sublet-dns-heal.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/sublet _reconcile --phase=converge
+
+[Install]
+WantedBy=default.target

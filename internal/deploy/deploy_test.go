@@ -38,6 +38,7 @@ func httpResp(status int) *http.Response {
 }
 
 type fakeRunner struct {
+	mu        sync.Mutex
 	inner     *backendtest.Runner
 	cmds      []string
 	secrets   map[string]struct{}
@@ -56,30 +57,41 @@ func (f *fakeRunner) ensureInner() *backendtest.Runner {
 }
 
 func (f *fakeRunner) Run(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
+	f.mu.Lock()
 	f.cmds = append(f.cmds, DescribeCmd(cmd))
-	if f.failWhen != nil {
-		if err := f.failWhen(cmd); err != nil {
+	failWhen := f.failWhen
+	respondTo := f.respondTo
+	f.mu.Unlock()
+
+	if failWhen != nil {
+		if err := failWhen(cmd); err != nil {
 			return backend.Result{}, err
 		}
 	}
-	if f.respondTo != nil {
-		if res, ok := f.respondTo(cmd); ok {
+	if respondTo != nil {
+		if res, ok := respondTo(cmd); ok {
 			return res, nil
 		}
 	}
+	f.mu.Lock()
 	inner := f.ensureInner()
 	for k := range f.secrets {
 		if !inner.HasSecret(k) {
 			inner.SeedSecret(k, "", nil)
 		}
 	}
+	f.mu.Unlock()
+
 	res, err := inner.Run(ctx, cmd)
+
+	f.mu.Lock()
 	if f.secrets != nil && cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "secret" {
 		clear(f.secrets)
 		for _, name := range inner.SecretNames() {
 			f.secrets[name] = struct{}{}
 		}
 	}
+	f.mu.Unlock()
 	return res, err
 }
 
@@ -1281,4 +1293,21 @@ command = "work"
 	if _, err := os.Stat(filepath.Join(unitDir, "app_demo_net.network")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected app_demo_net.network removed after rollback, stat err=%v", err)
 	}
+}
+
+func TestConcurrentFirstRollbackRaceFree(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	// Ensure Store.RouteDomains is wired once before exposing the engine (not lazily during RPCs).
+	eng.Store.RouteDomains = eng.Traefik.ReadDomains
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			_, _ = eng.Rollback(t.Context(), "nonexistent-app", "", RollbackOptions{})
+		})
+	}
+	wg.Wait()
 }

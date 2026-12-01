@@ -137,6 +137,10 @@ type Store struct {
 	// PIDAlive optionally overrides the live-PID probe used to garbage-collect stale
 	// domain claims from crashed processes. When nil, syscall.Kill(pid, 0) is used.
 	PIDAlive func(pid int) bool
+	// RouteDomains optionally returns the Host(...) domains currently present in
+	// Traefik's apps.d/<app>.yml (exists=false only when the route file is absent).
+	// When nil, Store reads traefik/apps.d/<app>.yml directly through its *os.Root.
+	RouteDomains func(app string) (domains []string, exists bool, err error)
 }
 
 // AppTx is a lock-capability handle representing a held per-app exclusive flock.
@@ -314,7 +318,9 @@ func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func
 
 func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool, error) {
 	if meta, err := s.LoadMeta(app); err == nil {
-		return meta, false, nil
+		if meta.UIDOffset < 1 || s.uidMapHasApp(app, meta.UIDOffset) {
+			return meta, false, nil
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, false, err
 	}
@@ -325,8 +331,14 @@ func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool
 	}
 	defer func() { _ = lock.unlock() }()
 
-	// Re-check under the global lock in case a concurrent deploy allocated it first.
+	// Re-check under the global lock in case a concurrent deploy allocated it first,
+	// or a prior allocation wrote meta.toml before failing to write uidmap.json.
 	if meta, err := s.LoadMeta(app); err == nil {
+		if meta.UIDOffset >= 1 && !s.uidMapHasApp(app, meta.UIDOffset) {
+			if err := s.bumpAndWriteUIDMapLocked(); err != nil {
+				return nil, false, err
+			}
+		}
 		return meta, false, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, false, err
@@ -562,6 +574,31 @@ func (s *Store) VolumeHostPath(app, volName string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(s.baseDir, "apps", app, "volumes", volName), nil
+}
+
+// ListAppNames returns all valid app directory names under apps/ in sorted order
+// without parsing meta.toml, so one corrupt meta.toml never prevents callers
+// (such as boot convergence) from enumerating healthy sibling apps.
+func (s *Store) ListAppNames() ([]string, error) {
+	f, err := s.root.Open("apps")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() || validate.AppName(e.Name()) != nil {
+			continue
+		}
+		out = append(out, e.Name())
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 // ListApps returns all apps with a meta.toml in sorted order, skipping non-app directories.

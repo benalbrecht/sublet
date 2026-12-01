@@ -1,6 +1,7 @@
 package state
 
 import (
+	"fmt"
 	"maps"
 	"strings"
 	"sync"
@@ -228,4 +229,417 @@ func TestClaimDomainsDeadPIDWithHeldAppLockNotReclaimed(t *testing.T) {
 	if _, err := store.ClaimDomains("other-app", []string{"held-lock.example.com"}); err != nil {
 		t.Fatalf("expected ClaimDomains to reclaim stale claim after flock release, got: %v", err)
 	}
+}
+
+func commitSyntheticRelease(t *testing.T, store *Store, app string, domains []string) string {
+	t.Helper()
+	uidFn := func(id int) int { return (id-1)*65536 + 1 }
+	var relID string
+	quoted := make([]string, len(domains))
+	for i, d := range domains {
+		quoted[i] = fmt.Sprintf("%q", d)
+	}
+	manifestRaw := []byte(fmt.Sprintf("app = %q\ndomains = [%s]\n[web]\nport = 3000\n", app, strings.Join(quoted, ", ")))
+	if err := store.WithEnsuredApp(app, uidFn, func(tx *AppTx) error {
+		snap, err := tx.StageRelease(ReleaseSnapshot{Image: "localhost/sublet-" + app + ":v1"}, manifestRaw)
+		if err != nil {
+			return err
+		}
+		meta := tx.Meta()
+		meta.ActiveImage = snap.Image
+		meta.RecordRelease(snap.ID, DefaultReleaseRetention)
+		if err := meta.Apply(EventDeployOK); err != nil {
+			return err
+		}
+		relID = snap.ID
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatalf("commitSyntheticRelease(%s): %v", app, err)
+	}
+	return relID
+}
+
+func TestDomainCrashRecoveryAndFencing(t *testing.T) {
+	t.Parallel()
+	uidFn := func(id int) int { return (id-1)*65536 + 1 }
+	deadPID := 99999997
+
+	t.Run("crash_before_publishRoute_reclaims_candidate_only_domain", func(t *testing.T) {
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		store.PortAvailable = func(int) bool { return true }
+		store.PIDAlive = func(pid int) bool { return pid != deadPID }
+		routes := map[string][]string{"app-a": {"old.example.com"}}
+		store.RouteDomains = func(app string) ([]string, bool, error) {
+			d, ok := routes[app]
+			return d, ok, nil
+		}
+
+		rel1 := commitSyntheticRelease(t, store, "app-a", []string{"old.example.com"})
+		c1, err := store.ClaimDomains("app-a", []string{"old.example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CommitDomainsForRelease("app-a", c1, rel1, []string{"old.example.com"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Dead pending claim for cand.example.com, but route still only serves old.example.com.
+		st, err := store.loadAllocStateLocked()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.PendingClaims["dead-pre-route"] = DomainClaim{App: "app-a", Domains: []string{"cand.example.com"}, PID: deadPID}
+		if err := store.saveAllocStateLocked(st); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := store.ClaimDomains("app-b", []string{"cand.example.com"}); err != nil {
+			t.Fatalf("expected candidate-only domain to be reclaimed when route does not use it, got: %v", err)
+		}
+	})
+
+	t.Run("crash_after_publishRoute_before_SaveMeta_fails_closed", func(t *testing.T) {
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		store.PortAvailable = func(int) bool { return true }
+		store.PIDAlive = func(pid int) bool { return pid != deadPID }
+		// Route already switched to live-cand.example.com, while committed release still has old.example.com.
+		routes := map[string][]string{"app-a": {"live-cand.example.com"}}
+		store.RouteDomains = func(app string) ([]string, bool, error) {
+			d, ok := routes[app]
+			return d, ok, nil
+		}
+
+		rel1 := commitSyntheticRelease(t, store, "app-a", []string{"old.example.com"})
+		c1, err := store.ClaimDomains("app-a", []string{"old.example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CommitDomainsForRelease("app-a", c1, rel1, []string{"old.example.com"}); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := store.loadAllocStateLocked()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.PendingClaims["dead-post-route"] = DomainClaim{App: "app-a", Domains: []string{"live-cand.example.com"}, PID: deadPID}
+		if err := store.saveAllocStateLocked(st); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := store.ClaimDomains("app-b", []string{"live-cand.example.com"}); err == nil {
+			t.Fatal("expected ClaimDomains to fail closed while live Traefik route serves live-cand.example.com")
+		}
+	})
+
+	t.Run("crash_after_SaveMeta_before_CommitDomains_repairs_and_rejects", func(t *testing.T) {
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		store.PortAvailable = func(int) bool { return true }
+		store.PIDAlive = func(pid int) bool { return pid != deadPID }
+		routes := map[string][]string{"app-a": {"new.example.com"}}
+		store.RouteDomains = func(app string) ([]string, bool, error) {
+			d, ok := routes[app]
+			return d, ok, nil
+		}
+
+		// app-a committed new.example.com in meta.toml, but died before CommitDomains.
+		_ = commitSyntheticRelease(t, store, "app-a", []string{"new.example.com"})
+		st, err := store.loadAllocStateLocked()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.PendingClaims["dead-post-save"] = DomainClaim{App: "app-a", Domains: []string{"new.example.com"}, PID: deadPID}
+		if err := store.saveAllocStateLocked(st); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := store.ClaimDomains("app-b", []string{"new.example.com"}); err == nil || !strings.Contains(err.Error(), "already claimed") {
+			t.Fatalf("expected committed collision after repairing app-a, got: %v", err)
+		}
+		committed, err := store.CommittedDomains()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if committed["new.example.com"] != "app-a" {
+			t.Fatalf("expected repaired committed domain for app-a, got %v", committed)
+		}
+	})
+
+	t.Run("dropped_domain_repaired_when_caller_requests_only_old_name", func(t *testing.T) {
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		store.PortAvailable = func(int) bool { return true }
+		store.PIDAlive = func(pid int) bool { return pid != deadPID }
+		routes := map[string][]string{"app-a": {"old.example.com"}}
+		store.RouteDomains = func(app string) ([]string, bool, error) {
+			d, ok := routes[app]
+			return d, ok, nil
+		}
+
+		rel1 := commitSyntheticRelease(t, store, "app-a", []string{"old.example.com"})
+		c1, err := store.ClaimDomains("app-a", []string{"old.example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CommitDomainsForRelease("app-a", c1, rel1, []string{"old.example.com"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// app-a moves from old.example.com -> new.example.com, commits SaveMeta + route,
+		// and dies before CommitDomains (so st.Domains still lists old.example.com and
+		// st.PendingClaims only lists new.example.com).
+		_ = commitSyntheticRelease(t, store, "app-a", []string{"new.example.com"})
+		routes["app-a"] = []string{"new.example.com"}
+		st, err := store.loadAllocStateLocked()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.PendingClaims["dead-move"] = DomainClaim{App: "app-a", Domains: []string{"new.example.com"}, PID: deadPID}
+		if err := store.saveAllocStateLocked(st); err != nil {
+			t.Fatal(err)
+		}
+
+		// app-b requests ONLY old.example.com without anyone first requesting new.example.com.
+		claimB, err := store.ClaimDomains("app-b", []string{"old.example.com"})
+		if err != nil {
+			t.Fatalf("expected old.example.com to become available after repairing app-a, got: %v", err)
+		}
+		if err := store.ReleaseDomainClaim(claimB); err != nil {
+			t.Fatal(err)
+		}
+		committed, err := store.CommittedDomains()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if committed["new.example.com"] != "app-a" || committed["old.example.com"] != "" {
+			t.Fatalf("expected app-a repaired to new.example.com only, got %v", committed)
+		}
+	})
+
+	t.Run("status_purging_fails_closed_until_route_removed", func(t *testing.T) {
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		store.PortAvailable = func(int) bool { return true }
+		store.PIDAlive = func(pid int) bool { return pid != deadPID }
+		routes := map[string][]string{"app-a": {"purge.example.com"}}
+		store.RouteDomains = func(app string) ([]string, bool, error) {
+			d, ok := routes[app]
+			return d, ok, nil
+		}
+
+		rel1 := commitSyntheticRelease(t, store, "app-a", []string{"purge.example.com"})
+		c1, err := store.ClaimDomains("app-a", []string{"purge.example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CommitDomainsForRelease("app-a", c1, rel1, []string{"purge.example.com"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Transition app-a to StatusPurging while route file is still on disk.
+		if err := store.WithAppForPurge("app-a", func(tx *AppTx) error {
+			if err := tx.Meta().Apply(EventPurgeBegin); err != nil {
+				return err
+			}
+			return tx.SaveMeta(tx.Meta())
+		}); err != nil {
+			t.Fatal(err)
+		}
+		st, err := store.loadAllocStateLocked()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.PendingClaims["dead-purge"] = DomainClaim{App: "app-a", Domains: []string{"purge.example.com"}, PID: deadPID}
+		if err := store.saveAllocStateLocked(st); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := store.ClaimDomains("app-b", []string{"purge.example.com"}); err == nil {
+			t.Fatal("expected ClaimDomains to fail closed for StatusPurging while route is still present")
+		}
+
+		// Once teardown removes the route file, the domain becomes reclaimable.
+		delete(routes, "app-a")
+		if _, err := store.ClaimDomains("app-b", []string{"purge.example.com"}); err != nil {
+			t.Fatalf("expected ClaimDomains to succeed once route is removed, got: %v", err)
+		}
+	})
+
+	t.Run("same_app_AB_commit_ordering_and_busy_lock_retains_claim", func(t *testing.T) {
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		store.PortAvailable = func(int) bool { return true }
+		routes := map[string][]string{}
+		store.RouteDomains = func(app string) ([]string, bool, error) {
+			d, ok := routes[app]
+			return d, ok, nil
+		}
+
+		// Deploy A claims a.example.com, commits release 1, and pauses before CommitDomainsForRelease.
+		claimA, err := store.ClaimDomains("app-a", []string{"a.example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		relA := commitSyntheticRelease(t, store, "app-a", []string{"a.example.com"})
+		routes["app-a"] = []string{"a.example.com"}
+
+		// While app.lock is held by another operation, CommitDomainsForRelease must fail and RETAIN claimA.
+		appLock, err := store.acquireLock(appLockRelPath("app-a"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CommitDomainsForRelease("app-a", claimA, relA, []string{"a.example.com"}); err == nil {
+			_ = appLock.unlock()
+			t.Fatal("expected CommitDomainsForRelease to fail while app.lock is busy")
+		}
+		st, err := store.loadAllocStateLocked()
+		if err != nil {
+			_ = appLock.unlock()
+			t.Fatal(err)
+		}
+		if _, retained := st.PendingClaims[claimA]; !retained {
+			_ = appLock.unlock()
+			t.Fatal("expected claimA to be retained when app.lock was busy")
+		}
+		if err := appLock.unlock(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Deploy B claims b.example.com, commits release 2, and finalizes CommitDomainsForRelease.
+		claimB, err := store.ClaimDomains("app-a", []string{"b.example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		relB := commitSyntheticRelease(t, store, "app-a", []string{"b.example.com"})
+		routes["app-a"] = []string{"b.example.com"}
+		if err := store.CommitDomainsForRelease("app-a", claimB, relB, []string{"b.example.com"}); err != nil {
+			t.Fatalf("deploy B CommitDomainsForRelease: %v", err)
+		}
+
+		// Now deploy A's delayed CommitDomainsForRelease runs: must NOT overwrite b.example.com with a.example.com.
+		if err := store.CommitDomainsForRelease("app-a", claimA, relA, []string{"a.example.com"}); err != nil {
+			t.Fatalf("delayed deploy A CommitDomainsForRelease: %v", err)
+		}
+		committed, err := store.CommittedDomains()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if committed["b.example.com"] != "app-a" || committed["a.example.com"] != "" {
+			t.Fatalf("delayed deploy A clobbered deploy B domains: got %v", committed)
+		}
+	})
+
+	t.Run("delayed_ClearAppDomains_after_redeploy_preserves_new_domains", func(t *testing.T) {
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		store.PortAvailable = func(int) bool { return true }
+		routes := map[string][]string{"app-a": {"redeployed.example.com"}}
+		store.RouteDomains = func(app string) ([]string, bool, error) {
+			d, ok := routes[app]
+			return d, ok, nil
+		}
+
+		// Simulate: rm released app.lock, then a redeploy completed and committed redeployed.example.com.
+		rel := commitSyntheticRelease(t, store, "app-a", []string{"redeployed.example.com"})
+		claim, err := store.ClaimDomains("app-a", []string{"redeployed.example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CommitDomainsForRelease("app-a", claim, rel, []string{"redeployed.example.com"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Delayed ClearAppDomains from the earlier rm must fail closed (route present) or no-op (StatusRunning).
+		_ = store.ClearAppDomains("app-a")
+		delete(routes, "app-a")
+		if err := store.ClearAppDomains("app-a"); err != nil {
+			t.Fatalf("ClearAppDomains on StatusRunning without route should no-op cleanly, got: %v", err)
+		}
+		committed, err := store.CommittedDomains()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if committed["redeployed.example.com"] != "app-a" {
+			t.Fatalf("delayed ClearAppDomains erased redeployed app domains: %v", committed)
+		}
+	})
+
+	t.Run("delayed_CommitDomains_after_plain_rm_does_not_resurrect_domains", func(t *testing.T) {
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		store.PortAvailable = func(int) bool { return true }
+		routes := map[string][]string{"app-a": {"gone.example.com"}}
+		store.RouteDomains = func(app string) ([]string, bool, error) {
+			d, ok := routes[app]
+			return d, ok, nil
+		}
+
+		// Deploy A claims gone.example.com, commits release 1, and pauses before CommitDomainsForRelease.
+		claimA, err := store.ClaimDomains("app-a", []string{"gone.example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		relA := commitSyntheticRelease(t, store, "app-a", []string{"gone.example.com"})
+
+		// Plain rm completes: clears ActiveImage, sets StatusUndeployed (while preserving ActiveReleaseID!),
+		// removes route, and runs ClearAppDomains.
+		if err := store.WithEnsuredApp("app-a", uidFn, func(tx *AppTx) error {
+			meta := tx.Meta()
+			meta.ActiveImage = ""
+			if err := meta.Apply(EventRemove); err != nil {
+				return err
+			}
+			return tx.SaveMeta(meta)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		delete(routes, "app-a")
+		if err := store.ClearAppDomains("app-a"); err != nil {
+			t.Fatalf("ClearAppDomains: %v", err)
+		}
+
+		// Deploy A resumes and calls CommitDomainsForRelease with the still-matching relA.
+		// Lifecycle status (StatusUndeployed) + route absence must take precedence over ActiveReleaseID equality.
+		if err := store.CommitDomainsForRelease("app-a", claimA, relA, []string{"gone.example.com"}); err != nil {
+			t.Fatalf("delayed CommitDomainsForRelease after rm: %v", err)
+		}
+		committed, err := store.CommittedDomains()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, resurrected := committed["gone.example.com"]; resurrected {
+			t.Fatalf("delayed CommitDomainsForRelease resurrected removed app domain: %v", committed)
+		}
+		// Another app must be able to claim app-a's old hostname immediately.
+		if _, err := store.ClaimDomains("app-b", []string{"gone.example.com"}); err != nil {
+			t.Fatalf("expected app-b to claim gone.example.com after rm + delayed commit, got: %v", err)
+		}
+	})
 }

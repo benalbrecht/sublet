@@ -122,6 +122,12 @@ if [ -d /run/systemd/system ]; then
     install -d -o "$u" -g "$u" -m 0755 "${home_dir}/.config/systemd" "${home_dir}/.config/systemd/user" "$wants"
     ln -sf "/usr/lib/systemd/user/${timer}" "${wants}/${timer}"
     chown -h "${u}:${u}" "${wants}/${timer}"
+    if [ "$u" = "sublet-runtime" ]; then
+      def_wants="${home_dir}/.config/systemd/user/default.target.wants"
+      install -d -o "$u" -g "$u" -m 0755 "$def_wants"
+      ln -sf "/usr/lib/systemd/user/sublet-boot-converge.service" "${def_wants}/sublet-boot-converge.service"
+      chown -h "${u}:${u}" "${def_wants}/sublet-boot-converge.service"
+    fi
     if systemctl start "user@${uid}.service" >/dev/null 2>&1; then
       systemctl --user -M "${u}@" set-environment \
         "HOME=${home_dir}" \
