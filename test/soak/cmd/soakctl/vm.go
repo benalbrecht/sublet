@@ -130,6 +130,8 @@ func buildRemoteStartScript(cfg soakConfig, gitSHA string, goTimeout, hardTimeou
 	fmt.Fprintf(&b, "go_timeout=%s\n", shellQuote(fmt.Sprintf("%ds", int(goTimeout.Seconds()))))
 	fmt.Fprintf(&b, "slice_hard_timeout=%d\n", int(hardTimeout.Seconds()))
 	fmt.Fprintf(&b, "soak_run=%s\n", shellQuote(cfg.Run))
+	fmt.Fprintf(&b, "soak_async_nemesis_interval=%s\n", shellQuote(cfg.AsyncNemesisInterval))
+	fmt.Fprintf(&b, "soak_keep_events=%s\n", shellQuote(boolToFlag(cfg.KeepEvents)))
 
 	b.WriteString(`
 soak_user="$(id -un)"
@@ -170,6 +172,8 @@ systemd_args=(
 	--setenv="SOAK_TIMEOUT=${go_timeout}"
 	--setenv="SOAK_SLICE_HARD_TIMEOUT=${slice_hard_timeout}"
 	--setenv="SOAK_RUN=${soak_run}"
+	--setenv="SOAK_ASYNC_NEMESIS_INTERVAL=${soak_async_nemesis_interval}"
+	--setenv="SOAK_KEEP_EVENTS=${soak_keep_events}"
 )
 if [[ "$soak_loop" != "1" ]]; then
 	systemd_args+=(--property="RuntimeMaxSec=${slice_hard_timeout}s")

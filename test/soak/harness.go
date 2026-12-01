@@ -68,6 +68,10 @@ type soakHistoryRecord struct {
 	BuildMultiLayer       int64   `json:"build_multi_layer,omitzero"`
 	BuildFail             int64   `json:"build_fail,omitzero"`
 	NemesisTotal          int64   `json:"nemesis_total"`
+	PauseSameApp          int64   `json:"pause_same_app,omitzero"`
+	PauseDomainClaim      int64   `json:"pause_domain_claim,omitzero"`
+	PauseEgress           int64   `json:"pause_egress,omitzero"`
+	AsyncOverlaps         int64   `json:"async_overlaps,omitzero"`
 	IsolationChecks       int64   `json:"isolation_checks"`
 	HTTPReqs              int64   `json:"http_reqs"`
 	HTTP5xx               int64   `json:"http_5xx"`
@@ -127,6 +131,7 @@ type soakMetrics struct {
 	NemesisAsyncReload      atomic.Int64
 	NemesisAsyncEgress      atomic.Int64
 	NemesisAsyncNFTables    atomic.Int64
+	AsyncOverlaps           atomic.Int64
 	HegelNemeses            atomic.Int64
 	BuilderRebuilds       atomic.Int64
 	BuilderPrunes         atomic.Int64
@@ -309,6 +314,14 @@ func newSoakEnv(t *testing.T, suite string, seed int64, soakApps []string, wsApp
 	}
 	t.Cleanup(func() {
 		_ = env.events.Close()
+		// Keep .soak/runs/<runID>/ clean on passing 24/7 fleet runs so fleet-collect only
+		// pulls failure bundles and failed runs (opt out with SOAK_KEEP_EVENTS=1).
+		if env.failureCount() == 0 && !t.Failed() && strings.TrimSpace(os.Getenv("SOAK_KEEP_EVENTS")) != "1" {
+			if evPath := env.events.Path(); evPath != "" {
+				_ = os.Remove(evPath)
+				_ = os.Remove(filepath.Dir(evPath)) // removes <runID> only if empty
+			}
+		}
 		if !env.skipCleanupOnExit {
 			env.forceCleanupAll()
 		}
@@ -481,6 +494,10 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 		BuildMultiLayer:       e.metrics.BuildMultiLayer.Load(),
 		BuildFail:             e.metrics.BuildFail.Load(),
 		NemesisTotal:          e.metrics.nemesisTotal(),
+		PauseSameApp:          e.metrics.NemesisPauseSameApp.Load(),
+		PauseDomainClaim:      e.metrics.NemesisPauseDomainClaim.Load(),
+		PauseEgress:           e.metrics.NemesisPauseEgress.Load(),
+		AsyncOverlaps:         e.metrics.AsyncOverlaps.Load(),
 		IsolationChecks:       e.metrics.IsolationChecks.Load(),
 		HTTPReqs:              httpReqs,
 		HTTP5xx:               http5xx,
@@ -657,7 +674,9 @@ func (e *soakEnv) verifyAvailabilityAndOverlaps(batch int) int64 {
 			"offline check: unexcused %s on app=%q at t=[%d..%d]ms (seq=%d, status=%d, err=%q): %s",
 			v.Event.Op, v.Event.App, v.Event.TStartMS, v.Event.TEndMS, v.Event.Seq, v.Event.HTTPStatus, v.Event.Error, v.Reason)
 	}
-	return countAsyncClientOverlaps(events)
+	overlaps := countAsyncClientOverlaps(events)
+	e.metrics.AsyncOverlaps.Store(overlaps)
+	return overlaps
 }
 
 func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
