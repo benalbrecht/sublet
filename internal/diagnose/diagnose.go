@@ -645,15 +645,14 @@ func (d *Diagnoser) queryTraefikRouter(ctx context.Context, apiURL string, meta 
 	th.RouterService = rr.Service
 	th.RouterErrors = rr.Error
 
-	wantService := fmt.Sprintf("app-%s-%s", meta.App, meta.ActiveSlot)
-	if meta.Maintenance {
-		th.OK = rr.Status == "enabled" && len(rr.Error) == 0
-		th.Message = fmt.Sprintf("maintenance route active (status=%s service=%s)", rr.Status, rr.Service)
-		return th
-	}
+	wantService := traefik.ServiceName(meta.App, meta.ActiveSlot, meta.Maintenance)
 	if rr.Status != "enabled" || len(rr.Error) > 0 || rr.Service != wantService {
 		th.OK = false
 		th.Message = fmt.Sprintf("router mismatch: status=%s service=%s (want %s) errors=%v", rr.Status, rr.Service, wantService, rr.Error)
+		return th
+	}
+	if meta.Maintenance {
+		th.Message = fmt.Sprintf("maintenance route active (status=%s service=%s)", rr.Status, rr.Service)
 		return th
 	}
 	th.Message = fmt.Sprintf("router enabled -> %s", rr.Service)

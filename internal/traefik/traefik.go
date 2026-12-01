@@ -134,6 +134,17 @@ type bufferingMiddleware struct {
 	MaxRequestBodyBytes int64 `yaml:"maxRequestBodyBytes"`
 }
 
+// ServiceName returns the canonical Traefik HTTP service name for app, slot, and maintenance mode.
+func ServiceName(app string, slot state.Slot, maintenance bool) string {
+	if maintenance {
+		return "app-" + app + "-maint"
+	}
+	if slot == state.SlotBlue || slot == state.SlotGreen {
+		return "app-" + app + "-" + string(slot)
+	}
+	return "app-" + app
+}
+
 // HostRule renders the canonical Traefik Host(...) router rule for domains.
 func HostRule(domains []string) string {
 	hostClauses := make([]string, 0, len(domains))
@@ -170,14 +181,12 @@ func RenderYAML(cfg RouteConfig) ([]byte, error) {
 		}
 	}
 
-	svcName := "app-" + cfg.App
 	switch cfg.Slot {
-	case "":
-	case state.SlotBlue, state.SlotGreen:
-		svcName = "app-" + cfg.App + "-" + string(cfg.Slot)
+	case "", state.SlotBlue, state.SlotGreen:
 	default:
 		return nil, fmt.Errorf("invalid traefik slot %q", cfg.Slot)
 	}
+	svcName := ServiceName(cfg.App, cfg.Slot, cfg.Maintenance)
 	routerName := "app-" + cfg.App
 
 	middlewares := map[string]middlewareConfig{}

@@ -1010,7 +1010,7 @@ func (e *Engine) confirmTraefikRoute(ctx context.Context, cfg traefik.RouteConfi
 			return sleepContext(ctx, floor)
 		}
 		if !fallback {
-			return fmt.Errorf("traefik loopback API at %s did not confirm router app-%s@file for slot %s", apiURL, cfg.App, cfg.Slot)
+			return fmt.Errorf("traefik loopback API at %s did not confirm router app-%s@file -> %s", apiURL, cfg.App, traefik.ServiceName(cfg.App, cfg.Slot, cfg.Maintenance))
 		}
 	}
 
@@ -1035,7 +1035,7 @@ func (e *Engine) pollTraefikRouter(ctx context.Context, apiURL string, cfg traef
 		client = &http.Client{Timeout: 1 * time.Second}
 	}
 	endpoint := fmt.Sprintf("%s/api/http/routers/app-%s@file", strings.TrimRight(apiURL, "/"), cfg.App)
-	wantService := fmt.Sprintf("app-%s-%s", cfg.App, cfg.Slot)
+	wantService := traefik.ServiceName(cfg.App, cfg.Slot, cfg.Maintenance)
 	wantRule := traefik.HostRule(cfg.Domains)
 	wantRetryMW := cfg.Retry && !cfg.Maintenance
 

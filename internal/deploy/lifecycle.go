@@ -123,7 +123,7 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 }
 
 // SetMaintenance toggles 503 maintenance mode in Traefik without stopping running containers.
-func (e *Engine) SetMaintenance(_ context.Context, app string, on bool) error {
+func (e *Engine) SetMaintenance(ctx context.Context, app string, on bool) error {
 	return e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
 		meta := tx.Meta()
 		ev := state.EventMaintenanceOff
@@ -147,13 +147,25 @@ func (e *Engine) SetMaintenance(_ context.Context, app string, on bool) error {
 			return err
 		}
 
-		if err := e.Traefik.WriteApp(route); err != nil {
+		prevRoute, prevErr := e.Traefik.ReadRaw(m.App)
+		restorePrevRoute := func() {
+			if prevErr == nil && len(prevRoute) > 0 {
+				_ = e.Traefik.WriteRaw(m.App, prevRoute)
+			}
+		}
+		if err := e.publishRoute(ctx, route, false); err != nil {
+			restorePrevRoute()
 			return fmt.Errorf("update traefik route for maintenance=%v: %w", on, err)
 		}
 		if err := meta.Apply(ev); err != nil {
+			restorePrevRoute()
 			return err
 		}
-		return tx.SaveMeta(meta)
+		if err := tx.SaveMeta(meta); err != nil {
+			restorePrevRoute()
+			return err
+		}
+		return nil
 	})
 }
 

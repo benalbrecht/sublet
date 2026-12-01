@@ -68,7 +68,7 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 		t.Fatalf("WriteApp maintenance failed: %v", err)
 	}
 	maintRaw, _ := os.ReadFile(path)
-	if strings.Contains(string(maintRaw), "127.0.0.1") || !strings.Contains(string(maintRaw), "servers: []") {
+	if strings.Contains(string(maintRaw), "127.0.0.1") || !strings.Contains(string(maintRaw), "servers: []") || !strings.Contains(string(maintRaw), "service: app-myapp-maint") {
 		t.Fatalf("unexpected maintenance yaml:\n%s", maintRaw)
 	}
 
