@@ -175,8 +175,9 @@ image = "docker.io/library/redis:7-alpine"
 		"Environment=NODE_ENV=production",
 		"Secret=api_DB_PASS_deadbeef,type=env,target=DB_PASS",
 		"Volume=/var/lib/sublet/apps/api/volumes/uploads:/app/uploads",
-		"Wants=sublet-dns-heal.service app_api_addon-redis.service",
-		"After=network-online.target sublet-dns-heal.service app_api_addon-redis.service",
+		"Requires=sublet-dns-heal.service sublet-reconcile@api.service",
+		"Wants=app_api_addon-redis.service",
+		"After=network-online.target sublet-dns-heal.service sublet-reconcile@api.service app_api_addon-redis.service",
 		"MemoryMax=1G",
 		"CPUQuota=200%",
 		"WantedBy=default.target",
@@ -193,14 +194,28 @@ image = "docker.io/library/redis:7-alpine"
 		t.Errorf("worker unit must not couple to web via PartOf=:\n%s", wk)
 	}
 	for _, needle := range []string{
-		"Wants=sublet-dns-heal.service app_api_addon-redis.service",
-		"After=network-online.target sublet-dns-heal.service app_api_addon-redis.service",
+		"Requires=sublet-dns-heal.service sublet-reconcile@api.service",
+		"Wants=app_api_addon-redis.service",
+		"After=network-online.target sublet-dns-heal.service sublet-reconcile@api.service app_api_addon-redis.service",
 		"[Install]",
 		"WantedBy=default.target",
 	} {
 		if !strings.Contains(wk, needle) {
 			t.Errorf("worker unit missing %q:\n%s", needle, wk)
 		}
+	}
+	cronSvc := units["app_api_cron-cleanup.container"]
+	for _, needle := range []string{
+		"Requires=sublet-dns-heal.service sublet-reconcile@api.service",
+		"After=network-online.target sublet-dns-heal.service sublet-reconcile@api.service app_api_addon-redis.service",
+	} {
+		if !strings.Contains(cronSvc, needle) {
+			t.Errorf("cron service unit missing %q:\n%s", needle, cronSvc)
+		}
+	}
+	cronTimer := units["app_api_cron-cleanup.timer"]
+	if strings.Contains(cronTimer, "sublet-dns-heal.service") || strings.Contains(cronTimer, "sublet-reconcile@") {
+		t.Errorf("cron timer unit must not order against user services (avoid timers.target ordering cycle):\n%s", cronTimer)
 	}
 
 	netUnit := units["app_api_net.network"]
@@ -357,8 +372,9 @@ allow_apps = ["sso-app"]
 		}
 	}
 	webUnit := units[WebUnitFile("sso-app", state.SlotBlue)]
-	if !strings.Contains(webUnit, "After=network-online.target sublet-dns-heal.service app_sso-app_egress.service") ||
-		!strings.Contains(webUnit, "Wants=sublet-dns-heal.service app_sso-app_egress.service") ||
+	if !strings.Contains(webUnit, "Requires=sublet-dns-heal.service sublet-reconcile@sso-app.service") ||
+		!strings.Contains(webUnit, "After=network-online.target sublet-dns-heal.service sublet-reconcile@sso-app.service app_sso-app_egress.service") ||
+		!strings.Contains(webUnit, "Wants=app_sso-app_egress.service") ||
 		!strings.Contains(webUnit, "Network=app_sso-app_net.network") {
 		t.Errorf("web unit did not wire egress dependency/network:\n%s", webUnit)
 	}

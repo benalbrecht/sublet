@@ -479,3 +479,71 @@ func TestPruneRuntimeSkipsPurgingApps(t *testing.T) {
 		t.Fatal("expected podman image prune -f to run when only purging apps were skipped")
 	}
 }
+
+func TestPruneRuntimeFailsClosedOnMissingReleaseSnapshot(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := state.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	var firstID string
+	if err := store.WithEnsuredApp("web", func(id int) int { return (id-1)*65536 + 1 }, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		manifestRaw := []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 3000\n")
+		snap1, sErr := tx.StageRelease(state.ReleaseSnapshot{Image: "localhost/sublet-web:v1"}, manifestRaw)
+		if sErr != nil {
+			return sErr
+		}
+		firstID = snap1.ID
+		meta.RecordRelease(snap1.ID, 5)
+
+		snap2, sErr := tx.StageRelease(state.ReleaseSnapshot{Image: "localhost/sublet-web:v2"}, manifestRaw)
+		if sErr != nil {
+			return sErr
+		}
+		meta.RecordRelease(snap2.ID, 5)
+
+		snap3, sErr := tx.StageRelease(state.ReleaseSnapshot{Image: "localhost/sublet-web:v3"}, manifestRaw)
+		if sErr != nil {
+			return sErr
+		}
+		meta.RecordRelease(snap3.ID, 5)
+		meta.ActiveImage = "localhost/sublet-web:v3"
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove one retained release.json so tx.ListReleases() returns a wrapped os.ErrNotExist
+	// inside a successfully locked app. Prune must fail closed and protect healthy rollback images.
+	if err := os.Remove(filepath.Join(baseDir, "apps", "web", "releases", firstID, "release.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Unix(10000, 0)
+	fr := &fakePruneRunner{
+		imagesStdout: `[
+			{"Names":["localhost/sublet-web:v3"],"Created":1000},
+			{"Names":["localhost/sublet-web:v2"],"Created":1000},
+			{"Names":["localhost/sublet-web:v1"],"Created":1000},
+			{"Names":["localhost/sublet-orphan:v1"],"Created":1000}
+		]`,
+	}
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir()})
+
+	rep, err := pruneRuntimeAt(t.Context(), b, fr, store, 3, now, 0)
+	if err == nil {
+		t.Fatal("expected pruneRuntimeAt to fail closed when a release.json snapshot is missing")
+	}
+	if rep == nil {
+		t.Fatal("expected partial Report alongside fail-closed keep-set error")
+	}
+	if len(fr.removedImages) != 0 || len(rep.RemovedImages) != 0 {
+		t.Fatalf("fail-closed prune must not delete any images, removed=%v report=%v", fr.removedImages, rep.RemovedImages)
+	}
+	if fr.prunedDangle {
+		t.Fatal("fail-closed prune must not run podman image prune -f")
+	}
+}

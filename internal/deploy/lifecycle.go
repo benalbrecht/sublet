@@ -28,6 +28,9 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 	if err := e.Backend.Preflight(ctx); err != nil {
 		return nil, err
 	}
+	if err := e.ensureBootReconciled(ctx, app); err != nil {
+		return nil, err
+	}
 
 	// Pre-read the target release outside app.lock so ClaimDomains strictly preserves
 	// lock ordering (.alloc.lock before app.lock).
@@ -113,7 +116,7 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 	}
 
 	committed = true
-	if cErr := e.Store.CommitDomains(app, claimID, finalDoms); cErr != nil {
+	if cErr := e.Store.CommitDomainsForRelease(app, claimID, out.ReleaseID, finalDoms); cErr != nil {
 		depErr = attachDomainCommitWarning(out, depErr, cErr)
 	}
 	if e.OnDomainsChanged != nil {
@@ -192,6 +195,9 @@ func (e *Engine) Stop(ctx context.Context, app string) error {
 // Start starts a previously stopped app's addons, active web slot, workers, and cron timers,
 // waits for the web healthcheck, and restores its Traefik route.
 func (e *Engine) Start(ctx context.Context, app string) error {
+	if err := e.ensureBootReconciled(ctx, app); err != nil {
+		return err
+	}
 	return e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
 		meta := tx.Meta()
 		if err := meta.CanTransition(state.EventStart); err != nil {

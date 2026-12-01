@@ -100,6 +100,32 @@ func (cmd *internalHealDNSCmd) Execute(ctx context.Context, c *cli) error {
 	return b.HealNetworkDNS(ctx)
 }
 
+type internalReconcileCmd struct {
+	Phase string `name:"phase" default:"converge" help:"Reconcile phase: prestart or converge."`
+	App   string `name:"app" help:"Target app name (required for --phase=prestart)."`
+	Dir   string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+}
+
+func (cmd *internalReconcileCmd) Execute(ctx context.Context, c *cli) error {
+	eng, cleanup, err := c.openEngine(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	switch cmd.Phase {
+	case "prestart":
+		if strings.TrimSpace(cmd.App) == "" {
+			return fmt.Errorf("--app is required for --phase=prestart")
+		}
+		return eng.ReconcilePrestart(ctx, cmd.App)
+	case "converge":
+		return eng.ReconcileConverge(ctx)
+	default:
+		return fmt.Errorf("invalid --phase %q: expected prestart or converge", cmd.Phase)
+	}
+}
+
 type internalPruneCmd struct {
 	Role        string        `name:"role" help:"Prune role: builder or runtime."`
 	Dir         string        `name:"dir" default:"${default_dir}" help:"Sublet state directory (runtime role)."`

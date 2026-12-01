@@ -250,3 +250,29 @@ func (s *Store) writeUIDMapPayload(payload UIDMapFile) error {
 	_ = atomicfile.RemoveTempsFor(root, ".", UIDMapFileName)
 	return nil
 }
+
+func (s *Store) uidMapHasApp(app string, expectedOffset int) bool {
+	var (
+		raw []byte
+		err error
+	)
+	if s.EgressUIDMapDir == "" {
+		raw, err = s.root.ReadFile(filepath.Join(EgressUIDMapDirName, UIDMapFileName))
+	} else {
+		root, openErr := os.OpenRoot(s.EgressUIDMapDir)
+		if openErr != nil {
+			return false
+		}
+		raw, err = root.ReadFile(UIDMapFileName)
+		_ = root.Close()
+	}
+	if err != nil {
+		return false
+	}
+	var payload UIDMapFile
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return false
+	}
+	off, ok := payload.Apps[app]
+	return ok && off == expectedOffset
+}

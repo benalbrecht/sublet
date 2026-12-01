@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -273,6 +274,53 @@ func (w *Writer) ReadRaw(app string) ([]byte, error) {
 		return nil, err
 	}
 	return w.root.ReadFile(app + ".yml")
+}
+
+var hostRuleRe = regexp.MustCompile("Host\\(`([^`]+)`\\)")
+
+// ParseRouteDomains extracts normalized, sorted Host(...) domains from a Traefik dynamic YAML file.
+func ParseRouteDomains(raw []byte) ([]string, error) {
+	var doc dynamicConfig
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("parse traefik route yaml: %w", err)
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	for _, router := range doc.HTTP.Routers {
+		for _, m := range hostRuleRe.FindAllStringSubmatch(router.Rule, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			d := strings.ToLower(strings.TrimSpace(m[1]))
+			if d == "" {
+				continue
+			}
+			if _, dup := seen[d]; dup {
+				continue
+			}
+			seen[d] = struct{}{}
+			out = append(out, d)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// ReadDomains reads and parses the Host(...) domains from apps.d/<app>.yml via *os.Root.
+// It returns exists=false, err=nil only when the route file does not exist.
+func (w *Writer) ReadDomains(app string) (domains []string, exists bool, err error) {
+	raw, err := w.ReadRaw(app)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	domains, err = ParseRouteDomains(raw)
+	if err != nil {
+		return nil, true, err
+	}
+	return domains, true, nil
 }
 
 // WriteRaw atomically restores previously snapshotted apps.d/<app>.yml bytes.

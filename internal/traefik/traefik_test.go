@@ -3,6 +3,7 @@ package traefik
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -152,5 +153,43 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 	}
 	if strings.Contains(string(pubYAML), "options: app-blog") {
 		t.Fatalf("unexpected per-app tls.options on public-only route:\n%s", pubYAML)
+	}
+}
+
+func TestWriterReadDomains(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	doms, exists, err := w.ReadDomains("missing")
+	if err != nil || exists || len(doms) != 0 {
+		t.Fatalf("missing app: got doms=%v exists=%v err=%v", doms, exists, err)
+	}
+
+	if err := w.WriteApp(RouteConfig{
+		App:          "demo",
+		Slot:         state.SlotBlue,
+		Domains:      []string{"b.example.com", "a.example.com"},
+		UpstreamPort: 18002,
+		TLS:          true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	doms, exists, err = w.ReadDomains("demo")
+	if err != nil || !exists {
+		t.Fatalf("ReadDomains(demo): exists=%v err=%v", exists, err)
+	}
+	if !slices.Equal(doms, []string{"a.example.com", "b.example.com"}) {
+		t.Fatalf("ReadDomains(demo) = %v, want [a.example.com b.example.com]", doms)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "demo.yml"), []byte(":::not-yaml"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists, err := w.ReadDomains("demo"); err == nil || !exists {
+		t.Fatalf("expected corrupt yaml to fail closed with exists=true, got exists=%v err=%v", exists, err)
 	}
 }

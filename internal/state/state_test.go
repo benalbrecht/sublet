@@ -572,3 +572,78 @@ func TestUIDMapConsistentUnderConcurrentAllocAndPurge(t *testing.T) {
 		t.Fatalf("expected non-zero uidmap generation")
 	}
 }
+
+func TestEnsureAppRepairsMissingUIDMapOnRetry(t *testing.T) {
+	baseDir := t.TempDir()
+	uidMapDir := filepath.Join(t.TempDir(), "egress")
+	store, err := Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.PortAvailable = func(int) bool { return true }
+	store.EgressUIDMapDir = uidMapDir
+	uidFn := func(id int) int { return (id-1)*65536 + 1 }
+
+	var siblingOffset int
+	if err := store.WithEnsuredApp("sibling", uidFn, func(tx *AppTx) error {
+		siblingOffset = tx.Meta().UIDOffset
+		return nil
+	}); err != nil {
+		t.Fatalf("allocate sibling: %v", err)
+	}
+
+	readUIDMap := func() UIDMapFile {
+		t.Helper()
+		raw, rErr := os.ReadFile(filepath.Join(uidMapDir, UIDMapFileName))
+		if rErr != nil {
+			t.Fatalf("read uidmap.json: %v", rErr)
+		}
+		var um UIDMapFile
+		if uErr := json.Unmarshal(raw, &um); uErr != nil {
+			t.Fatalf("unmarshal uidmap.json: %v", uErr)
+		}
+		return um
+	}
+	initialMap := readUIDMap()
+	if initialMap.Apps["sibling"] != siblingOffset {
+		t.Fatalf("initial uidmap missing sibling: %+v", initialMap)
+	}
+
+	// Point EgressUIDMapDir at a regular file so the new app writes meta.toml
+	// and then deterministically fails writing uidmap.json (even when running as root).
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("blocker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store.EgressUIDMapDir = blocker
+
+	if err := store.WithEnsuredApp("retry-app", uidFn, func(_ *AppTx) error { return nil }); err == nil {
+		t.Fatal("expected first WithEnsuredApp to fail when EgressUIDMapDir is a regular file")
+	}
+	if _, err := store.LoadMeta("retry-app"); err != nil {
+		t.Fatalf("expected meta.toml to remain on disk after uidmap write failure, got: %v", err)
+	}
+
+	// Restore the valid directory and retry allocation; ensureApp must repair uidmap.json
+	// while preserving the sibling entry and bumping generation.
+	store.EgressUIDMapDir = uidMapDir
+	var retryOffset int
+	if err := store.WithEnsuredApp("retry-app", uidFn, func(tx *AppTx) error {
+		retryOffset = tx.Meta().UIDOffset
+		return nil
+	}); err != nil {
+		t.Fatalf("retry WithEnsuredApp failed: %v", err)
+	}
+
+	repaired := readUIDMap()
+	if repaired.Apps["retry-app"] != retryOffset {
+		t.Fatalf("repaired uidmap[%q] = %d, want %d (full=%+v)", "retry-app", repaired.Apps["retry-app"], retryOffset, repaired)
+	}
+	if repaired.Apps["sibling"] != siblingOffset {
+		t.Fatalf("sibling entry changed after repair: got %d, want %d", repaired.Apps["sibling"], siblingOffset)
+	}
+	if repaired.Generation <= initialMap.Generation {
+		t.Fatalf("expected uidmap generation to increase: initial=%d repaired=%d", initialMap.Generation, repaired.Generation)
+	}
+}

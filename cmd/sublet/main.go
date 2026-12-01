@@ -79,6 +79,7 @@ type rootCLI struct {
 	InternalNFTablesSync  internalNFTablesSyncCmd  `cmd:"" name:"_nftables-sync" hidden:""`
 	InternalEgressProbe   internalEgressProbeCmd   `cmd:"" name:"_egress-probe" hidden:""`
 	InternalHealDNS       internalHealDNSCmd       `cmd:"" name:"_heal-dns" hidden:""`
+	InternalReconcile     internalReconcileCmd     `cmd:"" name:"_reconcile" hidden:""`
 }
 
 type cli struct {
@@ -262,6 +263,7 @@ func (c *cli) openEngine(baseDir string) (*deploy.Engine, func(), error) {
 		_ = store.Close()
 		return nil, nil, err
 	}
+	store.RouteDomains = tw.ReadDomains
 	tel, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
 	if err != nil {
 		_ = tw.Close()

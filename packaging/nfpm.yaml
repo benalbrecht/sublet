@@ -61,6 +61,14 @@ contents:
     dst: /usr/lib/systemd/user/sublet-dns-heal.service
     file_info:
       mode: 0644
+  - src: ./packaging/systemd/sublet-reconcile@.service
+    dst: /usr/lib/systemd/user/sublet-reconcile@.service
+    file_info:
+      mode: 0644
+  - src: ./packaging/systemd/sublet-boot-converge.service
+    dst: /usr/lib/systemd/user/sublet-boot-converge.service
+    file_info:
+      mode: 0644
   - src: ./packaging/systemd/sublet-egress.service
     dst: /usr/lib/systemd/system/sublet-egress.service
     file_info:

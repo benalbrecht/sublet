@@ -428,12 +428,22 @@ func quoteSystemd(s string) string {
 
 const runtimeHealService = "sublet-dns-heal.service"
 
+// ReconcileServiceName returns the per-app systemd template unit that reconciles
+// committed Quadlet units and Traefik routes before any workload of app starts.
+func ReconcileServiceName(app string) string {
+	return fmt.Sprintf("sublet-reconcile@%s.service", app)
+}
+
+func appBootDeps(app string) string {
+	return runtimeHealService + " " + ReconcileServiceName(app)
+}
+
 func renderNetwork(app string) string {
 	var w systemdWriter
 	w.section("Unit")
 	w.kv("Description", "Sublet network for "+app)
-	w.kv("Wants", runtimeHealService)
-	w.kv("After", runtimeHealService)
+	w.kv("Requires", appBootDeps(app))
+	w.kv("After", appBootDeps(app))
 	w.section("Network")
 	w.kv("NetworkName", "app_"+app+"_net")
 	w.kv("Options", "isolate=strict")
@@ -461,8 +471,8 @@ func renderEgress(opts RenderOptions, uidMap string, netLines []string) (string,
 	var w systemdWriter
 	w.section("Unit")
 	w.kv("Description", fmt.Sprintf("Sublet egress sidecar (%s)", m.App))
-	w.kv("Wants", runtimeHealService)
-	w.kv("After", "network-online.target "+runtimeHealService)
+	w.kv("Requires", appBootDeps(m.App))
+	w.kv("After", "network-online.target "+appBootDeps(m.App))
 
 	w.section("Container")
 	w.kv("Rootfs", rootfsDir)
@@ -505,8 +515,8 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 	var w systemdWriter
 	w.section("Unit")
 	w.kv("Description", fmt.Sprintf("Sublet web (%s/%s)", m.App, opts.Slot))
-	after := []string{"network-online.target", runtimeHealService}
-	wants := []string{runtimeHealService}
+	after := []string{"network-online.target", runtimeHealService, ReconcileServiceName(m.App)}
+	var wants []string
 	if opts.HasEgress() {
 		egSvc := EgressServiceName(m.App)
 		after = append(after, egSvc)
@@ -517,8 +527,11 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 		after = append(after, svc)
 		wants = append(wants, svc)
 	}
+	w.kv("Requires", appBootDeps(m.App))
 	w.kv("After", strings.Join(after, " "))
-	w.kv("Wants", strings.Join(wants, " "))
+	if len(wants) > 0 {
+		w.kv("Wants", strings.Join(wants, " "))
+	}
 
 	w.section("Container")
 	w.kv("Image", opts.Image)
@@ -556,8 +569,8 @@ func renderAddon(m *manifest.Manifest, name string, addon manifest.AddonConfig, 
 	var w systemdWriter
 	w.section("Unit")
 	w.kv("Description", fmt.Sprintf("Sublet addon (%s/%s)", m.App, name))
-	w.kv("Wants", runtimeHealService)
-	w.kv("After", "network-online.target "+runtimeHealService)
+	w.kv("Requires", appBootDeps(m.App))
+	w.kv("After", "network-online.target "+appBootDeps(m.App))
 
 	w.section("Container")
 	w.kv("Image", addon.Image)
@@ -592,8 +605,8 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 	var w systemdWriter
 	w.section("Unit")
 	w.kv("Description", fmt.Sprintf("Sublet worker (%s/%s)", m.App, name))
-	after := []string{"network-online.target", runtimeHealService}
-	wants := []string{runtimeHealService}
+	after := []string{"network-online.target", runtimeHealService, ReconcileServiceName(m.App)}
+	var wants []string
 	if opts.HasEgress() {
 		egSvc := EgressServiceName(m.App)
 		after = append(after, egSvc)
@@ -604,8 +617,11 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 		after = append(after, svc)
 		wants = append(wants, svc)
 	}
+	w.kv("Requires", appBootDeps(m.App))
 	w.kv("After", strings.Join(after, " "))
-	w.kv("Wants", strings.Join(wants, " "))
+	if len(wants) > 0 {
+		w.kv("Wants", strings.Join(wants, " "))
+	}
 
 	w.section("Container")
 	w.kv("Image", opts.Image)
@@ -640,8 +656,8 @@ func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig,
 	var w systemdWriter
 	w.section("Unit")
 	w.kv("Description", fmt.Sprintf("Sublet cron (%s/%s)", m.App, name))
-	after := []string{"network-online.target", runtimeHealService}
-	wants := []string{runtimeHealService}
+	after := []string{"network-online.target", runtimeHealService, ReconcileServiceName(m.App)}
+	var wants []string
 	if opts.HasEgress() {
 		egSvc := EgressServiceName(m.App)
 		after = append(after, egSvc)
@@ -652,8 +668,11 @@ func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig,
 		after = append(after, svc)
 		wants = append(wants, svc)
 	}
+	w.kv("Requires", appBootDeps(m.App))
 	w.kv("After", strings.Join(after, " "))
-	w.kv("Wants", strings.Join(wants, " "))
+	if len(wants) > 0 {
+		w.kv("Wants", strings.Join(wants, " "))
+	}
 
 	w.section("Container")
 	w.kv("Image", opts.Image)

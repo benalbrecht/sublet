@@ -51,6 +51,7 @@ type Result struct {
 	App          string
 	ActiveSlot   state.Slot
 	ActivePort   int
+	ReleaseID    string
 	Strategy     manifest.Strategy
 	Event        telemetry.DeployEvent
 	Warning      string `json:"Warning,omitempty"`
@@ -176,6 +177,10 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 		e.recordEarlyFailure(req, m.App, "preflight", err)
 		return nil, err
 	}
+	if err := e.ensureBootReconciled(ctx, m.App); err != nil {
+		e.recordEarlyFailure(req, m.App, "reconcile", err)
+		return nil, err
+	}
 
 	claimID, err := e.Store.ClaimDomains(m.App, m.Domains)
 	if err != nil {
@@ -210,7 +215,7 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 	}
 
 	committed = true
-	if cErr := e.Store.CommitDomains(m.App, claimID, m.Domains); cErr != nil {
+	if cErr := e.Store.CommitDomainsForRelease(m.App, claimID, out.ReleaseID, m.Domains); cErr != nil {
 		depErr = attachDomainCommitWarning(out, depErr, cErr)
 	}
 	if e.OnDomainsChanged != nil {
@@ -323,6 +328,7 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 		App:        m.App,
 		ActiveSlot: plan.targetSlot,
 		ActivePort: plan.targetPort,
+		ReleaseID:  plan.meta.ActiveReleaseID,
 		Strategy:   plan.strat,
 	}
 	if warnErr != nil {
@@ -847,11 +853,13 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 	var stagedID string
 	if len(p.req.ManifestRaw) > 0 {
 		snap, err := tx.StageRelease(state.ReleaseSnapshot{
-			Image:      p.req.Image,
-			LocalImage: p.req.LocalImage,
-			ImageUID:   p.req.ImageUID,
-			ImageGID:   p.req.ImageGID,
-			GitSHA:     p.req.GitSHA,
+			Image:           p.req.Image,
+			LocalImage:      p.req.LocalImage,
+			ImageUID:        p.req.ImageUID,
+			ImageGID:        p.req.ImageGID,
+			GitSHA:          p.req.GitSHA,
+			DeployedSecrets: maps.Clone(p.meta.ActiveSecrets),
+			SecretsRecorded: true,
 		}, p.req.ManifestRaw)
 		if err != nil {
 			if p.strat == manifest.StrategyRecreate && p.prior == priorRunning {

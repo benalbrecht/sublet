@@ -21,16 +21,18 @@ const DefaultReleaseRetention = 3
 
 var releaseIDRe = regexp.MustCompile(`^[0-9]{1,12}$`)
 
-// ReleaseSnapshot captures the immutable inputs of a successful deploy for rollback.
+// ReleaseSnapshot captures the immutable inputs of a successful deploy for rollback and boot reconciliation.
 type ReleaseSnapshot struct {
-	ID         string    `json:"id"`
-	App        string    `json:"app"`
-	Image      string    `json:"image"`
-	LocalImage bool      `json:"local_image,omitzero"`
-	ImageUID   int       `json:"image_uid,omitzero"`
-	ImageGID   int       `json:"image_gid,omitzero"`
-	GitSHA     string    `json:"git_sha,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID              string            `json:"id"`
+	App             string            `json:"app"`
+	Image           string            `json:"image"`
+	LocalImage      bool              `json:"local_image,omitzero"`
+	ImageUID        int               `json:"image_uid,omitzero"`
+	ImageGID        int               `json:"image_gid,omitzero"`
+	GitSHA          string            `json:"git_sha,omitempty"`
+	DeployedSecrets map[string]string `json:"deployed_secrets,omitempty"`
+	SecretsRecorded bool              `json:"secrets_recorded,omitzero"`
+	CreatedAt       time.Time         `json:"created_at"`
 }
 
 // LoadManifest reads the committed active release's sublet.toml through *os.Root.

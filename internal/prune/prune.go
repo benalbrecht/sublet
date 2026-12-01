@@ -349,7 +349,9 @@ func pruneRuntimeAt(ctx context.Context, b backend.Backend, runner backend.Runne
 	var keepSetErrs []error
 	for _, meta := range apps {
 		// Acquire each app's flock to read consistent active/rollback refs and prune orphaned secrets safely.
+		entered := false
 		wErr := store.WithExistingApp(meta.App, func(tx *state.AppTx) error {
+			entered = true
 			latest := tx.Meta()
 			if latest.ActiveImage != "" {
 				protected[latest.ActiveImage] = struct{}{}
@@ -374,7 +376,7 @@ func pruneRuntimeAt(ctx context.Context, b backend.Backend, runner backend.Runne
 			return nil
 		})
 		if wErr != nil {
-			if errors.Is(wErr, os.ErrNotExist) || errors.Is(wErr, state.ErrAppPurging) {
+			if !entered && (errors.Is(wErr, os.ErrNotExist) || errors.Is(wErr, state.ErrAppPurging)) {
 				continue
 			}
 			keepSetErrs = append(keepSetErrs, fmt.Errorf("app %q keep-set: %w", meta.App, wErr))
