@@ -229,6 +229,73 @@ func TestTraefikCutoverTimeoutRollsBackBeforeSaveMeta(t *testing.T) {
 	}
 }
 
+func TestPublishRouteConfirmsInitialDeployAndStartAndRollsBackOnRejection(t *testing.T) {
+	fr := &fakeRunner{}
+	var polls atomic.Int32
+	var reject atomic.Bool
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "127.0.0.1:18000" {
+			n := polls.Add(1)
+			if reject.Load() {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"service":"app-initapp-blue","status":"disabled","error":["bad tls"]}`)),
+					Header:     make(http.Header),
+				}, nil
+			}
+			// First poll returns 404 (Traefik file watcher not reloaded yet); second confirms enabled.
+			if n%2 == 1 {
+				return httpResp(http.StatusNotFound), nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"service":"app-initapp-blue","rule":"Host(\u0060init.example.com\u0060)","status":"enabled"}`)),
+				Header:     make(http.Header),
+			}, nil
+		}
+		return httpResp(http.StatusOK), nil
+	})
+
+	eng, _, traefikDir := newTestEngine(t, fr, rt)
+	eng.TraefikAPIURL = "http://127.0.0.1:18000"
+	eng.CutoverDelay = 5 * time.Millisecond
+	eng.CutoverSettleDelay = -1
+	eng.CutoverConfirmTimeout = 200 * time.Millisecond
+	eng.PollInterval = 5 * time.Millisecond
+
+	manifestRaw := []byte("app = \"initapp\"\ndomains = [\"init.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+
+	// Initial deploy must wait past 404 until Traefik confirms enabled.
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-initapp:v1"}); err != nil {
+		t.Fatalf("initial deploy failed: %v", err)
+	}
+	if polls.Load() < 2 {
+		t.Fatalf("expected initial deploy to poll Traefik loopback API past 404, got %d poll(s)", polls.Load())
+	}
+
+	// Stop the app, then verify Start removes the dangling route if Traefik rejects it.
+	if err := eng.Stop(t.Context(), "initapp"); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	reject.Store(true)
+	if err := eng.Start(t.Context(), "initapp"); err == nil || !strings.Contains(err.Error(), "traefik rejected router") {
+		t.Fatalf("expected Start to fail on rejected router, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(traefikDir, "initapp.yml")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected dangling Traefik route removed after failed Start, stat err=%v", err)
+	}
+
+	// Clear rejection and verify Start succeeds after polling past 404.
+	reject.Store(false)
+	polls.Store(0)
+	if err := eng.Start(t.Context(), "initapp"); err != nil {
+		t.Fatalf("start after recovery failed: %v", err)
+	}
+	if polls.Load() < 2 {
+		t.Fatalf("expected Start to poll Traefik loopback API past 404, got %d poll(s)", polls.Load())
+	}
+}
+
 func TestDeployPreflightFailureAbortsEarly(t *testing.T) {
 	fr := &fakeRunner{}
 	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) { return httpResp(http.StatusOK), nil })
