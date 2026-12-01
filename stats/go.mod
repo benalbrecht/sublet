@@ -2,6 +2,8 @@ module github.com/benalbrecht/sublet/stats
 
 go 1.27.0
 
+toolchain go1.27.4
+
 require (
 	github.com/a-h/templ v0.3.1118
 	github.com/duckdb/duckdb-go/v2 v2.20001.0
