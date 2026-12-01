@@ -145,6 +145,12 @@ providers:
 accessLog:
   filePath: /var/lib/sublet/telemetry/traefik/access.log
   format: json
+  fields:
+    headers:
+      defaultMode: drop
+      names:
+        User-Agent: keep
+        Referer: keep
 ```
 
 Restart and verify:
@@ -192,7 +198,7 @@ For hosts behind an external reverse proxy (Caddy/Cloudflare/Tailscale/etc.) or 
    EOF
    sudo chmod 0755 /etc/sublet/hooks/on_domains_changed
    ```
-4. Verify certificate readability, expiry (> 14 days), and Traefik API health:
+4. Keep the default `/etc/sublet/traefik.yml` JSON `accessLog` header rules (`fields.headers.defaultMode: drop` with `User-Agent: keep` and `Referer: keep`) intact if you customize `/etc/sublet/traefik.yml`, then verify certificate readability, expiry (> 14 days), and Traefik API health:
    ```sh
    sudo systemctl restart sublet-traefik.service
    sudo sublet doctor --probe

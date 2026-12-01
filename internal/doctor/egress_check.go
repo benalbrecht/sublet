@@ -62,10 +62,33 @@ func defaultLocalAddrs() ([]netip.Addr, error) {
 	return out, nil
 }
 
+type traefikAccessLogConfig struct {
+	Format string `yaml:"format"`
+	Fields *struct {
+		Headers *struct {
+			DefaultMode string            `yaml:"defaultMode"`
+			Names       map[string]string `yaml:"names"`
+		} `yaml:"headers"`
+	} `yaml:"fields"`
+}
+
+func (a *traefikAccessLogConfig) keepsHeader(name string) bool {
+	if a == nil || a.Fields == nil || a.Fields.Headers == nil {
+		return false
+	}
+	for k, v := range a.Fields.Headers.Names {
+		if strings.EqualFold(k, name) {
+			return strings.EqualFold(strings.TrimSpace(v), "keep")
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(a.Fields.Headers.DefaultMode), "keep")
+}
+
 type traefikStaticConfig struct {
 	EntryPoints map[string]struct {
 		Address string `yaml:"address"`
 	} `yaml:"entryPoints"`
+	AccessLog *traefikAccessLogConfig `yaml:"accessLog"`
 }
 
 type traefikEntryPointSummary struct {

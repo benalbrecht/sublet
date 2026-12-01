@@ -22,3 +22,9 @@ providers:
 accessLog:
   filePath: /var/lib/sublet/telemetry/traefik/access.log
   format: json
+  fields:
+    headers:
+      defaultMode: drop
+      names:
+        User-Agent: keep
+        Referer: keep

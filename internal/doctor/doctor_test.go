@@ -310,3 +310,72 @@ func TestDoctorEgressChecks(t *testing.T) {
 		t.Errorf("local 0.0.0.0:443 = %+v, want warn", r)
 	}
 }
+func TestDoctorTraefikAccessLogHeaderDrift(t *testing.T) {
+	base := func(traefikYAML string) CheckResult {
+		d := healthyDoctor()
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			if p == "/etc/sublet/traefik.yml" {
+				return []byte(traefikYAML), nil
+			}
+			return origRead(p)
+		}
+		return d.checkUpgradeDrift()
+	}
+
+	// JSON accessLog without fields.headers drops User-Agent & Referer -> MUST warn.
+	dropYAML := `
+entryPoints:
+  sublet-api:
+    address: "127.0.0.1:18000"
+  sublet-internal:
+    address: "127.0.0.1:17443"
+accessLog:
+  filePath: /var/lib/sublet/telemetry/traefik/access.log
+  format: json
+`
+	if r := base(dropYAML); r.Status != StatusWarn || !strings.Contains(r.Message, "User-Agent") || !strings.Contains(r.Message, "Referer") {
+		t.Fatalf("expected warning for dropped User-Agent/Referer, got %+v", r)
+	}
+
+	// JSON accessLog keeping User-Agent only -> MUST warn about Referer.
+	partialYAML := `
+entryPoints:
+  sublet-api:
+    address: "127.0.0.1:18000"
+  sublet-internal:
+    address: "127.0.0.1:17443"
+accessLog:
+  filePath: /var/lib/sublet/telemetry/traefik/access.log
+  format: json
+  fields:
+    headers:
+      defaultMode: drop
+      names:
+        User-Agent: keep
+`
+	if r := base(partialYAML); r.Status != StatusWarn || !strings.Contains(r.Message, "Referer") {
+		t.Fatalf("expected warning for dropped Referer, got %+v", r)
+	}
+
+	// JSON accessLog keeping both User-Agent and Referer -> OK.
+	okYAML := `
+entryPoints:
+  sublet-api:
+    address: "127.0.0.1:18000"
+  sublet-internal:
+    address: "127.0.0.1:17443"
+accessLog:
+  filePath: /var/lib/sublet/telemetry/traefik/access.log
+  format: json
+  fields:
+    headers:
+      defaultMode: drop
+      names:
+        User-Agent: keep
+        Referer: keep
+`
+	if r := base(okYAML); r.Status != StatusOK {
+		t.Fatalf("expected StatusOK when User-Agent and Referer are kept, got %+v", r)
+	}
+}

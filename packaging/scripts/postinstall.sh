@@ -89,9 +89,25 @@ EOF
   chmod 0644 "${dropin_dir}/sublet-restart.conf"
 done
 
+# 4b. If sublet-stats is already installed (e.g. installed before or alongside sublet),
+#     ensure its per-UID cgroup bind drop-in matches sublet-runtime's UID unconditionally.
+if [ -f /usr/lib/systemd/system/sublet-stats.service ]; then
+  RUNTIME_UID="$(id -u sublet-runtime)"
+  install -d -m 0755 /etc/systemd/system/sublet-stats.service.d
+  cat > /etc/systemd/system/sublet-stats.service.d/runtime-uid.conf <<EOF
+[Service]
+Environment=SUBLET_RUNTIME_UID=${RUNTIME_UID}
+BindReadOnlyPaths=-/sys/fs/cgroup/user.slice/user-${RUNTIME_UID}.slice
+EOF
+  chmod 0644 /etc/systemd/system/sublet-stats.service.d/runtime-uid.conf
+fi
+
 # 5. Reload systemd for cgroup v2 delegation, enable linger, and enable daily user prune timers.
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
+  if [ -f /usr/lib/systemd/system/sublet-stats.service ]; then
+    systemctl try-restart sublet-stats.service >/dev/null 2>&1 || true
+  fi
   systemctl enable sublet-egress.service >/dev/null 2>&1 || true
   systemctl reload-or-restart sublet-egress.service >/dev/null 2>&1 || true
   loginctl enable-linger sublet-builder || true

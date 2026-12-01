@@ -324,6 +324,18 @@ func (d *Doctor) checkTraefikDrift(fails, warns *[]string) {
 	if _, ok := cfg.EntryPoints[egress.DefaultInternalEntryPointName]; !ok {
 		*warns = append(*warns, traefikPath+" missing entryPoints."+egress.DefaultInternalEntryPointName)
 	}
+	if cfg.AccessLog != nil && strings.EqualFold(strings.TrimSpace(cfg.AccessLog.Format), "json") {
+		var missing []string
+		for _, hdr := range []string{"User-Agent", "Referer"} {
+			if !cfg.AccessLog.keepsHeader(hdr) {
+				missing = append(missing, hdr)
+			}
+		}
+		if len(missing) > 0 {
+			*warns = append(*warns, fmt.Sprintf("%s JSON accessLog drops %s header(s) (set accessLog.fields.headers.names.%s: keep for sublet-stats bot/referrer analytics)",
+				traefikPath, strings.Join(missing, ", "), missing[0]))
+		}
+	}
 	apiRoute := filepath.Join(d.BaseDir, "traefik", "apps.d", "_internal", "api.yml")
 	if _, err := d.Stat(apiRoute); err != nil {
 		*warns = append(*warns, "missing "+apiRoute+" (Traefik cutover confirmation API route)")

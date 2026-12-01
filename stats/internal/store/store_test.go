@@ -181,3 +181,148 @@ func TestDeployMarkersBucketedUnderSoakLoad(t *testing.T) {
 		t.Fatalf("clustered marker worst-severity results not preserved: failed=%v warn=%v", sawFailedResult, sawWarnResult)
 	}
 }
+func TestStoreIngestBatchRollbackZeroDuplicatesAndSaltPersistence(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "stats.duckdb")
+	st, err := Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	now := time.Date(2026, 11, 29, 18, 0, 0, 0, time.UTC)
+	salt1 := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	batch := IngestBatch{
+		HTTPRequests: []HTTPRequestRow{
+			{Timestamp: now, App: "alpha", Slot: "blue", Status: 200, DurationMS: 10, Method: "GET", Path: "/", UAClass: "human", VisitorHash: "vh1"},
+		},
+		Deploys: []DeployRow{
+			{Timestamp: now, Event: "sublet.deploy", App: "alpha", GitSHA: "abc1234", Strategy: "blue-green", SlotTo: "blue", Result: "ok"},
+		},
+		AppEvents: []AppEventRow{
+			{Timestamp: now, App: "alpha", Role: "web-blue", Stream: "stdout", Event: "boot", Level: "info", Message: "ready", Attrs: `{}`},
+		},
+		Offsets: []TailOffset{
+			{Path: "/tmp/access.log", Inode: 101, Offset: 512},
+		},
+		DailySalts: []DailySalt{
+			{Day: "2026-11-29", Salt: salt1},
+		},
+		SaltKeepDays: 7,
+	}
+
+	// Inject failure right before Commit: every table, offset, and daily_salt MUST roll back.
+	injected := errors.New("simulated mid-batch failure")
+	st.SetBeforeCommitHook(func() error { return injected })
+	if err := st.IngestBatch(t.Context(), batch); !errors.Is(err, injected) {
+		t.Fatalf("expected injected rollback error, got %v", err)
+	}
+
+	view, err := st.QueryDashboard(t.Context(), Filter{Window: "1h"}, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("QueryDashboard after rollback: %v", err)
+	}
+	if view.Summary.TotalRequests != 0 || view.Summary.DeployCount != 0 || len(view.RecentEvents) != 0 {
+		t.Fatalf("expected 0 rows after rollback, got summary=%+v events=%d", view.Summary, len(view.RecentEvents))
+	}
+	if offs, err := st.LoadTailOffsets(t.Context()); err != nil || len(offs) != 0 {
+		t.Fatalf("expected 0 tail_offsets after rollback, got (%+v, %v)", offs, err)
+	}
+	if salts, err := st.LoadDailySalts(t.Context()); err != nil || len(salts) != 0 {
+		t.Fatalf("expected 0 daily_salts after rollback, got (%+v, %v)", salts, err)
+	}
+
+	// Retry the exact same batch without fault: commits cleanly with zero duplicates.
+	st.SetBeforeCommitHook(nil)
+	if err := st.IngestBatch(t.Context(), batch); err != nil {
+		t.Fatalf("retry IngestBatch: %v", err)
+	}
+	view, err = st.QueryDashboard(t.Context(), Filter{Window: "1h"}, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("QueryDashboard after commit: %v", err)
+	}
+	if view.Summary.TotalRequests != 1 || view.Summary.DeployCount != 1 || len(view.RecentEvents) != 1 {
+		t.Fatalf("unexpected counts after retry commit: summary=%+v events=%d", view.Summary, len(view.RecentEvents))
+	}
+
+	// Verify SaltKeepDays prunes salts older than the newest 7 UTC days.
+	var manySalts []DailySalt
+	for i := range 10 {
+		d := time.Date(2026, 11, 20+i, 0, 0, 0, 0, time.UTC).Format("2006-01-02")
+		var s [16]byte
+		s[0] = byte(i + 1)
+		manySalts = append(manySalts, DailySalt{Day: d, Salt: s})
+	}
+	if err := st.IngestBatch(t.Context(), IngestBatch{DailySalts: manySalts, SaltKeepDays: 7}); err != nil {
+		t.Fatalf("IngestBatch prune salts: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen from disk and verify daily_salts + tail_offsets survived restart.
+	st2, err := Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	salts, err := st2.LoadDailySalts(t.Context())
+	if err != nil {
+		t.Fatalf("LoadDailySalts: %v", err)
+	}
+	if len(salts) != 7 {
+		t.Fatalf("len(salts) = %d, want 7 (pruned)", len(salts))
+	}
+	if _, ok := salts["2026-11-29"]; !ok {
+		t.Fatalf("expected newest day 2026-11-29 retained, got %v", salts)
+	}
+	if _, ok := salts["2026-11-20"]; ok {
+		t.Fatalf("expected oldest day 2026-11-20 pruned, got %v", salts)
+	}
+	offs, err := st2.LoadTailOffsets(t.Context())
+	if err != nil || offs["/tmp/access.log"].Offset != 512 || offs["/tmp/access.log"].Inode != 101 {
+		t.Fatalf("tail_offsets after reopen = (%+v, %v)", offs, err)
+	}
+}
+
+func TestStoreFailClosedArchiveLookupAndMissingParquet(t *testing.T) {
+	st, err := Open(t.Context(), filepath.Join(t.TempDir(), "stats.duckdb"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Date(2026, 11, 29, 18, 0, 0, 0, time.UTC)
+	oldTS := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	if err := st.AppendHTTPRequests([]HTTPRequestRow{
+		{Timestamp: oldTS, App: "alpha", Slot: "blue", Status: 200, DurationMS: 5, Method: "GET", Path: "/old", UAClass: "human", VisitorHash: "v1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	archiveDir := filepath.Join(t.TempDir(), "archive")
+	if n, err := st.ArchiveBefore(t.Context(), archiveDir, now.Add(-48*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("ArchiveBefore = (%d, %v), want (1, nil)", n, err)
+	}
+	st.SetArchiveDir(archiveDir)
+
+	// Remove the registered parquet file: BOTH QueryDashboard AND late catch-up ArchiveBefore must fail closed.
+	parquetPath := filepath.Join(archiveDir, "http_requests", "2026-11-26.parquet")
+	if err := os.Remove(parquetPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.QueryDashboard(t.Context(), Filter{Window: "7d"}, now); err == nil {
+		t.Fatal("expected QueryDashboard to fail closed when registered archive parquet is missing")
+	}
+
+	if err := st.AppendHTTPRequests([]HTTPRequestRow{
+		{Timestamp: oldTS.Add(time.Hour), App: "alpha", Slot: "blue", Status: 200, DurationMS: 6, Method: "GET", Path: "/late", UAClass: "human", VisitorHash: "v2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ArchiveBefore(t.Context(), archiveDir, now.Add(-48*time.Hour)); err == nil {
+		t.Fatal("expected ArchiveBefore to fail closed instead of overwriting missing registered archive with hot-only rows")
+	}
+	if _, statErr := os.Stat(parquetPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected missing archive NOT recreated with hot-only rows, stat err=%v", statErr)
+	}
+}
