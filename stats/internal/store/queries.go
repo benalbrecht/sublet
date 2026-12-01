@@ -121,11 +121,26 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 	since := now.Add(-winDur)
 
 	// Prune Parquet inputs to the requested [since, now] range (0 Parquet files for live 1h/24h windows).
-	httpSrc := s.tableSource(ctx, "http_requests", since, now)
-	deploysSrc := s.tableSource(ctx, "deploys", since, now)
-	allDeploysSrc := s.tableSource(ctx, "deploys", time.Time{}, time.Time{})
-	eventsSrc := s.tableSource(ctx, "app_events", since, now)
-	cgroupSrc := s.tableSource(ctx, "cgroup_samples", since, now)
+	httpSrc, err := s.tableSource(ctx, "http_requests", since, now)
+	if err != nil {
+		return nil, err
+	}
+	deploysSrc, err := s.tableSource(ctx, "deploys", since, now)
+	if err != nil {
+		return nil, err
+	}
+	allDeploysSrc, err := s.tableSource(ctx, "deploys", time.Time{}, time.Time{})
+	if err != nil {
+		return nil, err
+	}
+	eventsSrc, err := s.tableSource(ctx, "app_events", since, now)
+	if err != nil {
+		return nil, err
+	}
+	cgroupSrc, err := s.tableSource(ctx, "cgroup_samples", since, now)
+	if err != nil {
+		return nil, err
+	}
 
 	knownApps, err := s.queryKnownApps(ctx, httpSrc, allDeploysSrc, eventsSrc, cgroupSrc)
 	if err != nil {

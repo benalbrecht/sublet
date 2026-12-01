@@ -33,6 +33,8 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 RestrictNamespaces=true
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 
 TemporaryFileSystem=/srv:ro /etc:ro /var:ro /opt:ro /run:ro /mnt:ro /media:ro /sys/fs/cgroup:ro
 BindReadOnlyPaths=/var/lib/sublet/telemetry -/etc/ld.so.cache -/etc/localtime -/etc/resolv.conf -/etc/ssl

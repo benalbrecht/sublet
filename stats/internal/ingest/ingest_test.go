@@ -192,3 +192,313 @@ func TestPollCgroupsInjectiveUnitGrammar(t *testing.T) {
 		t.Fatalf("unexpected extracted apps: %+v", gotApps)
 	}
 }
+func TestClassifyUAUnknownAndDailyHasherRestartPersistence(t *testing.T) {
+	if got := classifyUA(""); got != "unknown" {
+		t.Fatalf("classifyUA(\"\") = %q, want unknown", got)
+	}
+	if got := classifyUA("   "); got != "unknown" {
+		t.Fatalf("classifyUA(whitespace) = %q, want unknown", got)
+	}
+	line := `{"StartUTC":"2026-11-29T17:00:00Z","RouterName":"app-demo@file","ServiceName":"app-demo-blue@file","DownstreamStatus":200,"Duration":1000000,"RequestMethod":"GET","RequestPath":"/","ClientHost":"203.0.113.5"}`
+	row, ok := ParseTraefikAccessLine(line, nil)
+	if !ok || row.UAClass != "unknown" {
+		t.Fatalf("empty UA row = (%+v, %v), want UAClass=unknown", row, ok)
+	}
+
+	// Verify DailyHasher salts survive Tailer/Store restart across UTC midnight boundaries.
+	telDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(telDir, "traefik"), 0o750)
+	accessPath := filepath.Join(telDir, "traefik", "access.log")
+	dbPath := filepath.Join(t.TempDir(), "stats.duckdb")
+
+	_ = os.WriteFile(accessPath, []byte(
+		`{"StartUTC":"2026-11-28T23:59:59Z","RouterName":"app-demo@file","ServiceName":"app-demo-blue@file","DownstreamStatus":200,"Duration":1000000,"RequestMethod":"GET","RequestPath":"/d1","ClientHost":"203.0.113.5","request_User-Agent":"Mozilla/5.0"}`+"\n"+
+			`{"StartUTC":"2026-11-29T00:00:01Z","RouterName":"app-demo@file","ServiceName":"app-demo-blue@file","DownstreamStatus":200,"Duration":1000000,"RequestMethod":"GET","RequestPath":"/d2","ClientHost":"203.0.113.5","request_User-Agent":"Mozilla/5.0"}`+"\n",
+	), 0o640)
+
+	st1, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1, err := NewTailer(t.Context(), telDir, st1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := t1.PollOnce(t.Context()); err != nil || !changed {
+		t.Fatalf("t1 PollOnce = (%v, %v)", changed, err)
+	}
+	d1HashBefore := t1.Hasher.Hash("203.0.113.5", time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC))
+	d2HashBefore := t1.Hasher.Hash("203.0.113.5", time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC))
+	if d1HashBefore == d2HashBefore {
+		t.Fatalf("expected distinct salts across UTC days, got %q", d1HashBefore)
+	}
+	if err := st1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen DB + Tailer and verify both days' hashes match identically.
+	st2, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	t2, err := NewTailer(t.Context(), telDir, st2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := t2.Hasher.Hash("203.0.113.5", time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)); got != d1HashBefore {
+		t.Fatalf("day1 hash changed across restart: got %q want %q", got, d1HashBefore)
+	}
+	if got := t2.Hasher.Hash("203.0.113.5", time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)); got != d2HashBefore {
+		t.Fatalf("day2 hash changed across restart: got %q want %q", got, d2HashBefore)
+	}
+}
+
+func TestTailerMultiChunkLogrotateDrainWithTrailingPartialLine(t *testing.T) {
+	telDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(telDir, "traefik"), 0o750)
+	accessPath := filepath.Join(telDir, "traefik", "access.log")
+
+	st, err := store.Open(t.Context(), ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	tailer, err := NewTailer(t.Context(), telDir, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed initial line so tailer records the original inode & offset.
+	lineTemplate := `{"StartUTC":"2026-11-29T17:50:00Z","RouterName":"app-demo@file","ServiceName":"app-demo-blue@file","DownstreamStatus":200,"Duration":1000000,"RequestMethod":"GET","RequestPath":"/p","ClientHost":"203.0.113.1","request_User-Agent":"Mozilla/5.0"}` + "\n"
+	if err := os.WriteFile(accessPath, []byte(lineTemplate), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := tailer.PollOnce(t.Context()); err != nil || !changed {
+		t.Fatalf("seed PollOnce = (%v, %v)", changed, err)
+	}
+	oldInode := tailer.offsets[accessPath].Inode
+
+	// Append > 4 MiB of complete lines PLUS an incomplete trailing line without '\n',
+	// then rotate access.log -> access.log.1 and create a new access.log with 3 fresh lines.
+	unreadLines := (maxTailBytesPerFileRun / len(lineTemplate)) + 500
+	var bigBuf strings.Builder
+	bigBuf.Grow(unreadLines*len(lineTemplate) + 64)
+	for range unreadLines {
+		bigBuf.WriteString(lineTemplate)
+	}
+	bigBuf.WriteString(`{"StartUTC":"2026-11-29T17:50:01Z","truncated_no_newline":true`)
+
+	f, err := os.OpenFile(accessPath, os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(bigBuf.String()); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	if err := os.Rename(accessPath, accessPath+".1"); err != nil {
+		t.Fatal(err)
+	}
+	const newFileLines = 3
+	if err := os.WriteFile(accessPath, []byte(strings.Repeat(lineTemplate, newFileLines)), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// Poll 1: hits the 4 MiB per-run budget on access.log.1; cursor MUST remain on oldInode.
+	changed, err := tailer.PollOnce(t.Context())
+	if err != nil || !changed {
+		t.Fatalf("drain chunk 1 PollOnce = (%v, %v)", changed, err)
+	}
+	if tailer.offsets[accessPath].Inode != oldInode {
+		t.Fatalf("expected cursor to stay on old inode %d while draining >4MiB .1, got %d", oldInode, tailer.offsets[accessPath].Inode)
+	}
+
+	// Poll 2: finishes draining .1 (ignoring the immutable partial trailing line without spinning),
+	// transitions cleanly to the new inode, and drains the 3 lines from the new access.log.
+	changed, err = tailer.PollOnce(t.Context())
+	if err != nil || !changed {
+		t.Fatalf("drain chunk 2 PollOnce = (%v, %v)", changed, err)
+	}
+	if tailer.offsets[accessPath].Inode == oldInode {
+		t.Fatalf("expected cursor to transition off old inode %d after finishing .1 with trailing partial line", oldInode)
+	}
+
+	// Poll 3: must be completely idle (no infinite loop on trailing partial line in .1).
+	changed, err = tailer.PollOnce(t.Context())
+	if err != nil || changed {
+		t.Fatalf("post-drain idle PollOnce = (%v, %v), want (false, nil)", changed, err)
+	}
+
+	wantTotal := int64(1 + unreadLines + newFileLines)
+	view, err := st.QueryDashboard(t.Context(), store.Filter{App: "demo", Window: "1h"}, time.Date(2026, 11, 29, 18, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Summary.TotalRequests != wantTotal {
+		t.Fatalf("TotalRequests = %d, want %d (zero loss across >4MiB rotation)", view.Summary.TotalRequests, wantTotal)
+	}
+}
+
+func TestTailerRollbackPreservesOffsetsAndCRIPartials(t *testing.T) {
+	telDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(telDir, "traefik"), 0o750)
+	_ = os.MkdirAll(filepath.Join(telDir, "apps", "demo"), 0o750)
+
+	st, err := store.Open(t.Context(), ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	tailer, err := NewTailer(t.Context(), telDir, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	accessPath := filepath.Join(telDir, "traefik", "access.log")
+	_ = os.WriteFile(accessPath, []byte(
+		`{"StartUTC":"2026-11-29T17:50:00Z","RouterName":"app-demo@file","ServiceName":"app-demo-blue@file","DownstreamStatus":200,"Duration":2000000,"RequestMethod":"GET","RequestPath":"/","ClientHost":"203.0.113.9","request_User-Agent":"Mozilla/5.0"}`+"\n",
+	), 0o640)
+	logPath := filepath.Join(telDir, "apps", "demo", "web-blue.log")
+	_ = os.WriteFile(logPath, []byte(
+		"2026-11-29T17:50:00Z stdout P {\"event\":\"split\",\n"+
+			"2026-11-29T17:50:00Z stdout F \"msg\":\"reassembled\"}\n"+
+			"2026-11-29T17:50:01Z stdout P {\"event\":\"pending\"\n",
+	), 0o640)
+
+	st.SetBeforeCommitHook(func() error { return os.ErrDeadlineExceeded })
+	if _, err := tailer.PollOnce(t.Context()); err == nil {
+		t.Fatal("expected PollOnce to fail on injected commit error")
+	}
+	if len(tailer.offsets) != 0 || len(tailer.partials) != 0 {
+		t.Fatalf("rollback must not advance in-memory state: offsets=%+v partials=%+v", tailer.offsets, tailer.partials)
+	}
+
+	// Retry cleanly: exact 1 http request, 1 completed CRI event, 1 buffered partial.
+	st.SetBeforeCommitHook(nil)
+	if changed, err := tailer.PollOnce(t.Context()); err != nil || !changed {
+		t.Fatalf("retry PollOnce = (%v, %v)", changed, err)
+	}
+	if !tailer.partials[logPath].HasPending() {
+		t.Fatal("expected trailing CRI P chunk buffered after commit")
+	}
+
+	// Complete the second CRI event on next write.
+	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("2026-11-29T17:50:01Z stdout F ,\"msg\":\"second\"}\n")
+	_ = f.Close()
+
+	if changed, err := tailer.PollOnce(t.Context()); err != nil || !changed {
+		t.Fatalf("second PollOnce = (%v, %v)", changed, err)
+	}
+	view, err := st.QueryDashboard(t.Context(), store.Filter{App: "demo", Window: "1h"}, time.Date(2026, 11, 29, 18, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Summary.TotalRequests != 1 || len(view.RecentEvents) != 2 {
+		t.Fatalf("unexpected counts after rollback+retry: requests=%d events=%d", view.Summary.TotalRequests, len(view.RecentEvents))
+	}
+}
+
+func TestParseK8sLargeJSONCRIReassemblyAndRecursiveRedaction(t *testing.T) {
+	bigMsg := strings.Repeat("x", 5000)
+	payload := `{"event":"auth.login","level":"WARN","message":"` + bigMsg + `","password":"p1","nested":{"api-key":"k1","API_KEY":"k2","deep":[{"access_token":"t1","Set-Cookie":"sid=abc","safe":"keepme"}]},"Authorization":"Bearer xyz","cookie":"c1","secret":"s1","token":"t2"}`
+	if len(payload) <= maxLogBodyLen {
+		t.Fatalf("test payload must exceed 4096 bytes, got %d", len(payload))
+	}
+
+	var asm K8sAssembler
+	part1 := payload[:2000]
+	part2 := payload[2000:4500]
+	part3 := payload[4500:]
+
+	if rows := asm.Push("demo", "web-blue", "2026-11-29T17:50:00Z stdout P "+part1); len(rows) != 0 {
+		t.Fatalf("P chunk 1 should not emit rows, got %d", len(rows))
+	}
+	if rows := asm.Push("demo", "web-blue", "2026-11-29T17:50:00Z stdout P "+part2); len(rows) != 0 {
+		t.Fatalf("P chunk 2 should not emit rows, got %d", len(rows))
+	}
+	rows := asm.Push("demo", "web-blue", "2026-11-29T17:50:00Z stdout F "+part3)
+	if len(rows) != 1 {
+		t.Fatalf("final F chunk emitted %d rows, want 1", len(rows))
+	}
+	row := rows[0]
+	if row.Event != "auth.login" || row.Level != "warn" {
+		t.Fatalf("JSON fields lost on >4KiB payload: event=%q level=%q", row.Event, row.Level)
+	}
+	if len(row.Message) != maxLogBodyLen {
+		t.Fatalf("Message len = %d, want truncated to %d", len(row.Message), maxLogBodyLen)
+	}
+	for _, secret := range []string{"p1", "k1", "k2", "t1", "sid=abc", "Bearer xyz", "c1", "s1", "t2"} {
+		if strings.Contains(row.Attrs, secret) {
+			t.Errorf("secret %q leaked into Attrs: %s", secret, row.Attrs)
+		}
+	}
+	if !strings.Contains(row.Attrs, "keepme") || !strings.Contains(row.Attrs, redactedValue) {
+		t.Fatalf("unexpected Attrs redaction result: %s", row.Attrs)
+	}
+
+	// Oversized serialized Attrs (>8 KiB) must be capped cleanly to valid JSON.
+	hugeAttrs := `{"event":"huge","msg":"ok","blob":"` + strings.Repeat("a", maxSerializedAttrsBytes+1000) + `"}`
+	hugeRow, ok := ParseK8sLogLine("demo", "web-blue", "2026-11-29T17:50:02Z stdout F "+hugeAttrs)
+	if !ok || hugeRow.Event != "huge" || hugeRow.Message != "ok" || hugeRow.Attrs != `{"_truncated":true}` {
+		t.Fatalf("oversized attrs handling failed: %+v (ok=%v)", hugeRow, ok)
+	}
+}
+
+func TestPropertyCRIChunkingAndRecursiveRedaction(t *testing.T) {
+	sensitiveKeys := []string{
+		"password", "Password", "SECRET", "token", "Authorization",
+		"api_key", "api-key", "apiKey", "access_token", "access-token",
+		"cookie", "set_cookie", "Set-Cookie",
+	}
+	for trial := range 150 {
+		secretVal := "SENSITIVE_VALUE_" + string(rune('A'+(trial%26))) + "_" + strings.Repeat("Z", (trial%7)+3)
+		keyA := sensitiveKeys[trial%len(sensitiveKeys)]
+		keyB := sensitiveKeys[(trial*3+1)%len(sensitiveKeys)]
+		keyC := sensitiveKeys[(trial*5+2)%len(sensitiveKeys)]
+		msgLen := (trial * 73) % 6000
+		msg := strings.Repeat("m", msgLen)
+
+		rawJSON := `{"event":"ev.` + string(rune('a'+(trial%26))) + `","level":"INFO","msg":"` + msg + `","` + keyA + `":"` + secretVal + `","nested":{"` + keyB + `":"` + secretVal + `","items":[{"` + keyC + `":"` + secretVal + `","ok":true}]}}`
+
+		// Split rawJSON into 1..6 CRI P chunks + terminating F chunk.
+		nChunks := (trial % 6) + 1
+		var asm K8sAssembler
+		var emitted []store.AppEventRow
+		step := max(1, len(rawJSON)/nChunks)
+		pos := 0
+		for pos < len(rawJSON) {
+			end := min(len(rawJSON), pos+step)
+			tag := "P"
+			if end == len(rawJSON) {
+				tag = "F"
+			}
+			emitted = append(emitted, asm.Push("demo", "web-blue", "2026-11-29T17:50:00Z stdout "+tag+" "+rawJSON[pos:end])...)
+			pos = end
+		}
+		if len(emitted) != 1 {
+			t.Fatalf("trial %d: emitted %d rows, want 1", trial, len(emitted))
+		}
+		got := emitted[0]
+		if got.Event != "ev."+string(rune('a'+(trial%26))) {
+			t.Fatalf("trial %d: Event = %q", trial, got.Event)
+		}
+		if len(got.Message) > maxLogBodyLen || !utf8.ValidString(got.Message) {
+			t.Fatalf("trial %d: invalid Message len=%d", trial, len(got.Message))
+		}
+		if len(got.Attrs) > maxSerializedAttrsBytes {
+			t.Fatalf("trial %d: Attrs exceeded cap: %d", trial, len(got.Attrs))
+		}
+		if strings.Contains(got.Attrs, secretVal) || strings.Contains(got.Message, secretVal) {
+			t.Fatalf("trial %d: secret leaked! attrs=%s", trial, got.Attrs)
+		}
+	}
+}

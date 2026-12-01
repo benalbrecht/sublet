@@ -20,61 +20,77 @@ const (
 	maxTailBytesPerFileRun = 4 * 1024 * 1024
 )
 
-// pendingBatch holds parsed rows and tentative file offsets read in Phase 1.
-// Offsets are ONLY committed to DuckDB after all Append* calls succeed in Phase 2,
-// making silent data loss on append failure structurally impossible.
+// pendingBatch holds parsed rows, tentative file offsets, and tentative CRI partial buffers
+// read in Phase 1. All rows, offsets, and salts are committed atomically in a single DuckDB
+// transaction in Phase 2, and in-memory cursors advance only after Commit() succeeds.
 type pendingBatch struct {
 	httpRows   []store.HTTPRequestRow
 	deployRows []store.DeployRow
 	appRows    []store.AppEventRow
 	offsets    []store.TailOffset
+	partials   map[string]*K8sAssembler
 }
 
 // Tailer incrementally tails Traefik access logs, deploys.jsonl, and Podman k8s-file
 // container logs into DuckDB using persisted (path, inode, offset) cursors so logrotate
-// and conmon max-size rollovers never lose track or re-ingest duplicates.
+// and conmon max-size rollovers never lose unread lines or re-ingest duplicates.
 type Tailer struct {
 	TelemetryDir string
 	Store        *store.Store
 	Hasher       *DailyHasher
 	offsets      map[string]store.TailOffset
+	partials     map[string]*K8sAssembler
 }
 
-// NewTailer creates a Tailer and loads persisted offsets from st.
+// NewTailer creates a Tailer and loads persisted file offsets and daily visitor salts from st.
 func NewTailer(ctx context.Context, telemetryDir string, st *store.Store) (*Tailer, error) {
 	offsets, err := st.LoadTailOffsets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	salts, err := st.LoadDailySalts(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return &Tailer{
 		TelemetryDir: telemetryDir,
 		Store:        st,
-		Hasher:       &DailyHasher{},
+		Hasher:       NewDailyHasher(salts),
 		offsets:      offsets,
+		partials:     make(map[string]*K8sAssembler),
 	}, nil
 }
 
-// PollOnce reads bounded newly appended lines across telemetry files, flushes micro-batches
-// via DuckDB's Appender, and commits updated file offsets ONLY after all appends succeed.
+// PollOnce reads bounded newly appended lines across telemetry files and commits rows,
+// daily visitor salts, and updated file offsets atomically in one DuckDB transaction.
 func (t *Tailer) PollOnce(ctx context.Context) (bool, error) {
 	batch := t.readPending()
+	salts := t.Hasher.PendingSalts()
 
-	if err := t.Store.AppendHTTPRequests(batch.httpRows); err != nil {
-		return false, err
-	}
-	if err := t.Store.AppendDeploys(batch.deployRows); err != nil {
-		return false, err
-	}
-	if err := t.Store.AppendAppEvents(batch.appRows); err != nil {
+	if err := t.Store.IngestBatch(ctx, store.IngestBatch{
+		HTTPRequests: batch.httpRows,
+		Deploys:      batch.deployRows,
+		AppEvents:    batch.appRows,
+		Offsets:      batch.offsets,
+		DailySalts:   salts,
+		SaltKeepDays: maxSaltDays,
+	}); err != nil {
 		return false, err
 	}
 
-	// Commit tentative offsets only after every DuckDB append flush succeeded.
+	// Commit in-memory cursors and partial CRI buffers only after the DuckDB transaction committed.
 	for _, off := range batch.offsets {
 		t.offsets[off.Path] = off
-		if err := t.Store.SaveTailOffset(ctx, off.Path, off.Inode, off.Offset); err != nil {
-			return false, err
+	}
+	for path, asm := range batch.partials {
+		if asm.HasPending() {
+			t.partials[path] = asm
+		} else {
+			delete(t.partials, path)
 		}
+	}
+	if len(salts) > 0 {
+		t.Hasher.MarkPersisted()
 	}
 
 	changed := len(batch.httpRows) > 0 || len(batch.deployRows) > 0 || len(batch.appRows) > 0
@@ -82,7 +98,9 @@ func (t *Tailer) PollOnce(ctx context.Context) (bool, error) {
 }
 
 func (t *Tailer) readPending() pendingBatch {
-	var batch pendingBatch
+	batch := pendingBatch{
+		partials: make(map[string]*K8sAssembler),
+	}
 
 	// 1. Traefik JSON access log.
 	accessPath := filepath.Join(t.TelemetryDir, "traefik", "access.log")
@@ -146,17 +164,18 @@ func (t *Tailer) readAppLogDir(appsRoot, appName string, batch *pendingBatch) {
 		if !ok {
 			continue
 		}
+		asm := t.partials[fullPath].Clone()
 		for _, line := range lines {
-			if row, valid := ParseK8sLogLine(appName, role, line); valid {
-				batch.appRows = append(batch.appRows, row)
-			}
+			batch.appRows = append(batch.appRows, asm.Push(appName, role, line)...)
 		}
+		batch.partials[fullPath] = asm
 		batch.offsets = append(batch.offsets, off)
 	}
 }
 
-// readBoundedLines reads up to maxTailBytesPerFileRun bytes of newline-terminated lines from path,
-// capping individual line storage to maxTailLineBytes so a huge line can never OOM sublet-stats.
+// readBoundedLines reads up to maxTailBytesPerFileRun bytes of newline-terminated lines from
+// path, transparently draining rotated predecessor <path>.1 across multiple polls whenever
+// logrotate swaps the inode before all bytes of the old inode were read.
 // Does NOT mutate t.offsets or persist to DuckDB.
 func (t *Tailer) readBoundedLines(path string) ([]string, store.TailOffset, bool) {
 	fi, err := os.Stat(path)
@@ -170,38 +189,90 @@ func (t *Tailer) readBoundedLines(path string) ([]string, store.TailOffset, bool
 	if !ok {
 		return nil, store.TailOffset{}, false
 	}
-	inode := stat.Ino
-	size := fi.Size()
+	curInode := stat.Ino
+	curSize := fi.Size()
 
 	prev := t.offsets[path]
+
+	// Rotation detected: drain unread tail of <path>.1 while its inode still matches prev.Inode.
+	if prev.Inode != 0 && prev.Inode != curInode {
+		var lines []string
+		budget := int64(maxTailBytesPerFileRun)
+
+		rotatedPath := path + ".1"
+		if rotFI, err := os.Stat(rotatedPath); err == nil {
+			if rotStat, ok := rotFI.Sys().(*syscall.Stat_t); ok && rotStat.Ino == prev.Inode && rotFI.Size() > prev.Offset {
+				rotLines, newRotOffset, rotBytesRead, readErr := readFileChunk(rotatedPath, prev.Offset, budget)
+				if readErr == nil {
+					lines = append(lines, rotLines...)
+					if rotBytesRead >= budget {
+						// Still hitting the per-run byte cap on <path>.1: keep cursor on prev.Inode
+						// so the next poll drains the remainder without skipping or duplicating.
+						return lines, store.TailOffset{
+							Path:   path,
+							Inode:  prev.Inode,
+							Offset: newRotOffset,
+						}, true
+					}
+					// Finished draining <path>.1 (reached EOF or an immutable trailing partial line
+					// without '\n'): transition to the new inode at offset 0 with remaining budget.
+					budget -= rotBytesRead
+				}
+			}
+		}
+
+		var newCurOffset int64
+		if curSize > 0 && budget > 0 {
+			curLines, off, _, readErr := readFileChunk(path, 0, budget)
+			if readErr == nil {
+				lines = append(lines, curLines...)
+				newCurOffset = off
+			}
+		}
+		return lines, store.TailOffset{
+			Path:   path,
+			Inode:  curInode,
+			Offset: newCurOffset,
+		}, true
+	}
+
 	offset := prev.Offset
-	// Reset offset cleanly when rotated (new inode) or truncated in place (size < offset).
-	if prev.Inode != inode || size < offset {
+	// Reset offset cleanly when truncated in place (size < offset) or on initial observation.
+	if prev.Inode != curInode || curSize < offset {
 		offset = 0
 	}
-	if size == offset {
+	if curSize == offset {
 		return nil, store.TailOffset{}, false
 	}
 
-	f, err := os.Open(path)
+	lines, newOffset, _, err := readFileChunk(path, offset, maxTailBytesPerFileRun)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			slog.Warn("open telemetry file failed", "path", path, "err", err)
+			slog.Warn("read telemetry file failed", "path", path, "err", err)
 		}
 		return nil, store.TailOffset{}, false
+	}
+
+	if newOffset == prev.Offset && curInode == prev.Inode {
+		return nil, store.TailOffset{}, false
+	}
+	return lines, store.TailOffset{Path: path, Inode: curInode, Offset: newOffset}, true
+}
+
+func readFileChunk(path string, offset, maxBytes int64) (lines []string, newOffset, bytesRead int64, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, offset, 0, err
 	}
 	defer func() { _ = f.Close() }()
 
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return nil, store.TailOffset{}, false
+		return nil, offset, 0, err
 	}
 
 	reader := bufio.NewReaderSize(f, 64*1024)
-	var lines []string
-	newOffset := offset
-	var bytesRead int64
-
-	for bytesRead < maxTailBytesPerFileRun {
+	newOffset = offset
+	for bytesRead < maxBytes {
 		line, rawLen, complete := readBoundedLine(reader, maxTailLineBytes)
 		if !complete {
 			// Stop before partial trailing line so we pick it up complete on the next tick.
@@ -214,11 +285,7 @@ func (t *Tailer) readBoundedLines(path string) ([]string, store.TailOffset, bool
 			lines = append(lines, trimmed)
 		}
 	}
-
-	if newOffset == prev.Offset && inode == prev.Inode {
-		return nil, store.TailOffset{}, false
-	}
-	return lines, store.TailOffset{Path: path, Inode: inode, Offset: newOffset}, true
+	return lines, newOffset, bytesRead, nil
 }
 
 // readBoundedLine reads one '\n'-terminated line from r, keeping at most maxBytes of text

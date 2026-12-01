@@ -478,3 +478,63 @@ func TestDebArchiveBuildAndInspect(t *testing.T) {
 		})
 	}
 }
+func TestTraefikConfigKeepsAnalyticsHeaders(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), "packaging", "traefik", "traefik.yml"))
+	if err != nil {
+		t.Fatalf("read traefik.yml: %v", err)
+	}
+	var cfg struct {
+		AccessLog struct {
+			Format string `yaml:"format"`
+			Fields struct {
+				Headers struct {
+					DefaultMode string            `yaml:"defaultMode"`
+					Names       map[string]string `yaml:"names"`
+				} `yaml:"headers"`
+			} `yaml:"fields"`
+		} `yaml:"accessLog"`
+	}
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		t.Fatalf("unmarshal traefik.yml: %v", err)
+	}
+	if cfg.AccessLog.Format != "json" {
+		t.Fatalf("accessLog.format = %q, want json", cfg.AccessLog.Format)
+	}
+	if cfg.AccessLog.Fields.Headers.DefaultMode != "drop" {
+		t.Fatalf("accessLog.fields.headers.defaultMode = %q, want drop", cfg.AccessLog.Fields.Headers.DefaultMode)
+	}
+	for _, hdr := range []string{"User-Agent", "Referer"} {
+		if got := cfg.AccessLog.Fields.Headers.Names[hdr]; got != "keep" {
+			t.Errorf("accessLog.fields.headers.names[%q] = %q, want keep", hdr, got)
+		}
+	}
+}
+
+func TestStatsServiceSeccompAndPostinstallDropIn(t *testing.T) {
+	root := repoRoot(t)
+	unitRaw, err := os.ReadFile(filepath.Join(root, "packaging", "systemd", "sublet-stats.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := string(unitRaw)
+	for _, want := range []string{
+		"SystemCallFilter=@system-service",
+		"SystemCallErrorNumber=EPERM",
+	} {
+		if !strings.Contains(unit, want) {
+			t.Errorf("sublet-stats.service missing %q", want)
+		}
+	}
+
+	postRaw, err := os.ReadFile(filepath.Join(root, "packaging", "scripts", "postinstall.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := string(postRaw)
+	if !strings.Contains(post, "/etc/systemd/system/sublet-stats.service.d/runtime-uid.conf") {
+		t.Error("postinstall.sh missing sublet-stats runtime-uid.conf drop-in sync")
+	}
+	if !strings.Contains(post, "try-restart sublet-stats.service") {
+		t.Error("postinstall.sh missing systemctl try-restart sublet-stats.service")
+	}
+}

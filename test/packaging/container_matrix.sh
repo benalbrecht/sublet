@@ -202,12 +202,19 @@ case "$scenario" in
     rm -f /etc/nftables.conf /etc/subuid /etc/subgid
     apt_install_debs /debs/sublet_0.1.0_*.deb
     assert_base_install 0.1.0 65536000
-    # Also test companion .debs if built.
-    for extra in /debs/sublet-traefik_*.deb /debs/sublet-stats_*.deb; do
-      if [ -f "$extra" ]; then
-        apt_install_debs "$extra"
-      fi
-    done
+    # Also test companion .debs if built, including verifying postinstall.sh creates
+    # sublet-stats's runtime-uid.conf drop-in even if sublet-stats was unpacked before sublet.
+    if [ -f /debs/sublet-traefik_*.deb ]; then
+      apt_install_debs /debs/sublet-traefik_*.deb
+    fi
+    if [ -f /debs/sublet-stats_*.deb ]; then
+      apt_install_debs /debs/sublet-stats_*.deb
+      rm -f /etc/systemd/system/sublet-stats.service.d/runtime-uid.conf
+      dpkg-reconfigure sublet >/dev/null 2>&1 || /var/lib/dpkg/info/sublet.postinst configure
+      rt_uid="$(id -u sublet-runtime)"
+      grep -Fq "Environment=SUBLET_RUNTIME_UID=${rt_uid}" /etc/systemd/system/sublet-stats.service.d/runtime-uid.conf
+      grep -Fq "BindReadOnlyPaths=-/sys/fs/cgroup/user.slice/user-${rt_uid}.slice" /etc/systemd/system/sublet-stats.service.d/runtime-uid.conf
+    fi
     ;;
 
   crowded-host)

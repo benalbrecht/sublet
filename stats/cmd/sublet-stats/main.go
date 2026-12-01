@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -95,6 +98,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("init tailer %q: %w", *telemetryDir, err)
 	}
 
+	if !isLoopbackListenAddr(*listenAddr) {
+		slog.Warn("sublet-stats listening on non-loopback address; HTTP UI/API has no built-in authentication", "listen", *listenAddr)
+	}
+
 	resolvedCgroup := resolveCgroupDir(*cgroupDir, *runtimeUID)
 	slog.Info("starting sublet-stats",
 		"version", version,
@@ -111,7 +118,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	if resolvedCgroup != "" {
 		if rows := ingest.PollCgroups(resolvedCgroup, time.Now()); len(rows) > 0 {
-			if err := st.AppendCgroupSamples(rows); err != nil {
+			if err := st.IngestBatch(ctx, store.IngestBatch{CgroupSamples: rows}); err != nil {
 				slog.Warn("initial cgroup append error", "err", err)
 			}
 		}
@@ -184,7 +191,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 					if len(rows) == 0 {
 						continue
 					}
-					if err := st.AppendCgroupSamples(rows); err != nil {
+					if err := st.IngestBatch(loopCtx, store.IngestBatch{CgroupSamples: rows}); err != nil {
 						slog.Warn("cgroup append failed", "err", err)
 						continue
 					}
@@ -247,6 +254,18 @@ func resolveCgroupDir(explicit string, runtimeUID int) string {
 		return matches[0]
 	}
 	return ""
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
 }
 
 func envInt(key string, fallback int) int {

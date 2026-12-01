@@ -24,7 +24,7 @@ type HTTPRequestRow struct {
 	Method      string
 	Path        string
 	Referrer    string
-	UAClass     string // "human" or "bot"
+	UAClass     string // "human", "bot", or "unknown"
 	VisitorHash string // daily-salted hash of client IP (never raw IP)
 }
 
@@ -74,13 +74,32 @@ type TailOffset struct {
 	Offset int64
 }
 
+// DailySalt persists a UTC-day visitor hashing salt across restarts.
+type DailySalt struct {
+	Day  string
+	Salt [16]byte
+}
+
+// IngestBatch bundles all rows, file tail offsets, and active daily salts to commit
+// atomically in a single DuckDB transaction.
+type IngestBatch struct {
+	HTTPRequests  []HTTPRequestRow
+	Deploys       []DeployRow
+	AppEvents     []AppEventRow
+	CgroupSamples []CgroupSampleRow
+	Offsets       []TailOffset
+	DailySalts    []DailySalt
+	SaltKeepDays  int // when > 0, prune daily_salts older than the newest SaltKeepDays days
+}
+
 // Store owns the single-writer DuckDB database handle for sublet-stats.
 type Store struct {
-	mu         sync.RWMutex
-	connector  *duckdb.Connector
-	db         *sql.DB
-	writeConn  driver.Conn
-	archiveDir string
+	mu               sync.RWMutex
+	connector        *duckdb.Connector
+	db               *sql.DB
+	writeConn        driver.Conn
+	archiveDir       string
+	beforeCommitHook func() error // test-only fault injection hook before tx.Commit()
 }
 
 // SetArchiveDir configures the root directory containing archived UTC-day Parquet files
@@ -97,9 +116,9 @@ func (s *Store) SetArchiveDir(dir string) {
 // Because archived_days is updated in the same transaction as DELETE from hot,
 // uncommitted Parquet files left by a mid-archive crash are never double-counted,
 // and live 1h/24h queries incur zero Parquet I/O. Caller must hold s.mu.RLock.
-func (s *Store) tableSource(ctx context.Context, tbl string, since, until time.Time) string {
+func (s *Store) tableSource(ctx context.Context, tbl string, since, until time.Time) (string, error) {
 	if s.archiveDir == "" {
-		return tbl
+		return tbl, nil
 	}
 	var (
 		rows *sql.Rows
@@ -113,7 +132,7 @@ func (s *Store) tableSource(ctx context.Context, tbl string, since, until time.T
 		rows, err = s.db.QueryContext(ctx, `SELECT day FROM archived_days WHERE tbl = ? AND day >= ? AND day <= ? ORDER BY day`, tbl, sinceDay, untilDay)
 	}
 	if err != nil {
-		return tbl
+		return "", fmt.Errorf("query archived_days for %s: %w", tbl, err)
 	}
 	defer rows.Close()
 
@@ -121,18 +140,30 @@ func (s *Store) tableSource(ctx context.Context, tbl string, since, until time.T
 	for rows.Next() {
 		var day string
 		if err := rows.Scan(&day); err != nil {
-			continue
+			return "", fmt.Errorf("scan archived_days for %s: %w", tbl, err)
 		}
 		p := filepath.Join(s.archiveDir, tbl, day+".parquet")
-		if _, err := os.Stat(p); err == nil {
-			escaped := strings.ReplaceAll(p, "'", "''")
-			files = append(files, "'"+escaped+"'")
+		if _, err := os.Stat(p); err != nil {
+			return "", fmt.Errorf("archived parquet %s unavailable for %s/%s: %w", p, tbl, day, err)
 		}
+		escaped := strings.ReplaceAll(p, "'", "''")
+		files = append(files, "'"+escaped+"'")
 	}
-	if rows.Err() != nil || len(files) == 0 {
-		return tbl
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("iterate archived_days for %s: %w", tbl, err)
 	}
-	return fmt.Sprintf("(SELECT * FROM %s UNION ALL SELECT * FROM read_parquet([%s], union_by_name = true))", tbl, strings.Join(files, ", "))
+	if len(files) == 0 {
+		return tbl, nil
+	}
+	return fmt.Sprintf("(SELECT * FROM %s UNION ALL SELECT * FROM read_parquet([%s], union_by_name = true))", tbl, strings.Join(files, ", ")), nil
+}
+
+// SetBeforeCommitHook installs a test-only callback invoked inside IngestBatch
+// after all appender flushes and metadata upserts, immediately before tx.Commit().
+func (s *Store) SetBeforeCommitHook(fn func() error) {
+	s.mu.Lock()
+	s.beforeCommitHook = fn
+	s.mu.Unlock()
 }
 
 // Open opens (or creates) a DuckDB database at dbPath (or ":memory:" for tests)
@@ -254,6 +285,10 @@ func (s *Store) initSchema(ctx context.Context) error {
 			day VARCHAR NOT NULL,
 			PRIMARY KEY (tbl, day)
 		)`,
+		`CREATE TABLE IF NOT EXISTS daily_salts (
+			day VARCHAR PRIMARY KEY,
+			salt BLOB NOT NULL
+		)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -263,105 +298,251 @@ func (s *Store) initSchema(ctx context.Context) error {
 	return nil
 }
 
-// AppendHTTPRequests bulk-inserts HTTP access rows using DuckDB's Appender.
-func (s *Store) AppendHTTPRequests(rows []HTTPRequestRow) error {
-	if len(rows) == 0 {
+// IngestBatch atomically appends telemetry rows and upserts daily_salts and tail_offsets
+// in a single DuckDB transaction on s.writeConn. On any failure before Commit(), the
+// entire batch (rows, offsets, and salts) rolls back cleanly so retries never duplicate
+// rows or advance offsets past uncommitted data.
+func (s *Store) IngestBatch(ctx context.Context, batch IngestBatch) error {
+	if len(batch.HTTPRequests) == 0 && len(batch.Deploys) == 0 && len(batch.AppEvents) == 0 &&
+		len(batch.CgroupSamples) == 0 && len(batch.Offsets) == 0 && len(batch.DailySalts) == 0 {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	beginner, ok := s.writeConn.(driver.ConnBeginTx)
+	if !ok {
+		return fmt.Errorf("duckdb writeConn does not support BeginTx")
+	}
+	execer, ok := s.writeConn.(driver.ExecerContext)
+	if !ok {
+		return fmt.Errorf("duckdb writeConn does not support ExecContext")
+	}
+
+	tx, err := beginner.BeginTx(ctx, driver.TxOptions{})
+	if err != nil {
+		return fmt.Errorf("begin ingest tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	if err := s.appendHTTPRequestsLocked(batch.HTTPRequests); err != nil {
+		return err
+	}
+	if err := s.appendDeploysLocked(batch.Deploys); err != nil {
+		return err
+	}
+	if err := s.appendAppEventsLocked(batch.AppEvents); err != nil {
+		return err
+	}
+	if err := s.appendCgroupSamplesLocked(batch.CgroupSamples); err != nil {
+		return err
+	}
+	if err := upsertDailySaltsOnConn(ctx, execer, batch.DailySalts, batch.SaltKeepDays); err != nil {
+		return err
+	}
+	if err := upsertTailOffsetsOnConn(ctx, execer, batch.Offsets); err != nil {
+		return err
+	}
+	if s.beforeCommitHook != nil {
+		if err := s.beforeCommitHook(); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit ingest tx: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+func (s *Store) appendHTTPRequestsLocked(rows []HTTPRequestRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
 	app, err := duckdb.NewAppenderFromConn(s.writeConn, "", "http_requests")
 	if err != nil {
 		return fmt.Errorf("new http_requests appender: %w", err)
 	}
-	defer func() { _ = app.Close() }()
-
 	for _, r := range rows {
 		if err := app.AppendRow(
 			r.Timestamp.UTC(), r.App, r.Slot, r.Status, r.DurationMS,
 			r.Method, r.Path, r.Referrer, r.UAClass, r.VisitorHash,
 		); err != nil {
+			_ = app.Close()
 			return fmt.Errorf("append http_request: %w", err)
 		}
 	}
-	return app.Flush()
+	if err := app.Close(); err != nil {
+		return fmt.Errorf("close http_requests appender: %w", err)
+	}
+	return nil
 }
 
-// AppendDeploys bulk-inserts deploy wide events using DuckDB's Appender.
-func (s *Store) AppendDeploys(rows []DeployRow) error {
+func (s *Store) appendDeploysLocked(rows []DeployRow) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	app, err := duckdb.NewAppenderFromConn(s.writeConn, "", "deploys")
 	if err != nil {
 		return fmt.Errorf("new deploys appender: %w", err)
 	}
-	defer func() { _ = app.Close() }()
-
 	for _, r := range rows {
 		if err := app.AppendRow(
 			r.Timestamp.UTC(), r.Event, r.App, r.Image, r.GitSHA, r.Strategy,
 			r.SlotFrom, r.SlotTo, r.Result, r.ErrorStage,
 			r.DurationMS, r.HealthcheckMS, r.DrainMS,
 		); err != nil {
+			_ = app.Close()
 			return fmt.Errorf("append deploy: %w", err)
 		}
 	}
-	return app.Flush()
+	if err := app.Close(); err != nil {
+		return fmt.Errorf("close deploys appender: %w", err)
+	}
+	return nil
 }
 
-// AppendAppEvents bulk-inserts container wide events using DuckDB's Appender.
-func (s *Store) AppendAppEvents(rows []AppEventRow) error {
+func (s *Store) appendAppEventsLocked(rows []AppEventRow) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	app, err := duckdb.NewAppenderFromConn(s.writeConn, "", "app_events")
 	if err != nil {
 		return fmt.Errorf("new app_events appender: %w", err)
 	}
-	defer func() { _ = app.Close() }()
-
 	for _, r := range rows {
 		if err := app.AppendRow(
 			r.Timestamp.UTC(), r.App, r.Role, r.Stream,
 			r.Event, r.Level, r.Message, r.Attrs,
 		); err != nil {
+			_ = app.Close()
 			return fmt.Errorf("append app_event: %w", err)
 		}
 	}
-	return app.Flush()
+	if err := app.Close(); err != nil {
+		return fmt.Errorf("close app_events appender: %w", err)
+	}
+	return nil
 }
 
-// AppendCgroupSamples bulk-inserts cgroup v2 resource samples using DuckDB's Appender.
-func (s *Store) AppendCgroupSamples(rows []CgroupSampleRow) error {
+func (s *Store) appendCgroupSamplesLocked(rows []CgroupSampleRow) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	app, err := duckdb.NewAppenderFromConn(s.writeConn, "", "cgroup_samples")
 	if err != nil {
 		return fmt.Errorf("new cgroup_samples appender: %w", err)
 	}
-	defer func() { _ = app.Close() }()
-
 	for _, r := range rows {
 		if err := app.AppendRow(
 			r.Timestamp.UTC(), r.App, r.Service,
 			r.MemoryBytes, r.CPUUsageUsec, r.OOMKills,
 		); err != nil {
+			_ = app.Close()
 			return fmt.Errorf("append cgroup_sample: %w", err)
 		}
 	}
-	return app.Flush()
+	if err := app.Close(); err != nil {
+		return fmt.Errorf("close cgroup_samples appender: %w", err)
+	}
+	return nil
+}
+
+func upsertDailySaltsOnConn(ctx context.Context, execer driver.ExecerContext, salts []DailySalt, keepDays int) error {
+	for _, ds := range salts {
+		if _, err := execer.ExecContext(
+			ctx,
+			`INSERT OR REPLACE INTO daily_salts (day, salt) VALUES (?, ?)`,
+			[]driver.NamedValue{
+				{Ordinal: 1, Value: ds.Day},
+				{Ordinal: 2, Value: append([]byte(nil), ds.Salt[:]...)},
+			},
+		); err != nil {
+			return fmt.Errorf("upsert daily_salt %s: %w", ds.Day, err)
+		}
+	}
+	if keepDays > 0 && len(salts) > 0 {
+		if _, err := execer.ExecContext(
+			ctx,
+			`DELETE FROM daily_salts WHERE day NOT IN (SELECT day FROM daily_salts ORDER BY day DESC LIMIT ?)`,
+			[]driver.NamedValue{{Ordinal: 1, Value: int64(keepDays)}},
+		); err != nil {
+			return fmt.Errorf("prune daily_salts: %w", err)
+		}
+	}
+	return nil
+}
+
+func upsertTailOffsetsOnConn(ctx context.Context, execer driver.ExecerContext, offsets []TailOffset) error {
+	for _, off := range offsets {
+		if _, err := execer.ExecContext(
+			ctx,
+			`INSERT OR REPLACE INTO tail_offsets (path, inode, file_offset) VALUES (?, CAST(? AS UBIGINT), ?)`,
+			[]driver.NamedValue{
+				{Ordinal: 1, Value: off.Path},
+				{Ordinal: 2, Value: fmt.Sprintf("%d", off.Inode)},
+				{Ordinal: 3, Value: off.Offset},
+			},
+		); err != nil {
+			return fmt.Errorf("upsert tail_offset %s: %w", off.Path, err)
+		}
+	}
+	return nil
+}
+
+// LoadDailySalts loads all persisted UTC-day visitor salts from DuckDB.
+func (s *Store) LoadDailySalts(ctx context.Context) (map[string][16]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rows, err := s.db.QueryContext(ctx, `SELECT day, salt FROM daily_salts`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := map[string][16]byte{}
+	for rows.Next() {
+		var (
+			day string
+			raw []byte
+		)
+		if err := rows.Scan(&day, &raw); err != nil {
+			return nil, err
+		}
+		if len(raw) != 16 {
+			continue
+		}
+		var salt [16]byte
+		copy(salt[:], raw)
+		out[day] = salt
+	}
+	return out, rows.Err()
+}
+
+// AppendHTTPRequests bulk-inserts HTTP access rows using DuckDB's Appender.
+func (s *Store) AppendHTTPRequests(rows []HTTPRequestRow) error {
+	return s.IngestBatch(context.Background(), IngestBatch{HTTPRequests: rows})
+}
+
+// AppendDeploys bulk-inserts deploy wide events using DuckDB's Appender.
+func (s *Store) AppendDeploys(rows []DeployRow) error {
+	return s.IngestBatch(context.Background(), IngestBatch{Deploys: rows})
+}
+
+// AppendAppEvents bulk-inserts container wide events using DuckDB's Appender.
+func (s *Store) AppendAppEvents(rows []AppEventRow) error {
+	return s.IngestBatch(context.Background(), IngestBatch{AppEvents: rows})
+}
+
+// AppendCgroupSamples bulk-inserts cgroup v2 resource samples using DuckDB's Appender.
+func (s *Store) AppendCgroupSamples(rows []CgroupSampleRow) error {
+	return s.IngestBatch(context.Background(), IngestBatch{CgroupSamples: rows})
 }
 
 // LoadTailOffsets loads all persisted file-tailer offsets.
@@ -501,19 +682,23 @@ func (s *Store) exportDayParquet(ctx context.Context, tbl, dayStr string, daySta
 	startLit := dayStart.Format("2006-01-02 15:04:05")
 	endLit := dayEnd.Format("2006-01-02 15:04:05")
 
-	// Check if this day was already committed (late catch-up logs): merge to prevent data loss.
+	// Check if this day was already committed (late catch-up logs): fail closed on lookup
+	// or stat errors rather than overwriting an existing Parquet file with hot-only rows.
 	var alreadyRegistered int
-	_ = s.db.QueryRowContext(ctx, `SELECT count(*) FROM archived_days WHERE tbl = ? AND day = ?`, tbl, dayStr).Scan(&alreadyRegistered)
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM archived_days WHERE tbl = ? AND day = ?`, tbl, dayStr).Scan(&alreadyRegistered); err != nil {
+		return fmt.Errorf("check archived_days %s/%s: %w", tbl, dayStr, err)
+	}
 
 	var copySQL string
 	if alreadyRegistered > 0 {
-		if _, statErr := os.Stat(outFile); statErr == nil {
-			escOut := strings.ReplaceAll(outFile, "'", "''")
-			copySQL = fmt.Sprintf(
-				`COPY (SELECT * FROM %s WHERE ts >= TIMESTAMP '%s' AND ts < TIMESTAMP '%s' UNION ALL SELECT * FROM read_parquet('%s', union_by_name = true)) TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD)`,
-				tbl, startLit, endLit, escOut, escTmp,
-			)
+		if _, statErr := os.Stat(outFile); statErr != nil {
+			return fmt.Errorf("existing archive %s unavailable for merge on %s/%s: %w", outFile, tbl, dayStr, statErr)
 		}
+		escOut := strings.ReplaceAll(outFile, "'", "''")
+		copySQL = fmt.Sprintf(
+			`COPY (SELECT * FROM %s WHERE ts >= TIMESTAMP '%s' AND ts < TIMESTAMP '%s' UNION ALL SELECT * FROM read_parquet('%s', union_by_name = true)) TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD)`,
+			tbl, startLit, endLit, escOut, escTmp,
+		)
 	}
 	if copySQL == "" {
 		copySQL = fmt.Sprintf(
