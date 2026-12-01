@@ -163,10 +163,11 @@ type soakEnv struct {
 	soakApps  []string
 	wsApp     string
 
-	mu            sync.Mutex
-	actions       []string
-	hasSentinels  atomic.Bool // true once any SOAK_SENTINEL_* secret has been set
-	failures      []failureRecord
+	mu                sync.Mutex
+	actions           []string
+	hasSentinels      atomic.Bool // true once any SOAK_SENTINEL_* secret has been set
+	skipCleanupOnExit bool        // set by TestSoakRebootPrep so deployed apps survive into reboot
+	failures          []failureRecord
 	bundleCount   int
 	baselineMount int
 	metrics       soakMetrics
@@ -287,7 +288,9 @@ func newSoakEnv(t *testing.T, suite string, seed int64, soakApps []string, wsApp
 		wsApp:     wsApp,
 	}
 	t.Cleanup(func() {
-		env.forceCleanupAll()
+		if !env.skipCleanupOnExit {
+			env.forceCleanupAll()
+		}
 		if env.fixtures != nil && env.fixtures.srcDir != "" {
 			_ = os.RemoveAll(env.fixtures.srcDir)
 		}
