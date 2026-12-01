@@ -75,6 +75,11 @@ func nemesisRestartRuntimeUserManager(ctx context.Context, env *soakEnv, prober 
 		env.recordFailure(batch, "nemesis_usermgr_recover", "wsApp %s did not recover after %s restart: %v", env.wsApp, svc, err)
 		return
 	}
+	for _, app := range prober.StrictApps() {
+		if err := waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 15*time.Second); err != nil {
+			env.recordFailure(batch, "nemesis_usermgr_recover", "strict app %s did not recover after %s restart: %v", app, svc, err)
+		}
+	}
 	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "diagnose", "--json", env.wsApp); err != nil {
 		env.recordFailure(batch, "nemesis_usermgr_diagnose", "sublet diagnose %s unhealthy after %s restart: %v (%s)", env.wsApp, svc, err, stderr)
 	}

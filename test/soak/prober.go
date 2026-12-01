@@ -11,8 +11,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,6 +69,12 @@ func (p *liveProber) SetStrictHTTP(app string, strict bool) {
 
 func (p *liveProber) SetTraefikPaused(paused bool) {
 	p.traefikPause.Store(paused)
+}
+
+func (p *liveProber) StrictApps() []string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return slices.Sorted(maps.Keys(p.strictApps))
 }
 
 func (p *liveProber) Start(parent context.Context, apps []string, wsApp string) {

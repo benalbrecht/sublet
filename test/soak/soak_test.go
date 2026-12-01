@@ -239,7 +239,7 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 		if err == nil {
 			tc.Errorf("faulty deploy (%s) for %s unexpectedly succeeded", fault, app)
 		}
-		if strat == "recreate" && !autoRollback && m.active[app] && fault == "healthcheck" {
+		if strat == "recreate" && !autoRollback && m.active[app] && (fault == "healthcheck" || fault == "release") {
 			m.stopped[app] = false
 			m.failed[app] = true
 			if m.prober != nil {
@@ -862,7 +862,7 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 		if err == nil {
 			env.recordFailure(batch, "fault_deploy_succeeded", "faulty deploy (%s) on %s unexpectedly succeeded", fault, app)
 		}
-		if strat == "recreate" && !autoRollback && st.deployed && fault == "healthcheck" {
+		if strat == "recreate" && !autoRollback && st.deployed && (fault == "healthcheck" || fault == "release") {
 			st.stopped = false
 			st.failed = true
 			prober.SetStrictHTTP(app, false)
@@ -1146,6 +1146,11 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		}
 		if err := waitTraefikStatus(ctx, env.wsApp+".sublet.test", http.StatusOK, 8*time.Second); err != nil {
 			env.recordFailure(batch, "nemesis_traefik_recover", "Traefik did not recover wsApp route after restart: %v", err)
+		}
+		for _, strictApp := range prober.StrictApps() {
+			if err := waitTraefikStatus(ctx, strictApp+".sublet.test", http.StatusOK, 8*time.Second); err != nil {
+				env.recordFailure(batch, "nemesis_traefik_recover", "Traefik did not recover %s route after restart: %v", strictApp, err)
+			}
 		}
 		// Give WS prober one cycle before unpausing strict checks.
 		time.Sleep(250 * time.Millisecond)
