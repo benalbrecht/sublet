@@ -773,6 +773,116 @@ func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
 	}
 }
 
+// RuleNemesis injects deterministic, state-based faults into Hegel sequences so
+// Hegel can shrink container-kill, external-stop drift, daemon-reload, and egress-reload
+// regressions without wall-clock SIGKILL non-determinism.
+func (m *liveHegelSM) RuleNemesis(tc hegel.TestCase) {
+	kind := hegel.Draw(tc, hegel.SampledFrom([]string{"kill-ctr", "ext-stop", "daemon-reload", "reload-egress"}))
+	m.env.metrics.OpsTotal.Add(1)
+
+	switch kind {
+	case "kill-ctr":
+		app := hegel.Draw(tc, hegel.SampledFrom(m.apps))
+		st := m.states[app]
+		tc.Assume(st.deployed && !st.stopped && !st.failed)
+		m.env.metrics.HegelNemeses.Add(1)
+		m.env.metrics.NemesisKillCtr.Add(1)
+		if m.prober != nil {
+			m.prober.SetStrictHTTP(app, false)
+		}
+		m.env.logAction("hegel[r%d]: nemesis podman kill web container for %s", m.round, app)
+		_, _, _ = m.env.runAs(m.ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u)
+			for c in $(podman ps -q --filter "name=app_%s_web"); do podman kill "$c" 2>/dev/null || true; done`, app))
+		if !st.maintenance {
+			wantBody := st.expectedBody()
+			if err := waitTraefikBody(m.ctx, app+".sublet.test", wantBody, 10*time.Second); err != nil {
+				tc.Errorf("hegel nemesis kill-ctr: %s did not revive with body %q: %v", app, wantBody, err)
+				return
+			}
+			if m.prober != nil {
+				m.prober.SetStrictHTTPBodies(app, wantBody)
+			}
+		} else if meta, ok, err := m.env.readMeta(m.ctx, app); err == nil && ok && meta.ActivePort() >= 18000 {
+			if err := waitDirectHealth(m.ctx, meta.ActivePort(), 10*time.Second); err != nil {
+				tc.Errorf("hegel nemesis kill-ctr: maintenance-mode %s did not revive: %v", app, err)
+			}
+		}
+
+	case "ext-stop":
+		app := hegel.Draw(tc, hegel.SampledFrom(m.apps))
+		st := m.states[app]
+		tc.Assume(st.deployed && !st.stopped && !st.failed)
+		meta, ok, err := m.env.readMeta(m.ctx, app)
+		if err != nil || !ok || meta.ActiveSlot == "" {
+			return
+		}
+		m.env.metrics.HegelNemeses.Add(1)
+		m.env.metrics.NemesisDriftCheck.Add(1)
+		if m.prober != nil {
+			m.prober.SetStrictHTTP(app, false)
+		}
+		svc := fmt.Sprintf("app_%s_web-%s.service", app, meta.ActiveSlot)
+		m.env.logAction("hegel[r%d]: nemesis external systemctl stop %s -> verify drift -> start", m.round, svc)
+		_, _, _ = m.env.runAs(m.ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user stop %q`, svc))
+
+		statusOut, _, sErr := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "status")
+		driftDetected := false
+		if sErr == nil {
+			for line := range strings.SplitSeq(statusOut, "\n") {
+				fields := strings.Fields(line)
+				if len(fields) >= 4 && fields[0] == app && strings.Contains(line, " !") {
+					driftDetected = true
+					break
+				}
+			}
+		}
+		if !driftDetected {
+			tc.Errorf("hegel nemesis ext-stop: sublet status did not flag `!` drift for %s:\n%s", svc, statusOut)
+		}
+		if _, stderr, startErr := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "start", app); startErr != nil {
+			tc.Errorf("hegel nemesis ext-stop: sublet start %s recovery failed: %v (%s)", app, startErr, stderr)
+			return
+		}
+		if !st.maintenance {
+			wantBody := st.expectedBody()
+			if err := checkTraefikBody(m.ctx, app+".sublet.test", wantBody); err != nil {
+				tc.Errorf("hegel nemesis ext-stop: post-start Traefik check for %s failed: %v", app, err)
+				return
+			}
+			if m.prober != nil {
+				m.prober.SetStrictHTTPBodies(app, wantBody)
+			}
+		}
+
+	case "daemon-reload":
+		m.env.metrics.HegelNemeses.Add(1)
+		m.env.metrics.NemesisReload.Add(1)
+		m.env.logAction("hegel[r%d]: nemesis systemctl --user daemon-reload", m.round)
+		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", "bash", "-c",
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user daemon-reload`); err != nil {
+			tc.Errorf("hegel nemesis daemon-reload failed: %v (%s)", err, stderr)
+		}
+
+	case "reload-egress":
+		out, _, err := m.env.runAs(m.ctx, "root", "", "systemctl", "is-active", "sublet-egress.service")
+		if err != nil || strings.TrimSpace(out) != "active" {
+			return
+		}
+		m.env.metrics.HegelNemeses.Add(1)
+		m.env.metrics.NemesisEgress.Add(1)
+		m.env.logAction("hegel[r%d]: nemesis systemctl reload sublet-egress.service", m.round)
+		if _, stderr, rErr := m.env.runAs(m.ctx, "root", "", "systemctl", "reload", "sublet-egress.service"); rErr != nil {
+			tc.Errorf("hegel nemesis reload sublet-egress.service failed: %v (%s)", rErr, stderr)
+			return
+		}
+		if stOut, _, sErr := m.env.runAs(m.ctx, "root", "", "systemctl", "is-active", "sublet-egress.service"); sErr != nil || strings.TrimSpace(stOut) != "active" {
+			tc.Errorf("hegel nemesis sublet-egress.service not active after reload: state=%q err=%v", strings.TrimSpace(stOut), sErr)
+		}
+	}
+}
+
 func (m *liveHegelSM) InvariantAppConsistency(tc hegel.TestCase) {
 	before := m.env.failureCount()
 	for _, app := range m.apps {
@@ -1003,6 +1113,7 @@ func TestSoakHegelLifecycle(t *testing.T) {
 			"addon_checks":     env.metrics.AddonChecks.Load(),
 			"worker_checks":    env.metrics.WorkerChecks.Load(),
 			"cron_checks":      env.metrics.CronChecks.Load(),
+			"hegel_nemeses":    env.metrics.HegelNemeses.Load(),
 			"isolation_checks": env.metrics.IsolationChecks.Load(),
 			"zero_leak_sweeps": env.metrics.ZeroLeakSweeps.Load(),
 		})
@@ -1166,14 +1277,14 @@ func TestSoakChaosDuration(t *testing.T) {
 				// Same-app concurrent contention burst (2-3 overlapping commands, including occasional rm --purge-data)
 				seq++
 				runContentionBurst(t.Context(), env, prober, rng, batch, seq, app, st)
-			case roll < 92:
+			case roll < 89:
 				// Cross-app concurrent contention burst across sibling apps + duplicate-domain race
 				seq++
 				runCrossAppContentionBurst(t.Context(), env, prober, rng, batch, seq, states)
 			default:
 				// Nemesis fault injection + recovery check
 				seq++
-				runNemesisFault(t.Context(), env, prober, rng, batch, seq, app, st)
+				runNemesisFault(t.Context(), env, prober, rng, batch, seq, app, st, states)
 			}
 			// Keep continuous volume writer strictly gated on soak-a being live with /data volume.
 			soakASt := states["soak-a"]
@@ -1272,8 +1383,14 @@ func TestSoakChaosDuration(t *testing.T) {
 			"build_multi_layer":        env.metrics.BuildMultiLayer.Load(),
 			"build_fail":               env.metrics.BuildFail.Load(),
 			"nemesis_total":            env.metrics.nemesisTotal(),
+			"nemesis_kill_rollback":    env.metrics.NemesisKillRollback.Load(),
+			"nemesis_kill_rm":          env.metrics.NemesisKillRm.Load(),
+			"nemesis_kill_secret":      env.metrics.NemesisKillSecret.Load(),
 			"isolation_checks":         env.metrics.IsolationChecks.Load(),
 			"zero_leak_sweeps":         env.metrics.ZeroLeakSweeps.Load(),
+		}
+		if egOut, _, egErr := env.runAs(t.Context(), "root", "", "systemctl", "is-active", "sublet-egress.service"); egErr == nil && strings.TrimSpace(egOut) == "active" {
+			gates["nemesis_kill_egress"] = env.metrics.NemesisKillEgress.Load()
 		}
 		if !hostHasSwap {
 			gates["fault_oom_kill"] = env.metrics.FaultOOMKill.Load()
@@ -1722,8 +1839,8 @@ func runCrossAppContentionBurst(ctx context.Context, env *soakEnv, prober *liveP
 // runNemesisFault injects real OS/runtime chaos (SIGKILL mid-deploy, SIGKILL container,
 // SIGKILL mid-prune, daemon-reload, Traefik restart, SIGKILL mid-build, external drift)
 // and verifies recovery & convergence.
-func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *appTracker) {
-	switch rng.IntN(10) {
+func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *appTracker, states map[string]*appTracker) {
+	switch rng.IntN(14) {
 	case 0:
 		// SIGKILL `sublet _server deploy` mid-flight, then verify .lock recovers and next deploy converges.
 		env.metrics.NemesisKillSrv.Add(1)
@@ -1915,5 +2032,21 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 
 	case 9:
 		nemesisRestartRuntimeUserManager(ctx, env, prober, batch)
+
+	case 10:
+		if !nemesisKillRollback(ctx, env, prober, rng, batch, seq, states) {
+			nemesisKillSecret(ctx, env, rng, batch, seq, app, st)
+		}
+
+	case 11:
+		if !nemesisKillRm(ctx, env, prober, rng, batch, states) {
+			nemesisKillSecret(ctx, env, rng, batch, seq, app, st)
+		}
+
+	case 12:
+		nemesisKillSecret(ctx, env, rng, batch, seq, app, st)
+
+	case 13:
+		nemesisKillEgress(ctx, env, batch)
 	}
 }
