@@ -360,16 +360,25 @@ func pruneRuntimeAt(ctx context.Context, b backend.Backend, runner backend.Runne
 			if rErr != nil {
 				return fmt.Errorf("list releases for %q: %w", meta.App, rErr)
 			}
+			var activeDeployedSecrets []string
 			for i, r := range rels {
+				if r.ID == latest.ActiveReleaseID {
+					for _, secName := range r.DeployedSecrets {
+						if secName != "" {
+							activeDeployedSecrets = append(activeDeployedSecrets, secName)
+						}
+					}
+				}
 				if i >= keepRollbackN {
-					break
+					continue
 				}
 				if r.Image != "" {
 					protected[r.Image] = struct{}{}
 				}
 			}
 			if unitSecs, uErr := quadlet.ReferencedSecrets(b.Systemd().UnitDir, latest.App); uErr == nil {
-				if pruned, pErr := secMgr.PruneUnused(ctx, latest, unitSecs...); pErr == nil {
+				keepSecs := slices.Concat(unitSecs, activeDeployedSecrets)
+				if pruned, pErr := secMgr.PruneUnused(ctx, latest, keepSecs...); pErr == nil {
 					rep.PrunedSecrets = append(rep.PrunedSecrets, pruned...)
 				}
 			}

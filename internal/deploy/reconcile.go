@@ -225,7 +225,7 @@ func (e *Engine) convergeRunningAppLocked(ctx context.Context, sd backend.System
 
 	changedFiles := changedOrMissingUnits(beforeUnits, plan.fullUnits)
 	if len(changedFiles) > 0 {
-		if err := quadlet.WriteUnits(sd.UnitDir, app, plan.fullUnits); err != nil {
+		if err := quadlet.WriteTargetUnits(sd, app, plan.fullUnits); err != nil {
 			return fmt.Errorf("write committed units: %w", err)
 		}
 		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
@@ -251,13 +251,13 @@ func (e *Engine) convergeRunningAppLocked(ctx context.Context, sd backend.System
 		}
 	}
 
-	// Start/restart and health-check the committed active web slot, then confirm its route
-	// BEFORE stopping any surviving inactive slot or obsolete units.
-	webFile := quadlet.WebUnitFile(app, plan.meta.ActiveSlot)
+	// Restart and health-check the committed active web slot, then confirm its route
+	// BEFORE stopping any surviving inactive slot or obsolete units. Always using "restart"
+	// guarantees a retry replaces any stale running container even when a prior attempt or
+	// prestart already updated the unit file on disk.
 	webSvc := quadlet.WebServiceName(app, plan.meta.ActiveSlot)
-	webAction := unitStartAction(changedFiles, webFile)
-	if err := e.resetAndStart(ctx, sd, webAction, webSvc); err != nil {
-		return fmt.Errorf("%s %s: %w", webAction, webSvc, err)
+	if err := e.resetAndStart(ctx, sd, "restart", webSvc); err != nil {
+		return fmt.Errorf("restart %s: %w", webSvc, err)
 	}
 	if _, err := e.waitCandidateReady(ctx, sd, webSvc, plan.meta.ActivePort(), plan.manifest.Web.Healthcheck, plan.manifest.DeployTimeoutDuration()); err != nil {
 		return fmt.Errorf("healthcheck %s: %w", webSvc, err)
@@ -271,7 +271,7 @@ func (e *Engine) convergeRunningAppLocked(ctx context.Context, sd backend.System
 	if err := e.cleanupObsoleteAfterConverge(ctx, sd, app, beforeUnits, plan.fullUnits); err != nil {
 		return err
 	}
-	return e.convergeWorkersAndCron(ctx, sd, app, plan.manifest, changedFiles)
+	return e.convergeWorkersAndCron(ctx, sd, app, plan.manifest)
 }
 
 func (e *Engine) cleanupObsoleteAfterConverge(ctx context.Context, sd backend.SystemdTarget, app string, beforeUnits, fullUnits map[string]string) error {
@@ -295,11 +295,12 @@ func (e *Engine) cleanupObsoleteAfterConverge(ctx context.Context, sd backend.Sy
 	return errors.Join(stopErr, syncErr, reloadErr, netErr)
 }
 
-func (e *Engine) convergeWorkersAndCron(ctx context.Context, sd backend.SystemdTarget, app string, m *manifest.Manifest, changedFiles map[string]bool) error {
+func (e *Engine) convergeWorkersAndCron(ctx context.Context, sd backend.SystemdTarget, app string, m *manifest.Manifest) error {
 	for _, name := range slices.Sorted(maps.Keys(m.Workers)) {
-		action := unitStartAction(changedFiles, quadlet.WorkerUnitFile(app, name))
-		if err := e.resetAndStart(ctx, sd, action, quadlet.WorkerServiceName(app, name)); err != nil {
-			return fmt.Errorf("%s worker %q: %w", action, name, err)
+		// Always restart workers during boot/recovery convergence so a retry after an earlier
+		// partial failure replaces any already-active stale worker even when unit files match on disk.
+		if err := e.resetAndStart(ctx, sd, "restart", quadlet.WorkerServiceName(app, name)); err != nil {
+			return fmt.Errorf("restart worker %q: %w", name, err)
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(m.Cron)) {
@@ -318,9 +319,6 @@ func (e *Engine) loadCommittedRenderPlan(tx *state.AppTx) (*committedRenderPlan,
 	snap, manifestRaw, err := tx.LoadRelease(meta.ActiveReleaseID)
 	if err != nil {
 		return nil, fmt.Errorf("load active release %q: %w", meta.ActiveReleaseID, err)
-	}
-	if !snap.SecretsRecorded {
-		return nil, fmt.Errorf("release %q for %q does not record deployed secret references; refusing to guess from mutable meta.ActiveSecrets", snap.ID, meta.App)
 	}
 	m, err := manifest.Parse(manifestRaw)
 	if err != nil {
