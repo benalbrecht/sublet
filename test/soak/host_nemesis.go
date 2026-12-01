@@ -3,14 +3,19 @@
 package soak_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"maps"
 	"math/rand/v2"
 	"net/http"
+	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/egress"
@@ -19,26 +24,33 @@ import (
 // nemesisRestartNFTables restarts nftables.service (when installed) and verifies
 // sublet-nftables.service immediately preserves inet sublet_egress and live egress blocking.
 func nemesisRestartNFTables(ctx context.Context, env *soakEnv, batch int) {
+	span := env.events.Begin(soakEvent{Actor: "nemesis", Op: "nftables_restart", Batch: batch, Impact: "none"})
 	env.metrics.NemesisNFTables.Add(1)
 	env.logAction("nemesis: systemctl restart nftables -> verify sublet-nftables preserves egress block")
 
 	if _, _, err := env.runAs(ctx, "root", "", "systemctl", "is-enabled", "nftables.service"); err == nil {
 		if _, stderr, rErr := env.runAs(ctx, "root", "", "systemctl", "restart", "nftables.service"); rErr != nil {
+			span.End("error", rErr.Error())
 			env.recordFailure(batch, "nemesis_nftables_restart", "systemctl restart nftables.service failed: %v (%s)", rErr, stderr)
 			return
 		}
 	} else if _, stderr, rErr := env.runAs(ctx, "root", "", "systemctl", "restart", "sublet-nftables.service"); rErr != nil {
+		span.End("error", rErr.Error())
 		env.recordFailure(batch, "nemesis_nftables_restart", "systemctl restart sublet-nftables.service failed: %v (%s)", rErr, stderr)
 		return
 	}
 
 	if out, stderr, err := env.runAs(ctx, "root", "", "nft", "list", "table", "inet", "sublet_egress"); err != nil || !strings.Contains(out, "169.254.0.0/16") {
+		span.End("error", "inet sublet_egress missing")
 		env.recordFailure(batch, "nemesis_nftables_wiped", "inet sublet_egress missing after firewall restart: err=%v stderr=%s", err, stderr)
 		return
 	}
 	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "_egress-probe"); err != nil {
+		span.End("error", err.Error())
 		env.recordFailure(batch, "nemesis_nftables_probe", "live _egress-probe failed after nftables restart: %v (%s)", err, stderr)
+		return
 	}
+	span.End("ok", "")
 }
 
 // nemesisReloadEgress triggers a synchronous Type=notify-reload of sublet-egress.service
@@ -48,15 +60,20 @@ func nemesisReloadEgress(ctx context.Context, env *soakEnv, batch int) {
 	if err != nil || strings.TrimSpace(out) != "active" {
 		return
 	}
+	span := env.events.Begin(soakEvent{Actor: "nemesis", Op: "egress_reload", Batch: batch, Impact: "none"})
 	env.metrics.NemesisEgress.Add(1)
 	env.logAction("nemesis: systemctl reload sublet-egress.service")
 	if _, stderr, err := env.runAs(ctx, "root", "", "systemctl", "reload", "sublet-egress.service"); err != nil {
+		span.End("error", err.Error())
 		env.recordFailure(batch, "nemesis_egress_reload", "systemctl reload sublet-egress.service failed: %v (%s)", err, stderr)
 		return
 	}
 	if stateOut, _, sErr := env.runAs(ctx, "root", "", "systemctl", "is-active", "sublet-egress.service"); sErr != nil || strings.TrimSpace(stateOut) != "active" {
+		span.End("error", "sublet-egress inactive")
 		env.recordFailure(batch, "nemesis_egress_inactive", "sublet-egress.service not active after reload: state=%q err=%v", strings.TrimSpace(stateOut), sErr)
+		return
 	}
+	span.End("ok", "")
 }
 
 // nemesisKillEgress sends SIGKILL to sublet-egress.service and verifies systemd
@@ -123,25 +140,39 @@ func nemesisRestartRuntimeUserManager(ctx context.Context, env *soakEnv, prober 
 	}
 	svc := "user@" + strings.TrimSpace(uidOut) + ".service"
 	env.metrics.NemesisUserMgr.Add(1)
-	env.logAction("nemesis: systemctl restart %s (coordinated prober pause)", svc)
+	env.logAction("nemesis: systemctl restart %s (continuous probe observation)", svc)
+
+	beforeAttempts := prober.HTTPAttempts()
+	span := env.events.Begin(soakEvent{Actor: "nemesis", Op: "user_mgr_restart", Batch: batch, Impact: "runtime", Detail: svc})
+	spanResult := "ok"
+	spanErr := ""
+	defer func() {
+		span.End(spanResult, spanErr, func(ev *soakEvent) {
+			ev.ProbeAttempts = prober.HTTPAttempts() - beforeAttempts
+		})
+	}()
 
 	prober.SetTraefikPaused(true)
 	defer prober.SetTraefikPaused(false)
 
 	if _, stderr, err := env.runAs(ctx, "root", "", "systemctl", "restart", svc); err != nil {
+		spanResult, spanErr = "error", err.Error()
 		env.recordFailure(batch, "nemesis_usermgr_restart", "systemctl restart %s failed: %v (%s)", svc, err, stderr)
 		return
 	}
 	if err := waitTraefikStatus(ctx, env.wsApp+".sublet.test", http.StatusOK, 15*time.Second); err != nil {
+		spanResult, spanErr = "error", err.Error()
 		env.recordFailure(batch, "nemesis_usermgr_recover", "wsApp %s did not recover after %s restart: %v", env.wsApp, svc, err)
 		return
 	}
 	for _, app := range prober.StrictApps() {
 		if err := waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 15*time.Second); err != nil {
+			spanResult, spanErr = "error", err.Error()
 			env.recordFailure(batch, "nemesis_usermgr_recover", "strict app %s did not recover after %s restart: %v", app, svc, err)
 		}
 	}
 	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "diagnose", "--json", env.wsApp); err != nil {
+		spanResult, spanErr = "error", err.Error()
 		env.recordFailure(batch, "nemesis_usermgr_diagnose", "sublet diagnose %s unhealthy after %s restart: %v (%s)", env.wsApp, svc, err, stderr)
 	}
 	time.Sleep(300 * time.Millisecond)
@@ -297,5 +328,669 @@ func nemesisKillSecret(ctx context.Context, env *soakEnv, rng *rand.Rand, batch,
 	if strings.TrimSpace(afterTmp) != "" {
 		env.recordFailure(batch, "nemesis_secret_dangling_tmp", "dangling temp files remain in /var/lib/sublet/apps/%s after recovery secret set: %s", app, strings.TrimSpace(afterTmp))
 	}
+	return true
+}
+
+// asyncNemesisController runs zero-downtime host nemeses (daemon-reload, sublet-egress reload,
+// nftables restart) concurrently while live client operations are in flight during TestSoakChaos.
+// Foreground host nemeses acquire PauseForeground() so conflicting host mutations never race,
+// and StopBatch() stops scheduling new ticks without canceling an already-running command.
+type asyncNemesisController struct {
+	env      *soakEnv
+	rng      *rand.Rand
+	batch    *atomic.Int64
+	minDelay time.Duration
+	maxDelay time.Duration
+
+	fgMu      sync.RWMutex
+	stopCh    chan struct{}
+	stopped   atomic.Bool
+	wg        sync.WaitGroup
+	batchOpen atomic.Bool
+}
+
+func newAsyncNemesisController(env *soakEnv, seed int64) *asyncNemesisController {
+	minDelay, maxDelay := 8*time.Second, 20*time.Second
+	if raw := strings.TrimSpace(os.Getenv("SOAK_ASYNC_NEMESIS_INTERVAL")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d >= 500*time.Millisecond {
+			minDelay = d
+			maxDelay = max(d*2, d+500*time.Millisecond)
+		}
+	}
+	return &asyncNemesisController{
+		env:      env,
+		rng:      rand.New(rand.NewPCG(uint64(seed)^0x5A0C1234, uint64(seed)^0x9E3779B9)),
+		batch:    &env.metrics.Batches,
+		minDelay: minDelay,
+		maxDelay: maxDelay,
+	}
+}
+
+func (c *asyncNemesisController) StartBatch(parentCtx context.Context) {
+	if !c.batchOpen.CompareAndSwap(false, true) {
+		return
+	}
+	c.stopCh = make(chan struct{})
+	c.stopped.Store(false)
+	c.wg.Go(func() {
+		for {
+			spanMS := max(int64((c.maxDelay - c.minDelay).Milliseconds()), 1)
+			wait := c.minDelay + time.Duration(c.rng.Int64N(spanMS))*time.Millisecond
+			timer := time.NewTimer(wait)
+			select {
+			case <-c.stopCh:
+				timer.Stop()
+				return
+			case <-parentCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if c.stopped.Load() || parentCtx.Err() != nil {
+				return
+			}
+			c.fireOne(parentCtx)
+		}
+	})
+}
+
+// PauseForeground blocks until any in-flight async nemesis completes cleanly, then
+// holds off new async ticks until the returned resume func is called.
+func (c *asyncNemesisController) PauseForeground() func() {
+	if c == nil {
+		return func() {}
+	}
+	c.fgMu.Lock()
+	return func() {
+		c.fgMu.Unlock()
+	}
+}
+
+// StopBatch stops scheduling new async nemeses without canceling any currently
+// active command, waiting for the active command and its verification to finish.
+func (c *asyncNemesisController) StopBatch() {
+	if c == nil || !c.batchOpen.CompareAndSwap(true, false) {
+		return
+	}
+	c.stopped.Store(true)
+	close(c.stopCh)
+	c.wg.Wait()
+}
+
+func (c *asyncNemesisController) fireOne(parentCtx context.Context) {
+	c.fgMu.RLock()
+	defer c.fgMu.RUnlock()
+	if c.stopped.Load() || parentCtx.Err() != nil {
+		return
+	}
+	// Detach from parentCtx cancellation so batch-end drain never aborts an active command;
+	// bound strictly with its own 15s deadline instead.
+	cmdCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), 15*time.Second)
+	defer cancel()
+
+	batch := int(c.batch.Load())
+	switch c.rng.IntN(3) {
+	case 0:
+		span := c.env.events.Begin(soakEvent{Actor: "nemesis", Op: "async_daemon_reload", Batch: batch, Impact: "none"})
+		c.env.metrics.NemesisAsyncReload.Add(1)
+		c.env.logAction("async-nemesis: systemctl --user daemon-reload")
+		if _, stderr, err := c.env.runAs(cmdCtx, "sublet-runtime", "", "bash", "-c",
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user daemon-reload`); err != nil {
+			span.End("error", err.Error())
+			c.env.recordFailure(batch, "async_daemon_reload", "async daemon-reload failed: %v (%s)", err, stderr)
+			return
+		}
+		span.End("ok", "")
+
+	case 1:
+		out, _, err := c.env.runAs(cmdCtx, "root", "", "systemctl", "is-active", "sublet-egress.service")
+		if err != nil || strings.TrimSpace(out) != "active" {
+			// Fall back to daemon-reload when sublet-egress is not installed/active.
+			span := c.env.events.Begin(soakEvent{Actor: "nemesis", Op: "async_daemon_reload", Batch: batch, Impact: "none"})
+			c.env.metrics.NemesisAsyncReload.Add(1)
+			if _, stderr, rErr := c.env.runAs(cmdCtx, "sublet-runtime", "", "bash", "-c",
+				`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user daemon-reload`); rErr != nil {
+				span.End("error", rErr.Error())
+				c.env.recordFailure(batch, "async_daemon_reload", "async daemon-reload fallback failed: %v (%s)", rErr, stderr)
+				return
+			}
+			span.End("ok", "")
+			return
+		}
+		span := c.env.events.Begin(soakEvent{Actor: "nemesis", Op: "async_egress_reload", Batch: batch, Impact: "none"})
+		c.env.metrics.NemesisAsyncEgress.Add(1)
+		c.env.logAction("async-nemesis: systemctl reload sublet-egress.service")
+		if _, stderr, err := c.env.runAs(cmdCtx, "root", "", "systemctl", "reload", "sublet-egress.service"); err != nil {
+			span.End("error", err.Error())
+			c.env.recordFailure(batch, "async_egress_reload", "async reload sublet-egress.service failed: %v (%s)", err, stderr)
+			return
+		}
+		if stOut, _, sErr := c.env.runAs(cmdCtx, "root", "", "systemctl", "is-active", "sublet-egress.service"); sErr != nil || strings.TrimSpace(stOut) != "active" {
+			span.End("error", "sublet-egress inactive")
+			c.env.recordFailure(batch, "async_egress_inactive", "sublet-egress.service not active after async reload: state=%q err=%v", strings.TrimSpace(stOut), sErr)
+			return
+		}
+		span.End("ok", "")
+
+	case 2:
+		span := c.env.events.Begin(soakEvent{Actor: "nemesis", Op: "async_nftables_restart", Batch: batch, Impact: "none"})
+		c.env.metrics.NemesisAsyncNFTables.Add(1)
+		c.env.logAction("async-nemesis: systemctl restart nftables -> verify egress block")
+		if _, _, err := c.env.runAs(cmdCtx, "root", "", "systemctl", "is-enabled", "nftables.service"); err == nil {
+			if _, stderr, rErr := c.env.runAs(cmdCtx, "root", "", "systemctl", "restart", "nftables.service"); rErr != nil {
+				span.End("error", rErr.Error())
+				c.env.recordFailure(batch, "async_nftables_restart", "async systemctl restart nftables.service failed: %v (%s)", rErr, stderr)
+				return
+			}
+		} else if _, stderr, rErr := c.env.runAs(cmdCtx, "root", "", "systemctl", "restart", "sublet-nftables.service"); rErr != nil {
+			span.End("error", rErr.Error())
+			c.env.recordFailure(batch, "async_nftables_restart", "async systemctl restart sublet-nftables.service failed: %v (%s)", rErr, stderr)
+			return
+		}
+		if out, stderr, err := c.env.runAs(cmdCtx, "root", "", "nft", "list", "table", "inet", "sublet_egress"); err != nil || !strings.Contains(out, "169.254.0.0/16") {
+			span.End("error", "inet sublet_egress missing")
+			c.env.recordFailure(batch, "async_nftables_wiped", "inet sublet_egress missing after async firewall restart: err=%v stderr=%s", err, stderr)
+			return
+		}
+		if _, stderr, err := c.env.runAs(cmdCtx, "sublet-runtime", "", c.env.subletBin, "_egress-probe"); err != nil {
+			span.End("error", err.Error())
+			c.env.recordFailure(batch, "async_nftables_probe", "live _egress-probe failed after async nftables restart: %v (%s)", err, stderr)
+			return
+		}
+		span.End("ok", "")
+	}
+}
+
+// armResumeWatchdog arms an independent systemd transient timer outside the soak unit's
+// control group (with explicit AccuracySec=1s) so a paused process or service is guaranteed
+// to receive SIGCONT even if go test -timeout hard-kills the harness.
+// Fails closed (returns ok=false) if systemd-run cannot arm the independent timer.
+func armResumeWatchdog(ctx context.Context, env *soakEnv, unitSuffix string, delaySec int, resumeCmd string) (unitName string, cancel func(), ok bool) {
+	unitName = fmt.Sprintf("sublet-soak-resume-%s-%d", unitSuffix, time.Now().UnixNano())
+	armCtx, armCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer armCancel()
+	if _, stderr, err := env.runAs(armCtx, "root", "",
+		"systemd-run",
+		"--unit="+unitName,
+		fmt.Sprintf("--on-active=%ds", delaySec),
+		"--timer-property=AccuracySec=1s",
+		"--collect",
+		"/bin/bash", "-c", resumeCmd,
+	); err != nil {
+		env.logAction("nemesis: fail-closed skipping SIGSTOP — failed arming systemd-run watchdog %s: %v (%s)", unitName, err, strings.TrimSpace(stderr))
+		return "", nil, false
+	}
+	cleanup := func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanCancel()
+		_, _, _ = env.runAs(cleanCtx, "root", "", "systemctl", "stop", unitName+".timer", unitName+".service")
+		_, _, _ = env.runAs(cleanCtx, "root", "", "systemctl", "reset-failed", unitName+".timer", unitName+".service")
+	}
+	return unitName, cleanup, true
+}
+
+// inspectLockInode returns the active FLOCK holder PIDs and blocked waiter PIDs ("->")
+// for lockPath by querying the filesystem device major/minor and inode via GNU stat (%Hd:%Ld:%i)
+// and matching numerically against /proc/locks (which uses hex major:minor and decimal inode).
+func inspectLockInode(ctx context.Context, env *soakEnv, lockPath string) (holders []int, waiters []int, err error) {
+	out, stderr, err := env.runAs(ctx, "root", "", "stat", "-c", "%Hd:%Ld:%i", lockPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("stat %s: %w (%s)", lockPath, err, strings.TrimSpace(stderr))
+	}
+	parts := strings.Split(strings.TrimSpace(out), ":")
+	if len(parts) != 3 {
+		return nil, nil, fmt.Errorf("unexpected stat output %q for %s", strings.TrimSpace(out), lockPath)
+	}
+	maj, err1 := strconv.ParseUint(parts[0], 10, 64)
+	minVal, err2 := strconv.ParseUint(parts[1], 10, 64)
+	ino, err3 := strconv.ParseUint(parts[2], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return nil, nil, fmt.Errorf("parse stat %q: %v %v %v", strings.TrimSpace(out), err1, err2, err3)
+	}
+	procLocks, err := os.ReadFile("/proc/locks")
+	if err != nil {
+		return nil, nil, fmt.Errorf("read /proc/locks: %w", err)
+	}
+	h, w := parseProcLocksForInode(string(procLocks), maj, minVal, ino)
+	return h, w, nil
+}
+
+// findDescendantPIDs returns pid and all its current child/descendant PIDs (for locating
+// the sublet binary underneath a sudo wrapper process).
+func findDescendantPIDs(ctx context.Context, env *soakEnv, rootPID int) []int {
+	pids := []int{rootPID}
+	queue := []int{rootPID}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		out, _, err := env.runAs(ctx, "root", "", "pgrep", "-P", strconv.Itoa(cur))
+		if err != nil {
+			continue
+		}
+		for f := range strings.FieldsSeq(out) {
+			if p, pErr := strconv.Atoi(f); pErr == nil && p > 0 && !slices.Contains(pids, p) {
+				pids = append(pids, p)
+				queue = append(queue, p)
+			}
+		}
+	}
+	return pids
+}
+
+func readPIDState(pid int) pidState {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return pidStateUnknown
+	}
+	return parseProcStatusState(string(data))
+}
+
+func isPIDStopped(pid int) bool {
+	return readPIDState(pid) == pidStateStopped
+}
+
+// nemesisPauseDeployContention exercises SIGSTOP/SIGCONT against a live `sublet _server deploy`
+// holding apps/.locks/<app>.lock, verifying either:
+//   - Mode A (forceMode=1): same-app flock contention with /proc/locks proof of both holder and waiter PIDs.
+//   - Mode B (forceMode=2): sibling-app shared-domain pending claim rejection before SIGCONT.
+//
+// forceMode=0 chooses randomly between Mode A and Mode B.
+// Coverage counters are incremented ONLY when the exact lock/claim state is observed.
+func nemesisPauseDeployContention(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, states map[string]*appTracker, forceMode int) bool {
+	mode := forceMode
+	if mode == 0 {
+		if rng.IntN(2) == 0 {
+			mode = 1
+		} else {
+			mode = 2
+		}
+	}
+	st := states[app]
+	if st == nil {
+		return false
+	}
+	var appB string
+	if mode == 2 {
+		for _, cand := range env.soakApps {
+			if cand != app && states[cand] != nil {
+				appB = cand
+				break
+			}
+		}
+		if appB == "" {
+			mode = 1
+		}
+	}
+
+	opName := "sigstop_same_app"
+	if mode == 2 {
+		opName = "sigstop_domain_claim"
+	}
+	parentSpan := env.events.Begin(soakEvent{Actor: "nemesis", Op: opName, App: app, Batch: batch, Impact: "none"})
+	parentResult := "ok"
+	parentErr := ""
+	parentDetail := ""
+	defer func() {
+		parentSpan.End(parentResult, parentErr, func(ev *soakEvent) {
+			ev.Detail = parentDetail
+		})
+	}()
+
+	pausedVer := fmt.Sprintf("pstop%d", seq)
+	contVer := fmt.Sprintf("pcont%d", seq)
+	sharedDomain := fmt.Sprintf("claim-%d.sublet.test", seq)
+
+	// Only enable multi-body strict probing if app was already live beforehand (matching runChaosDeploy).
+	wasLive := st.isLive()
+	if wasLive {
+		allowed := []string{st.expectedBody(), st.expectedBodyFor(pausedVer)}
+		if mode == 1 {
+			allowed = append(allowed, st.expectedBodyFor(contVer))
+		}
+		prober.SetStrictHTTPBodies(app, allowed...)
+	}
+
+	pausedOpts := manifestOpts{
+		App:        app,
+		Version:    pausedVer,
+		Strategy:   "blue-green",
+		WithVolume: app == "soak-a",
+		BootDelay:  "600ms",
+	}
+	if mode == 2 {
+		pausedOpts.ExtraDomains = []string{sharedDomain}
+	}
+	pausedRaw := renderManifest(pausedOpts)
+
+	env.logAction("nemesis: %s on %s (mode=%d)", opName, app, mode)
+	pausedSpan := env.events.Begin(soakEvent{
+		Actor: "client", Op: "deploy", App: app, Batch: batch, ParentOp: parentSpan.OpID(),
+		Strategy: "blue-green", Version: pausedVer,
+	})
+	var pausedStdout, pausedStderr bytes.Buffer
+	pausedCmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--",
+		env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV2, "--git-sha", pausedVer)
+	pausedCmd.Dir = "/tmp"
+	pausedCmd.Stdin = strings.NewReader(pausedRaw)
+	pausedCmd.Stdout = &pausedStdout
+	pausedCmd.Stderr = &pausedStderr
+	if err := pausedCmd.Start(); err != nil {
+		pausedSpan.End("error", err.Error())
+		parentResult, parentErr = "error", err.Error()
+		return false
+	}
+
+	// Always join the launched deploy and reconcile affected trackers/probers on every exit path.
+	pausedDone := make(chan error, 1)
+	go func() {
+		pausedDone <- pausedCmd.Wait()
+	}()
+
+	reconcileAndRepin := func() {
+		reconcileAppTracker(ctx, env, app, st, "")
+		env.checkAppConsistency(ctx, batch, app)
+		if st.isLive() {
+			wantBody := st.expectedBody()
+			if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
+				env.recordFailure(batch, "nemesis_pause_body", "post-SIGCONT Traefik check for %s failed: %v", app, err)
+				prober.SetStrictHTTP(app, false)
+			} else {
+				prober.SetStrictHTTPBodies(app, wantBody)
+			}
+		} else {
+			prober.SetStrictHTTP(app, false)
+		}
+		if appB != "" {
+			stB := states[appB]
+			reconcileAppTracker(ctx, env, appB, stB, "")
+			env.checkAppConsistency(ctx, batch, appB)
+			if stB.isLive() {
+				wantBodyB := stB.expectedBody()
+				if err := checkTraefikBody(ctx, appB+".sublet.test", wantBodyB); err != nil {
+					env.recordFailure(batch, "nemesis_pause_body", "post-SIGCONT Traefik check for sibling %s failed: %v", appB, err)
+					prober.SetStrictHTTP(appB, false)
+				} else {
+					prober.SetStrictHTTPBodies(appB, wantBodyB)
+				}
+			}
+		}
+	}
+
+	lockPath := fmt.Sprintf("/var/lib/sublet/apps/.locks/%s.lock", app)
+	holderPID := 0
+	pollDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(pollDeadline) {
+		select {
+		case err := <-pausedDone:
+			// Deploy finished before we caught the lock.
+			if err != nil {
+				pausedSpan.End("error", err.Error())
+			} else {
+				pausedSpan.End("ok", "")
+			}
+			parentDetail = "missed_lock_window_before_stop"
+			reconcileAndRepin()
+			return false
+		default:
+		}
+		descendants := findDescendantPIDs(ctx, env, pausedCmd.Process.Pid)
+		holders, _, lErr := inspectLockInode(ctx, env, lockPath)
+		if lErr == nil {
+			for _, h := range holders {
+				if slices.Contains(descendants, h) {
+					holderPID = h
+					break
+				}
+			}
+		}
+		if holderPID > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if holderPID == 0 {
+		err := <-pausedDone
+		if err != nil {
+			pausedSpan.End("error", err.Error())
+		} else {
+			pausedSpan.End("ok", "")
+		}
+		parentDetail = "missed_lock_window"
+		reconcileAndRepin()
+		return false
+	}
+
+	// Arm independent systemd-run resume watchdog BEFORE sending SIGSTOP (fail closed).
+	resumeCmd := fmt.Sprintf("kill -CONT %d 2>/dev/null || true", holderPID)
+	_, cancelWatchdog, armed := armResumeWatchdog(ctx, env, fmt.Sprintf("pid-%d", holderPID), 15, resumeCmd)
+	if !armed {
+		err := <-pausedDone
+		if err != nil {
+			pausedSpan.End("error", err.Error())
+		} else {
+			pausedSpan.End("ok", "")
+		}
+		parentDetail = "watchdog_arm_failed"
+		reconcileAndRepin()
+		return false
+	}
+	defer cancelWatchdog()
+
+	// Send SIGSTOP to the verified lock-holder PID, with fresh-context defer SIGCONT.
+	resumed := atomic.Bool{}
+	resumeNow := func() {
+		if !resumed.CompareAndSwap(false, true) {
+			return
+		}
+		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer rCancel()
+		_, _, _ = env.runAs(rCtx, "root", "", "kill", "-CONT", strconv.Itoa(holderPID))
+	}
+	defer resumeNow()
+
+	if _, _, err := env.runAs(ctx, "root", "", "kill", "-STOP", strconv.Itoa(holderPID)); err != nil {
+		errWait := <-pausedDone
+		if errWait != nil {
+			pausedSpan.End("error", errWait.Error())
+		} else {
+			pausedSpan.End("ok", "")
+		}
+		parentDetail = "sigstop_send_failed"
+		reconcileAndRepin()
+		return false
+	}
+
+	// Verify holder PID is genuinely stopped (State: T) AND still holding the target inode.
+	time.Sleep(50 * time.Millisecond)
+	holdersAfter, _, lErr := inspectLockInode(ctx, env, lockPath)
+	if lErr != nil || !isPIDStopped(holderPID) || !slices.Contains(holdersAfter, holderPID) {
+		resumeNow()
+		errWait := <-pausedDone
+		if errWait != nil {
+			pausedSpan.End("error", errWait.Error())
+		} else {
+			pausedSpan.End("ok", "")
+		}
+		parentDetail = "missed_lock_window_after_stop"
+		reconcileAndRepin()
+		return false
+	}
+
+	observed := false
+	if mode == 1 {
+		// Mode A: launch contending deploy on the SAME app and verify it appears as a
+		// blocked waiter ("-> FLOCK") on the exact same filesystem major:minor:ino in /proc/locks.
+		contRaw := renderManifest(manifestOpts{
+			App:        app,
+			Version:    contVer,
+			Strategy:   "blue-green",
+			WithVolume: app == "soak-a",
+		})
+		contSpan := env.events.Begin(soakEvent{
+			Actor: "client", Op: "deploy", App: app, Batch: batch, ParentOp: parentSpan.OpID(),
+			Strategy: "blue-green", Version: contVer,
+		})
+		var contStdout, contStderr bytes.Buffer
+		contCmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--",
+			env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV1, "--git-sha", contVer)
+		contCmd.Dir = "/tmp"
+		contCmd.Stdin = strings.NewReader(contRaw)
+		contCmd.Stdout = &contStdout
+		contCmd.Stderr = &contStderr
+		if err := contCmd.Start(); err != nil {
+			contSpan.End("error", err.Error())
+			resumeNow()
+			<-pausedDone
+			pausedSpan.End("ok", "")
+			parentResult, parentErr = "error", err.Error()
+			reconcileAndRepin()
+			return false
+		}
+		contDone := make(chan error, 1)
+		go func() {
+			contDone <- contCmd.Wait()
+		}()
+
+		var contExited bool
+		var cErr error
+		observed, contExited, cErr = awaitContenderOrWaiter(
+			time.Now().Add(4*time.Second),
+			40*time.Millisecond,
+			contDone,
+			func() bool {
+				contDesc := findDescendantPIDs(ctx, env, contCmd.Process.Pid)
+				hList, wList, wErr := inspectLockInode(ctx, env, lockPath)
+				if wErr != nil || !slices.Contains(hList, holderPID) || !isPIDStopped(holderPID) {
+					return false
+				}
+				for _, w := range wList {
+					if slices.Contains(contDesc, w) {
+						return true
+					}
+				}
+				return false
+			},
+		)
+
+		// Resume holder and wait for both deploys to serialize and complete cleanly (joining contDone once).
+		resumeNow()
+		pErr := <-pausedDone
+		if pErr != nil {
+			pausedSpan.End("error", pErr.Error())
+			env.recordFailure(batch, "nemesis_pause_holder_err", "SIGCONT-resumed deploy on %s failed: %v (%s)", app, pErr, pausedStderr.String())
+		} else {
+			pausedSpan.End("ok", "")
+		}
+		if !contExited {
+			cErr = <-contDone
+		}
+		if cErr != nil {
+			contSpan.End("error", cErr.Error())
+			env.recordFailure(batch, "nemesis_pause_contender_err", "contending deploy on %s after SIGCONT failed: %v (%s)", app, cErr, contStderr.String())
+		} else {
+			contSpan.End("ok", "")
+		}
+
+		if observed && pErr == nil && cErr == nil {
+			env.metrics.NemesisPauseSameApp.Add(1)
+			parentDetail = fmt.Sprintf("holder_pid=%d waiter_observed=true", holderPID)
+		} else if !observed {
+			parentDetail = "missed_waiter_in_proc_locks"
+		}
+	} else {
+		// Mode B: launch sibling appB deploy with the exact same sharedDomain while app is paused
+		// and assert it is rejected BEFORE SIGCONT with the exact in-flight pending-claim error.
+		stB := states[appB]
+		sibRaw := renderManifest(manifestOpts{
+			App:          appB,
+			ExtraDomains: []string{sharedDomain},
+			Version:      contVer,
+			Strategy:     "blue-green",
+			WithVolume:   appB == "soak-a",
+		})
+		contSpan := env.events.Begin(soakEvent{
+			Actor: "client", Op: "deploy", App: appB, Batch: batch, ParentOp: parentSpan.OpID(),
+			Strategy: "blue-green", Version: contVer, Detail: "shared_domain=" + sharedDomain,
+		})
+		sibCtx, sibCancel := context.WithTimeout(ctx, 10*time.Second)
+		_, sibStderr, sibErr := env.runAs(sibCtx, "sublet-runtime", sibRaw,
+			env.subletBin, "_server", "deploy", "--app", appB, "--local", "--image", env.fixtures.imageV1, "--git-sha", contVer)
+		sibCancel()
+		if sibErr == nil {
+			contSpan.End("ok", "")
+			env.recordFailure(batch, "nemesis_pause_claim_stolen",
+				"sibling %s stole shared domain %s while %s was paused holding in-flight claim", appB, sharedDomain, app)
+		} else if !strings.Contains(sibStderr, "currently being claimed by an in-flight deploy") {
+			contSpan.End("error", sibStderr)
+			env.recordFailure(batch, "nemesis_pause_claim_wrong_err",
+				"sibling %s rejected on %s with unexpected error (want pending-claim error): %v (%s)", appB, sharedDomain, sibErr, sibStderr)
+		} else {
+			contSpan.End("error", "expected_in_flight_claim_rejection")
+			observed = true
+		}
+
+		// Resume holder and verify it completes cleanly.
+		resumeNow()
+		pErr := <-pausedDone
+		if pErr != nil {
+			pausedSpan.End("error", pErr.Error())
+			env.recordFailure(batch, "nemesis_pause_holder_err", "SIGCONT-resumed deploy on %s (mode B) failed: %v (%s)", app, pErr, pausedStderr.String())
+		} else {
+			pausedSpan.End("ok", "")
+		}
+		_ = stB
+		if observed && pErr == nil {
+			env.metrics.NemesisPauseDomainClaim.Add(1)
+			parentDetail = fmt.Sprintf("holder_pid=%d shared_domain=%s pending_claim_rejected=true", holderPID, sharedDomain)
+		}
+	}
+
+	reconcileAndRepin()
+	return observed
+}
+
+// nemesisPauseEgress pauses sublet-egress.service with SIGSTOP for 1.5s under a fail-closed
+// independent systemd-run resume watchdog, then resumes with SIGCONT and verifies active state.
+func nemesisPauseEgress(ctx context.Context, env *soakEnv, batch int) bool {
+	out, _, err := env.runAs(ctx, "root", "", "systemctl", "is-active", "sublet-egress.service")
+	if err != nil || strings.TrimSpace(out) != "active" {
+		return false
+	}
+	span := env.events.Begin(soakEvent{Actor: "nemesis", Op: "sigstop_egress", Batch: batch, Impact: "none"})
+	_, cancelWatchdog, armed := armResumeWatchdog(ctx, env, "egress", 15, "systemctl kill -s CONT sublet-egress.service 2>/dev/null || true")
+	if !armed {
+		span.End("error", "watchdog_arm_failed")
+		return false
+	}
+	defer cancelWatchdog()
+
+	resumed := atomic.Bool{}
+	resumeEgress := func() {
+		if !resumed.CompareAndSwap(false, true) {
+			return
+		}
+		rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer rCancel()
+		_, _, _ = env.runAs(rCtx, "root", "", "systemctl", "kill", "-s", "CONT", "sublet-egress.service")
+	}
+	defer resumeEgress()
+
+	env.logAction("nemesis: SIGSTOP sublet-egress.service for 1.5s -> SIGCONT")
+	if _, stderr, err := env.runAs(ctx, "root", "", "systemctl", "kill", "-s", "STOP", "sublet-egress.service"); err != nil {
+		span.End("error", err.Error())
+		env.recordFailure(batch, "nemesis_pause_egress_stop", "systemctl kill -s STOP sublet-egress.service failed: %v (%s)", err, stderr)
+		return false
+	}
+	time.Sleep(1500 * time.Millisecond)
+	resumeEgress()
+
+	if stOut, _, sErr := env.runAs(ctx, "root", "", "systemctl", "is-active", "sublet-egress.service"); sErr != nil || strings.TrimSpace(stOut) != "active" {
+		span.End("error", "sublet-egress inactive after SIGCONT")
+		env.recordFailure(batch, "nemesis_pause_egress_recover", "sublet-egress.service not active after SIGCONT: state=%q err=%v", strings.TrimSpace(stOut), sErr)
+		return false
+	}
+	env.metrics.NemesisPauseEgress.Add(1)
+	span.End("ok", "")
 	return true
 }

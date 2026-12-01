@@ -54,12 +54,20 @@ type probeSnapshot struct {
 	pinnedAt      time.Time
 }
 
+func (s probeSnapshot) windowState() probeWindowState {
+	return probeWindowState{
+		active:       s.active,
+		windowID:     s.windowID,
+		transitionID: s.transitionID,
+	}
+}
+
 type liveProber struct {
 	env *soakEnv
 
 	mu           sync.RWMutex
 	apps         map[string]*appProbeState
-	traefikPause atomic.Bool   // true during intentional Traefik restart Nemesis
+	traefikPause atomic.Bool   // legacy hint; primary restart suppression uses env.events.IsCoveredByDisruptiveNemesis
 	wsGen        atomic.Uint64 // monotonic generation bumped on Traefik pause transitions
 
 	httpTotal          atomic.Int64
@@ -70,6 +78,13 @@ type liveProber struct {
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+}
+
+func (p *liveProber) HTTPAttempts() int64 { return p.httpTotal.Load() }
+func (p *liveProber) WSFramesOK() int64   { return p.wsFrames.Load() }
+
+func (p *liveProber) isCoveredByRestart(app string, reqStartMS, reqEndMS int64) bool {
+	return p.env.events.IsCoveredByDisruptiveNemesis(app, reqStartMS, reqEndMS, restartGraceMS)
 }
 
 func newLiveProber(env *soakEnv) *liveProber {
@@ -144,14 +159,8 @@ func (p *liveProber) SetStrictHTTPBodies(app string, bodies ...string) {
 }
 
 func (p *liveProber) SetTraefikPaused(paused bool) {
-	p.mu.Lock()
 	p.traefikPause.Store(paused)
-	for _, st := range p.apps {
-		st.windowID++
-		st.transitionID++
-	}
 	p.wsGen.Add(1)
-	p.mu.Unlock()
 }
 
 func (p *liveProber) StrictApps() []string {
@@ -211,12 +220,6 @@ func (p *liveProber) snapshot(app string) probeSnapshot {
 	if st == nil {
 		return probeSnapshot{}
 	}
-	if p.traefikPause.Load() {
-		return probeSnapshot{
-			windowID:     st.windowID,
-			transitionID: st.transitionID,
-		}
-	}
 	return probeSnapshot{
 		active:        st.strict,
 		windowID:      st.windowID,
@@ -249,15 +252,29 @@ func (p *liveProber) runSlowHTTPProbe(ctx context.Context, app string) {
 		}
 
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/slow?ms=1500", nil)
+		reqStartMS := p.env.events.NowMS()
 		resp, err := client.Do(req)
+		reqEndMS := p.env.events.NowMS()
 		end := p.snapshot(app)
-		sameWindow := end.active && end.windowID == start.windowID
+		sameWindow := sameLiveWindow(start.windowState(), end.windowState()) && ctx.Err() == nil
 		if err != nil {
-			if sameWindow && ctx.Err() == nil {
-				n := p.httpUnexpected5xx.Add(1)
-				if n <= 10 {
-					p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_slow_err",
-						"in-flight slow GET /slow?ms=1500 on live blue-green app %s failed: %v", app, err)
+			if sameWindow {
+				covered := p.isCoveredByRestart(app, reqStartMS, reqEndMS)
+				p.env.events.Record(soakEvent{
+					Actor:    "prober",
+					Op:       "http_slow_err",
+					App:      app,
+					Batch:    int(p.env.metrics.Batches.Load()),
+					TStartMS: reqStartMS,
+					TEndMS:   reqEndMS,
+					Error:    err.Error(),
+				})
+				if !covered {
+					n := p.httpUnexpected5xx.Add(1)
+					if n <= 10 {
+						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_slow_err",
+							"in-flight slow GET /slow?ms=1500 on live blue-green app %s failed: %v", app, err)
+					}
 				}
 			}
 			continue
@@ -268,11 +285,43 @@ func (p *liveProber) runSlowHTTPProbe(ctx context.Context, app string) {
 			continue
 		}
 		body := strings.TrimSpace(string(bodyBytes))
-		if resp.StatusCode != http.StatusOK || !strings.HasPrefix(body, "SLOW_OK:") {
-			n := p.httpUnexpected5xx.Add(1)
+		if resp.StatusCode != http.StatusOK {
+			covered := p.isCoveredByRestart(app, reqStartMS, reqEndMS)
+			p.env.events.Record(soakEvent{
+				Actor:      "prober",
+				Op:         "http_slow_status",
+				App:        app,
+				Batch:      int(p.env.metrics.Batches.Load()),
+				TStartMS:   reqStartMS,
+				TEndMS:     reqEndMS,
+				HTTPStatus: resp.StatusCode,
+				Detail:     body,
+			})
+			if !covered {
+				n := p.httpUnexpected5xx.Add(1)
+				if n <= 10 {
+					p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_slow_status",
+						"in-flight slow GET /slow?ms=1500 on live app %s returned status=%d body=%q", app, resp.StatusCode, body)
+				}
+			}
+			continue
+		}
+		if !strings.HasPrefix(body, "SLOW_OK:") {
+			// HTTP 200 with invalid/wrong-app body is never excused, even during restarts.
+			p.env.events.Record(soakEvent{
+				Actor:      "prober",
+				Op:         "http_body_mismatch",
+				App:        app,
+				Batch:      int(p.env.metrics.Batches.Load()),
+				TStartMS:   reqStartMS,
+				TEndMS:     reqEndMS,
+				HTTPStatus: resp.StatusCode,
+				Detail:     fmt.Sprintf("slow body=%q", body),
+			})
+			n := p.httpBodyMismatches.Add(1)
 			if n <= 10 {
-				p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_slow_status",
-					"in-flight slow GET /slow?ms=1500 on live app %s returned status=%d body=%q", app, resp.StatusCode, body)
+				p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_body_mismatch",
+					"in-flight slow GET /slow?ms=1500 on live app %s returned HTTP 200 with unexpected body=%q", app, body)
 			}
 			continue
 		}
@@ -312,11 +361,25 @@ func (p *liveProber) runSwapWSProbe(ctx context.Context, app string) {
 			continue
 		}
 
+		dialStartMS := p.env.events.NowMS()
 		conn, br, err := dialTraefikWS(ctx, host, "/ws")
+		dialEndMS := p.env.events.NowMS()
 		if err != nil {
 			end := p.snapshot(app)
-			if end.active && end.windowID == start.windowID && ctx.Err() == nil {
-				if disconnectedAt.IsZero() || disconnectWindow != start.windowID {
+			if sameLiveWindow(start.windowState(), end.windowState()) && ctx.Err() == nil {
+				covered := p.isCoveredByRestart(app, dialStartMS, dialEndMS)
+				p.env.events.Record(soakEvent{
+					Actor:    "prober",
+					Op:       "swap_ws_err",
+					App:      app,
+					Batch:    int(p.env.metrics.Batches.Load()),
+					TStartMS: dialStartMS,
+					TEndMS:   dialEndMS,
+					Error:    err.Error(),
+				})
+				if covered {
+					disconnectedAt = time.Time{}
+				} else if disconnectedAt.IsZero() || disconnectWindow != start.windowID {
 					disconnectedAt = time.Now()
 					disconnectWindow = start.windowID
 				} else if time.Since(disconnectedAt) > 10*time.Second {
@@ -514,45 +577,96 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 				continue
 			}
 			p.httpTotal.Add(1)
+			reqStartMS := p.env.events.NowMS()
 			resp, err := client.Do(req)
-			// Re-check window and transition after request completes so an in-flight probe
-			// started before a pause/disable/allowed-set transition cannot falsely trip.
+			reqEndMS := p.env.events.NowMS()
+			// Re-check app lifecycle window and transition after request completes so an in-flight
+			// probe started before a maintenance/stop/allowed-set change cannot falsely trip.
 			end := p.snapshot(app)
-			sameTransition := end.active && end.windowID == start.windowID && end.transitionID == start.transitionID
+			sameWindow := sameLiveWindow(start.windowState(), end.windowState()) && ctx.Err() == nil
+			sameTransition := sameBodyTransition(start.windowState(), end.windowState()) && ctx.Err() == nil
 			if err != nil {
-				if sameTransition && ctx.Err() == nil {
-					n := p.httpUnexpected5xx.Add(1)
-					if n <= 10 {
-						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_probe_err",
-							"unexpected HTTP error on live blue-green app %s: %v", app, err)
+				if sameWindow {
+					covered := p.isCoveredByRestart(app, reqStartMS, reqEndMS)
+					p.env.events.Record(soakEvent{
+						Actor:    "prober",
+						Op:       "http_err",
+						App:      app,
+						Batch:    int(p.env.metrics.Batches.Load()),
+						TStartMS: reqStartMS,
+						TEndMS:   reqEndMS,
+						Error:    err.Error(),
+					})
+					if !covered {
+						n := p.httpUnexpected5xx.Add(1)
+						if n <= 10 {
+							p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_probe_err",
+								"unexpected HTTP error on live blue-green app %s: %v", app, err)
+						}
 					}
 				}
 				continue
 			}
 			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
-			if !sameTransition {
+			if !sameWindow {
 				continue
 			}
 			if resp.StatusCode >= 500 {
-				n := p.httpUnexpected5xx.Add(1)
-				if n <= 10 {
-					p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_5xx",
-						"unexpected HTTP %d on live blue-green app %s", resp.StatusCode, app)
+				covered := p.isCoveredByRestart(app, reqStartMS, reqEndMS)
+				p.env.events.Record(soakEvent{
+					Actor:      "prober",
+					Op:         "http_5xx",
+					App:        app,
+					Batch:      int(p.env.metrics.Batches.Load()),
+					TStartMS:   reqStartMS,
+					TEndMS:     reqEndMS,
+					HTTPStatus: resp.StatusCode,
+				})
+				if !covered {
+					n := p.httpUnexpected5xx.Add(1)
+					if n <= 10 {
+						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_5xx",
+							"unexpected HTTP %d on live blue-green app %s", resp.StatusCode, app)
+					}
 				}
 				continue
 			}
-			if len(start.allowedBodies) > 0 {
+			if len(start.allowedBodies) > 0 && sameTransition {
 				body := strings.TrimSpace(string(bodyBytes))
 				p.env.metrics.BodyAssertions.Add(1)
 				if resp.StatusCode != http.StatusOK {
-					n := p.httpBodyMismatches.Add(1)
-					if n <= 10 {
-						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_status_mismatch",
-							"unexpected HTTP %d on live app %s (body=%q allowed=%v)",
-							resp.StatusCode, app, body, slices.Sorted(maps.Keys(start.allowedBodies)))
+					covered := p.isCoveredByRestart(app, reqStartMS, reqEndMS)
+					p.env.events.Record(soakEvent{
+						Actor:      "prober",
+						Op:         "http_status_mismatch",
+						App:        app,
+						Batch:      int(p.env.metrics.Batches.Load()),
+						TStartMS:   reqStartMS,
+						TEndMS:     reqEndMS,
+						HTTPStatus: resp.StatusCode,
+						Detail:     body,
+					})
+					if !covered {
+						n := p.httpBodyMismatches.Add(1)
+						if n <= 10 {
+							p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_status_mismatch",
+								"unexpected HTTP %d on live app %s (body=%q allowed=%v)",
+								resp.StatusCode, app, body, slices.Sorted(maps.Keys(start.allowedBodies)))
+						}
 					}
 				} else if _, ok := start.allowedBodies[body]; !ok {
+					// HTTP 200 with wrong-app or unexpected body is NEVER excused, even during restarts.
+					p.env.events.Record(soakEvent{
+						Actor:      "prober",
+						Op:         "http_body_mismatch",
+						App:        app,
+						Batch:      int(p.env.metrics.Batches.Load()),
+						TStartMS:   reqStartMS,
+						TEndMS:     reqEndMS,
+						HTTPStatus: resp.StatusCode,
+						Detail:     fmt.Sprintf("got=%q allowed=%v", body, slices.Sorted(maps.Keys(start.allowedBodies))),
+					})
 					n := p.httpBodyMismatches.Add(1)
 					if n <= 10 {
 						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_body_mismatch",
@@ -568,37 +682,69 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 func (p *liveProber) runWSProbe(ctx context.Context, wsApp string) {
 	host := wsApp + ".sublet.test"
 	var seq int64
+	wsReady := false
 	for ctx.Err() == nil {
-		if p.traefikPause.Load() {
-			time.Sleep(150 * time.Millisecond)
-			continue
-		}
+		dialStartMS := p.env.events.NowMS()
 		conn, br, err := dialTraefikWS(ctx, host, "/ws")
+		dialEndMS := p.env.events.NowMS()
 		if err != nil {
-			// Wait for wsApp to come online or recover after Traefik restart.
-			time.Sleep(250 * time.Millisecond)
+			// Once readiness was established, continued upgrade failure outside a covering
+			// restart window (including after grace expires) must be recorded and alerted.
+			if wsReady && ctx.Err() == nil {
+				covered := p.isCoveredByRestart(wsApp, dialStartMS, dialEndMS)
+				p.env.events.Record(soakEvent{
+					Actor:    "prober",
+					Op:       "ws_dial_err",
+					App:      wsApp,
+					Batch:    int(p.env.metrics.Batches.Load()),
+					TStartMS: dialStartMS,
+					TEndMS:   dialEndMS,
+					Error:    err.Error(),
+				})
+				if !covered {
+					n := p.wsUnexpectedDrops.Add(1)
+					if n <= 10 {
+						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "ws_dial_err",
+							"untouched sibling WebSocket on %s failed to reconnect: %v", wsApp, err)
+					}
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(250 * time.Millisecond):
+			}
 			continue
 		}
 
 		dropped := false
-		startGen := p.wsGen.Load()
+		var dropStartMS, dropEndMS int64
+		var dropErr string
 		for ctx.Err() == nil {
-			if p.traefikPause.Load() {
-				break
-			}
-			startGen = p.wsGen.Load()
 			seq++
 			msg := fmt.Sprintf("ping-%d", seq)
+			frameStartMS := p.env.events.NowMS()
 			_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
 			if err := writeMaskedClientFrame(conn, 0x1, []byte(msg)); err != nil {
 				dropped = true
+				dropStartMS = frameStartMS
+				dropEndMS = p.env.events.NowMS()
+				dropErr = err.Error()
 				break
 			}
 			op, reply, err := readServerWSFrame(br)
 			if err != nil || op != 0x1 || string(reply) != msg {
 				dropped = true
+				dropStartMS = frameStartMS
+				dropEndMS = p.env.events.NowMS()
+				if err != nil {
+					dropErr = err.Error()
+				} else {
+					dropErr = fmt.Sprintf("unexpected frame op=%d reply=%q", op, string(reply))
+				}
 				break
 			}
+			wsReady = true
 			p.wsFrames.Add(1)
 			select {
 			case <-ctx.Done():
@@ -609,13 +755,29 @@ func (p *liveProber) runWSProbe(ctx context.Context, wsApp string) {
 		}
 		_ = conn.Close()
 
-		if dropped && !p.traefikPause.Load() && p.wsGen.Load() == startGen && ctx.Err() == nil {
-			n := p.wsUnexpectedDrops.Add(1)
-			if n <= 10 {
-				p.env.recordFailure(int(p.env.metrics.Batches.Load()), "ws_drop",
-					"untouched sibling WebSocket on %s dropped unexpectedly (drop #%d)", wsApp, n)
+		if dropped && ctx.Err() == nil {
+			covered := p.isCoveredByRestart(wsApp, dropStartMS, dropEndMS)
+			p.env.events.Record(soakEvent{
+				Actor:    "prober",
+				Op:       "ws_drop",
+				App:      wsApp,
+				Batch:    int(p.env.metrics.Batches.Load()),
+				TStartMS: dropStartMS,
+				TEndMS:   dropEndMS,
+				Error:    dropErr,
+			})
+			if !covered {
+				n := p.wsUnexpectedDrops.Add(1)
+				if n <= 10 {
+					p.env.recordFailure(int(p.env.metrics.Batches.Load()), "ws_drop",
+						"untouched sibling WebSocket on %s dropped unexpectedly (drop #%d): %s", wsApp, n, dropErr)
+				}
 			}
-			time.Sleep(250 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(250 * time.Millisecond):
+			}
 		}
 	}
 }

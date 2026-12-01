@@ -176,3 +176,56 @@ func TestDomainClaimsConcurrentNonBlockingAndStaleGC(t *testing.T) {
 		t.Fatalf("expected PurgeApp to clear ghost.example.com even when apps/ghost-app was missing, got %v", committed)
 	}
 }
+
+func TestClaimDomainsDeadPIDWithHeldAppLockNotReclaimed(t *testing.T) {
+	t.Parallel()
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	deadPID := 99999998
+	store.PIDAlive = func(pid int) bool { return pid != deadPID }
+
+	// Hold locked-app's per-app flock while recording a pending claim with a dead PID.
+	appLock, err := store.acquireLock(appLockRelPath("locked-app"))
+	if err != nil {
+		t.Fatalf("acquireLock: %v", err)
+	}
+	locked := true
+	t.Cleanup(func() {
+		if locked {
+			_ = appLock.unlock()
+		}
+	})
+
+	st, err := store.loadAllocStateLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.PendingClaims["dead-pid-held-lock"] = DomainClaim{
+		App:     "locked-app",
+		Domains: []string{"held-lock.example.com"},
+		PID:     deadPID,
+	}
+	if err := store.saveAllocStateLocked(st); err != nil {
+		t.Fatal(err)
+	}
+
+	// Because the per-app flock is still held, isClaimStaleLocked must treat the claim as live.
+	if _, err := store.ClaimDomains("other-app", []string{"held-lock.example.com"}); err == nil {
+		t.Fatal("expected ClaimDomains to reject pending claim while per-app flock is still held")
+	} else if !strings.Contains(err.Error(), "currently being claimed by an in-flight deploy") {
+		t.Fatalf("expected in-flight claim error, got: %v", err)
+	}
+
+	// Once the per-app flock is released, the dead-PID claim is reclaimed cleanly.
+	if err := appLock.unlock(); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+	locked = false
+	if _, err := store.ClaimDomains("other-app", []string{"held-lock.example.com"}); err != nil {
+		t.Fatalf("expected ClaimDomains to reclaim stale claim after flock release, got: %v", err)
+	}
+}

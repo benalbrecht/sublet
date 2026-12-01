@@ -115,13 +115,19 @@ type soakMetrics struct {
 	NemesisKillRm         atomic.Int64
 	NemesisKillSecret     atomic.Int64
 	NemesisKillEgress     atomic.Int64
-	NemesisReload         atomic.Int64
-	NemesisTraefik        atomic.Int64
-	NemesisDriftCheck     atomic.Int64
-	NemesisNFTables       atomic.Int64
-	NemesisEgress         atomic.Int64
-	NemesisUserMgr        atomic.Int64
-	HegelNemeses          atomic.Int64
+	NemesisReload           atomic.Int64
+	NemesisTraefik          atomic.Int64
+	NemesisDriftCheck       atomic.Int64
+	NemesisNFTables         atomic.Int64
+	NemesisEgress           atomic.Int64
+	NemesisUserMgr          atomic.Int64
+	NemesisPauseSameApp     atomic.Int64
+	NemesisPauseDomainClaim atomic.Int64
+	NemesisPauseEgress      atomic.Int64
+	NemesisAsyncReload      atomic.Int64
+	NemesisAsyncEgress      atomic.Int64
+	NemesisAsyncNFTables    atomic.Int64
+	HegelNemeses            atomic.Int64
 	BuilderRebuilds       atomic.Int64
 	BuilderPrunes         atomic.Int64
 	IsolationChecks       atomic.Int64
@@ -146,7 +152,13 @@ func (m *soakMetrics) nemesisTotal() int64 {
 		m.NemesisDriftCheck.Load() +
 		m.NemesisNFTables.Load() +
 		m.NemesisEgress.Load() +
-		m.NemesisUserMgr.Load()
+		m.NemesisUserMgr.Load() +
+		m.NemesisPauseSameApp.Load() +
+		m.NemesisPauseDomainClaim.Load() +
+		m.NemesisPauseEgress.Load() +
+		m.NemesisAsyncReload.Load() +
+		m.NemesisAsyncEgress.Load() +
+		m.NemesisAsyncNFTables.Load()
 }
 
 type soakEnv struct {
@@ -162,6 +174,7 @@ type soakEnv struct {
 	fixtures  *soakFixtures
 	soakApps  []string
 	wsApp     string
+	events    *eventLog
 
 	mu                sync.Mutex
 	actions           []string
@@ -274,20 +287,28 @@ func newSoakEnv(t *testing.T, suite string, seed int64, soakApps []string, wsApp
 	}
 
 	host := resolveHost()
+	soakDir := resolveSoakDir()
+	runID := fmt.Sprintf("%s-%s-%s", time.Now().UTC().Format("20060102-150405"), host, suite)
+	evLog, err := newEventLog(filepath.Join(soakDir, "runs", runID, "events.jsonl"))
+	if err != nil {
+		t.Fatalf("init event log: %v", err)
+	}
 	env := &soakEnv{
 		t:         t,
-		runID:     fmt.Sprintf("%s-%s-%s", time.Now().UTC().Format("20060102-150405"), host, suite),
+		runID:     runID,
 		host:      host,
 		osName:    resolveOS(),
 		profile:   resolveProfile(),
-		soakDir:   resolveSoakDir(),
+		soakDir:   soakDir,
 		seed:      seed,
 		subletBin: bin,
 		binDir:    binDir,
 		soakApps:  soakApps,
 		wsApp:     wsApp,
+		events:    evLog,
 	}
 	t.Cleanup(func() {
+		_ = env.events.Close()
 		if !env.skipCleanupOnExit {
 			env.forceCleanupAll()
 		}
@@ -335,6 +356,14 @@ func (e *soakEnv) trackSentinel(val string) {
 func (e *soakEnv) recordFailure(batch int, category, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	e.logAction("FAILURE [batch=%d cat=%s]: %s", batch, category, msg)
+	e.events.Record(soakEvent{
+		Actor:  "checker",
+		Op:     "invariant_fail",
+		Batch:  batch,
+		Result: "event",
+		Error:  msg,
+		Detail: category,
+	})
 
 	e.mu.Lock()
 	shouldBundle := e.bundleCount < maxFailureBundles
@@ -379,6 +408,7 @@ func (e *soakEnv) captureBundle(idx, batch int, category, msg string) string {
 		[]byte(fmt.Sprintf("run_id=%s\nhost=%s\nos=%s\nprofile=%s\nseed=%d\nbatch=%d\ncategory=%s\ntime=%s\nmessage=%s\n",
 			e.runID, e.host, e.osName, e.profile, e.seed, batch, category, time.Now().UTC().Format(time.RFC3339), msg)), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "actions.log"), []byte(strings.Join(actionsCopy, "\n")+"\n"), 0o644)
+	_ = e.events.Snapshot(filepath.Join(dir, "events.jsonl"))
 
 	dumpCmd := func(filename, user string, args ...string) {
 		stdout, stderr, err := e.runAs(ctx, user, "", args...)
@@ -604,6 +634,30 @@ func (e *soakEnv) checkCoverageGates(t *testing.T, gates map[string]int64) {
 		e.recordFailure(int(e.metrics.Batches.Load()), "coverage_zero_hit",
 			"enabled soak feature(s) recorded 0 executions: %s", strings.Join(missing, ", "))
 	}
+}
+
+// verifyAvailabilityAndOverlaps runs the offline availability-window checker over
+// <runDir>/events.jsonl and returns the count of async_* nemesis events that
+// genuinely overlapped a client operation.
+func (e *soakEnv) verifyAvailabilityAndOverlaps(batch int) int64 {
+	if e.events == nil || e.events.Path() == "" {
+		return 0
+	}
+	events, err := readEventsFile(e.events.Path())
+	if err != nil {
+		e.recordFailure(batch, "events_read_err", "read events.jsonl for offline availability check failed: %v", err)
+		return 0
+	}
+	violations := checkAvailabilityWindows(events, restartGraceMS)
+	for i, v := range violations {
+		if i >= 10 {
+			break
+		}
+		e.recordFailure(batch, "availability_window_violation",
+			"offline check: unexcused %s on app=%q at t=[%d..%d]ms (seq=%d, status=%d, err=%q): %s",
+			v.Event.Op, v.Event.App, v.Event.TStartMS, v.Event.TEndMS, v.Event.Seq, v.Event.HTTPStatus, v.Event.Error, v.Reason)
+	}
+	return countAsyncClientOverlaps(events)
 }
 
 func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {

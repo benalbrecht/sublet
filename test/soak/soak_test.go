@@ -318,6 +318,10 @@ func (a *appTracker) expectedBody() string {
 	return cur.ver + ":" + cur.secretHash
 }
 
+func (a *appTracker) expectedBodyFor(ver string) string {
+	return ver + ":" + a.pendingSecretHash
+}
+
 func (a *appTracker) prevRelease() (releaseExpectation, bool) {
 	if len(a.releases) < 2 {
 		return releaseExpectation{}, false
@@ -1186,6 +1190,9 @@ func TestSoakChaosDuration(t *testing.T) {
 	vw.Start(t.Context())
 	defer vw.Stop()
 
+	asyncNem := newAsyncNemesisController(env, seed)
+	defer asyncNem.StopBatch()
+
 	start := time.Now()
 	deadline := start.Add(duration)
 	seq := 0
@@ -1226,6 +1233,7 @@ func TestSoakChaosDuration(t *testing.T) {
 		}
 
 		batchIgnoreSIGTERM := false
+		asyncNem.StartBatch(t.Context())
 		for step := 0; step < batchOps && time.Now().Before(deadline) && t.Context().Err() == nil; step++ {
 			env.metrics.OpsTotal.Add(1)
 			app := soakApps[rng.IntN(len(soakApps))]
@@ -1282,14 +1290,20 @@ func TestSoakChaosDuration(t *testing.T) {
 				seq++
 				runCrossAppContentionBurst(t.Context(), env, prober, rng, batch, seq, states)
 			default:
-				// Nemesis fault injection + recovery check
+				// Foreground nemesis fault injection + recovery check (pause async host nemeses so
+				// conflicting host mutations like user@<uid> restart vs async daemon-reload never race).
 				seq++
+				resumeAsync := asyncNem.PauseForeground()
 				runNemesisFault(t.Context(), env, prober, rng, batch, seq, app, st, states)
+				resumeAsync()
 			}
 			// Keep continuous volume writer strictly gated on soak-a being live with /data volume.
 			soakASt := states["soak-a"]
 			vw.SetEnabled(soakASt.isLive() && soakASt.withVolume)
 		}
+
+		// Drain any in-flight async host nemesis cleanly without canceling its command context.
+		asyncNem.StopBatch()
 
 		// Synchronously disable and drain any in-flight volume write before end-of-batch checks & teardown.
 		ackedVolWrites := vw.Drain()
@@ -1355,6 +1369,7 @@ func TestSoakChaosDuration(t *testing.T) {
 
 	vw.Stop()
 	prober.Stop()
+	asyncOverlaps := env.verifyAvailabilityAndOverlaps(int(env.metrics.Batches.Load()))
 	elapsed := time.Since(start)
 	if duration >= 4*time.Minute {
 		gates := map[string]int64{
@@ -1386,11 +1401,15 @@ func TestSoakChaosDuration(t *testing.T) {
 			"nemesis_kill_rollback":    env.metrics.NemesisKillRollback.Load(),
 			"nemesis_kill_rm":          env.metrics.NemesisKillRm.Load(),
 			"nemesis_kill_secret":      env.metrics.NemesisKillSecret.Load(),
+			"nemesis_pause_same_app":   env.metrics.NemesisPauseSameApp.Load(),
+			"nemesis_pause_domain_claim": env.metrics.NemesisPauseDomainClaim.Load(),
+			"nemesis_async_overlap":    asyncOverlaps,
 			"isolation_checks":         env.metrics.IsolationChecks.Load(),
 			"zero_leak_sweeps":         env.metrics.ZeroLeakSweeps.Load(),
 		}
 		if egOut, _, egErr := env.runAs(t.Context(), "root", "", "systemctl", "is-active", "sublet-egress.service"); egErr == nil && strings.TrimSpace(egOut) == "active" {
 			gates["nemesis_kill_egress"] = env.metrics.NemesisKillEgress.Load()
+			gates["nemesis_pause_egress"] = env.metrics.NemesisPauseEgress.Load()
 		}
 		if !hostHasSwap {
 			gates["fault_oom_kill"] = env.metrics.FaultOOMKill.Load()
@@ -1495,7 +1514,16 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 	}
 
 	env.logAction("op: deploy %s strat=%s auto_rb=%v fault=%s stage=%s", app, strat, autoRollback, fault, stageName)
+	deploySpan := env.events.Begin(soakEvent{
+		Actor: "client", Op: "deploy", App: app, Batch: batch,
+		Strategy: strat, Version: ver, Detail: "fault=" + fault,
+	})
 	_, stderr, err := env.runAs(ctx, "sublet-runtime", raw, args...)
+	if err != nil {
+		deploySpan.End("error", err.Error())
+	} else {
+		deploySpan.End("ok", "")
+	}
 	if fault == "none" {
 		if err != nil {
 			env.recordFailure(batch, "deploy_err", "healthy deploy %s (%s) failed: %v (%s)", app, strat, err, stderr)
@@ -1840,7 +1868,7 @@ func runCrossAppContentionBurst(ctx context.Context, env *soakEnv, prober *liveP
 // SIGKILL mid-prune, daemon-reload, Traefik restart, SIGKILL mid-build, external drift)
 // and verifies recovery & convergence.
 func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *appTracker, states map[string]*appTracker) {
-	switch rng.IntN(14) {
+	switch rng.IntN(16) {
 	case 0:
 		// SIGKILL `sublet _server deploy` mid-flight, then verify .lock recovers and next deploy converges.
 		env.metrics.NemesisKillSrv.Add(1)
@@ -1941,23 +1969,34 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		// Restart sublet-traefik.service and verify all active routes recover cleanly.
 		env.metrics.NemesisTraefik.Add(1)
 		env.logAction("nemesis: systemctl restart sublet-traefik.service")
+		beforeAttempts := prober.HTTPAttempts()
+		trSpan := env.events.Begin(soakEvent{Actor: "nemesis", Op: "traefik_restart", Batch: batch, Impact: "ingress"})
+		trResult, trErr := "ok", ""
 		prober.SetTraefikPaused(true)
 		if _, stderr, err := env.runAs(ctx, "root", "", "systemctl", "restart", "sublet-traefik.service"); err != nil {
 			prober.SetTraefikPaused(false)
+			trSpan.End("error", err.Error(), func(ev *soakEvent) {
+				ev.ProbeAttempts = prober.HTTPAttempts() - beforeAttempts
+			})
 			env.recordFailure(batch, "nemesis_traefik_restart", "restart sublet-traefik.service failed: %v (%s)", err, stderr)
 			return
 		}
 		if err := waitTraefikStatus(ctx, env.wsApp+".sublet.test", http.StatusOK, 8*time.Second); err != nil {
+			trResult, trErr = "error", err.Error()
 			env.recordFailure(batch, "nemesis_traefik_recover", "Traefik did not recover wsApp route after restart: %v", err)
 		}
 		for _, strictApp := range prober.StrictApps() {
 			if err := waitTraefikStatus(ctx, strictApp+".sublet.test", http.StatusOK, 8*time.Second); err != nil {
+				trResult, trErr = "error", err.Error()
 				env.recordFailure(batch, "nemesis_traefik_recover", "Traefik did not recover %s route after restart: %v", strictApp, err)
 			}
 		}
-		// Give WS prober one cycle before unpausing strict checks.
+		// Give WS prober one cycle before closing restart window.
 		time.Sleep(250 * time.Millisecond)
 		prober.SetTraefikPaused(false)
+		trSpan.End(trResult, trErr, func(ev *soakEvent) {
+			ev.ProbeAttempts = prober.HTTPAttempts() - beforeAttempts
+		})
 
 	case 5:
 		// SIGKILL `sublet _build` mid-flight, then verify `_prune --role builder` reclaims stale stages cleanly.
@@ -2048,5 +2087,11 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 
 	case 13:
 		nemesisKillEgress(ctx, env, batch)
+
+	case 14:
+		nemesisPauseDeployContention(ctx, env, prober, rng, batch, seq, app, states, 0)
+
+	case 15:
+		nemesisPauseEgress(ctx, env, batch)
 	}
 }
