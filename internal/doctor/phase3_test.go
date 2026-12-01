@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/hostsync"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -86,7 +87,7 @@ func TestDoctorNewHostChecksDriftAppArmorDiskFirewallAndNFTUIDs(t *testing.T) {
 	d.Runner = &fakeDoctorRunner{
 		results: map[string]backend.Result{
 			// Stale UIDs (9999 instead of 1001/1002) must fail live nftables verification.
-			"nft list table inet sublet_egress":          {Stdout: "table inet sublet_egress { meta skuid != { 9999, 9998 } accept; ip daddr { 169.254.0.0/16 } reject; }\n"},
+			"nft -n list table inet sublet_egress":       {Stdout: hostsync.RenderNFTablesPolicy(9999, 9998)},
 			"systemctl is-active sublet-traefik.service": {Stdout: "active\n"},
 			"systemctl is-active firewalld.service":      {Stdout: "active\n"},
 		},
@@ -110,7 +111,7 @@ func TestDoctorNewHostChecksDriftAppArmorDiskFirewallAndNFTUIDs(t *testing.T) {
 	if c, _ := checkByName(rep, "disk-space"); c.Status != StatusFail {
 		t.Errorf("disk-space = %+v, want fail", c)
 	}
-	if c, _ := checkByName(rep, "nftables-egress"); c.Status != StatusFail || !strings.Contains(c.Message, "UIDs do not match") {
+	if c, _ := checkByName(rep, "nftables-egress"); c.Status != StatusFail || !strings.Contains(c.Message, "skuid") {
 		t.Errorf("nftables-egress = %+v, want fail on stale UIDs", c)
 	}
 	if c, _ := checkByName(rep, "upgrade-drift"); c.Status != StatusFail || !strings.Contains(c.Message, "expired") || !strings.Contains(c.Message, "drifted") {
@@ -190,7 +191,7 @@ func TestDoctorLiveProbesRootAndUnprivileged(t *testing.T) {
 	}
 	d.Runner = &fakeDoctorRunner{
 		results: map[string]backend.Result{
-			"nft list table inet sublet_egress":          {Stdout: "meta skuid != { 1001, 1002 } accept; ip daddr { 169.254.0.0/16 } reject;\n"},
+			"nft -n list table inet sublet_egress":       {Stdout: hostsync.RenderNFTablesPolicy(1001, 1002)},
 			"systemctl is-active sublet-traefik.service": {Stdout: "active\n"},
 			"systemctl is-active user@1001.service":      {Stdout: "active\n"},
 			"systemctl is-active user@1002.service":      {Stdout: "active\n"},
@@ -233,7 +234,7 @@ func TestDoctorLiveProbesRootAndUnprivileged(t *testing.T) {
 			"/usr/lib/systemd/user-generators/podman-system-generator -user -dryrun": {},
 		},
 		errs: map[string]error{
-			"nft list table inet sublet_egress": errors.New("operation not permitted"),
+			"nft -n list table inet sublet_egress": errors.New("operation not permitted"),
 		},
 	}
 	repUnpriv := d.Run(t.Context())

@@ -105,3 +105,51 @@ func TestParseLiveRejectCounters(t *testing.T) {
 		t.Fatalf("ParseLiveRejectCounters = (%d, %d, %v), want (9, 580, true)", pkts, b, ok)
 	}
 }
+func TestVerifyPolicyTextRenderedLiveReorderedAndInvalid(t *testing.T) {
+	rendered := hostsync.RenderNFTablesPolicy(1002, 1001)
+	if err := hostsync.VerifyPolicyText(rendered, 1002, 1001, true); err != nil {
+		t.Fatalf("rendered policy failed VerifyPolicyText: %v", err)
+	}
+
+	// Real Debian 13 `nft -n list table inet sublet_egress` output with sorted sets & numeric icmp codes.
+	liveOutput := `table inet sublet_egress {
+	chain output {
+		type filter hook output priority 0; policy accept;
+		meta skuid != { 1001, 1002 } accept
+		ip daddr 127.0.0.0/8 accept
+		ip6 daddr ::1 accept
+		udp dport 53 accept
+		tcp dport 53 accept
+		ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } limit rate 5/minute burst 5 packets log prefix "sublet-egress-drop: "
+		ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } counter packets 30 bytes 2044 reject with icmp 13
+		ip6 daddr { fc00::/7, fe80::/10 } limit rate 5/minute burst 5 packets log prefix "sublet-egress-drop: "
+		ip6 daddr { fc00::/7, fe80::/10 } counter packets 0 bytes 0 reject with icmpv6 1
+	}
+}`
+	if err := hostsync.VerifyPolicyText(liveOutput, 1002, 1001, true); err != nil {
+		t.Fatalf("live nft -n output failed VerifyPolicyText: %v", err)
+	}
+
+	// Shrunken firewall missing 100.64.0.0/10 MUST fail.
+	shrunken := strings.ReplaceAll(liveOutput, "100.64.0.0/10, ", "")
+	if err := hostsync.VerifyPolicyText(shrunken, 1002, 1001, true); err == nil || !strings.Contains(err.Error(), "100.64.0.0/10") {
+		t.Fatalf("expected missing 100.64.0.0/10 error, got: %v", err)
+	}
+
+	// Missing IPv6 reject MUST fail.
+	noV6 := strings.ReplaceAll(liveOutput, "ip6 daddr { fc00::/7, fe80::/10 } counter packets 0 bytes 0 reject with icmpv6 1", "")
+	if err := hostsync.VerifyPolicyText(noV6, 1002, 1001, true); err == nil {
+		t.Fatal("expected error when IPv6 reject rule is missing")
+	}
+
+	// Combining limit and reject on one rule MUST fail.
+	failOpen := strings.Replace(liveOutput, "counter packets 30 bytes 2044 reject", "limit rate 5/minute counter packets 30 bytes 2044 reject", 1)
+	if err := hostsync.VerifyPolicyText(failOpen, 1002, 1001, true); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("expected limit+reject failure, got: %v", err)
+	}
+
+	// Wrong UIDs when requireUIDs=true MUST fail.
+	if err := hostsync.VerifyPolicyText(liveOutput, 1002, 9999, true); err == nil {
+		t.Fatal("expected UID mismatch failure")
+	}
+}

@@ -3,5 +3,6 @@
 /sublet
 *.test
 .hegel/
+.soak/
 .DS_Store
 docs/launch

@@ -18,6 +18,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/hostsync"
 	"github.com/benalbrecht/sublet/internal/subid"
 )
 
@@ -440,6 +441,13 @@ func (d *Doctor) checkDirectories() CheckResult {
 			problems = append(problems, p+" not a directory")
 			continue
 		}
+		wantMode := "0750"
+		if item.sgid {
+			wantMode = "2750"
+		}
+		if fi.Mode().Perm()&0o027 != 0 {
+			problems = append(problems, fmt.Sprintf("%s has overly permissive mode %04o (want %s)", p, fi.Mode().Perm(), wantMode))
+		}
 		if item.sgid && fi.Mode()&os.ModeSetgid == 0 {
 			problems = append(problems, p+" missing setgid bit (want 2750)")
 		}
@@ -547,19 +555,6 @@ func (d *Doctor) checkRuntimeStorage() CheckResult {
 	}
 }
 
-func stripHashComments(raw string) string {
-	var b strings.Builder
-	for line := range strings.SplitSeq(raw, "\n") {
-		code, _, _ := strings.Cut(line, "#")
-		code = strings.TrimSpace(code)
-		if code != "" {
-			b.WriteString(code)
-			b.WriteByte('\n')
-		}
-	}
-	return b.String()
-}
-
 func (d *Doctor) checkNFTables(ctx context.Context) CheckResult {
 	const rulesPath = "/etc/nftables.d/sublet-egress.nft"
 	raw, err := d.ReadFile(rulesPath)
@@ -571,12 +566,15 @@ func (d *Doctor) checkNFTables(ctx context.Context) CheckResult {
 			Hint:    "reinstall sublet.deb or load inet sublet_egress nftables policy",
 		}
 	}
-	cfg := stripHashComments(string(raw))
-	if !strings.Contains(cfg, "169.254.0.0/16") || !strings.Contains(cfg, "192.168.0.0/16") {
+	rtUID, rtErr := d.LookupUID(d.RuntimeUser)
+	bldUID, bldErr := d.LookupUID(d.BuilderUser)
+	haveUIDs := rtErr == nil && bldErr == nil
+	if vErr := hostsync.VerifyPolicyText(string(raw), rtUID, bldUID, haveUIDs); vErr != nil {
 		return CheckResult{
 			Name:    "nftables-egress",
 			Status:  StatusFail,
-			Message: rulesPath + " missing RFC1918 or 169.254.0.0/16 egress blocks",
+			Message: fmt.Sprintf("%s invalid: %v", rulesPath, vErr),
+			Hint:    "run `sudo systemctl restart sublet-nftables.service` to re-render the policy",
 		}
 	}
 
@@ -585,7 +583,7 @@ func (d *Doctor) checkNFTables(ctx context.Context) CheckResult {
 	if _, err := d.LookPath("nft"); err != nil {
 		nftBin = "/usr/sbin/nft"
 	}
-	res, err := d.Runner.Run(ctx, backend.Cmd{Name: nftBin, Args: []string{"list", "table", "inet", "sublet_egress"}})
+	res, err := d.Runner.Run(ctx, backend.Cmd{Name: nftBin, Args: []string{"-n", "list", "table", "inet", "sublet_egress"}})
 	if err != nil {
 		lower := strings.ToLower(err.Error())
 		if strings.Contains(lower, "permission") || strings.Contains(lower, "operation not permitted") {
@@ -619,17 +617,11 @@ func (d *Doctor) checkNFTables(ctx context.Context) CheckResult {
 }
 
 func (d *Doctor) verifyLiveNFTables(liveStdout string) string {
-	if !strings.Contains(liveStdout, "169.254.0.0/16") || !strings.Contains(liveStdout, "reject") {
-		return "live inet sublet_egress table is missing expected 169.254.0.0/16 reject rules"
-	}
 	rtUID, rtErr := d.LookupUID(d.RuntimeUser)
 	bldUID, bldErr := d.LookupUID(d.BuilderUser)
-	if rtErr == nil && bldErr == nil {
-		rtStr := strconv.FormatUint(uint64(rtUID), 10)
-		bldStr := strconv.FormatUint(uint64(bldUID), 10)
-		if !strings.Contains(liveStdout, rtStr) || !strings.Contains(liveStdout, bldStr) {
-			return fmt.Sprintf("live inet sublet_egress table UIDs do not match current %s=%s / %s=%s", d.RuntimeUser, rtStr, d.BuilderUser, bldStr)
-		}
+	haveUIDs := rtErr == nil && bldErr == nil
+	if err := hostsync.VerifyPolicyText(liveStdout, rtUID, bldUID, haveUIDs); err != nil {
+		return fmt.Sprintf("live inet sublet_egress table invalid: %v", err)
 	}
 	return ""
 }

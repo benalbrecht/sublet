@@ -304,21 +304,11 @@ func TestControlPlanePortsDisjointFromAppRange(t *testing.T) {
 
 func TestNFTablesNeverCombinesLimitAndReject(t *testing.T) {
 	policy := hostsync.RenderNFTablesPolicy(1001, 1002)
-	rejectCount := 0
-	for line := range strings.SplitSeq(policy, "\n") {
-		code, _, _ := strings.Cut(line, "#")
-		code = strings.TrimSpace(code)
-		if code == "" {
-			continue
-		}
-		if strings.Contains(code, "limit ") && strings.Contains(code, "reject") {
-			t.Errorf("nftables rule combines limit and reject (fail-open risk): %s", code)
-		}
-		if strings.Contains(code, "counter reject") {
-			rejectCount++
-		}
+	if err := hostsync.VerifyPolicyText(policy, 1001, 1002, true); err != nil {
+		t.Fatalf("rendered nftables policy failed VerifyPolicyText: %v", err)
 	}
-	if rejectCount < 2 {
-		t.Errorf("expected at least 2 unconditional counter reject rules (IPv4 + IPv6), got %d", rejectCount)
+	failOpen := strings.Replace(policy, "counter reject", "limit rate 5/minute counter reject", 1)
+	if err := hostsync.VerifyPolicyText(failOpen, 1001, 1002, true); err == nil {
+		t.Fatal("VerifyPolicyText accepted a fail-open policy combining limit and reject")
 	}
 }

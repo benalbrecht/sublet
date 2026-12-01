@@ -4,6 +4,7 @@ package soak_test
 
 import (
 	"context"
+	"encoding/json/v2"
 	"fmt"
 	"io"
 	"net/http"
@@ -273,25 +274,36 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 		}
 	}
 
-	// 4. Positive DNS control: DNS resolution via host port-53 still works.
+	// 4. Positive DNS control: direct UDP & TCP port-53 DNS query to /etc/resolv.conf nameserver.
 	dnsOut, dnsErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
-		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw %s dns localhost`,
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw %s dns sublet.invalid`,
 		otherOffset, otherOffset, img,
 	))
 	if err != nil || !strings.Contains(dnsOut, "DNS_OK:") {
-		e.recordFailure(batch, "isolation_dns_pos", "positive DNS check failed (err=%v): %s %s", err, dnsOut, dnsErr)
+		e.recordFailure(batch, "isolation_dns_pos", "positive port-53 DNS check failed (err=%v): %s %s", err, dnsOut, dnsErr)
 	}
 
-	// 5. Egress UDS SO_PEERCRED check: if sublet-egress sni.sock exists, an unauthorized UID slice must be denied.
-	if sockOut, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-egress/sni.sock && echo yes || true`); strings.TrimSpace(sockOut) == "yes" {
-		udsOut, udsErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
-			`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /run/sublet-egress/sni.sock:/sni.sock:rw %s uds-dial /sni.sock`,
-			otherOffset, otherOffset, img,
-		))
-		if err == nil || !strings.Contains(udsOut+udsErr, "UDS_DENIED:") {
-			e.recordFailure(batch, "isolation_egress_sopeercred",
-				"unauthorized UID slice was not denied on /run/sublet-egress/sni.sock (err=%v): %s %s", err, udsOut, udsErr)
+	// 5. Egress UDS SO_PEERCRED check: when sublet-egress.service is active, /run/sublet-egress/sni/sni.sock
+	// MUST exist and reject unauthorized UID slices via kernel SO_PEERCRED.
+	egState, _, egErr := e.runAs(ctx, "root", "", "systemctl", "is-active", "sublet-egress.service")
+	if egErr == nil && strings.TrimSpace(egState) == "active" {
+		sockOut, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-egress/sni/sni.sock && echo yes || true`)
+		if strings.TrimSpace(sockOut) != "yes" {
+			e.recordFailure(batch, "isolation_egress_missing_sock",
+				"sublet-egress.service is active but /run/sublet-egress/sni/sni.sock is missing")
+		} else {
+			udsOut, udsErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+				`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /run/sublet-egress/sni:/sni:rw %s uds-dial /sni/sni.sock`,
+				otherOffset, otherOffset, img,
+			))
+			if err == nil || !strings.Contains(udsOut+udsErr, "UDS_DENIED:") {
+				e.recordFailure(batch, "isolation_egress_sopeercred",
+					"unauthorized UID slice was not denied on /run/sublet-egress/sni/sni.sock (err=%v): %s %s", err, udsOut, udsErr)
+			}
 		}
+	} else if _, _, catErr := e.runAs(ctx, "root", "", "systemctl", "cat", "sublet-egress.service"); catErr == nil {
+		e.recordFailure(batch, "isolation_egress_inactive",
+			"sublet-egress.service is installed but not active (state=%q err=%v)", strings.TrimSpace(egState), egErr)
 	}
 }
 
@@ -299,7 +311,10 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 // batch-init marker after all deploy/rollback/recreate/nemesis churn in the batch.
 func (e *soakEnv) checkVolumeDurability(ctx context.Context, batch int, appA, wantMarker string) {
 	meta, ok, err := e.readMeta(ctx, appA)
-	if err != nil || !ok || meta.ActivePort() < 18000 || (meta.Status != "running" && meta.Status != "maintenance") {
+	if err != nil || !ok || meta.ActivePort() < state.MinAppPort || (meta.Status != "running" && meta.Status != "maintenance") {
+		e.recordFailure(batch, "volume_durability_state",
+			"expected %s to be running/maintenance with active port for volume durability check, got ok=%v status=%q port=%d err=%v",
+			appA, ok, meta.Status, meta.ActivePort(), err)
 		return
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
@@ -473,11 +488,24 @@ func (e *soakEnv) checkZeroLeaks(ctx context.Context, batch int, apps []string) 
 		if strings.TrimSpace(out) != "" {
 			e.recordFailure(batch, "leak_app_dir", "leaked /var/lib/sublet/apps/%s after --purge-data", app)
 		}
-		// Stale egress uidmap.json entry (prevents recycled app IDs inheriting old egress authorization)
-		out, _, _ = e.runAs(ctx, "root", "", "bash", "-c",
-			fmt.Sprintf(`test -f /var/lib/sublet/egress/uidmap.json && grep -F %q /var/lib/sublet/egress/uidmap.json || true`, fmt.Sprintf(`"app":%q`, app)))
-		if strings.TrimSpace(out) != "" {
-			e.recordFailure(batch, "leak_egress_uidmap", "purged app %s still referenced in /var/lib/sublet/egress/uidmap.json", app)
+	}
+
+	// Stale egress uidmap.json entry (unmarshal into state.UIDMapFile to assert purged apps are absent).
+	if existsOut, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -f /var/lib/sublet/egress/uidmap.json && echo yes || true`); strings.TrimSpace(existsOut) == "yes" {
+		raw, stderr, err := e.runAs(ctx, "root", "", "cat", "/var/lib/sublet/egress/uidmap.json")
+		if err != nil {
+			e.recordFailure(batch, "leak_egress_uidmap_read", "failed to read /var/lib/sublet/egress/uidmap.json: %v (%s)", err, stderr)
+		} else {
+			var um state.UIDMapFile
+			if uErr := json.Unmarshal([]byte(raw), &um); uErr != nil {
+				e.recordFailure(batch, "leak_egress_uidmap_invalid", "invalid JSON in /var/lib/sublet/egress/uidmap.json: %v", uErr)
+			} else {
+				for _, app := range apps {
+					if off, stillPresent := um.Apps[app]; stillPresent {
+						e.recordFailure(batch, "leak_egress_uidmap", "purged app %s still present in /var/lib/sublet/egress/uidmap.json (uid_offset=%d)", app, off)
+					}
+				}
+			}
 		}
 	}
 
@@ -497,13 +525,29 @@ func (e *soakEnv) checkZeroLeaks(ctx context.Context, batch int, apps []string) 
 	}
 }
 
-// checkStatsHealth verifies sublet-stats.service remains healthy and bounded when installed & active.
+// checkStatsHealth verifies sublet-stats.service remains healthy and bounded whenever installed.
 func (e *soakEnv) checkStatsHealth(ctx context.Context, batch int) {
-	out, _, err := e.runAs(ctx, "root", "", "systemctl", "is-active", "sublet-stats.service")
-	if err != nil || strings.TrimSpace(out) != "active" {
-		return // sublet-stats not installed/active on this VM
+	if _, _, catErr := e.runAs(ctx, "root", "", "systemctl", "cat", "sublet-stats.service"); catErr != nil {
+		return // sublet-stats not installed on this VM
 	}
 	e.metrics.StatsChecks.Add(1)
+	out, _, err := e.runAs(ctx, "root", "", "systemctl", "is-active", "sublet-stats.service")
+	if err != nil || strings.TrimSpace(out) != "active" {
+		e.recordFailure(batch, "stats_inactive", "sublet-stats.service is installed but not active (state=%q err=%v)", strings.TrimSpace(out), err)
+		return
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:9090/healthz", nil)
+	resp, hErr := client.Do(req)
+	if hErr != nil {
+		e.recordFailure(batch, "stats_healthz", "GET http://127.0.0.1:9090/healthz failed: %v", hErr)
+	} else {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			e.recordFailure(batch, "stats_healthz", "GET http://127.0.0.1:9090/healthz returned HTTP %d", resp.StatusCode)
+		}
+	}
 
 	pidOut, _, err := e.runAs(ctx, "root", "", "systemctl", "show", "-p", "MainPID", "--value", "sublet-stats.service")
 	if err == nil {
