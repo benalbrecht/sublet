@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -187,7 +188,9 @@ func (c *cli) applySecretEntries(ctx context.Context, store *state.Store, b back
 		for _, e := range entries {
 			if _, _, err := mgr.Set(ctx, meta, e.Key, e.Value); err != nil {
 				if dirty {
-					_ = tx.SaveMeta(meta)
+					if saveErr := tx.SaveMeta(meta); saveErr != nil {
+						return errors.Join(err, fmt.Errorf("persist partial secrets: %w", saveErr))
+					}
 				}
 				return err
 			}

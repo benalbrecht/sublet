@@ -148,4 +148,31 @@ func TestDomainClaimsConcurrentNonBlockingAndStaleGC(t *testing.T) {
 	if !maps.Equal(committed, want) {
 		t.Fatalf("after ClearAppDomains: got %v, want %v", committed, want)
 	}
+
+	// 6. CommitDomains must reject domains covered by another app's live pending claim.
+	liveClaimID, err := store.ClaimDomains("app-c", []string{"pending-only.example.com"})
+	if err != nil {
+		t.Fatalf("ClaimDomains app-c: %v", err)
+	}
+	if err := store.CommitDomains("app-a", "", []string{"pending-only.example.com"}); err == nil {
+		t.Fatal("expected CommitDomains to reject domain held by app-c's live pending claim")
+	}
+	if err := store.ReleaseDomainClaim(liveClaimID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 7. PurgeApp on an already-removed app directory still clears stale committed domains.
+	if err := store.CommitDomains("ghost-app", "", []string{"ghost.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PurgeApp("ghost-app"); err != nil {
+		t.Fatalf("PurgeApp ghost-app: %v", err)
+	}
+	committed, err = store.CommittedDomains()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := committed["ghost.example.com"]; exists {
+		t.Fatalf("expected PurgeApp to clear ghost.example.com even when apps/ghost-app was missing, got %v", committed)
+	}
 }

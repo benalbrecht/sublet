@@ -644,6 +644,9 @@ func (s *Store) PurgeApp(app string) error {
 	defer func() { _ = allocLock.unlock() }()
 
 	if _, err := s.root.Stat(filepath.Join("apps", app)); errors.Is(err, os.ErrNotExist) {
+		if err := s.clearDomainsAndWriteUIDMapLocked(app); err != nil {
+			return fmt.Errorf("update state after purging %q: %w", app, err)
+		}
 		return nil
 	}
 	// Hold the per-app lock across RemoveAll while under .alloc.lock so any

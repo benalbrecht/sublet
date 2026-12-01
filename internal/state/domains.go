@@ -121,6 +121,32 @@ func (s *Store) CommitDomains(app, claimID string, finalDomains []string) error 
 	if claimID != "" {
 		delete(st.PendingClaims, claimID)
 	}
+	// Verify no live pending claim from another app covers any domain we are committing,
+	// pruning stale claims from crashed processes along the way.
+	wantSet := make(map[string]struct{}, len(normalized))
+	for _, d := range normalized {
+		wantSet[d] = struct{}{}
+	}
+	for id, claim := range st.PendingClaims {
+		if claim.App == app {
+			continue
+		}
+		var conflict string
+		for _, cd := range claim.Domains {
+			if _, ok := wantSet[cd]; ok {
+				conflict = cd
+				break
+			}
+		}
+		if conflict == "" {
+			continue
+		}
+		if s.isClaimStaleLocked(claim) {
+			delete(st.PendingClaims, id)
+			continue
+		}
+		return fmt.Errorf("domain %q is currently being claimed by app %q", conflict, claim.App)
+	}
 	clearAppDomainsFromState(&st, app, false)
 	for _, d := range normalized {
 		if owner, exists := st.Domains[d]; exists && owner != app {

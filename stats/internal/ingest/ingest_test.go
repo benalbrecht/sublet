@@ -451,6 +451,24 @@ func TestParseK8sLargeJSONCRIReassemblyAndRecursiveRedaction(t *testing.T) {
 	if !ok || hugeRow.Event != "huge" || hugeRow.Message != "ok" || hugeRow.Attrs != `{"_truncated":true}` {
 		t.Fatalf("oversized attrs handling failed: %+v (ok=%v)", hugeRow, ok)
 	}
+
+	// Structured JSON without message/msg/event must still redact row.Message (never retain raw JSON body).
+	noMsgJSON := `{"level":"info","authorization":"Bearer super-secret-jwt","password":"hunter2","user":"alice"}`
+	noMsgRow, ok := ParseK8sLogLine("demo", "web-blue", "2026-11-29T17:50:03Z stdout F "+noMsgJSON)
+	if !ok {
+		t.Fatal("expected valid row for JSON log without message/msg/event")
+	}
+	for _, secret := range []string{"super-secret-jwt", "hunter2"} {
+		if strings.Contains(noMsgRow.Message, secret) {
+			t.Fatalf("row.Message leaked unredacted JSON secret %q: %s", secret, noMsgRow.Message)
+		}
+		if strings.Contains(noMsgRow.Attrs, secret) {
+			t.Fatalf("row.Attrs leaked secret %q: %s", secret, noMsgRow.Attrs)
+		}
+	}
+	if !strings.Contains(noMsgRow.Message, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] in row.Message, got %q", noMsgRow.Message)
+	}
 }
 
 func TestPropertyCRIChunkingAndRecursiveRedaction(t *testing.T) {

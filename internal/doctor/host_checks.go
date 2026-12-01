@@ -332,8 +332,12 @@ func (d *Doctor) checkTraefikDrift(fails, warns *[]string) {
 			}
 		}
 		if len(missing) > 0 {
-			*warns = append(*warns, fmt.Sprintf("%s JSON accessLog drops %s header(s) (set accessLog.fields.headers.names.%s: keep for sublet-stats bot/referrer analytics)",
-				traefikPath, strings.Join(missing, ", "), missing[0]))
+			hints := make([]string, 0, len(missing))
+			for _, hdr := range missing {
+				hints = append(hints, fmt.Sprintf("accessLog.fields.headers.names.%s: keep", hdr))
+			}
+			*warns = append(*warns, fmt.Sprintf("%s JSON accessLog drops %s header(s) (set %s for sublet-stats bot/referrer analytics)",
+				traefikPath, strings.Join(missing, ", "), strings.Join(hints, " and ")))
 		}
 	}
 	apiRoute := filepath.Join(d.BaseDir, "traefik", "apps.d", "_internal", "api.yml")
