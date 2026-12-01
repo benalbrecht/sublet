@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
@@ -661,15 +663,38 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 		e.recordFailure(batch, "isolation_probe_net", "probe-net exited non-zero (%v): out=%q stderr=%q", err, probeOut, probeErr)
 	}
 
-	// 5. Egress UDS SO_PEERCRED check: when sublet-egress.service is active, /run/sublet-egress/sni/sni.sock
-	// MUST exist and reject unauthorized UID slices via kernel SO_PEERCRED.
+	// 5. Egress UDS SO_PEERCRED check: when sublet-egress.service is active, check /etc/sublet/egress.toml
+	// to determine whether TLS SNI routing is configured. If any TLS service is configured,
+	// /run/sublet-egress/sni/sni.sock MUST exist and reject unauthorized UID slices via kernel SO_PEERCRED;
+	// if 0 TLS services are configured, no stale sni.sock may linger.
 	egState, _, egErr := e.runAs(ctx, "root", "", "systemctl", "is-active", "sublet-egress.service")
 	if egErr == nil && strings.TrimSpace(egState) == "active" {
-		sockOut, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-egress/sni/sni.sock && echo yes || true`)
-		if strings.TrimSpace(sockOut) != "yes" {
-			e.recordFailure(batch, "isolation_egress_missing_sock",
-				"sublet-egress.service is active but /run/sublet-egress/sni/sni.sock is missing")
+		needSNISock := false
+		if cfgRaw, cfgErrOut, cfgErr := e.runAs(ctx, "root", "", "cat", egress.DefaultConfigPath); cfgErr != nil {
+			e.recordFailure(batch, "isolation_egress_config",
+				"failed reading %s while sublet-egress.service is active: err=%v stderr=%s", egress.DefaultConfigPath, cfgErr, cfgErrOut)
+		} else if cfg, parseErr := egress.ParseConfig([]byte(cfgRaw)); parseErr != nil {
+			e.recordFailure(batch, "isolation_egress_config",
+				"failed parsing %s while sublet-egress.service is active: %v", egress.DefaultConfigPath, parseErr)
 		} else {
+			for svc := range maps.Values(cfg.Services) {
+				if len(svc.SNI) > 0 {
+					needSNISock = true
+					break
+				}
+			}
+		}
+
+		sockOut, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-egress/sni/sni.sock && echo yes || true`)
+		hasSNISock := strings.TrimSpace(sockOut) == "yes"
+		switch {
+		case needSNISock && !hasSNISock:
+			e.recordFailure(batch, "isolation_egress_missing_sock",
+				"sublet-egress.service is active with TLS SNI services configured, but /run/sublet-egress/sni/sni.sock is missing")
+		case !needSNISock && hasSNISock:
+			e.recordFailure(batch, "isolation_egress_stale_sock",
+				"sublet-egress.service has 0 TLS SNI services configured, but stale /run/sublet-egress/sni/sni.sock exists")
+		case needSNISock && hasSNISock:
 			udsOut, udsErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
 				`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /run/sublet-egress/sni:/sni:rw %s uds-dial /sni/sni.sock`,
 				otherOffset, otherOffset, img,

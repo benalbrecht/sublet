@@ -37,6 +37,9 @@ type failureRecord struct {
 type soakHistoryRecord struct {
 	TS                    string  `json:"ts"`
 	RunID                 string  `json:"run_id"`
+	Host                  string  `json:"host,omitempty"`
+	OS                    string  `json:"os,omitempty"`
+	Profile               string  `json:"profile,omitempty"`
 	GitSHA                string  `json:"git_sha"`
 	Suite                 string  `json:"suite"`
 	Seed                  int64   `json:"seed"`
@@ -140,6 +143,9 @@ func (m *soakMetrics) nemesisTotal() int64 {
 type soakEnv struct {
 	t         *testing.T
 	runID     string
+	host      string
+	osName    string
+	profile   string
 	soakDir   string
 	seed      int64
 	subletBin string
@@ -183,6 +189,62 @@ func resolveGitSHA() string {
 	return "unknown"
 }
 
+func resolveHost() string {
+	h := strings.TrimSpace(os.Getenv("SOAK_HOST"))
+	if h == "" {
+		if hn, err := os.Hostname(); err == nil {
+			h = strings.TrimSpace(hn)
+		}
+	}
+	if short, _, ok := strings.Cut(h, "."); ok {
+		h = short
+	}
+	h = strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '-'
+	}, h)
+	h = strings.Trim(h, "-_")
+	if h == "" {
+		return "unknown"
+	}
+	return h
+}
+
+func resolveOS() string {
+	data, err := os.ReadFile("/etc/os-release")
+	if err != nil {
+		return "unknown"
+	}
+	var id, versionID string
+	for line := range strings.SplitSeq(string(data), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		v = strings.Trim(v, `"'`)
+		switch k {
+		case "ID":
+			id = v
+		case "VERSION_ID":
+			versionID = v
+		}
+	}
+	switch {
+	case id != "" && versionID != "":
+		return id + "-" + versionID
+	case id != "":
+		return id
+	default:
+		return "unknown"
+	}
+}
+
+func resolveProfile() string {
+	return strings.TrimSpace(os.Getenv("SOAK_PROFILE"))
+}
+
 func newSoakEnv(t *testing.T, suite string, seed int64, soakApps []string, wsApp string) *soakEnv {
 	t.Helper()
 	binDir, err := os.MkdirTemp("", "sublet-soak-bin-*")
@@ -201,9 +263,13 @@ func newSoakEnv(t *testing.T, suite string, seed int64, soakApps []string, wsApp
 		t.Fatal(err)
 	}
 
+	host := resolveHost()
 	env := &soakEnv{
 		t:         t,
-		runID:     fmt.Sprintf("%s-%s", time.Now().UTC().Format("20060102-150405"), suite),
+		runID:     fmt.Sprintf("%s-%s-%s", time.Now().UTC().Format("20060102-150405"), host, suite),
+		host:      host,
+		osName:    resolveOS(),
+		profile:   resolveProfile(),
 		soakDir:   resolveSoakDir(),
 		seed:      seed,
 		subletBin: bin,
@@ -298,8 +364,8 @@ func (e *soakEnv) captureBundle(idx, batch int, category, msg string) string {
 	e.mu.Unlock()
 
 	_ = os.WriteFile(filepath.Join(dir, "summary.txt"),
-		[]byte(fmt.Sprintf("run_id=%s\nseed=%d\nbatch=%d\ncategory=%s\ntime=%s\nmessage=%s\n",
-			e.runID, e.seed, batch, category, time.Now().UTC().Format(time.RFC3339), msg)), 0o644)
+		[]byte(fmt.Sprintf("run_id=%s\nhost=%s\nos=%s\nprofile=%s\nseed=%d\nbatch=%d\ncategory=%s\ntime=%s\nmessage=%s\n",
+			e.runID, e.host, e.osName, e.profile, e.seed, batch, category, time.Now().UTC().Format(time.RFC3339), msg)), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "actions.log"), []byte(strings.Join(actionsCopy, "\n")+"\n"), 0o644)
 
 	dumpCmd := func(filename, user string, args ...string) {
@@ -342,6 +408,9 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 	rec := soakHistoryRecord{
 		TS:                    time.Now().UTC().Format(time.RFC3339),
 		RunID:                 e.runID,
+		Host:                  e.host,
+		OS:                    e.osName,
+		Profile:               e.profile,
 		GitSHA:                resolveGitSHA(),
 		Suite:                 suite,
 		Seed:                  e.seed,

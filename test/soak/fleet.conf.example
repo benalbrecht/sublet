@@ -1,0 +1,8 @@
+# Sublet soak fleet configuration.
+# Copy to .soak/fleet.conf (gitignored) and adjust to your hosts.
+#
+# Format: <name> <ssh_target> <profile>
+# Profiles: chaos | hegel | scale | default
+sublet-soak-1    debian@192.168.100.61    chaos
+sublet-soak-2    debian@192.168.100.62    hegel
+sublet-soak-3    ubuntu@192.168.100.63    scale
