@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -293,6 +294,84 @@ func TestPublishRouteConfirmsInitialDeployAndStartAndRollsBackOnRejection(t *tes
 	}
 	if polls.Load() < 2 {
 		t.Fatalf("expected Start to poll Traefik loopback API past 404, got %d poll(s)", polls.Load())
+	}
+}
+
+func TestSetMaintenanceConfirmsServiceSwapAndRollsBackOnRejection(t *testing.T) {
+	fr := &fakeRunner{}
+	var polls atomic.Int32
+	var reject atomic.Bool
+	var serveMaint atomic.Bool
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "127.0.0.1:18000" {
+			n := polls.Add(1)
+			if reject.Load() {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"service":"app-mapp-maint","status":"disabled","error":["bad route"]}`)),
+					Header:     make(http.Header),
+				}, nil
+			}
+			svc := "app-mapp-blue"
+			if serveMaint.Load() && n >= 2 {
+				svc = "app-mapp-maint"
+			} else if !serveMaint.Load() && n == 1 {
+				svc = "app-mapp-maint"
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"service":%q,"rule":"Host(\u0060mapp.example.com\u0060)","status":"enabled"}`, svc))),
+				Header:     make(http.Header),
+			}, nil
+		}
+		return httpResp(http.StatusOK), nil
+	})
+
+	eng, _, traefikDir := newTestEngine(t, fr, rt)
+	eng.TraefikAPIURL = "http://127.0.0.1:18000"
+	eng.CutoverDelay = 5 * time.Millisecond
+	eng.CutoverSettleDelay = -1
+	eng.CutoverConfirmTimeout = 200 * time.Millisecond
+	eng.PollInterval = 5 * time.Millisecond
+
+	manifestRaw := []byte("app = \"mapp\"\ndomains = [\"mapp.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-mapp:v1"}); err != nil {
+		t.Fatalf("deploy failed: %v", err)
+	}
+
+	// Rejected maintenance on must restore previous blue route and leave meta running.
+	reject.Store(true)
+	if err := eng.SetMaintenance(t.Context(), "mapp", true); err == nil || !strings.Contains(err.Error(), "traefik rejected router") {
+		t.Fatalf("expected SetMaintenance(true) rejection, got %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(traefikDir, "mapp.yml"))
+	if err != nil || !strings.Contains(string(raw), "service: app-mapp-blue") {
+		t.Fatalf("expected blue route restored after rejected maintenance on, err=%v raw:\n%s", err, raw)
+	}
+	meta, err := eng.Store.LoadMeta("mapp")
+	if err != nil || meta.Maintenance || meta.Status != state.StatusRunning {
+		t.Fatalf("expected meta unchanged after rejected maintenance on, meta=%+v err=%v", meta, err)
+	}
+
+	// Confirmed maintenance on must poll until Traefik reports app-mapp-maint.
+	reject.Store(false)
+	serveMaint.Store(true)
+	polls.Store(0)
+	if err := eng.SetMaintenance(t.Context(), "mapp", true); err != nil {
+		t.Fatalf("SetMaintenance(true) failed: %v", err)
+	}
+	if polls.Load() < 2 {
+		t.Fatalf("expected SetMaintenance(true) to poll until app-mapp-maint, got %d poll(s)", polls.Load())
+	}
+
+	// Confirmed maintenance off must poll until Traefik reports app-mapp-blue.
+	serveMaint.Store(false)
+	polls.Store(0)
+	if err := eng.SetMaintenance(t.Context(), "mapp", false); err != nil {
+		t.Fatalf("SetMaintenance(false) failed: %v", err)
+	}
+	if polls.Load() < 2 {
+		t.Fatalf("expected SetMaintenance(false) to poll until app-mapp-blue, got %d poll(s)", polls.Load())
 	}
 }
 
