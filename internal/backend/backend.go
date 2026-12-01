@@ -68,7 +68,12 @@ type Runner interface {
 	Run(ctx context.Context, cmd Cmd) (Result, error)
 }
 
-// ExecRunner executes commands against the local OS.
+// ExecRunner executes synchronous commands against the local OS.
+//
+// Invariant: commands executed through ExecRunner must not be expected to outlive
+// Run(). On context cancellation, the entire child process group is killed; on
+// Linux, PR_SET_PDEATHSIG(SIGKILL) also terminates the direct child if the parent
+// sublet process is killed with SIGKILL.
 type ExecRunner struct{}
 
 func (ExecRunner) Run(ctx context.Context, c Cmd) (Result, error) {
@@ -85,7 +90,7 @@ func (ExecRunner) Run(ctx context.Context, c Cmd) (Result, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err := runManagedCmd(cmd)
 	res := Result{Stdout: stdout.String(), Stderr: stderr.String()}
 	if err != nil {
 		baseErr := fmt.Errorf("%s %v failed: %w (stderr: %s)", c.Name, c.RedactedArgs(), err, res.Stderr)

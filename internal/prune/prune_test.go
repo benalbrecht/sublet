@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -298,6 +299,37 @@ func TestPruneBuilderSweepsStagesEvenWhenPodmanFails(t *testing.T) {
 	}
 	if _, err := os.Stat(staleDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stale oci-stage dir should still be swept even when podman fails, stat err=%v", err)
+	}
+}
+
+func TestSweepStaleStagesSurfacesRemoveError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory write permission checks")
+	}
+	stageRoot := t.TempDir()
+	lockedDir := filepath.Join(stageRoot, "app-stuck-12345678")
+	if err := os.MkdirAll(lockedDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lockedDir, "blob"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(lockedDir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	// Remove write permission on lockedDir so RemoveAll fails on its child.
+	if err := os.Chmod(lockedDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o700) })
+
+	removed, err := sweepStaleStages(t.Context(), stageRoot, time.Hour, time.Now())
+	if err == nil {
+		t.Fatalf("expected sweepStaleStages to surface RemoveAll error, got removed=%v err=nil", removed)
+	}
+	if !strings.Contains(err.Error(), "app-stuck-12345678") {
+		t.Fatalf("expected error to name failed stage dir, got: %v", err)
 	}
 }
 

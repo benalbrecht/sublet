@@ -164,6 +164,152 @@ func TestLogsIndicateOOMPatterns(t *testing.T) {
 	}
 }
 
+func TestParseMemoryEventsOOMKills(t *testing.T) {
+	t.Parallel()
+	content := "low 0\nhigh 0\nmax 12\noom 1\noom_kill 2\noom_group_kill 1\n"
+	got, ok := parseMemoryEventsOOMKills(content)
+	if !ok || got != 3 {
+		t.Fatalf("parseMemoryEventsOOMKills = (%d, %v), want (3, true)", got, ok)
+	}
+	if got, ok := parseMemoryEventsOOMKills("low 0\nhigh 0\n"); ok || got != 0 {
+		t.Fatalf("expected (0, false) when oom_kill absent, got (%d, %v)", got, ok)
+	}
+}
+
+func TestCandidateOOMFailsFastViaCgroupMemoryEvents(t *testing.T) {
+	fr := &fakeRunner{}
+	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
+		if cmd.Name == "systemctl" && len(cmd.Args) >= 2 && cmd.Args[1] == "show" {
+			return backend.Result{
+				Stdout: "ActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nNRestarts=0\nControlGroup=/user.slice/user-998.slice/app_cgapp_web-blue.service\n",
+			}, true
+		}
+		return backend.Result{}, false
+	}
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return nil, errors.New("connection refused")
+	})
+
+	eng, _, _ := newTestEngine(t, fr, rt)
+	eng.ReadCgroupOOMKills = func(cg string) (uint64, bool) {
+		if cg == "/user.slice/user-998.slice/app_cgapp_web-blue.service" {
+			return 1, true
+		}
+		return 0, false
+	}
+
+	_, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: []byte("app = \"cgapp\"\ndomains = [\"cgapp.example.com\"]\n[deploy]\ndeploy_timeout = \"10s\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n"),
+		Image:       "localhost/sublet-cgapp:v1",
+	})
+	if err == nil {
+		t.Fatal("expected deploy to fail fast on cgroup memory.events oom_kill")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "oom-kill") {
+		t.Fatalf("expected oom-kill diagnostic from cgroup memory.events, got:\n%v", err)
+	}
+}
+
+func TestCandidateStaleContainerLogsFilteredAndJournalOOMDetected(t *testing.T) {
+	fr := &fakeRunner{}
+	var sawJournalSince atomic.Bool
+	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
+		if cmd.Name == "systemctl" && len(cmd.Args) >= 2 && cmd.Args[1] == "show" {
+			return backend.Result{
+				Stdout: "ActiveState=activating\nSubState=start\nResult=success\nExecMainStatus=0\nNRestarts=2\nControlGroup=\n",
+			}, true
+		}
+		if cmd.Name == "journalctl" {
+			for _, a := range cmd.Args {
+				if a == "--since" {
+					sawJournalSince.Store(true)
+				}
+			}
+			return backend.Result{
+				Stdout: "app_staleapp_web-blue.service: A process of this unit has been killed by the OOM killer.\n",
+			}, true
+		}
+		return backend.Result{}, false
+	}
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return nil, errors.New("connection refused")
+	})
+
+	eng, _, _ := newTestEngine(t, fr, rt)
+	logPath, err := eng.Telemetry.EnsureAppLogFile("staleapp", "web-blue.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleTS := time.Now().UTC().Add(-10 * time.Second).Format(time.RFC3339Nano)
+	if err := os.WriteFile(logPath, []byte(staleTS+" stderr F injected exit on boot\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = eng.Deploy(t.Context(), Request{
+		ManifestRaw: []byte("app = \"staleapp\"\ndomains = [\"staleapp.example.com\"]\n[deploy]\ndeploy_timeout = \"5s\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n"),
+		Image:       "localhost/sublet-staleapp:v1",
+	})
+	if err == nil {
+		t.Fatal("expected deploy to fail")
+	}
+	msg := err.Error()
+	if !strings.Contains(strings.ToLower(msg), "oom-kill") {
+		t.Fatalf("expected OOM-killed diagnostic from journal, got:\n%s", msg)
+	}
+	if strings.Contains(msg, "injected exit on boot") {
+		t.Fatalf("expected stale k8s-file log from earlier deploy to be filtered out, got:\n%s", msg)
+	}
+	if !sawJournalSince.Load() {
+		t.Fatal("expected journalctl lookup to pass --since scoped to candidate start time")
+	}
+}
+
+func TestCandidateFreshContainerLogsPreservedAlongsideJournalOOM(t *testing.T) {
+	fr := &fakeRunner{}
+	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
+		if cmd.Name == "systemctl" && len(cmd.Args) >= 2 && cmd.Args[1] == "show" {
+			return backend.Result{
+				Stdout: "ActiveState=activating\nSubState=start\nResult=success\nExecMainStatus=0\nNRestarts=2\nControlGroup=\n",
+			}, true
+		}
+		if cmd.Name == "journalctl" {
+			return backend.Result{
+				Stdout: "app_freshapp_web-blue.service: The kernel OOM killer killed some processes in this unit.\n",
+			}, true
+		}
+		return backend.Result{}, false
+	}
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return nil, errors.New("connection refused")
+	})
+
+	eng, _, _ := newTestEngine(t, fr, rt)
+	logPath, err := eng.Telemetry.EnsureAppLogFile("freshapp", "web-blue.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a line written during the current deploy (timestamp slightly in the future).
+	freshTS := time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)
+	if err := os.WriteFile(logPath, []byte(freshTS+" stdout F allocating 96MB\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = eng.Deploy(t.Context(), Request{
+		ManifestRaw: []byte("app = \"freshapp\"\ndomains = [\"freshapp.example.com\"]\n[deploy]\ndeploy_timeout = \"5s\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n"),
+		Image:       "localhost/sublet-freshapp:v1",
+	})
+	if err == nil {
+		t.Fatal("expected deploy to fail")
+	}
+	msg := err.Error()
+	if !strings.Contains(strings.ToLower(msg), "oom-kill") {
+		t.Fatalf("expected OOM-killed diagnostic from journal even with fresh container logs, got:\n%s", msg)
+	}
+	if !strings.Contains(msg, "allocating 96MB") {
+		t.Fatalf("expected fresh container log line to be preserved, got:\n%s", msg)
+	}
+}
+
 func TestTraefikCutoverRejectionRollsBackBeforeSaveMeta(t *testing.T) {
 	fr := &fakeRunner{}
 	var rejectRouter atomic.Bool
