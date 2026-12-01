@@ -10,5 +10,9 @@ cache = false
 exclude = [
   "**/*_test.go",
   "**/*_templ.go",
-  "test/**",
+  "test/podman/**",
+  "test/isolation/**",
+  "test/client/**",
+  "test/packaging/**",
+  "test/soak/*.go",
 ]

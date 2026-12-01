@@ -198,47 +198,10 @@ func runLoop(ctx context.Context) error {
 			return nil
 		}
 
-		if rc == 0 {
-			meta.PassTotal++
-			meta.ConsecutiveFails = 0
-			lastRes = 1
-		} else {
-			meta.FailTotal++
-			meta.ConsecutiveFails++
-			lastRes = 0
+		done, err := handleSliceOutcome(cfg, &meta, rc, envPath, &lastRes, emitMetrics)
+		if done || err != nil {
+			return err
 		}
-
-		if !cfg.Loop {
-			if rc != 0 {
-				meta.StopReason = "failure"
-			}
-			_ = writeLastRunEnv(envPath, meta)
-			emitMetrics(0)
-			if rc != 0 {
-				return loopExitError{code: rc}
-			}
-			return nil
-		}
-
-		if rc != 0 {
-			if cfg.OnFail == "stop" {
-				fmt.Fprintf(os.Stderr, "[soak-loop] slice #%d failed (rc=%d) and SOAK_ON_FAIL=stop; stopping cleanly.\n", meta.SliceNum, rc)
-				meta.StopReason = "failure"
-				_ = writeLastRunEnv(envPath, meta)
-				emitMetrics(0)
-				return loopExitError{code: rc}
-			}
-			if meta.ConsecutiveFails >= cfg.MaxConsecutiveFail {
-				fmt.Fprintf(os.Stderr, "[soak-loop] %d consecutive slices failed; stopping cleanly to preserve disk and findings.\n", meta.ConsecutiveFails)
-				meta.StopReason = "consecutive_failures"
-				_ = writeLastRunEnv(envPath, meta)
-				emitMetrics(0)
-				return loopExitError{code: rc}
-			}
-		}
-
-		_ = writeLastRunEnv(envPath, meta)
-		emitMetrics(1)
 
 		select {
 		case <-ctx.Done():
@@ -249,6 +212,58 @@ func runLoop(ctx context.Context) error {
 		case <-time.After(15 * time.Second):
 		}
 	}
+}
+
+func handleSliceOutcome(
+	cfg soakConfig,
+	meta *lastRunEnv,
+	rc int,
+	envPath string,
+	lastRes *int,
+	emitMetrics func(int),
+) (done bool, err error) {
+	if rc == 0 {
+		meta.PassTotal++
+		meta.ConsecutiveFails = 0
+		*lastRes = 1
+	} else {
+		meta.FailTotal++
+		meta.ConsecutiveFails++
+		*lastRes = 0
+	}
+
+	if !cfg.Loop {
+		if rc != 0 {
+			meta.StopReason = "failure"
+		}
+		_ = writeLastRunEnv(envPath, *meta)
+		emitMetrics(0)
+		if rc != 0 {
+			return true, loopExitError{code: rc}
+		}
+		return true, nil
+	}
+
+	if rc != 0 {
+		if cfg.OnFail == "stop" {
+			fmt.Fprintf(os.Stderr, "[soak-loop] slice #%d failed (rc=%d) and SOAK_ON_FAIL=stop; stopping cleanly.\n", meta.SliceNum, rc)
+			meta.StopReason = "failure"
+			_ = writeLastRunEnv(envPath, *meta)
+			emitMetrics(0)
+			return true, loopExitError{code: rc}
+		}
+		if meta.ConsecutiveFails >= cfg.MaxConsecutiveFail {
+			fmt.Fprintf(os.Stderr, "[soak-loop] %d consecutive slices failed; stopping cleanly to preserve disk and findings.\n", meta.ConsecutiveFails)
+			meta.StopReason = "consecutive_failures"
+			_ = writeLastRunEnv(envPath, *meta)
+			emitMetrics(0)
+			return true, loopExitError{code: rc}
+		}
+	}
+
+	_ = writeLastRunEnv(envPath, *meta)
+	emitMetrics(1)
+	return false, nil
 }
 
 func runSoakSlice(ctx context.Context, soakDir, logAbs string, meta lastRunEnv, hardTimeout time.Duration) (rc int, stopped bool) {
@@ -379,62 +394,78 @@ func remoteClear(
 		return 0, 0, fmt.Errorf("refusing to clear remote artifacts: unrecognized %s.service ActiveState=%q", unit, state)
 	}
 
-	var activeLogName string
-	var sliceEpoch int64
-	if envMap, err := readLastRunEnvMap(filepath.Join(soakDir, ".soak", "last-run.env")); err == nil {
-		if rel := envMap["LOG_REL"]; rel != "" {
-			activeLogName = filepath.Base(rel)
-		}
-		if raw := envMap["SLICE_STARTED_EPOCH"]; raw != "" {
-			if v, pErr := strconv.ParseInt(raw, 10, 64); pErr == nil {
-				sliceEpoch = v
-			}
-		}
-	}
-
-	if logsRoot, openErr := os.OpenRoot(filepath.Join(soakDir, ".soak", "logs")); openErr == nil {
-		defer func() { _ = logsRoot.Close() }()
-		for _, name := range wl.Logs {
-			if !isSafeBasename(name) {
-				continue
-			}
-			info, statErr := logsRoot.Stat(name)
-			if statErr != nil || !info.Mode().IsRegular() {
-				continue
-			}
-			if isActive {
-				if name == activeLogName || sliceEpoch == 0 || info.ModTime().Unix() >= sliceEpoch {
-					continue
-				}
-			}
-			if err := logsRoot.Remove(name); err == nil {
-				removedLogs++
-			}
-		}
-	}
-
-	if runsRoot, openErr := os.OpenRoot(filepath.Join(soakDir, ".soak", "runs")); openErr == nil {
-		defer func() { _ = runsRoot.Close() }()
-		for _, name := range wl.Runs {
-			if !isSafeBasename(name) {
-				continue
-			}
-			info, statErr := runsRoot.Stat(name)
-			if statErr != nil || !info.IsDir() {
-				continue
-			}
-			if isActive {
-				if sliceEpoch == 0 || info.ModTime().Unix() >= sliceEpoch {
-					continue
-				}
-			}
-			if err := runsRoot.RemoveAll(name); err == nil {
-				removedRuns++
-			}
-		}
-	}
-
+	activeLogName, sliceEpoch := readActiveSliceGuard(soakDir)
+	removedLogs = clearWhitelistedLogs(filepath.Join(soakDir, ".soak", "logs"), activeLogName, wl.Logs, isActive, sliceEpoch)
+	removedRuns = clearWhitelistedRuns(filepath.Join(soakDir, ".soak", "runs"), wl.Runs, isActive, sliceEpoch)
 	return removedLogs, removedRuns, nil
+}
+
+func readActiveSliceGuard(soakDir string) (activeLogName string, sliceEpoch int64) {
+	envMap, err := readLastRunEnvMap(filepath.Join(soakDir, ".soak", "last-run.env"))
+	if err != nil {
+		return "", 0
+	}
+	if rel := envMap["LOG_REL"]; rel != "" {
+		activeLogName = filepath.Base(rel)
+	}
+	if raw := envMap["SLICE_STARTED_EPOCH"]; raw != "" {
+		if v, pErr := strconv.ParseInt(raw, 10, 64); pErr == nil {
+			sliceEpoch = v
+		}
+	}
+	return activeLogName, sliceEpoch
+}
+
+func clearWhitelistedLogs(logsDir, activeLogName string, names []string, isActive bool, sliceEpoch int64) int {
+	root, err := os.OpenRoot(logsDir)
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = root.Close() }()
+
+	removed := 0
+	for _, name := range names {
+		if !isSafeBasename(name) {
+			continue
+		}
+		info, statErr := root.Stat(name)
+		if statErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if isActive && (name == activeLogName || sliceEpoch == 0 || info.ModTime().Unix() >= sliceEpoch) {
+			continue
+		}
+		if err := root.Remove(name); err == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
+func clearWhitelistedRuns(runsDir string, names []string, isActive bool, sliceEpoch int64) int {
+	root, err := os.OpenRoot(runsDir)
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = root.Close() }()
+
+	removed := 0
+	for _, name := range names {
+		if !isSafeBasename(name) {
+			continue
+		}
+		info, statErr := root.Stat(name)
+		if statErr != nil || !info.IsDir() {
+			continue
+		}
+		if isActive && (sliceEpoch == 0 || info.ModTime().Unix() >= sliceEpoch) {
+			continue
+		}
+		if err := root.RemoveAll(name); err == nil {
+			removed++
+		}
+	}
+	return removed
 }
 
 func isSafeBasename(name string) bool {
