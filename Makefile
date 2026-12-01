@@ -230,8 +230,8 @@ vm-test-lifecycle:
 
 define _vm_run_as
 	@cmd='$(subst ','\'',$(2))'; \
-	printf 'export XDG_RUNTIME_DIR=/run/user/$$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$$(id -u)/bus\n%s\n' "$$cmd" | \
-	ssh $(SUBLET_VM) 'cd /tmp && sudo -u $(1) bash -s'
+	printf 'export XDG_CONFIG_HOME="$$HOME/.config" XDG_DATA_HOME="$$HOME/.local/share" XDG_RUNTIME_DIR=/run/user/$$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$$(id -u)/bus\n%s\n' "$$cmd" | \
+	ssh $(SUBLET_VM) 'cd /tmp && sudo -Hu $(1) bash -s'
 endef
 
 ## Run `sudo sublet doctor --probe` on the Debian 13 test VM.

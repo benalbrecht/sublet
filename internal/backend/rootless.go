@@ -98,8 +98,9 @@ func (r *Rootless) Systemd() SystemdTarget {
 }
 
 // Preflight verifies that the lingered systemd --user D-Bus socket is present
-// before running deploy or lifecycle mutations.
-func (r *Rootless) Preflight(_ context.Context) error {
+// and heals any wedged rootless Podman pause process before running deploy or
+// lifecycle mutations.
+func (r *Rootless) Preflight(ctx context.Context) error {
 	statFn := r.stat
 	if statFn == nil {
 		if _, isReal := r.runner.(ExecRunner); !isReal {
@@ -121,6 +122,11 @@ func (r *Rootless) Preflight(_ context.Context) error {
 			Err:      fmt.Errorf("systemd user bus %s is not a socket (mode %s)", busPath, fi.Mode()),
 			Category: "user-bus",
 			Hint:     fmt.Sprintf("restart `sudo systemctl restart user@%d.service` and re-run `sudo sublet doctor --probe`", r.uid),
+		}
+	}
+	if ops, ok := r.resolvedDNSOps(); ok && (r.dnsOps != nil || os.Geteuid() == r.uid) {
+		if err := r.healPodmanPause(ctx, ops); err != nil {
+			return err
 		}
 	}
 	return nil

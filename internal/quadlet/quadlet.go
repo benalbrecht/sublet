@@ -426,12 +426,14 @@ func quoteSystemd(s string) string {
 	return `"` + s + `"`
 }
 
+const runtimeHealService = "sublet-dns-heal.service"
+
 func renderNetwork(app string) string {
 	var w systemdWriter
 	w.section("Unit")
 	w.kv("Description", "Sublet network for "+app)
-	w.kv("Wants", "sublet-dns-heal.service")
-	w.kv("After", "sublet-dns-heal.service")
+	w.kv("Wants", runtimeHealService)
+	w.kv("After", runtimeHealService)
 	w.section("Network")
 	w.kv("NetworkName", "app_"+app+"_net")
 	w.kv("Options", "isolate=strict")
@@ -459,7 +461,8 @@ func renderEgress(opts RenderOptions, uidMap string, netLines []string) (string,
 	var w systemdWriter
 	w.section("Unit")
 	w.kv("Description", fmt.Sprintf("Sublet egress sidecar (%s)", m.App))
-	w.kv("After", "network-online.target")
+	w.kv("Wants", runtimeHealService)
+	w.kv("After", "network-online.target "+runtimeHealService)
 
 	w.section("Container")
 	w.kv("Rootfs", rootfsDir)
@@ -502,8 +505,8 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 	var w systemdWriter
 	w.section("Unit")
 	w.kv("Description", fmt.Sprintf("Sublet web (%s/%s)", m.App, opts.Slot))
-	after := []string{"network-online.target"}
-	var wants []string
+	after := []string{"network-online.target", runtimeHealService}
+	wants := []string{runtimeHealService}
 	if opts.HasEgress() {
 		egSvc := EgressServiceName(m.App)
 		after = append(after, egSvc)
@@ -515,9 +518,7 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 		wants = append(wants, svc)
 	}
 	w.kv("After", strings.Join(after, " "))
-	if len(wants) > 0 {
-		w.kv("Wants", strings.Join(wants, " "))
-	}
+	w.kv("Wants", strings.Join(wants, " "))
 
 	w.section("Container")
 	w.kv("Image", opts.Image)
@@ -555,7 +556,8 @@ func renderAddon(m *manifest.Manifest, name string, addon manifest.AddonConfig, 
 	var w systemdWriter
 	w.section("Unit")
 	w.kv("Description", fmt.Sprintf("Sublet addon (%s/%s)", m.App, name))
-	w.kv("After", "network-online.target")
+	w.kv("Wants", runtimeHealService)
+	w.kv("After", "network-online.target "+runtimeHealService)
 
 	w.section("Container")
 	w.kv("Image", addon.Image)
@@ -590,8 +592,8 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 	var w systemdWriter
 	w.section("Unit")
 	w.kv("Description", fmt.Sprintf("Sublet worker (%s/%s)", m.App, name))
-	after := []string{"network-online.target"}
-	var wants []string
+	after := []string{"network-online.target", runtimeHealService}
+	wants := []string{runtimeHealService}
 	if opts.HasEgress() {
 		egSvc := EgressServiceName(m.App)
 		after = append(after, egSvc)
@@ -603,9 +605,7 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 		wants = append(wants, svc)
 	}
 	w.kv("After", strings.Join(after, " "))
-	if len(wants) > 0 {
-		w.kv("Wants", strings.Join(wants, " "))
-	}
+	w.kv("Wants", strings.Join(wants, " "))
 
 	w.section("Container")
 	w.kv("Image", opts.Image)
@@ -640,8 +640,8 @@ func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig,
 	var w systemdWriter
 	w.section("Unit")
 	w.kv("Description", fmt.Sprintf("Sublet cron (%s/%s)", m.App, name))
-	after := []string{"network-online.target"}
-	var wants []string
+	after := []string{"network-online.target", runtimeHealService}
+	wants := []string{runtimeHealService}
 	if opts.HasEgress() {
 		egSvc := EgressServiceName(m.App)
 		after = append(after, egSvc)
@@ -653,9 +653,7 @@ func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig,
 		wants = append(wants, svc)
 	}
 	w.kv("After", strings.Join(after, " "))
-	if len(wants) > 0 {
-		w.kv("Wants", strings.Join(wants, " "))
-	}
+	w.kv("Wants", strings.Join(wants, " "))
 
 	w.section("Container")
 	w.kv("Image", opts.Image)

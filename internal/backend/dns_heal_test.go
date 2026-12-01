@@ -1,6 +1,8 @@
 package backend
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -221,4 +223,189 @@ func TestResolveLiveRootlessNetNS_IgnoresUnmountedTmpfsStub(t *testing.T) {
 	if _, ok := resolveLiveRootlessNetNS(*b.dnsOps); ok {
 		t.Fatal("expected unmounted tmpfs stub (matching host dev) to report hasLiveNetNS=false")
 	}
+}
+
+type pauseHealFakeRunner struct {
+	cmds      []Cmd
+	unshareFn func() (Result, error)
+	migrateFn func() (Result, error)
+}
+
+func (f *pauseHealFakeRunner) Run(_ context.Context, cmd Cmd) (Result, error) {
+	f.cmds = append(f.cmds, cmd)
+	if len(cmd.Args) >= 1 && cmd.Args[0] == "unshare" && f.unshareFn != nil {
+		return f.unshareFn()
+	}
+	if len(cmd.Args) >= 2 && cmd.Args[0] == "system" && cmd.Args[1] == "migrate" && f.migrateFn != nil {
+		return f.migrateFn()
+	}
+	return Result{}, nil
+}
+
+func TestHealPodmanPause(t *testing.T) {
+	t.Parallel()
+
+	t.Run("no-op when alive file absent", func(t *testing.T) {
+		t.Parallel()
+		runtimeDir := t.TempDir()
+		runner := &pauseHealFakeRunner{}
+		b := NewRootless(RootlessConfig{RuntimeUID: 1002, Runner: runner})
+		b.dnsOps = &dnsHealOps{
+			runtimeDir: runtimeDir,
+			signalProc: func(int, syscall.Signal) error { return syscall.ESRCH },
+			sleep:      func(time.Duration) {},
+		}
+		if err := b.HealNetworkDNS(t.Context()); err != nil {
+			t.Fatalf("HealNetworkDNS failed: %v", err)
+		}
+		if len(runner.cmds) != 0 {
+			t.Fatalf("expected 0 commands when alive file absent, got %d", len(runner.cmds))
+		}
+	})
+
+	t.Run("no-op when pause.pid is alive", func(t *testing.T) {
+		t.Parallel()
+		runtimeDir := t.TempDir()
+		tmpDir := filepath.Join(runtimeDir, "libpod", "tmp")
+		if err := os.MkdirAll(tmpDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, "alive"), []byte("uuid\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, "pause.pid"), []byte("4242\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runner := &pauseHealFakeRunner{}
+		b := NewRootless(RootlessConfig{RuntimeUID: 1002, Runner: runner})
+		b.dnsOps = &dnsHealOps{
+			runtimeDir: runtimeDir,
+			signalProc: func(pid int, sig syscall.Signal) error {
+				if pid == 4242 && sig == 0 {
+					return nil
+				}
+				return syscall.ESRCH
+			},
+			sleep: func(time.Duration) {},
+		}
+		if err := b.HealNetworkDNS(t.Context()); err != nil {
+			t.Fatalf("HealNetworkDNS failed: %v", err)
+		}
+		if len(runner.cmds) != 0 {
+			t.Fatalf("expected 0 commands when pause.pid is live, got %d", len(runner.cmds))
+		}
+	})
+
+	t.Run("clears stale alive and pause.pid and re-probes when unshare reports invalid internal status", func(t *testing.T) {
+		t.Parallel()
+		runtimeDir := t.TempDir()
+		tmpDir := filepath.Join(runtimeDir, "libpod", "tmp")
+		if err := os.MkdirAll(tmpDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		alivePath := filepath.Join(tmpDir, "alive")
+		pausePath := filepath.Join(tmpDir, "pause.pid")
+		if err := os.WriteFile(alivePath, []byte("uuid\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pausePath, []byte("9999\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		runner := &pauseHealFakeRunner{
+			unshareFn: func() (Result, error) {
+				calls++
+				if calls == 1 {
+					return Result{
+						Stderr: `level=error msg="invalid internal status, try resetting the pause process with \"podman system migrate\": could not find any running process: no such process"`,
+					}, errors.New("exit status 1")
+				}
+				return Result{}, nil
+			},
+		}
+		b := NewRootless(RootlessConfig{RuntimeUID: 1002, Runner: runner})
+		b.dnsOps = &dnsHealOps{
+			runtimeDir: runtimeDir,
+			signalProc: func(int, syscall.Signal) error { return syscall.ESRCH },
+			sleep:      func(time.Duration) {},
+		}
+		if err := b.HealNetworkDNS(t.Context()); err != nil {
+			t.Fatalf("HealNetworkDNS failed: %v", err)
+		}
+		if _, err := os.Stat(alivePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected stale alive file removed, stat err=%v", err)
+		}
+		if _, err := os.Stat(pausePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected stale pause.pid removed, stat err=%v", err)
+		}
+		if len(runner.cmds) != 2 {
+			t.Fatalf("expected 2 unshare probe commands, got %d: %+v", len(runner.cmds), runner.cmds)
+		}
+		for i, cmd := range runner.cmds {
+			if !slices.Equal(cmd.Args, []string{"unshare", "true"}) || cmd.Dir != "/" {
+				t.Fatalf("cmd[%d] = %+v, want [unshare true] in Dir=/", i, cmd)
+			}
+		}
+	})
+
+	t.Run("falls back to podman system migrate when re-probe still reports invalid internal status", func(t *testing.T) {
+		t.Parallel()
+		runtimeDir := t.TempDir()
+		tmpDir := filepath.Join(runtimeDir, "libpod", "tmp")
+		if err := os.MkdirAll(tmpDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, "alive"), []byte("uuid\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runner := &pauseHealFakeRunner{
+			unshareFn: func() (Result, error) {
+				return Result{Stderr: `invalid internal status, try resetting the pause process with "podman system migrate"`}, errors.New("exit status 1")
+			},
+			migrateFn: func() (Result, error) {
+				return Result{}, errors.New("migrate boom")
+			},
+		}
+		b := NewRootless(RootlessConfig{RuntimeUID: 1002, Runner: runner})
+		b.dnsOps = &dnsHealOps{
+			runtimeDir: runtimeDir,
+			signalProc: func(int, syscall.Signal) error { return syscall.ESRCH },
+			sleep:      func(time.Duration) {},
+		}
+		err := b.HealNetworkDNS(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "migrate boom") {
+			t.Fatalf("expected migrate fallback error, got %v", err)
+		}
+		if len(runner.cmds) != 3 || !slices.Equal(runner.cmds[2].Args, []string{"system", "migrate"}) {
+			t.Fatalf("expected 2 unshare probes + [system migrate], got %+v", runner.cmds)
+		}
+	})
+
+	t.Run("skips migrate when unshare succeeds despite dead pause.pid", func(t *testing.T) {
+		t.Parallel()
+		runtimeDir := t.TempDir()
+		tmpDir := filepath.Join(runtimeDir, "libpod", "tmp")
+		if err := os.MkdirAll(tmpDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, "alive"), []byte("uuid\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, "pause.pid"), []byte("9999\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runner := &pauseHealFakeRunner{}
+		b := NewRootless(RootlessConfig{RuntimeUID: 1002, Runner: runner})
+		b.dnsOps = &dnsHealOps{
+			runtimeDir: runtimeDir,
+			signalProc: func(int, syscall.Signal) error { return syscall.ESRCH },
+			sleep:      func(time.Duration) {},
+		}
+		if err := b.HealNetworkDNS(t.Context()); err != nil {
+			t.Fatalf("HealNetworkDNS failed: %v", err)
+		}
+		if len(runner.cmds) != 1 || !slices.Equal(runner.cmds[0].Args, []string{"unshare", "true"}) {
+			t.Fatalf("expected only [unshare true], got %+v", runner.cmds)
+		}
+	})
 }

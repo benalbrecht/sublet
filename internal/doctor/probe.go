@@ -246,11 +246,17 @@ func (d *Doctor) probePodmanUsernsFor(ctx context.Context, checkName string, use
 	}
 
 	if len(fails) > 0 {
+		msg := strings.Join(fails, "; ")
+		hint := "verify AppArmor userns policy, /etc/subuid, and storage.conf for builder/runtime"
+		lower := strings.ToLower(msg)
+		if strings.Contains(lower, "podman system migrate") || strings.Contains(lower, "invalid internal status") {
+			hint = fmt.Sprintf("run `sudo -u %s sublet _heal-dns` (or `podman system migrate`) to reset the rootless Podman pause process", d.RuntimeUser)
+		}
 		return CheckResult{
 			Name:    checkName,
 			Status:  StatusFail,
-			Message: strings.Join(fails, "; "),
-			Hint:    "verify AppArmor userns policy, /etc/subuid, and storage.conf for builder/runtime",
+			Message: msg,
+			Hint:    hint,
 		}
 	}
 	if len(warns) > 0 {

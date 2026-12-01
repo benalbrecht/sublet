@@ -217,13 +217,19 @@ func (r *Rootless) CheckNetworkDNS(_ context.Context) error {
 	return nil
 }
 
-// HealNetworkDNS detects and reaps orphaned or duplicate rootless aardvark-dns
-// processes whose network namespace no longer matches the live rootless-netns.
-// When rootless-netns is live, existing per-network DNS config files are preserved.
-func (r *Rootless) HealNetworkDNS(_ context.Context) error {
+// HealNetworkDNS heals a wedged rootless Podman pause process (e.g. after a
+// user@<uid>.service restart that stopped podman-pause-*.scope while preserving
+// /run/user/<uid>/libpod/tmp/alive) and reaps orphaned or duplicate rootless
+// aardvark-dns processes whose network namespace no longer matches the live
+// rootless-netns. When rootless-netns is live, existing per-network DNS config
+// files are preserved.
+func (r *Rootless) HealNetworkDNS(ctx context.Context) error {
 	ops, ok := r.resolvedDNSOps()
 	if !ok {
 		return nil
+	}
+	if err := r.healPodmanPause(ctx, ops); err != nil {
+		return err
 	}
 	networksDir := filepath.Join(ops.runtimeDir, "containers", "networks")
 	aardvarkDir := filepath.Join(networksDir, "aardvark-dns")
@@ -234,7 +240,7 @@ func (r *Rootless) HealNetworkDNS(_ context.Context) error {
 		return err
 	}
 
-	unlock, err := lockDNSHeal(networksDir)
+	unlock, err := lockHealFile(networksDir, ".sublet-dns-heal.lock")
 	if err != nil {
 		return err
 	}
@@ -259,20 +265,116 @@ func (r *Rootless) HealNetworkDNS(_ context.Context) error {
 	return cleanAardvarkDir(aardvarkDir, snap)
 }
 
-func lockDNSHeal(networksDir string) (func(), error) {
-	root, err := os.OpenRoot(networksDir)
-	if err != nil {
-		return nil, fmt.Errorf("open networks dir %q: %w", networksDir, err)
+func (r *Rootless) healPodmanPause(ctx context.Context, ops dnsHealOps) error {
+	if !pauseNeedsCheck(ops) {
+		return nil
 	}
-	f, err := root.OpenFile(".sublet-dns-heal.lock", os.O_CREATE|os.O_RDWR, 0o600)
+	unlock, err := lockHealFile(ops.runtimeDir, ".sublet-pause-heal.lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	if !pauseNeedsCheck(ops) {
+		return nil
+	}
+
+	env := r.Systemd().Env
+	probeCmd := Cmd{
+		Name: "podman",
+		Args: []string{"unshare", "true"},
+		Env:  env,
+		Dir:  "/",
+	}
+	res, err := r.runner.Run(ctx, probeCmd)
+	if err == nil {
+		return nil
+	}
+	if !isPodmanPauseStaleError(err, res.Stderr) {
+		return fmt.Errorf("probe rootless podman pause process: %w", err)
+	}
+
+	// Podman 5.7+ can panic in `podman system migrate` (nil network backend during
+	// container teardown) after user@<uid>.service stops podman-pause-*.scope while
+	// leaving libpod/tmp/alive behind. Removing the stale tmpfs sentinel files lets
+	// Podman perform its normal cold-start pause/db refresh cleanly.
+	if cErr := clearStalePauseFiles(ops.runtimeDir); cErr != nil {
+		return fmt.Errorf("clear stale rootless podman pause files: %w", cErr)
+	}
+	res, err = r.runner.Run(ctx, probeCmd)
+	if err == nil {
+		return nil
+	}
+	if !isPodmanPauseStaleError(err, res.Stderr) {
+		return fmt.Errorf("re-probe rootless podman pause process: %w", err)
+	}
+	if _, mErr := r.runner.Run(ctx, Cmd{
+		Name: "podman",
+		Args: []string{"system", "migrate"},
+		Env:  env,
+		Dir:  "/",
+	}); mErr != nil {
+		return fmt.Errorf("reset rootless podman pause process: %w", mErr)
+	}
+	return nil
+}
+
+func clearStalePauseFiles(runtimeDir string) error {
+	tmpDir := filepath.Join(runtimeDir, "libpod", "tmp")
+	root, err := os.OpenRoot(tmpDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
+	for _, name := range []string{"alive", "pause.pid"} {
+		if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func pauseNeedsCheck(ops dnsHealOps) bool {
+	alivePath := filepath.Join(ops.runtimeDir, "libpod", "tmp", "alive")
+	if _, err := os.Stat(alivePath); err != nil {
+		return false
+	}
+	pausePIDPath := filepath.Join(ops.runtimeDir, "libpod", "tmp", "pause.pid")
+	raw, err := os.ReadFile(pausePIDPath) // #nosec G304 -- fixed runtime path under /run/user/<uid>
+	if err != nil {
+		return true
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		return true
+	}
+	return ops.signalProc(pid, 0) != nil
+}
+
+func isPodmanPauseStaleError(err error, stderr string) bool {
+	combined := strings.ToLower(stderr + " " + err.Error())
+	return strings.Contains(combined, "podman system migrate") ||
+		strings.Contains(combined, "invalid internal status")
+}
+
+func lockHealFile(dir, lockName string) (func(), error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("open heal lock dir %q: %w", dir, err)
+	}
+	f, err := root.OpenFile(lockName, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		_ = root.Close()
-		return nil, fmt.Errorf("open dns-heal lock: %w", err)
+		return nil, fmt.Errorf("open %s: %w", lockName, err)
 	}
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
 		_ = f.Close()
 		_ = root.Close()
-		return nil, fmt.Errorf("lock dns-heal: %w", err)
+		return nil, fmt.Errorf("lock %s: %w", lockName, err)
 	}
 	return func() {
 		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
