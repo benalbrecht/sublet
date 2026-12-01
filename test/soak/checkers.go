@@ -13,56 +13,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BurntSushi/toml"
+
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/state"
 )
 
-type parsedMeta struct {
-	UIDOffset   int
-	PortA       int
-	PortB       int
-	ActiveSlot  string
-	Status      string
-	Maintenance bool
-}
-
-func (m parsedMeta) ActivePort() int {
-	if m.ActiveSlot == "green" {
-		return m.PortB
-	}
-	return m.PortA
-}
-
-func (e *soakEnv) readMeta(ctx context.Context, app string) (parsedMeta, bool, error) {
+func (e *soakEnv) readMeta(ctx context.Context, app string) (state.Meta, bool, error) {
 	raw, _, err := e.runAs(ctx, "sublet-runtime", "", "cat", filepath.Join("/var/lib/sublet/apps", app, "meta.toml"))
 	if err != nil {
-		return parsedMeta{}, false, err
+		return state.Meta{}, false, err
 	}
-	var pm parsedMeta
-	for line := range strings.SplitSeq(raw, "\n") {
-		line = strings.TrimSpace(line)
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(k)
-		v = strings.Trim(strings.TrimSpace(v), `"'`)
-		switch k {
-		case "uid_offset":
-			pm.UIDOffset, _ = strconv.Atoi(v)
-		case "port_a":
-			pm.PortA, _ = strconv.Atoi(v)
-		case "port_b":
-			pm.PortB, _ = strconv.Atoi(v)
-		case "active_slot":
-			pm.ActiveSlot = v
-		case "status":
-			pm.Status = v
-		case "maintenance":
-			pm.Maintenance = v == "true"
-		}
+	var meta state.Meta
+	if err := toml.Unmarshal([]byte(raw), &meta); err != nil {
+		return state.Meta{}, true, fmt.Errorf("decode meta.toml for %s: %w", app, err)
 	}
-	return pm, true, nil
+	return meta, true, nil
 }
 
 // checkAppConsistency verifies reboot-safe single web unit, meta.toml <-> Traefik parity,
@@ -82,16 +48,20 @@ func (e *soakEnv) checkAppConsistency(ctx context.Context, batch int, app string
 			"app %s has %d web quadlet units on disk: %v", app, len(webUnits), webUnits)
 	}
 
-	meta, exists, _ := e.readMeta(ctx, app)
+	meta, exists, metaErr := e.readMeta(ctx, app)
+	if exists && metaErr != nil {
+		e.recordFailure(batch, "meta_decode_err", "app %s has unreadable/corrupt meta.toml: %v", app, metaErr)
+		return
+	}
 	routeRaw, _, routeErr := e.runAs(ctx, "sublet-runtime", "", "cat", filepath.Join("/var/lib/sublet/traefik/apps.d", app+".yml"))
 	hasRoute := routeErr == nil && strings.TrimSpace(routeRaw) != ""
 
-	if !exists || meta.Status == "stopped" || meta.Status == "failed" || meta.Status == "undeployed" || meta.ActiveSlot == "" {
+	if !exists || meta.Status == state.StatusStopped || meta.Status == state.StatusFailed || meta.EffectiveStatus() == state.StatusUndeployed || meta.ActiveSlot == "" {
 		if hasRoute {
 			e.recordFailure(batch, "dangling_route",
 				"app %s is stopped/failed/undeployed (exists=%v status=%q) but Traefik route still exists", app, exists, meta.Status)
 		}
-		if exists && meta.Status == "failed" && len(webUnits) > 0 {
+		if exists && meta.Status == state.StatusFailed && len(webUnits) > 0 {
 			e.recordFailure(batch, "failed_unit_present",
 				"app %s is failed (auto_rollback=false) but web quadlet unit still exists: %v", app, webUnits)
 		}
@@ -118,17 +88,20 @@ func (e *soakEnv) checkAppConsistency(ctx context.Context, batch int, app string
 	}
 }
 
-// checkNoSecretLeaks scans deploys.jsonl, Quadlets, Traefik routes, and app logs for any sentinel secret plaintext.
-// Uses fixed-string grep on soakSentinelPrefix so cost stays O(1) even over thousands of secret rotations.
+// checkNoSecretLeaks scans deploys.jsonl, Quadlets, systemd units, Traefik routes, meta.toml,
+// release manifests, and app logs for any sentinel secret plaintext.
+// Uses fixed-string `grep -rlF` (filenames only) on soakSentinelPrefix so cost stays O(1) and
+// stdout never echoes secret plaintext back through runAs.
 func (e *soakEnv) checkNoSecretLeaks(ctx context.Context, batch int) {
 	if !e.hasSentinels.Load() {
 		return
 	}
-	checkCmd := fmt.Sprintf(`grep -rnF %q /var/lib/sublet/runtime/.config/containers/systemd/app_soak-* /var/lib/sublet/traefik/apps.d/soak-*.yml /var/lib/sublet/telemetry/deploys.jsonl /var/lib/sublet/telemetry/apps/soak-* 2>/dev/null || true`, soakSentinelPrefix)
+	checkCmd := fmt.Sprintf(`grep -rlF %q /var/lib/sublet/runtime/.config/containers/systemd/app_soak-* /var/lib/sublet/runtime/.config/systemd/user/app_soak-* /var/lib/sublet/traefik/apps.d/soak-*.yml /var/lib/sublet/telemetry/deploys.jsonl /var/lib/sublet/telemetry/apps/soak-* /var/lib/sublet/apps/soak-*/meta.toml /var/lib/sublet/apps/soak-*/releases/*/sublet.toml 2>/dev/null || true`, soakSentinelPrefix)
 	out, _, _ := e.runAs(ctx, "root", "", "bash", "-c", checkCmd)
-	if strings.TrimSpace(out) != "" {
+	if trimmed := strings.TrimSpace(out); trimmed != "" {
+		files := strings.Split(trimmed, "\n")
 		e.recordFailure(batch, "secret_leak_disk",
-			"sentinel secret plaintext found on disk (redacted match list): %d lines", len(strings.Split(strings.TrimSpace(out), "\n")))
+			"sentinel secret plaintext found on disk in %d file(s): %s", len(files), strings.Join(files, ", "))
 	}
 }
 
@@ -148,7 +121,11 @@ func (e *soakEnv) checkStatusNoDrift(ctx context.Context, batch int, apps []stri
 		}
 	}
 	for _, app := range apps {
-		meta, exists, _ := e.readMeta(ctx, app)
+		meta, exists, metaErr := e.readMeta(ctx, app)
+		if exists && metaErr != nil {
+			e.recordFailure(batch, "meta_decode_err", "app %s has unreadable/corrupt meta.toml: %v", app, metaErr)
+			continue
+		}
 		row, shown := rows[app]
 		if !exists {
 			if shown {
@@ -161,10 +138,7 @@ func (e *soakEnv) checkStatusNoDrift(ctx context.Context, batch int, apps []stri
 			continue
 		}
 		fields := strings.Fields(row)
-		wantDesired := meta.Status
-		if wantDesired == "" {
-			wantDesired = "undeployed"
-		}
+		wantDesired := string(meta.EffectiveStatus())
 		if len(fields) < 4 || fields[2] != wantDesired {
 			e.recordFailure(batch, "status_desired_mismatch", "sublet status for %s: row=%q want desired=%q", app, row, wantDesired)
 		}
@@ -177,6 +151,10 @@ func (e *soakEnv) checkStatusNoDrift(ctx context.Context, batch int, apps []stri
 // checkIsolationUnderChurn verifies Tier 3 invariants (volume EACCES, loopback SSRF, host gw,
 // RFC1918, IPv6 ULA/link-local, and positive DNS + host healthcheck) after churn.
 func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA string) {
+	isoStart := time.Now()
+	defer func() {
+		e.logAction("isolation check for %s completed in %s", appA, time.Since(isoStart).Round(time.Millisecond))
+	}()
 	e.metrics.IsolationChecks.Add(1)
 	meta, ok, err := e.readMeta(ctx, appA)
 	if err != nil || !ok || meta.UIDOffset <= 0 || meta.ActivePort() < 18000 {
@@ -251,7 +229,8 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 		e.recordFailure(batch, "isolation_volume", "cross-app volume read was not denied (err=%v): %s %s", err, volOut, volErr)
 	}
 
-	// 3. Blocked network targets: app loopback SSRF, Traefik loopback API (18000), host gw, RFC1918 LAN, IPv6 ULA & link-local.
+	// 3 & 4. Blocked network targets (loopback SSRF, Traefik API, host gw, RFC1918 LAN, IPv6 ULA & link-local)
+	// plus positive UDP/TCP port-53 DNS control — all executed inside a single `probe-net` container.
 	targets := []struct {
 		name string
 		addr string
@@ -263,24 +242,41 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 		{"ipv6_ula", "[fc00::1]:80"},
 		{"ipv6_linklocal", "[fe80::1]:80"},
 	}
+	var targetArgs strings.Builder
 	for _, tgt := range targets {
-		out, stderr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
-			`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw %s dial %q`,
-			otherOffset, otherOffset, img, tgt.addr,
-		))
-		if err == nil || !strings.Contains(out+stderr, "BLOCKED:") {
-			e.recordFailure(batch, "isolation_"+tgt.name,
-				"expected BLOCKED dialing %s, got err=%v out=%q stderr=%q", tgt.addr, err, out, stderr)
+		fmt.Fprintf(&targetArgs, " %q", tgt.name+"="+tgt.addr)
+	}
+	probeOut, probeErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw %s probe-net sublet.invalid%s`,
+		otherOffset, otherOffset, img, targetArgs.String(),
+	))
+	dialLines := map[string]string{}
+	dnsLine := ""
+	for line := range strings.SplitSeq(probeOut, "\n") {
+		line = strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(line, "DIAL "); ok {
+			if name, status, ok := strings.Cut(rest, " "); ok {
+				dialLines[name] = status
+			}
+		} else if strings.HasPrefix(line, "DNS_OK:") || strings.HasPrefix(line, "DNS_FAIL:") {
+			dnsLine = line
 		}
 	}
-
-	// 4. Positive DNS control: direct UDP & TCP port-53 DNS query to /etc/resolv.conf nameserver.
-	dnsOut, dnsErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
-		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw %s dns sublet.invalid`,
-		otherOffset, otherOffset, img,
-	))
-	if err != nil || !strings.Contains(dnsOut, "DNS_OK:") {
-		e.recordFailure(batch, "isolation_dns_pos", "positive port-53 DNS check failed (err=%v): %s %s", err, dnsOut, dnsErr)
+	recordedProbeFail := false
+	for _, tgt := range targets {
+		status, ok := dialLines[tgt.name]
+		if !ok || !strings.HasPrefix(status, "BLOCKED:") {
+			recordedProbeFail = true
+			e.recordFailure(batch, "isolation_"+tgt.name,
+				"expected BLOCKED dialing %s, got status=%q err=%v out=%q stderr=%q", tgt.addr, status, err, probeOut, probeErr)
+		}
+	}
+	if !strings.HasPrefix(dnsLine, "DNS_OK:") {
+		recordedProbeFail = true
+		e.recordFailure(batch, "isolation_dns_pos", "positive port-53 DNS check failed (line=%q err=%v): %s %s", dnsLine, err, probeOut, probeErr)
+	}
+	if err != nil && !recordedProbeFail {
+		e.recordFailure(batch, "isolation_probe_net", "probe-net exited non-zero (%v): out=%q stderr=%q", err, probeOut, probeErr)
 	}
 
 	// 5. Egress UDS SO_PEERCRED check: when sublet-egress.service is active, /run/sublet-egress/sni/sni.sock
@@ -311,7 +307,7 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 // batch-init marker after all deploy/rollback/recreate/nemesis churn in the batch.
 func (e *soakEnv) checkVolumeDurability(ctx context.Context, batch int, appA, wantMarker string) {
 	meta, ok, err := e.readMeta(ctx, appA)
-	if err != nil || !ok || meta.ActivePort() < state.MinAppPort || (meta.Status != "running" && meta.Status != "maintenance") {
+	if err != nil || !ok || meta.ActivePort() < state.MinAppPort || (meta.Status != state.StatusRunning && meta.Status != state.StatusMaintenance) {
 		e.recordFailure(batch, "volume_durability_state",
 			"expected %s to be running/maintenance with active port for volume durability check, got ok=%v status=%q port=%d err=%v",
 			appA, ok, meta.Status, meta.ActivePort(), err)
@@ -363,7 +359,7 @@ func (e *soakEnv) checkSecurityBoundaries(ctx context.Context, batch int, appA s
 	// 2. Traefik loopback API narrow-rule enforcement (127.0.0.1:18000).
 	client := &http.Client{Timeout: 2 * time.Second}
 	meta, ok, _ := e.readMeta(ctx, appA)
-	if ok && meta.ActiveSlot != "" && (meta.Status == "running" || meta.Status == "maintenance") {
+	if ok && meta.ActiveSlot != "" && (meta.Status == state.StatusRunning || meta.Status == state.StatusMaintenance) {
 		apiReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:18000/api/http/routers/app-%s@file", appA), nil)
 		resp, err := client.Do(apiReq)
 		if err != nil {

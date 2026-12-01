@@ -4,6 +4,8 @@ package soak_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -18,6 +20,8 @@ import (
 	"time"
 
 	"hegel.dev/go/hegel"
+
+	"github.com/benalbrecht/sublet/internal/state"
 )
 
 func envInt(key string, def int) int {
@@ -152,21 +156,120 @@ func waitDirectHealth(ctx context.Context, port int, timeout time.Duration) erro
 }
 
 // ============================================================================
+// Shared Shadow State Model (used by both Hegel and Chaos suites)
+// ============================================================================
+
+type releaseExpectation struct {
+	ver        string
+	secretHash string
+	withVolume bool
+	withWorker bool
+	withCron   bool
+	withAddon  bool
+}
+
+func secretHash(val string) string {
+	sum := sha256.Sum256([]byte(val))
+	return hex.EncodeToString(sum[:8])
+}
+
+type appTracker struct {
+	deployed    bool
+	stopped     bool
+	failed      bool
+	maintenance bool
+	withVolume  bool
+	withWorker  bool
+	withCron    bool
+	withAddon   bool
+	deploysOK   int
+
+	pendingSecretHash string // updated immediately on secret set/import/unset
+	liveSecretHash    string // updated only on successful deploy or rollback
+	releases          []releaseExpectation
+}
+
+func newAppTracker() *appTracker {
+	emptyHash := secretHash("")
+	return &appTracker{
+		pendingSecretHash: emptyHash,
+		liveSecretHash:    emptyHash,
+	}
+}
+
+func (a *appTracker) isLive() bool {
+	return a.deployed && !a.stopped && !a.maintenance && !a.failed
+}
+
+func (a *appTracker) setSecret(val string) {
+	a.pendingSecretHash = secretHash(val)
+}
+
+func (a *appTracker) unsetSecret() {
+	a.pendingSecretHash = secretHash("")
+}
+
+func (a *appTracker) recordDeployOK(ver string, withVol, withWorker, withCron, withAddon bool) {
+	a.deployed = true
+	a.stopped = false
+	a.failed = false
+	a.withVolume = withVol
+	a.withWorker = withWorker
+	a.withCron = withCron
+	a.withAddon = withAddon
+	a.deploysOK++
+	a.liveSecretHash = a.pendingSecretHash
+	a.releases = append(a.releases, releaseExpectation{
+		ver:        ver,
+		secretHash: a.liveSecretHash,
+		withVolume: withVol,
+		withWorker: withWorker,
+		withCron:   withCron,
+		withAddon:  withAddon,
+	})
+}
+
+func (a *appTracker) recordRollbackOK() {
+	a.stopped = false
+	a.failed = false
+	a.liveSecretHash = a.pendingSecretHash
+	if len(a.releases) >= 2 {
+		prev := a.releases[len(a.releases)-2]
+		a.withVolume = prev.withVolume
+		a.withWorker = prev.withWorker
+		a.withCron = prev.withCron
+		a.withAddon = prev.withAddon
+		a.releases = append(a.releases, releaseExpectation{
+			ver:        prev.ver,
+			secretHash: a.liveSecretHash,
+			withVolume: prev.withVolume,
+			withWorker: prev.withWorker,
+			withCron:   prev.withCron,
+			withAddon:  prev.withAddon,
+		})
+	}
+}
+
+func (a *appTracker) resetUndeployed() {
+	emptyHash := secretHash("")
+	*a = appTracker{
+		pendingSecretHash: emptyHash,
+		liveSecretHash:    emptyHash,
+	}
+}
+
+// ============================================================================
 // Mode A: Live Hegel Stateful Model (deterministic shrinking against Podman)
 // ============================================================================
 
 type liveHegelSM struct {
-	env         *soakEnv
-	prober      *liveProber
-	ctx         context.Context
-	apps        []string
-	seq         int
-	active      map[string]bool
-	stopped     map[string]bool
-	maintenance map[string]bool
-	failed      map[string]bool
-	withVolume  map[string]bool
-	count       map[string]int
+	env    *soakEnv
+	prober *liveProber
+	ctx    context.Context
+	round  int
+	apps   []string
+	seq    int
+	states map[string]*appTracker
 }
 
 func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
@@ -174,6 +277,7 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 	m.env.metrics.Deploys.Add(1)
 
 	app := hegel.Draw(tc, hegel.SampledFrom(m.apps))
+	st := m.states[app]
 	strat := hegel.Draw(tc, hegel.SampledFrom([]string{"blue-green", "recreate"}))
 	autoRollback := true
 	if strat == "recreate" {
@@ -185,8 +289,7 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 	withAddon := hegel.Draw(tc, hegel.Booleans())
 	fault := hegel.Draw(tc, hegel.SampledFrom([]string{"none", "none", "none", "healthcheck", "release"}))
 
-	wasLive := m.active[app] && !m.stopped[app] && !m.maintenance[app] && !m.failed[app]
-	if m.prober != nil && (strat == "recreate" || !wasLive) {
+	if m.prober != nil && (strat == "recreate" || !st.isLive()) {
 		m.prober.SetStrictHTTP(app, false)
 	}
 
@@ -217,6 +320,8 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 		ReleaseHook:  rel,
 	})
 
+	m.env.logAction("hegel[r%d]: deploy %s ver=%s strat=%s auto_rb=%v vol=%v worker=%v cron=%v addon=%v fault=%s",
+		m.round, app, ver, strat, autoRollback, withVol, withWorker, withCron, withAddon, fault)
 	_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", raw,
 		m.env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", img, "--git-sha", ver)
 	if fault == "none" {
@@ -227,21 +332,17 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 			tc.Errorf("healthy deploy for %s (%s) failed: %v (%s)", app, strat, err, stderr)
 			return
 		}
-		m.active[app] = true
-		m.stopped[app] = false
-		m.failed[app] = false
-		m.withVolume[app] = withVol
-		m.count[app]++
-		if m.prober != nil && !m.maintenance[app] && waitTraefikStatus(m.ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
+		st.recordDeployOK(ver, withVol, withWorker, withCron, withAddon)
+		if m.prober != nil && !st.maintenance && waitTraefikStatus(m.ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
 			m.prober.SetStrictHTTP(app, true)
 		}
 	} else {
 		if err == nil {
 			tc.Errorf("faulty deploy (%s) for %s unexpectedly succeeded", fault, app)
 		}
-		if strat == "recreate" && !autoRollback && m.active[app] && (fault == "healthcheck" || fault == "release") {
-			m.stopped[app] = false
-			m.failed[app] = true
+		if strat == "recreate" && !autoRollback && st.deployed && (fault == "healthcheck" || fault == "release") {
+			st.stopped = false
+			st.failed = true
 			if m.prober != nil {
 				m.prober.SetStrictHTTP(app, false)
 			}
@@ -254,19 +355,60 @@ func (m *liveHegelSM) RuleSecret(tc hegel.TestCase) {
 	m.env.metrics.Secrets.Add(1)
 
 	app := hegel.Draw(tc, hegel.SampledFrom(m.apps))
+	st := m.states[app]
 	unset := hegel.Draw(tc, hegel.Booleans())
 	if unset {
-		if !m.active[app] {
+		if !st.deployed {
 			return
 		}
-		_, _, _ = m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "secret", "unset", app, "API_KEY")
+		m.env.logAction("hegel[r%d]: secret unset %s API_KEY", m.round, app)
+		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "secret", "unset", app, "API_KEY"); err != nil {
+			tc.Errorf("secret unset %s failed: %v (%s)", app, err, stderr)
+			return
+		}
+		st.unsetSecret()
 		return
 	}
 	m.seq++
 	sentinel := fmt.Sprintf("SOAK_SENTINEL_H_%d", m.seq)
 	m.env.trackSentinel(sentinel)
-	if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "secret", "set", app, "API_KEY="+sentinel); err != nil {
-		tc.Errorf("secret set %s failed: %v (%s)", app, err, stderr)
+	useImport := hegel.Draw(tc, hegel.SampledFrom([]bool{false, false, true}))
+	if useImport {
+		m.env.metrics.SecretImports.Add(1)
+		m.env.logAction("hegel[r%d]: secret import %s API_KEY=[REDACTED#%d]", m.round, app, m.seq)
+		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "API_KEY="+sentinel+"\n", m.env.subletBin, "secret", "import", app); err != nil {
+			tc.Errorf("secret import %s failed: %v (%s)", app, err, stderr)
+			return
+		}
+	} else {
+		m.env.logAction("hegel[r%d]: secret set --stdin %s API_KEY=[REDACTED#%d]", m.round, app, m.seq)
+		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", sentinel+"\n", m.env.subletBin, "secret", "set", "--stdin", app, "API_KEY"); err != nil {
+			tc.Errorf("secret set --stdin %s failed: %v (%s)", app, err, stderr)
+			return
+		}
+	}
+	st.setSecret(sentinel)
+}
+
+func (m *liveHegelSM) RuleRollback(tc hegel.TestCase) {
+	app := hegel.Draw(tc, hegel.SampledFrom(m.apps))
+	st := m.states[app]
+	if !st.deployed || st.deploysOK < 2 {
+		return
+	}
+	m.env.metrics.OpsTotal.Add(1)
+	m.env.metrics.Rollbacks.Add(1)
+	if m.prober != nil {
+		m.prober.SetStrictHTTP(app, false)
+	}
+	m.env.logAction("hegel[r%d]: rollback %s", m.round, app)
+	if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "rollback", app); err != nil {
+		tc.Errorf("rollback %s failed: %v (%s)", app, err, stderr)
+		return
+	}
+	st.recordRollbackOK()
+	if m.prober != nil && !st.maintenance && waitTraefikStatus(m.ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
+		m.prober.SetStrictHTTP(app, true)
 	}
 }
 
@@ -274,62 +416,84 @@ func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
 	m.env.metrics.OpsTotal.Add(1)
 
 	app := hegel.Draw(tc, hegel.SampledFrom(m.apps))
-	if !m.active[app] {
+	st := m.states[app]
+	if !st.deployed {
 		return
 	}
-	op := hegel.Draw(tc, hegel.SampledFrom([]string{"maint-on", "maint-off", "stop", "start", "rollback", "prune"}))
+	op := hegel.Draw(tc, hegel.SampledFrom([]string{"maint-on", "maint-off", "stop", "start", "prune"}))
 	switch op {
 	case "maint-on":
 		m.env.metrics.Maintenance.Add(1)
-		if m.prober != nil {
+		expectOK := !st.stopped && !st.failed
+		if m.prober != nil && expectOK {
 			m.prober.SetStrictHTTP(app, false)
 		}
-		if _, _, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "maintenance", app, "on"); err == nil {
-			m.maintenance[app] = true
+		m.env.logAction("hegel[r%d]: maintenance %s on (expectOK=%v)", m.round, app, expectOK)
+		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "maintenance", app, "on")
+		if expectOK {
+			if err != nil {
+				tc.Errorf("maintenance %s on failed: %v (%s)", app, err, stderr)
+				return
+			}
+			st.maintenance = true
+		} else if err == nil {
+			tc.Errorf("maintenance %s on unexpectedly succeeded (stopped=%v failed=%v)", app, st.stopped, st.failed)
 		}
 	case "maint-off":
 		m.env.metrics.Maintenance.Add(1)
-		if _, _, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "maintenance", app, "off"); err == nil {
-			m.maintenance[app] = false
-			if m.prober != nil && !m.stopped[app] && !m.failed[app] && waitTraefikStatus(m.ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
+		expectOK := !st.stopped && !st.failed
+		m.env.logAction("hegel[r%d]: maintenance %s off (expectOK=%v)", m.round, app, expectOK)
+		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "maintenance", app, "off")
+		if expectOK {
+			if err != nil {
+				tc.Errorf("maintenance %s off failed: %v (%s)", app, err, stderr)
+				return
+			}
+			st.maintenance = false
+			if m.prober != nil && waitTraefikStatus(m.ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
 				m.prober.SetStrictHTTP(app, true)
 			}
+		} else if err == nil {
+			tc.Errorf("maintenance %s off unexpectedly succeeded (stopped=%v failed=%v)", app, st.stopped, st.failed)
 		}
 	case "stop":
 		m.env.metrics.StopStart.Add(1)
-		if m.prober != nil {
+		expectOK := !st.failed
+		if m.prober != nil && expectOK {
 			m.prober.SetStrictHTTP(app, false)
 		}
-		if _, _, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "stop", app); err == nil {
-			m.stopped[app] = true
+		m.env.logAction("hegel[r%d]: stop %s (expectOK=%v)", m.round, app, expectOK)
+		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "stop", app)
+		if expectOK {
+			if err != nil {
+				tc.Errorf("stop %s failed: %v (%s)", app, err, stderr)
+				return
+			}
+			st.stopped = true
+		} else if err == nil {
+			tc.Errorf("stop %s unexpectedly succeeded while in failed state", app)
 		}
 	case "start":
 		m.env.metrics.StopStart.Add(1)
-		if _, _, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "start", app); err == nil {
-			m.stopped[app] = false
-			m.failed[app] = false
-			if m.prober != nil && !m.maintenance[app] && waitTraefikStatus(m.ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
+		expectOK := !st.failed
+		m.env.logAction("hegel[r%d]: start %s (expectOK=%v)", m.round, app, expectOK)
+		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "start", app)
+		if expectOK {
+			if err != nil {
+				tc.Errorf("start %s failed: %v (%s)", app, err, stderr)
+				return
+			}
+			st.stopped = false
+			st.failed = false
+			if m.prober != nil && !st.maintenance && waitTraefikStatus(m.ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
 				m.prober.SetStrictHTTP(app, true)
 			}
-		}
-	case "rollback":
-		if m.count[app] >= 2 {
-			m.env.metrics.Rollbacks.Add(1)
-			if m.prober != nil {
-				m.prober.SetStrictHTTP(app, false)
-			}
-			if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "rollback", app); err != nil {
-				tc.Errorf("rollback %s failed: %v (%s)", app, err, stderr)
-			} else {
-				m.stopped[app] = false
-				m.failed[app] = false
-				if m.prober != nil && !m.maintenance[app] && waitTraefikStatus(m.ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
-					m.prober.SetStrictHTTP(app, true)
-				}
-			}
+		} else if err == nil {
+			tc.Errorf("start %s unexpectedly succeeded while in failed state", app)
 		}
 	case "prune":
 		m.env.metrics.Prunes.Add(1)
+		m.env.logAction("hegel[r%d]: _prune --role runtime", m.round)
 		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "_prune", "--role", "runtime"); err != nil {
 			tc.Errorf("_prune runtime failed: %v (%s)", err, stderr)
 		}
@@ -339,7 +503,7 @@ func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
 func (m *liveHegelSM) InvariantAppConsistency(tc hegel.TestCase) {
 	before := m.env.failureCount()
 	for _, app := range m.apps {
-		m.env.checkAppConsistency(m.ctx, 0, app)
+		m.env.checkAppConsistency(m.ctx, m.round, app)
 	}
 	if m.env.failureCount() > before {
 		if last, ok := m.env.lastFailure(); ok {
@@ -350,7 +514,7 @@ func (m *liveHegelSM) InvariantAppConsistency(tc hegel.TestCase) {
 
 func (m *liveHegelSM) InvariantStatusNoDrift(tc hegel.TestCase) {
 	before := m.env.failureCount()
-	m.env.checkStatusNoDrift(m.ctx, 0, m.apps)
+	m.env.checkStatusNoDrift(m.ctx, m.round, m.apps)
 	if m.env.failureCount() > before {
 		if last, ok := m.env.lastFailure(); ok {
 			tc.Errorf("status drift invariant failed [%s]: %s", last.Category, last.Message)
@@ -360,7 +524,7 @@ func (m *liveHegelSM) InvariantStatusNoDrift(tc hegel.TestCase) {
 
 func (m *liveHegelSM) InvariantNoSecretLeaks(tc hegel.TestCase) {
 	before := m.env.failureCount()
-	m.env.checkNoSecretLeaks(m.ctx, 0)
+	m.env.checkNoSecretLeaks(m.ctx, m.round)
 	if m.env.failureCount() > before {
 		if last, ok := m.env.lastFailure(); ok {
 			tc.Errorf("secret leak invariant failed [%s]: %s", last.Category, last.Message)
@@ -435,6 +599,8 @@ func TestSoakHegelLifecycle(t *testing.T) {
 		}
 
 		rounds = round
+		env.metrics.Batches.Store(int64(round))
+		env.logAction("=== HEGEL ROUND %d START ===", round)
 		roundSeed := seed + int64(round-1)
 		passingBeforeFail := 0
 		roundSawFail := false
@@ -456,17 +622,17 @@ func TestSoakHegelLifecycle(t *testing.T) {
 					prober.SetStrictHTTP(app, false)
 				}
 				env.cleanupApps(apps)
+				states := make(map[string]*appTracker, len(apps))
+				for _, app := range apps {
+					states[app] = newAppTracker()
+				}
 				sm := &liveHegelSM{
-					env:         env,
-					prober:      prober,
-					ctx:         t.Context(),
-					apps:        apps,
-					active:      map[string]bool{},
-					stopped:     map[string]bool{},
-					maintenance: map[string]bool{},
-					failed:      map[string]bool{},
-					withVolume:  map[string]bool{},
-					count:       map[string]int{},
+					env:    env,
+					prober: prober,
+					ctx:    t.Context(),
+					round:  round,
+					apps:   apps,
+					states: states,
 				}
 				hegel.RunStateful(ht, sm,
 					hegel.WithStatefulStepCount(steps),
@@ -483,7 +649,8 @@ func TestSoakHegelLifecycle(t *testing.T) {
 
 				// End-of-case Tier 3 isolation, privilege-separation, and stats checks under Hegel churn.
 				targetApp := apps[0]
-				if !sm.active[targetApp] || sm.stopped[targetApp] || sm.failed[targetApp] || !sm.withVolume[targetApp] {
+				targetSt := sm.states[targetApp]
+				if !targetSt.deployed || targetSt.stopped || targetSt.failed || !targetSt.withVolume {
 					isoManifest := renderManifest(manifestOpts{
 						App:        targetApp,
 						Version:    fmt.Sprintf("h-iso-%d", round),
@@ -493,6 +660,8 @@ func TestSoakHegelLifecycle(t *testing.T) {
 					if _, stderr, dErr := env.runAs(t.Context(), "sublet-runtime", isoManifest,
 						env.subletBin, "_server", "deploy", "--app", targetApp, "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("hiso%d", round)); dErr != nil {
 						ht.Errorf("hegel isolation prep deploy %s failed: %v (%s)", targetApp, dErr, stderr)
+					} else {
+						targetSt.recordDeployOK(fmt.Sprintf("h-iso-%d", round), true, false, false, false)
 					}
 				}
 				beforeIso := env.failureCount()
@@ -550,6 +719,16 @@ func TestSoakHegelLifecycle(t *testing.T) {
 
 	prober.Stop()
 	elapsed := time.Since(start)
+	if hegelDur >= 4*time.Minute {
+		env.checkCoverageGates(t, map[string]int64{
+			"deploys":          env.metrics.Deploys.Load(),
+			"rollbacks":        env.metrics.Rollbacks.Load(),
+			"secrets":          env.metrics.Secrets.Load(),
+			"secret_imports":   env.metrics.SecretImports.Load(),
+			"isolation_checks": env.metrics.IsolationChecks.Load(),
+			"zero_leak_sweeps": env.metrics.ZeroLeakSweeps.Load(),
+		})
+	}
 	if env.failureCount() > 0 {
 		t.Errorf("Hegel soak recorded %d background/checker failure(s) (http_5xx=%d ws_drops=%d)",
 			env.failureCount(), prober.httpUnexpected5xx.Load(), prober.wsUnexpectedDrops.Load())
@@ -558,9 +737,10 @@ func TestSoakHegelLifecycle(t *testing.T) {
 	if env.failureCount() == 0 {
 		extraFailures = failedRounds
 	}
-	env.appendHistory("hegel", elapsed, 0, int64(totalPassed+failedRounds), prober, extraFailures)
-	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d http_req=%d http_5xx=%d ws_frames=%d ws_drops=%d isolation=%d",
+	env.appendHistory("hegel", elapsed, int64(rounds), int64(totalPassed+failedRounds), prober, extraFailures)
+	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d rollbacks=%d secret_imports=%d http_req=%d http_5xx=%d ws_frames=%d ws_drops=%d isolation=%d",
 		seed, elapsed.Round(time.Millisecond), rounds, totalPassed, cases, hegelDur, failedRounds,
+		env.metrics.Rollbacks.Load(), env.metrics.SecretImports.Load(),
 		prober.httpTotal.Load(), prober.httpUnexpected5xx.Load(), prober.wsFrames.Load(), prober.wsUnexpectedDrops.Load(),
 		env.metrics.IsolationChecks.Load())
 }
@@ -568,14 +748,6 @@ func TestSoakHegelLifecycle(t *testing.T) {
 // ============================================================================
 // Mode B: Timed Mini-Jepsen Chaos Soak (continue-on-error for full 8h+)
 // ============================================================================
-
-type chaosAppState struct {
-	deployed    bool
-	stopped     bool
-	failed      bool
-	maintenance bool
-	deploysOK   int
-}
 
 func TestSoakChaosDuration(t *testing.T) {
 	duration := envDuration("SOAK_DURATION", 2*time.Minute)
@@ -623,9 +795,9 @@ func TestSoakChaosDuration(t *testing.T) {
 		env.metrics.Batches.Store(int64(batch))
 		env.logAction("=== BATCH %d START (remaining=%s) ===", batch, time.Until(deadline).Round(time.Second))
 
-		states := map[string]*chaosAppState{
-			"soak-a":    {},
-			"soak-a-v2": {},
+		states := map[string]*appTracker{
+			"soak-a":    newAppTracker(),
+			"soak-a-v2": newAppTracker(),
 		}
 		for _, app := range soakApps {
 			prober.SetStrictHTTP(app, false)
@@ -634,9 +806,10 @@ func TestSoakChaosDuration(t *testing.T) {
 		// Ensure soak-a has an initial healthy deploy with /data volume early in the batch
 		// so blue-green cutovers, contention, and isolation checks always have rich state.
 		seq++
+		initVer := fmt.Sprintf("b%d-init", batch)
 		initManifest := renderManifest(manifestOpts{
 			App:        "soak-a",
-			Version:    fmt.Sprintf("b%d-init", batch),
+			Version:    initVer,
 			Strategy:   "blue-green",
 			WithVolume: true,
 		})
@@ -644,8 +817,7 @@ func TestSoakChaosDuration(t *testing.T) {
 			env.subletBin, "_server", "deploy", "--app", "soak-a", "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("b%di", batch)); err != nil {
 			env.recordFailure(batch, "batch_init_deploy", "initial deploy soak-a failed: %v (%s)", err, stderr)
 		} else {
-			states["soak-a"].deployed = true
-			states["soak-a"].deploysOK = 1
+			states["soak-a"].recordDeployOK(initVer, true, false, false, false)
 			if waitTraefikStatus(t.Context(), "soak-a.sublet.test", http.StatusOK, 5*time.Second) == nil {
 				prober.SetStrictHTTP("soak-a", true)
 			}
@@ -663,7 +835,7 @@ func TestSoakChaosDuration(t *testing.T) {
 				seq++
 				runChaosDeploy(t.Context(), env, prober, rng, batch, seq, app, st)
 			case roll < 50:
-				// Secret set / unset with tracked sentinel
+				// Secret set / import / unset with tracked sentinel
 				seq++
 				runChaosSecret(t.Context(), env, rng, batch, seq, app, st)
 			case roll < 60:
@@ -710,16 +882,22 @@ func TestSoakChaosDuration(t *testing.T) {
 		env.checkNoSecretLeaks(t.Context(), batch)
 
 		// Guarantee soak-a is live with /data volume for Tier 3 isolation & durability checks under churn.
-		if !states["soak-a"].deployed || states["soak-a"].stopped || states["soak-a"].failed {
+		soakA := states["soak-a"]
+		if !soakA.deployed || soakA.stopped || soakA.failed || !soakA.withVolume {
 			seq++
+			isoVer := fmt.Sprintf("b%d-iso", batch)
 			isoManifest := renderManifest(manifestOpts{
 				App:        "soak-a",
-				Version:    fmt.Sprintf("b%d-iso", batch),
+				Version:    isoVer,
 				Strategy:   "blue-green",
 				WithVolume: true,
 			})
-			_, _, _ = env.runAs(t.Context(), "sublet-runtime", isoManifest,
-				env.subletBin, "_server", "deploy", "--app", "soak-a", "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("b%diso", batch))
+			if _, stderr, err := env.runAs(t.Context(), "sublet-runtime", isoManifest,
+				env.subletBin, "_server", "deploy", "--app", "soak-a", "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("b%diso", batch)); err != nil {
+				env.recordFailure(batch, "iso_prep_deploy", "end-of-batch isolation prep deploy for soak-a failed: %v (%s)", err, stderr)
+			} else {
+				soakA.recordDeployOK(isoVer, true, false, false, false)
+			}
 		}
 		env.checkVolumeDurability(t.Context(), batch, "soak-a", fmt.Sprintf("init-b%d-init", batch))
 		env.checkIsolationUnderChurn(t.Context(), batch, "soak-a")
@@ -754,11 +932,26 @@ func TestSoakChaosDuration(t *testing.T) {
 
 	prober.Stop()
 	elapsed := time.Since(start)
+	if duration >= 4*time.Minute {
+		env.checkCoverageGates(t, map[string]int64{
+			"deploys":           env.metrics.Deploys.Load(),
+			"rollbacks":         env.metrics.Rollbacks.Load(),
+			"secrets":           env.metrics.Secrets.Load(),
+			"secret_imports":    env.metrics.SecretImports.Load(),
+			"maintenance":       env.metrics.Maintenance.Load(),
+			"stop_start":        env.metrics.StopStart.Load(),
+			"prunes":            env.metrics.Prunes.Load(),
+			"contention_bursts": env.metrics.ContentionBursts.Load(),
+			"nemesis_total":     env.metrics.nemesisTotal(),
+			"isolation_checks":  env.metrics.IsolationChecks.Load(),
+			"zero_leak_sweeps":  env.metrics.ZeroLeakSweeps.Load(),
+		})
+	}
 	env.printSummary(elapsed, prober)
 	env.appendHistory("chaos", elapsed, env.metrics.Batches.Load(), 0, prober, 0)
 }
 
-func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *chaosAppState) {
+func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *appTracker) {
 	env.metrics.Deploys.Add(1)
 	strat := "blue-green"
 	autoRollback := true
@@ -813,8 +1006,12 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 	} else if rng.IntN(4) == 0 {
 		rel = "/app release-ok"
 	}
+	withVol := app == "soak-a" || rng.IntN(2) == 0
+	withWorker := rng.IntN(3) == 0
+	withCron := rng.IntN(4) == 0
+	withAddon := rng.IntN(5) == 0
 	addonImg := ""
-	if rng.IntN(5) == 0 {
+	if withAddon {
 		addonImg = env.fixtures.imageV1
 	}
 	raw := renderManifest(manifestOpts{
@@ -822,17 +1019,16 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 		Version:      ver,
 		Strategy:     strat,
 		AutoRollback: autoRollback,
-		WithVolume:   app == "soak-a" || rng.IntN(2) == 0,
-		WithWorker:   rng.IntN(3) == 0,
-		WithCron:     rng.IntN(4) == 0,
+		WithVolume:   withVol,
+		WithWorker:   withWorker,
+		WithCron:     withCron,
 		WithAddonImg: addonImg,
 		FailHealth:   fault == "healthcheck",
 		ReleaseHook:  rel,
 	})
 
 	// Only keep strict HTTP 5xx probing enabled during hitless blue-green cutovers on already-live apps.
-	wasLive := st.deployed && !st.stopped && !st.maintenance
-	if strat == "recreate" || !wasLive {
+	if strat == "recreate" || !st.isLive() {
 		prober.SetStrictHTTP(app, false)
 	}
 
@@ -851,10 +1047,7 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 			prober.SetStrictHTTP(app, false)
 			return
 		}
-		st.deployed = true
-		st.stopped = false
-		st.failed = false
-		st.deploysOK++
+		st.recordDeployOK(ver, withVol, withWorker, withCron, withAddon)
 		if !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
 			prober.SetStrictHTTP(app, true)
 		}
@@ -871,22 +1064,37 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 	env.checkAppConsistency(ctx, batch, app)
 }
 
-func runChaosSecret(ctx context.Context, env *soakEnv, rng *rand.Rand, batch, seq int, app string, st *chaosAppState) {
+func runChaosSecret(ctx context.Context, env *soakEnv, rng *rand.Rand, batch, seq int, app string, st *appTracker) {
 	env.metrics.Secrets.Add(1)
 	if rng.IntN(3) == 0 && st.deployed {
 		env.logAction("op: secret unset %s API_KEY", app)
-		_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "secret", "unset", app, "API_KEY")
+		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "secret", "unset", app, "API_KEY"); err != nil {
+			env.recordFailure(batch, "secret_unset_err", "secret unset %s failed: %v (%s)", app, err, stderr)
+			return
+		}
+		st.unsetSecret()
 		return
 	}
 	sentinel := fmt.Sprintf("SOAK_SENTINEL_C_%d", seq)
 	env.trackSentinel(sentinel)
-	env.logAction("op: secret set %s API_KEY=[REDACTED#%d]", app, seq)
-	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "secret", "set", app, "API_KEY="+sentinel); err != nil {
-		env.recordFailure(batch, "secret_set_err", "secret set %s failed: %v (%s)", app, err, stderr)
+	if rng.IntN(3) == 0 {
+		env.metrics.SecretImports.Add(1)
+		env.logAction("op: secret import %s API_KEY=[REDACTED#%d]", app, seq)
+		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "API_KEY="+sentinel+"\n", env.subletBin, "secret", "import", app); err != nil {
+			env.recordFailure(batch, "secret_import_err", "secret import %s failed: %v (%s)", app, err, stderr)
+			return
+		}
+	} else {
+		env.logAction("op: secret set --stdin %s API_KEY=[REDACTED#%d]", app, seq)
+		if _, stderr, err := env.runAs(ctx, "sublet-runtime", sentinel+"\n", env.subletBin, "secret", "set", "--stdin", app, "API_KEY"); err != nil {
+			env.recordFailure(batch, "secret_set_err", "secret set --stdin %s failed: %v (%s)", app, err, stderr)
+			return
+		}
 	}
+	st.setSecret(sentinel)
 }
 
-func runChaosRollback(ctx context.Context, env *soakEnv, prober *liveProber, batch int, app string, st *chaosAppState) {
+func runChaosRollback(ctx context.Context, env *soakEnv, prober *liveProber, batch int, app string, st *appTracker) {
 	if !st.deployed || st.deploysOK < 2 {
 		return
 	}
@@ -901,15 +1109,14 @@ func runChaosRollback(ctx context.Context, env *soakEnv, prober *liveProber, bat
 		}
 		return
 	}
-	st.stopped = false
-	st.failed = false
+	st.recordRollbackOK()
 	if !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
 		prober.SetStrictHTTP(app, true)
 	}
 	env.checkAppConsistency(ctx, batch, app)
 }
 
-func runChaosMaintenance(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch int, app string, st *chaosAppState) {
+func runChaosMaintenance(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch int, app string, st *appTracker) {
 	if !st.deployed || st.stopped || st.failed {
 		return
 	}
@@ -942,7 +1149,7 @@ func runChaosMaintenance(ctx context.Context, env *soakEnv, prober *liveProber, 
 	}
 }
 
-func runChaosStopStart(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch int, app string, st *chaosAppState) {
+func runChaosStopStart(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch int, app string, st *appTracker) {
 	if !st.deployed {
 		return
 	}
@@ -982,7 +1189,7 @@ func runChaosStopStart(ctx context.Context, env *soakEnv, prober *liveProber, rn
 
 // runContentionBurst fires 2-3 overlapping sublet operations concurrently against the same app
 // to stress real flock / .alloc.lock serialization under live Podman + systemd.
-func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *chaosAppState) {
+func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *appTracker) {
 	env.metrics.ContentionBursts.Add(1)
 	prober.SetStrictHTTP(app, false)
 	env.logAction("op: contention burst on %s (seq=%d)", app, seq)
@@ -1001,7 +1208,7 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 		_, _, _ = env.runAs(ctx, "sublet-runtime", raw1, env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV1, "--git-sha", fmt.Sprintf("c%da", seq))
 	})
 	wg.Go(func() {
-		_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "secret", "set", app, "API_KEY="+sentinel)
+		_, _, _ = env.runAs(ctx, "sublet-runtime", sentinel+"\n", env.subletBin, "secret", "set", "--stdin", app, "API_KEY")
 	})
 	switch {
 	case withPurgeRace:
@@ -1021,21 +1228,21 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 
 	// After concurrent operations settle, reconcile local tracker with actual meta.toml and verify invariants.
 	meta, exists, _ := env.readMeta(ctx, app)
-	if !exists || meta.Status == "undeployed" || meta.ActiveSlot == "" {
-		st.deployed = false
-		st.stopped = false
-		st.failed = false
-		st.maintenance = false
-		st.deploysOK = 0
+	if !exists || meta.EffectiveStatus() == state.StatusUndeployed || meta.ActiveSlot == "" {
+		st.resetUndeployed()
 	} else {
 		st.deployed = true
-		st.stopped = meta.Status == "stopped"
-		st.failed = meta.Status == "failed"
+		st.stopped = meta.Status == state.StatusStopped
+		st.failed = meta.Status == state.StatusFailed
 		st.maintenance = meta.Maintenance
+		st.withVolume = app == "soak-a"
 		st.deploysOK++
+		if _, hasAPIKey := meta.ActiveSecrets["API_KEY"]; hasAPIKey {
+			st.setSecret(sentinel)
+		}
 	}
 	env.checkAppConsistency(ctx, batch, app)
-	if st.deployed && !st.stopped && !st.failed && !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
+	if st.isLive() && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
 		prober.SetStrictHTTP(app, true)
 	}
 }
@@ -1043,7 +1250,7 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 // runNemesisFault injects real OS/runtime chaos (SIGKILL mid-deploy, SIGKILL container,
 // SIGKILL mid-prune, daemon-reload, Traefik restart, SIGKILL mid-build, external drift)
 // and verifies recovery & convergence.
-func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *chaosAppState) {
+func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *appTracker) {
 	switch rng.IntN(10) {
 	case 0:
 		// SIGKILL `sublet _server deploy` mid-flight, then verify .lock recovers and next deploy converges.
@@ -1066,19 +1273,17 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		}
 
 		// Recovery check: lock must NOT stay wedged, and a subsequent clean deploy must converge cleanly.
-		recRaw := renderManifest(manifestOpts{App: app, Version: fmt.Sprintf("rec%d", seq), Strategy: "blue-green", WithVolume: app == "soak-a"})
+		recVer := fmt.Sprintf("rec%d", seq)
+		recRaw := renderManifest(manifestOpts{App: app, Version: recVer, Strategy: "blue-green", WithVolume: app == "soak-a"})
 		recCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		if _, stderr, err := env.runAs(recCtx, "sublet-runtime", recRaw,
-			env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV1, "--git-sha", fmt.Sprintf("rec%d", seq)); err != nil {
+			env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV1, "--git-sha", recVer); err != nil {
 			env.recordFailure(batch, "nemesis_lock_or_recover",
 				"recovery deploy on %s after SIGKILL failed: %v (%s)", app, err, stderr)
 			return
 		}
-		st.deployed = true
-		st.stopped = false
-		st.failed = false
-		st.deploysOK++
+		st.recordDeployOK(recVer, app == "soak-a", false, false, false)
 		env.checkAppConsistency(ctx, batch, app)
 		if !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
 			prober.SetStrictHTTP(app, true)
