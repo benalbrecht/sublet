@@ -971,13 +971,15 @@ func TestSoakHegelLifecycle(t *testing.T) {
 	elapsed := time.Since(start)
 	if hegelDur >= 4*time.Minute {
 		env.checkCoverageGates(t, map[string]int64{
-			"deploys":          env.metrics.Deploys.Load(),
-			"rollbacks":        env.metrics.Rollbacks.Load(),
-			"secrets":          env.metrics.Secrets.Load(),
-			"secret_imports":   env.metrics.SecretImports.Load(),
-			"body_assertions":  env.metrics.BodyAssertions.Load(),
-			"isolation_checks": env.metrics.IsolationChecks.Load(),
-			"zero_leak_sweeps": env.metrics.ZeroLeakSweeps.Load(),
+			"deploys":            env.metrics.Deploys.Load(),
+			"rollbacks":          env.metrics.Rollbacks.Load(),
+			"secrets":            env.metrics.Secrets.Load(),
+			"secret_imports":     env.metrics.SecretImports.Load(),
+			"body_assertions":    env.metrics.BodyAssertions.Load(),
+			"addon_checks":       env.metrics.AddonChecks.Load(),
+			"worker_cron_checks": env.metrics.WorkerCronChecks.Load(),
+			"isolation_checks":   env.metrics.IsolationChecks.Load(),
+			"zero_leak_sweeps":   env.metrics.ZeroLeakSweeps.Load(),
 		})
 	}
 	if env.failureCount() > 0 {
@@ -989,9 +991,10 @@ func TestSoakHegelLifecycle(t *testing.T) {
 		extraFailures = failedRounds
 	}
 	env.appendHistory("hegel", elapsed, int64(rounds), int64(totalPassed+failedRounds), prober, extraFailures)
-	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d rollbacks=%d secret_imports=%d http_req=%d http_5xx=%d body_assert=%d body_err=%d ws_frames=%d ws_drops=%d isolation=%d",
+	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d rollbacks=%d secret_imports=%d addon=%d worker_cron=%d http_req=%d http_5xx=%d body_assert=%d body_err=%d ws_frames=%d ws_drops=%d isolation=%d",
 		seed, elapsed.Round(time.Millisecond), rounds, totalPassed, cases, hegelDur, failedRounds,
 		env.metrics.Rollbacks.Load(), env.metrics.SecretImports.Load(),
+		env.metrics.AddonChecks.Load(), env.metrics.WorkerCronChecks.Load(),
 		prober.httpTotal.Load(), prober.httpUnexpected5xx.Load(), env.metrics.BodyAssertions.Load(), prober.httpBodyMismatches.Load(),
 		prober.wsFrames.Load(), prober.wsUnexpectedDrops.Load(),
 		env.metrics.IsolationChecks.Load())
@@ -1036,8 +1039,12 @@ func TestSoakChaosDuration(t *testing.T) {
 	env.baselineMount = env.countFuseMounts(t.Context())
 
 	prober := newLiveProber(env)
-	prober.Start(t.Context(), soakApps, wsApp)
+	prober.StartWithSwap(t.Context(), soakApps, wsApp, "soak-a")
 	defer prober.Stop()
+
+	vw := newVolWriter(env, "soak-a")
+	vw.Start(t.Context())
+	defer vw.Stop()
 
 	start := time.Now()
 	deadline := start.Add(duration)
@@ -1046,6 +1053,7 @@ func TestSoakChaosDuration(t *testing.T) {
 	for batch := 1; time.Now().Before(deadline) && t.Context().Err() == nil; batch++ {
 		env.metrics.Batches.Store(int64(batch))
 		env.logAction("=== BATCH %d START (remaining=%s) ===", batch, time.Until(deadline).Round(time.Second))
+		vw.ResetBatch(batch)
 
 		states := make(map[string]*appTracker, len(soakApps))
 		for _, app := range soakApps {
@@ -1073,6 +1081,7 @@ func TestSoakChaosDuration(t *testing.T) {
 				env.recordFailure(batch, "batch_init_body", "initial deploy soak-a immediate Traefik check failed: %v", err)
 			} else {
 				prober.SetStrictHTTPBodies("soak-a", wantBody)
+				vw.SetEnabled(true)
 			}
 		}
 
@@ -1128,7 +1137,13 @@ func TestSoakChaosDuration(t *testing.T) {
 				seq++
 				runNemesisFault(t.Context(), env, prober, rng, batch, seq, app, st)
 			}
+			// Keep continuous volume writer strictly gated on soak-a being live with /data volume.
+			soakASt := states["soak-a"]
+			vw.SetEnabled(soakASt.isLive() && soakASt.withVolume)
 		}
+
+		// Stop background volume writer before end-of-batch checks & teardown.
+		vw.SetEnabled(false)
 
 		// End-of-batch checkers (always run even if ops failed).
 		for _, app := range soakApps {
@@ -1158,6 +1173,7 @@ func TestSoakChaosDuration(t *testing.T) {
 			}
 		}
 		env.checkVolumeDurability(t.Context(), batch, "soak-a", fmt.Sprintf("init-b%d-init", batch))
+		env.checkVolLogDurability(t.Context(), batch, "soak-a", vw.Acked())
 		env.checkIsolationUnderChurn(t.Context(), batch, "soak-a")
 		env.checkSecurityBoundaries(t.Context(), batch, "soak-a")
 		if batch == 1 || batch%5 == 0 {
@@ -1188,23 +1204,29 @@ func TestSoakChaosDuration(t *testing.T) {
 		}
 	}
 
+	vw.Stop()
 	prober.Stop()
 	elapsed := time.Since(start)
 	if duration >= 4*time.Minute {
 		env.checkCoverageGates(t, map[string]int64{
-			"deploys":           env.metrics.Deploys.Load(),
-			"rollbacks":         env.metrics.Rollbacks.Load(),
-			"secrets":           env.metrics.Secrets.Load(),
-			"secret_imports":    env.metrics.SecretImports.Load(),
-			"maintenance":       env.metrics.Maintenance.Load(),
-			"stop_start":        env.metrics.StopStart.Load(),
-			"prunes":            env.metrics.Prunes.Load(),
-			"contention_bursts": env.metrics.ContentionBursts.Load(),
-			"cross_app_bursts":  env.metrics.CrossAppBursts.Load(),
-			"body_assertions":   env.metrics.BodyAssertions.Load(),
-			"nemesis_total":     env.metrics.nemesisTotal(),
-			"isolation_checks":  env.metrics.IsolationChecks.Load(),
-			"zero_leak_sweeps":  env.metrics.ZeroLeakSweeps.Load(),
+			"deploys":            env.metrics.Deploys.Load(),
+			"rollbacks":          env.metrics.Rollbacks.Load(),
+			"secrets":            env.metrics.Secrets.Load(),
+			"secret_imports":     env.metrics.SecretImports.Load(),
+			"maintenance":        env.metrics.Maintenance.Load(),
+			"stop_start":         env.metrics.StopStart.Load(),
+			"prunes":             env.metrics.Prunes.Load(),
+			"contention_bursts":  env.metrics.ContentionBursts.Load(),
+			"cross_app_bursts":   env.metrics.CrossAppBursts.Load(),
+			"body_assertions":    env.metrics.BodyAssertions.Load(),
+			"addon_checks":       env.metrics.AddonChecks.Load(),
+			"worker_cron_checks": env.metrics.WorkerCronChecks.Load(),
+			"vol_writes_acked":   env.metrics.VolWritesAcked.Load(),
+			"slow_inflight_ok":   env.metrics.SlowInFlightOK.Load(),
+			"swap_ws_reconnects": env.metrics.SwapWSReconnects.Load(),
+			"nemesis_total":      env.metrics.nemesisTotal(),
+			"isolation_checks":   env.metrics.IsolationChecks.Load(),
+			"zero_leak_sweeps":   env.metrics.ZeroLeakSweeps.Load(),
 		})
 	}
 	env.printSummary(elapsed, prober)

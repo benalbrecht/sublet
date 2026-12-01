@@ -17,6 +17,7 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/manifest"
+	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/traefik"
 )
@@ -252,6 +253,185 @@ func (e *soakEnv) checkAppConsistency(ctx context.Context, batch int, app string
 			e.recordFailure(batch, "traefik_port_mismatch",
 				"app %s route does not contain active port URL %s", app, wantURL)
 		}
+	}
+
+	// Verify addon, worker, and cron Quadlet/timer parity and live addon DNS when declared.
+	if meta.ActiveReleaseID != "" {
+		e.checkAppUnitAndAddonParity(ctx, batch, app, meta)
+	}
+}
+
+// checkAppUnitAndAddonParity verifies that declared [workers.*], [cron.*], and [addons.*]
+// match the exact Quadlet/systemd unit files on disk (present when declared, absent when
+// removed) and queries GET /addon -> 200 ADDON_OK when addons are active.
+func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app string, meta state.Meta) {
+	m, err := e.readReleaseManifest(ctx, app, meta.ActiveReleaseID)
+	if err != nil {
+		e.recordFailure(batch, "unit_parity_manifest", "failed to read active release %s manifest for %s: %v", meta.ActiveReleaseID, app, err)
+		return
+	}
+
+	ctrOut, _, _ := e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
+		fmt.Sprintf(`ls -1 /var/lib/sublet/runtime/.config/containers/systemd/app_%s_*.container 2>/dev/null || true`, app))
+	timerOut, _, _ := e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
+		fmt.Sprintf(`ls -1 /var/lib/sublet/runtime/.config/systemd/user/app_%s_*.timer 2>/dev/null || true`, app))
+
+	actualWorkers := map[string]struct{}{}
+	actualCrons := map[string]struct{}{}
+	actualAddons := map[string]struct{}{}
+	for line := range strings.SplitSeq(strings.TrimSpace(ctrOut), "\n") {
+		base := filepath.Base(strings.TrimSpace(line))
+		if base == "" || base == "." {
+			continue
+		}
+		um, ok := quadlet.ParseUnitFile(base)
+		if !ok || um.App != app {
+			continue
+		}
+		switch um.Role {
+		case "worker":
+			actualWorkers[base] = struct{}{}
+		case "cron":
+			actualCrons[base] = struct{}{}
+		case "addon":
+			actualAddons[base] = struct{}{}
+		}
+	}
+	actualTimers := map[string]struct{}{}
+	for line := range strings.SplitSeq(strings.TrimSpace(timerOut), "\n") {
+		base := filepath.Base(strings.TrimSpace(line))
+		if base == "" || base == "." {
+			continue
+		}
+		um, ok := quadlet.ParseUnitFile(base)
+		if !ok || um.App != app || um.Role != "cron" {
+			continue
+		}
+		actualTimers[base] = struct{}{}
+	}
+
+	e.metrics.WorkerCronChecks.Add(1)
+
+	wantWorkers := make(map[string]struct{}, len(m.Workers))
+	for name := range m.Workers {
+		f := quadlet.WorkerUnitFile(app, name)
+		wantWorkers[f] = struct{}{}
+		if _, ok := actualWorkers[f]; !ok {
+			e.recordFailure(batch, "worker_unit_missing", "app %s missing declared worker unit %s", app, f)
+		}
+	}
+	for f := range actualWorkers {
+		if _, ok := wantWorkers[f]; !ok {
+			e.recordFailure(batch, "worker_unit_stale", "app %s has stale worker unit %s not in active manifest", app, f)
+		}
+	}
+
+	wantCrons := make(map[string]struct{}, len(m.Cron))
+	wantTimers := make(map[string]struct{}, len(m.Cron))
+	for name := range m.Cron {
+		cf := quadlet.CronUnitFile(app, name)
+		tf := quadlet.CronTimerName(app, name)
+		wantCrons[cf] = struct{}{}
+		wantTimers[tf] = struct{}{}
+		if _, ok := actualCrons[cf]; !ok {
+			e.recordFailure(batch, "cron_unit_missing", "app %s missing declared cron container unit %s", app, cf)
+		}
+		if _, ok := actualTimers[tf]; !ok {
+			e.recordFailure(batch, "cron_timer_missing", "app %s missing declared cron timer unit %s", app, tf)
+		}
+	}
+	for f := range actualCrons {
+		if _, ok := wantCrons[f]; !ok {
+			e.recordFailure(batch, "cron_unit_stale", "app %s has stale cron container unit %s not in active manifest", app, f)
+		}
+	}
+	for f := range actualTimers {
+		if _, ok := wantTimers[f]; !ok {
+			e.recordFailure(batch, "cron_timer_stale", "app %s has stale cron timer unit %s not in active manifest", app, f)
+		}
+	}
+
+	wantAddons := make(map[string]struct{}, len(m.Addons))
+	for name := range m.Addons {
+		f := quadlet.AddonUnitFile(app, name)
+		wantAddons[f] = struct{}{}
+		if _, ok := actualAddons[f]; !ok {
+			e.recordFailure(batch, "addon_unit_missing", "app %s missing declared addon unit %s", app, f)
+		}
+	}
+	for f := range actualAddons {
+		if _, ok := wantAddons[f]; !ok {
+			e.recordFailure(batch, "addon_unit_stale", "app %s has stale addon unit %s not in active manifest", app, f)
+		}
+	}
+
+	// Verify live private-network DNS and addon connectivity via GET /addon -> 200 ADDON_OK.
+	if len(m.Addons) > 0 && meta.ActivePort() >= state.MinAppPort {
+		e.metrics.AddonChecks.Add(1)
+		client := &http.Client{Timeout: 4 * time.Second}
+		url := fmt.Sprintf("http://127.0.0.1:%d/addon", meta.ActivePort())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			e.recordFailure(batch, "addon_dns_err", "GET %s for %s failed: %v", url, app, err)
+			return
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		got := strings.TrimSpace(string(b))
+		if resp.StatusCode != http.StatusOK || got != "ADDON_OK" {
+			e.recordFailure(batch, "addon_dns_err", "GET %s for %s returned status=%d body=%q, want 200 ADDON_OK", url, app, resp.StatusCode, got)
+		}
+	}
+}
+
+// checkVolLogDurability asserts that every acknowledged sequence ID written to /vol/append
+// is present in /vol/log (zero lost acknowledged writes across cutovers, rollbacks, and kills).
+func (e *soakEnv) checkVolLogDurability(ctx context.Context, batch int, app string, acked []string) {
+	if len(acked) == 0 {
+		return
+	}
+	meta, ok, err := e.readMeta(ctx, app)
+	if err != nil || !ok || meta.ActivePort() < state.MinAppPort || (meta.Status != state.StatusRunning && meta.Status != state.StatusMaintenance) {
+		e.recordFailure(batch, "vol_log_state",
+			"expected %s running/maintenance with active port for vol log durability check, got ok=%v status=%q port=%d err=%v",
+			app, ok, meta.Status, meta.ActivePort(), err)
+		return
+	}
+	client := &http.Client{Timeout: 4 * time.Second}
+	url := fmt.Sprintf("http://127.0.0.1:%d/vol/log", meta.ActivePort())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		e.recordFailure(batch, "vol_log_read_err", "GET %s for %s failed: %v", url, app, err)
+		return
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		e.recordFailure(batch, "vol_log_read_err", "GET %s for %s returned HTTP %d", url, app, resp.StatusCode)
+		return
+	}
+	present := make(map[string]struct{}, len(acked))
+	for line := range strings.SplitSeq(string(b), "\n") {
+		if s := strings.TrimSpace(line); s != "" {
+			present[s] = struct{}{}
+		}
+	}
+	var missing []string
+	for _, id := range acked {
+		if _, ok := present[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) > 0 {
+		sample := missing
+		if len(sample) > 5 {
+			sample = sample[:5]
+		}
+		e.recordFailure(batch, "vol_write_lost",
+			"app %s lost %d/%d acknowledged volume write(s) (sample missing: %v)",
+			app, len(missing), len(acked), sample)
 	}
 }
 

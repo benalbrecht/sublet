@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -228,6 +229,7 @@ func main() {
 		sum := sha256.Sum256([]byte(os.Getenv("API_KEY")))
 		fmt.Fprintf(w, "%s:%s", ver, hex.EncodeToString(sum[:8]))
 	})
+	var volMu sync.Mutex
 	mux.HandleFunc("/vol", func(w http.ResponseWriter, _ *http.Request) {
 		b, err := os.ReadFile("/data/marker.txt")
 		if err != nil {
@@ -235,6 +237,66 @@ func main() {
 			return
 		}
 		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("/vol/append", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		seq := strings.TrimSpace(r.URL.Query().Get("seq"))
+		if seq == "" || strings.ContainsAny(seq, "\r\n") {
+			http.Error(w, "invalid seq", http.StatusBadRequest)
+			return
+		}
+		volMu.Lock()
+		defer volMu.Unlock()
+		f, err := os.OpenFile("/data/log.txt", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if _, err := io.WriteString(f, seq+"\n"); err != nil {
+			_ = f.Close()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := f.Close(); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		fmt.Fprintf(w, "ACK:%s\n", seq)
+	})
+	mux.HandleFunc("/vol/log", func(w http.ResponseWriter, _ *http.Request) {
+		b, err := os.ReadFile("/data/log.txt")
+		if err != nil {
+			if os.IsNotExist(err) {
+				return
+			}
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		ms := 1500
+		if raw := strings.TrimSpace(r.URL.Query().Get("ms")); raw != "" {
+			if v, err := strconv.Atoi(raw); err == nil && v >= 0 && v <= 3000 {
+				ms = v
+			}
+		}
+		timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-r.Context().Done():
+			return
+		case <-timer.C:
+		}
+		fmt.Fprintf(w, "SLOW_OK:%s:%dms\n", ver, ms)
 	})
 	mux.HandleFunc("/caps", func(w http.ResponseWriter, _ *http.Request) {
 		b, err := os.ReadFile("/proc/self/status")
@@ -267,21 +329,27 @@ func main() {
 		}
 		_, _ = w.Write(b)
 	})
-	mux.HandleFunc("/ws", handleWS)
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		handleWS(w, r, ver)
+	})
 
 	srv := &http.Server{Addr: ":3000", Handler: mux}
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 		<-sig
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 	}()
-	_ = srv.ListenAndServe()
+	if err := srv.ListenAndServe(); err == http.ErrServerClosed {
+		<-shutdownDone
+	}
 }
 
-func handleWS(w http.ResponseWriter, r *http.Request) {
+func handleWS(w http.ResponseWriter, r *http.Request, ver string) {
 	key := r.Header.Get("Sec-WebSocket-Key")
 	if key == "" {
 		http.Error(w, "missing websocket key", http.StatusBadRequest)
@@ -323,8 +391,12 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			if err := writeWSFrame(conn, 0xA, payload); err != nil {
 				return
 			}
-		case 0x1, 0x2: // text/binary -> echo
-			if err := writeWSFrame(conn, op, payload); err != nil {
+		case 0x1, 0x2: // text/binary -> echo ("ver" returns "ver:<APP_VER>")
+			resp := payload
+			if op == 0x1 && string(payload) == "ver" {
+				resp = []byte("ver:" + ver)
+			}
+			if err := writeWSFrame(conn, op, resp); err != nil {
 				return
 			}
 		}
