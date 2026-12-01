@@ -92,17 +92,8 @@ func vmStart(ctx context.Context, cfg soakConfig) error {
 	gitSHA := resolveGitSHA(ctx)
 
 	fmt.Printf("Syncing repository to %s:%s/ ...\n", cfg.VM, cfg.VMSoakDir)
-	rsyncCmd := exec.CommandContext(ctx, "rsync", "-az", "--delete", // #nosec G204 -- rsync to configured soak VM
-		"--exclude", ".git",
-		"--exclude", ".soak/",
-		"--exclude", "bin/",
-		"--exclude", "dist/",
-		"./", cfg.VM+":"+cfg.VMSoakDir+"/",
-	)
-	rsyncCmd.Stdout = os.Stdout
-	rsyncCmd.Stderr = os.Stderr
-	if err := rsyncCmd.Run(); err != nil {
-		return fmt.Errorf("rsync to %s failed: %w", cfg.VM, err)
+	if err := rsyncRepoToVM(ctx, cfg); err != nil {
+		return err
 	}
 
 	// Build soakctl on the VM and launch it via systemd-run.
@@ -359,6 +350,86 @@ exec go run ./test/soak/cmd/soakctl remote-clear --dir "$d" --unit %s
 		fmt.Println(s)
 	}
 	return err
+}
+
+func rsyncRepoToVM(ctx context.Context, cfg soakConfig) error {
+	rsyncCmd := exec.CommandContext(ctx, "rsync", "-az", "--delete", // #nosec G204 -- rsync to configured soak VM
+		"--exclude", ".git",
+		"--exclude", ".soak/",
+		"--exclude", "bin/",
+		"--exclude", "dist/",
+		"./", cfg.VM+":"+cfg.VMSoakDir+"/",
+	)
+	rsyncCmd.Stdout = os.Stdout
+	rsyncCmd.Stderr = os.Stderr
+	if err := rsyncCmd.Run(); err != nil {
+		return fmt.Errorf("rsync to %s failed: %w", cfg.VM, err)
+	}
+	return nil
+}
+
+func vmRebootTest(ctx context.Context, cfg soakConfig) error {
+	if err := vmGuard(ctx, cfg); err != nil {
+		return err
+	}
+	fmt.Printf("Syncing repository to %s:%s/ ...\n", cfg.VM, cfg.VMSoakDir)
+	if err := rsyncRepoToVM(ctx, cfg); err != nil {
+		return err
+	}
+
+	oldBootID, err := sshRunOutput(ctx, cfg.VM, "cat", "/proc/sys/kernel/random/boot_id")
+	if err != nil || oldBootID == "" {
+		return fmt.Errorf("read pre-reboot boot_id on %s: %w", cfg.VM, err)
+	}
+
+	fmt.Printf("=== [reboot-test] running TestSoakRebootPrep on %s (boot_id=%s) ===\n", cfg.VM, oldBootID)
+	if err := runRemoteRebootGoTest(ctx, cfg, "^TestSoakRebootPrep$"); err != nil {
+		return fmt.Errorf("TestSoakRebootPrep failed: %w", err)
+	}
+
+	fmt.Printf("=== [reboot-test] rebooting %s ===\n", cfg.VM)
+	_, _ = sshRunOutput(ctx, cfg.VM, "sudo", "reboot")
+
+	newBootID, err := waitForVMReboot(ctx, cfg.VM, oldBootID, 180*time.Second)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("=== [reboot-test] %s back online (new boot_id=%s); running TestSoakRebootVerify ===\n", cfg.VM, newBootID)
+	return runRemoteRebootGoTest(ctx, cfg, "^TestSoakRebootVerify$")
+}
+
+func runRemoteRebootGoTest(ctx context.Context, cfg soakConfig, runPattern string) error {
+	script := fmt.Sprintf(`set -euo pipefail
+export PATH="/usr/local/go/bin:$HOME/go/bin:$PATH"
+d=%s; d="${d/#\~/$HOME}"
+cd "$d"
+SOAK_REBOOT_TEST=1 go test -count=1 -v -race -timeout=10m -tags=podman,soak -run %s ./test/soak/...
+`, shellQuote(cfg.VMSoakDir), shellQuote(runPattern))
+	cmd := exec.CommandContext(ctx, "ssh", cfg.VM, "bash", "-s") // #nosec G204 -- ssh to configured soak VM
+	cmd.Stdin = strings.NewReader(script)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func waitForVMReboot(ctx context.Context, target, oldBootID string, timeout time.Duration) (string, error) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(3 * time.Second):
+		}
+		bootID, err := sshRunOutput(ctx, target, "cat", "/proc/sys/kernel/random/boot_id")
+		if err != nil || bootID == "" || bootID == oldBootID {
+			continue
+		}
+		sysState, _ := sshRunOutput(ctx, target, "systemctl", "is-system-running")
+		if sysState == "running" || sysState == "degraded" {
+			return bootID, nil
+		}
+	}
+	return "", fmt.Errorf("timed out after %s waiting for %s to reboot (old boot_id=%s)", timeout, target, oldBootID)
 }
 
 func vmCollect(ctx context.Context, cfg soakConfig) error {

@@ -28,7 +28,7 @@ TRAEFIK_PKG_SRCS := packaging/nfpm-traefik.yaml packaging/systemd/sublet-traefik
 STATS_GO_SRCS    := $(shell find stats -type f -name '*.go') stats/go.mod stats/go.sum
 STATS_PKG_SRCS   := packaging/nfpm-stats.yaml packaging/systemd/sublet-stats.service $(wildcard packaging/scripts/stats-*.sh) $(shell find packaging/stats -type f)
 
-.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-unit vm-test-client vm-test-lifecycle vm-soak vm-soak-start vm-soak-status vm-soak-logs vm-soak-stop vm-soak-collect fleet-status fleet-start fleet-stop fleet-roll fleet-collect fleet-doctor vm-doctor vm-runtime vm-builder clean print-nfpm-version
+.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-unit vm-test-client vm-test-lifecycle vm-soak vm-soak-start vm-soak-status vm-soak-logs vm-soak-stop vm-soak-collect vm-soak-enospc vm-soak-reboot fleet-status fleet-start fleet-stop fleet-roll fleet-collect fleet-doctor vm-doctor vm-runtime vm-builder clean print-nfpm-version
 
 ## Print the nfpm version pinned for Debian package builds.
 print-nfpm-version:
@@ -275,6 +275,16 @@ vm-soak-stop:
 ## Sync .soak/ ledger, failure bundles, and run logs back from the Debian 13 VM, clear collected remote logs/bundles, and print soak-stats.
 vm-soak-collect:
 	@$(_vm_soak_env) $(GO) run ./test/soak/cmd/soakctl vm collect
+
+## Run opt-in loopback ext4 ENOSPC fail-closed atomic write + recovery soak test on the Debian 13 VM.
+vm-soak-enospc:
+	$(_vm_check_no_soak)
+	rsync -az --delete --exclude '.git' --exclude '.soak/' --exclude '$(BIN_DIR)/' --exclude '$(DIST_DIR)/' ./ $(SUBLET_VM):$(VM_SOAK_DIR)/
+	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" SOAK_DISK_FULL=1 && cd $(VM_SOAK_DIR) && $(GO) test -count=1 -v -race -timeout=5m -tags=podman,soak -run "^TestSoakDiskFullENOSPC$$" ./test/soak/...'
+
+## Run opt-in VM reboot soak test: TestSoakRebootPrep -> sudo reboot -> TestSoakRebootVerify.
+vm-soak-reboot:
+	@$(_vm_soak_env) $(GO) run ./test/soak/cmd/soakctl vm reboot-test
 
 ## Print live status table across all soak fleet VMs defined in .soak/fleet.conf.
 fleet-status:

@@ -43,7 +43,7 @@ func run(ctx context.Context, args []string) error {
 
 func runVM(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: soakctl vm {guard|start|status|logs|stop|collect|sync-artifacts}")
+		return fmt.Errorf("usage: soakctl vm {guard|start|status|logs|stop|collect|sync-artifacts|reboot-test}")
 	}
 	cfg := configFromEnv(os.Getenv, os.LookupEnv)
 	switch args[0] {
@@ -62,8 +62,10 @@ func runVM(ctx context.Context, args []string) error {
 	case "sync-artifacts":
 		_, err := syncSoakArtifacts(ctx, cfg, false)
 		return err
+	case "reboot-test":
+		return vmRebootTest(ctx, cfg)
 	default:
-		return fmt.Errorf("unknown vm command %q (expected: guard|start|status|logs|stop|collect|sync-artifacts)", args[0])
+		return fmt.Errorf("unknown vm command %q (expected: guard|start|status|logs|stop|collect|sync-artifacts|reboot-test)", args[0])
 	}
 }
 
