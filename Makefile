@@ -109,9 +109,10 @@ vet-linux:
 vet: vet-linux
 	$(GO) vet ./...
 
-## Run golangci-lint and cccc complexity checks across root and stats modules.
+## Run golangci-lint (host + linux/amd64) and cccc complexity checks across root and stats modules.
 lint:
 	$(GOLANGCI_LINT) run ./...
+	@if [ "$$($(GO) env GOOS)" != "linux" ]; then GOOS=linux GOARCH=amd64 $(GOLANGCI_LINT) run ./...; fi
 	cd stats && $(GOLANGCI_LINT) run --config ../.golangci.yml ./...
 	$(CCCC) .
 
