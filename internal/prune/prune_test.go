@@ -547,3 +547,69 @@ func TestPruneRuntimeFailsClosedOnMissingReleaseSnapshot(t *testing.T) {
 		t.Fatal("fail-closed prune must not run podman image prune -f")
 	}
 }
+
+func TestPruneRuntimeProtectsActiveReleaseDeployedSecrets(t *testing.T) {
+	baseDir := t.TempDir()
+	homeDir := t.TempDir()
+	store, err := state.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const (
+		secV1  = "web_API_KEY_1111111111111111"
+		secV2  = "web_API_KEY_2222222222222222"
+		secOld = "web_API_KEY_0000000000000000"
+	)
+
+	// Commit release 1 with secV1 recorded in DeployedSecrets, then stage secV2 in
+	// meta.ActiveSecrets and overwrite the on-disk web-blue Quadlet with secV2
+	// (simulating a web-only recreate interrupted before SaveMeta).
+	if err := store.WithEnsuredApp("web", func(id int) int { return (id-1)*65536 + 1 }, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		manifestRaw := []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 3000\n")
+		snap, sErr := tx.StageRelease(state.ReleaseSnapshot{
+			Image:           "localhost/sublet-web:v1",
+			DeployedSecrets: map[string]string{"API_KEY": secV1},
+		}, manifestRaw)
+		if sErr != nil {
+			return sErr
+		}
+		meta.ActiveImage = "localhost/sublet-web:v1"
+		meta.RecordRelease(snap.ID, 3)
+		meta.ActiveSecrets["API_KEY"] = secV2
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: homeDir})
+	unitDir := b.Systemd().UnitDir
+	if err := os.MkdirAll(unitDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	candidateUnit := "[Unit]\nDescription=cand\n[Container]\nImage=localhost/sublet-web:v1\nSecret=" + secV2 + ",type=env,target=API_KEY\n"
+	if err := os.WriteFile(filepath.Join(unitDir, "app_web_web-blue.container"), []byte(candidateUnit), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fr := &fakePruneRunner{
+		imagesStdout:  `[{"Names":["localhost/sublet-web:v1"],"Created":1000}]`,
+		secretsStdout: secV1 + "\n" + secV2 + "\n" + secOld + "\n",
+	}
+
+	rep, err := pruneRuntimeAt(t.Context(), b, fr, store, 3, time.Unix(10000, 0), 0)
+	if err != nil {
+		t.Fatalf("pruneRuntimeAt: %v", err)
+	}
+	if slices.Contains(rep.PrunedSecrets, secV1) {
+		t.Fatalf("prune deleted committed active release secret %q: pruned=%v", secV1, rep.PrunedSecrets)
+	}
+	if slices.Contains(rep.PrunedSecrets, secV2) {
+		t.Fatalf("prune deleted staged active secret %q: pruned=%v", secV2, rep.PrunedSecrets)
+	}
+	if !slices.Equal(rep.PrunedSecrets, []string{secOld}) {
+		t.Fatalf("PrunedSecrets = %v, want [%s]", rep.PrunedSecrets, secOld)
+	}
+}

@@ -119,22 +119,22 @@ command = "work --v2"
 		t.Fatalf("expected stop --no-block for obsolete web-blue.service, cmds=%v", fr.cmds)
 	}
 
-	// Converge must start web-green and worker-jobs and confirm route.
+	// Converge must restart web-green and worker-jobs and confirm route.
 	fr.cmds = nil
 	if err := eng.ReconcileConverge(t.Context()); err != nil {
 		t.Fatalf("ReconcileConverge: %v", err)
 	}
 	sawStartGreen, sawStartWorker := false, false
 	for _, c := range fr.cmds {
-		if strings.Contains(c, "start app_demo_web-green.service") {
+		if strings.Contains(c, "restart app_demo_web-green.service") {
 			sawStartGreen = true
 		}
-		if strings.Contains(c, "start app_demo_worker-jobs.service") {
+		if strings.Contains(c, "restart app_demo_worker-jobs.service") {
 			sawStartWorker = true
 		}
 	}
 	if !sawStartGreen || !sawStartWorker {
-		t.Fatalf("expected converge to start web-green and worker-jobs, cmds=%v", fr.cmds)
+		t.Fatalf("expected converge to restart web-green and worker-jobs, cmds=%v", fr.cmds)
 	}
 }
 
@@ -235,7 +235,7 @@ healthcheck = "/healthz"
 	}
 }
 
-func TestReconcilePreservesDeployedSecretsAndFailsClosedIfUnrecorded(t *testing.T) {
+func TestReconcilePreservesDeployedSecrets(t *testing.T) {
 	fr := &fakeRunner{
 		secrets: map[string]struct{}{
 			"demo_API_KEY_1111111111111111": {},
@@ -289,15 +289,6 @@ func TestReconcilePreservesDeployedSecretsAndFailsClosedIfUnrecorded(t *testing.
 			t.Fatalf("%s must not apply staged-but-undeployed secret v2:\n%s", f, raw)
 		}
 	}
-
-	// If release.json lacks secrets_recorded, ReconcilePrestart must fail closed explicitly.
-	relPath := filepath.Join(eng.Store.BaseDir(), "apps", "demo", "releases", res.ReleaseID, "release.json")
-	if err := os.WriteFile(relPath, []byte(`{"id":"`+res.ReleaseID+`","app":"demo","image":"localhost/sublet-demo:v1","local_image":true}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := eng.ReconcilePrestart(t.Context(), "demo"); err == nil {
-		t.Fatal("expected ReconcilePrestart to fail closed when release.json does not record deployed secrets")
-	}
 }
 
 func TestReconcileConvergeIdempotentAfterStartFailure(t *testing.T) {
@@ -318,31 +309,31 @@ func TestReconcileConvergeIdempotentAfterStartFailure(t *testing.T) {
 
 	failFirstStart := true
 	fr.failWhen = func(cmd backend.Cmd) error {
-		if failFirstStart && cmd.Name == "systemctl" && strings.Contains(strings.Join(cmd.Args, " "), "start app_demo_web-blue.service") {
+		if failFirstStart && cmd.Name == "systemctl" && strings.Contains(strings.Join(cmd.Args, " "), "restart app_demo_web-blue.service") {
 			failFirstStart = false
 			return errors.New("injected transient start failure")
 		}
 		return nil
 	}
 
-	// First converge writes/checks files and fails starting web-blue.
+	// First converge writes/checks files and fails restarting web-blue.
 	if err := eng.ReconcileConverge(t.Context()); err == nil {
 		t.Fatal("expected first ReconcileConverge to return injected start failure")
 	}
 
-	// Second converge sees NO file changes and must STILL start, health-check, and confirm route.
+	// Second converge sees NO file changes and must STILL restart, health-check, and confirm route.
 	fr.cmds = nil
 	if err := eng.ReconcileConverge(t.Context()); err != nil {
 		t.Fatalf("second ReconcileConverge failed: %v", err)
 	}
-	sawStart := false
+	sawRestart := false
 	for _, c := range fr.cmds {
-		if strings.Contains(c, "start app_demo_web-blue.service") {
-			sawStart = true
+		if strings.Contains(c, "restart app_demo_web-blue.service") {
+			sawRestart = true
 		}
 	}
-	if !sawStart {
-		t.Fatalf("expected second ReconcileConverge to still start web-blue despite no file diffs, cmds=%v", fr.cmds)
+	if !sawRestart {
+		t.Fatalf("expected second ReconcileConverge to still restart web-blue despite no file diffs, cmds=%v", fr.cmds)
 	}
 }
 
@@ -416,5 +407,184 @@ func TestReconcileSiblingIsolationAndBrandNewAppPrestart(t *testing.T) {
 	}
 	if !strings.Contains(string(gotHealthy), "[Install]") {
 		t.Fatalf("expected healthy sibling to be repaired despite broken siblings:\n%s", gotHealthy)
+	}
+}
+
+func TestReconcileConvergeWritesMissingTimerToTimerDir(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	eng.Store.RouteDomains = eng.Traefik.ReadDomains
+	sd := eng.Backend.Systemd()
+	if sd.TimerDir() == sd.UnitDir {
+		t.Fatalf("expected distinct UnitDir (%q) and TimerDir (%q) in rootless backend", sd.UnitDir, sd.TimerDir())
+	}
+
+	manifestRaw := []byte(`
+app = "cronapp"
+domains = ["cronapp.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+[cron.nightly]
+schedule = "@daily"
+command = "run-nightly"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-cronapp:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy: %v", err)
+	}
+
+	timerFile := quadlet.CronTimerName("cronapp", "nightly")
+	if err := os.Remove(filepath.Join(sd.TimerDir(), timerFile)); err != nil {
+		t.Fatalf("remove timer file: %v", err)
+	}
+
+	if err := eng.ReconcileConverge(t.Context()); err != nil {
+		t.Fatalf("ReconcileConverge: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sd.TimerDir(), timerFile)); err != nil {
+		t.Fatalf("expected missing timer restored in TimerDir (%s), stat err=%v", sd.TimerDir(), err)
+	}
+	if _, err := os.Stat(filepath.Join(sd.UnitDir, timerFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("timer file must NOT be written into UnitDir (%s), stat err=%v", sd.UnitDir, err)
+	}
+}
+
+func TestReconcileConvergeRetryReplacesActiveStaleWorker(t *testing.T) {
+	fr := &fakeRunner{}
+	healthFail := false
+	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+		if healthFail {
+			return httpResp(http.StatusServiceUnavailable), nil
+		}
+		return httpResp(http.StatusOK), nil
+	})
+	eng.Store.RouteDomains = eng.Traefik.ReadDomains
+	unitDir := eng.Backend.Systemd().UnitDir
+
+	v1Manifest := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[deploy]\ndeploy_timeout = \"1s\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v1\"\n")
+	v2Manifest := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[deploy]\ndeploy_timeout = \"1s\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v2\"\n")
+
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v1Manifest, Image: "localhost/sublet-demo:v1", LocalImage: true}); err != nil {
+		t.Fatalf("v1 deploy: %v", err)
+	}
+	v1WorkerUnit, err := quadlet.ReadUnit(unitDir, quadlet.WorkerUnitFile("demo", "jobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v2Manifest, Image: "localhost/sublet-demo:v2", LocalImage: true}); err != nil {
+		t.Fatalf("v2 deploy: %v", err)
+	}
+
+	// Simulate stale worker v1 on disk AND actively running v1 in systemd.
+	if err := quadlet.WriteUnits(unitDir, "demo", map[string]string{
+		quadlet.WorkerUnitFile("demo", "jobs"): string(v1WorkerUnit),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runningWorkerVersion := "v1"
+	workerActive := true
+	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
+		if cmd.Name != "systemctl" {
+			return backend.Result{}, false
+		}
+		joined := strings.Join(cmd.Args, " ")
+		switch {
+		case strings.Contains(joined, "restart app_demo_worker-jobs.service"):
+			raw, _ := quadlet.ReadUnit(unitDir, quadlet.WorkerUnitFile("demo", "jobs"))
+			if strings.Contains(string(raw), "--v2") {
+				runningWorkerVersion = "v2"
+			} else {
+				runningWorkerVersion = "v1"
+			}
+			workerActive = true
+			return backend.Result{}, true
+		case strings.Contains(joined, "start app_demo_worker-jobs.service"):
+			// Mirror systemd semantics: `start` on an already-active unit is a no-op.
+			if !workerActive {
+				raw, _ := quadlet.ReadUnit(unitDir, quadlet.WorkerUnitFile("demo", "jobs"))
+				if strings.Contains(string(raw), "--v2") {
+					runningWorkerVersion = "v2"
+				}
+				workerActive = true
+			}
+			return backend.Result{}, true
+		}
+		return backend.Result{}, false
+	}
+
+	// Attempt 1: converge rewrites worker unit to v2 on disk, then fails at web healthcheck.
+	healthFail = true
+	if err := eng.ReconcileConverge(t.Context()); err == nil {
+		t.Fatal("expected attempt 1 of ReconcileConverge to fail at web healthcheck")
+	}
+	if runningWorkerVersion != "v1" {
+		t.Fatalf("expected worker to still be running v1 after failed attempt 1, got %s", runningWorkerVersion)
+	}
+
+	// Attempt 2: files on disk now match v2 (zero diffs); converge must STILL replace the active v1 worker with v2.
+	healthFail = false
+	if err := eng.ReconcileConverge(t.Context()); err != nil {
+		t.Fatalf("attempt 2 of ReconcileConverge failed: %v", err)
+	}
+	if runningWorkerVersion != "v2" {
+		t.Fatalf("retry left stale worker running: got %s, want v2", runningWorkerVersion)
+	}
+}
+
+func TestStopThenDeployRecoversCorruptRelease(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	eng.Store.RouteDomains = eng.Traefik.ReadDomains
+
+	manifestRaw := []byte("app = \"broken\"\ndomains = [\"broken.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	res, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-broken:v1",
+		LocalImage:  true,
+	})
+	if err != nil {
+		t.Fatalf("initial deploy: %v", err)
+	}
+
+	// Corrupt release.json so sublet-reconcile@broken.service fails closed.
+	relPath := filepath.Join(eng.Store.BaseDir(), "apps", "broken", "releases", res.ReleaseID, "release.json")
+	if err := os.WriteFile(relPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fr.failWhen = func(cmd backend.Cmd) error {
+		if cmd.Name == "systemctl" && strings.Contains(strings.Join(cmd.Args, " "), "start sublet-reconcile@broken.service") {
+			return eng.ReconcilePrestart(t.Context(), "broken")
+		}
+		return nil
+	}
+
+	// Ordinary in-place deploy fails closed at the reconcile gate.
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-broken:v2",
+		LocalImage:  true,
+	}); err == nil {
+		t.Fatal("expected in-place deploy to fail closed on corrupt release.json")
+	}
+
+	// Explicit recovery: Stop (ungated) transitions to StatusStopped, then Deploy succeeds cleanly.
+	if err := eng.Stop(t.Context(), "broken"); err != nil {
+		t.Fatalf("Stop(broken): %v", err)
+	}
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-broken:v2",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("recovery Deploy after Stop failed: %v", err)
 	}
 }

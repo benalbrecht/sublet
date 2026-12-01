@@ -881,7 +881,6 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 			ImageGID:        p.req.ImageGID,
 			GitSHA:          p.req.GitSHA,
 			DeployedSecrets: maps.Clone(p.meta.ActiveSecrets),
-			SecretsRecorded: true,
 		}, p.req.ManifestRaw)
 		if err != nil {
 			if p.strat == manifest.StrategyRecreate && p.prior == priorRunning {

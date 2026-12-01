@@ -885,6 +885,26 @@ func SplitUnits(units map[string]string) (quadlets, timers map[string]string) {
 	return quadlets, timers
 }
 
+// WriteTargetUnits writes Quadlet files (.container, .network) into sd.UnitDir and native
+// systemd .timer files into sd.TimerDir() without deleting any other files on disk.
+func WriteTargetUnits(sd backend.SystemdTarget, app string, units map[string]string) error {
+	if sd.TimerDir() == sd.UnitDir {
+		return WriteUnits(sd.UnitDir, app, units)
+	}
+	quadlets, timers := SplitUnits(units)
+	if len(quadlets) > 0 {
+		if err := WriteUnits(sd.UnitDir, app, quadlets); err != nil {
+			return err
+		}
+	}
+	if len(timers) > 0 {
+		if err := WriteUnits(sd.TimerDir(), app, timers); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // SyncTargetUnits syncs Quadlet files (.container, .network) into sd.UnitDir and native
 // systemd .timer files into sd.TimerDir(), returning all removed unit filenames.
 func SyncTargetUnits(sd backend.SystemdTarget, app string, desired map[string]string, preserve map[string]struct{}) ([]string, error) {
