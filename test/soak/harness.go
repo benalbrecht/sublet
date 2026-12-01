@@ -47,9 +47,14 @@ type soakHistoryRecord struct {
 	Deploys         int64   `json:"deploys"`
 	Rollbacks       int64   `json:"rollbacks"`
 	SecretImports   int64   `json:"secret_imports,omitzero"`
-	CrossAppBursts  int64   `json:"cross_app_bursts,omitzero"`
-	BodyAssertions  int64   `json:"body_assertions,omitzero"`
-	NemesisTotal    int64   `json:"nemesis_total"`
+	CrossAppBursts   int64   `json:"cross_app_bursts,omitzero"`
+	BodyAssertions   int64   `json:"body_assertions,omitzero"`
+	AddonChecks      int64   `json:"addon_checks,omitzero"`
+	WorkerCronChecks int64   `json:"worker_cron_checks,omitzero"`
+	VolWritesAcked   int64   `json:"vol_writes_acked,omitzero"`
+	SlowInFlightOK   int64   `json:"slow_inflight_ok,omitzero"`
+	SwapWSReconnects int64   `json:"swap_ws_reconnects,omitzero"`
+	NemesisTotal     int64   `json:"nemesis_total"`
 	IsolationChecks int64   `json:"isolation_checks"`
 	HTTPReqs        int64   `json:"http_reqs"`
 	HTTP5xx         int64   `json:"http_5xx"`
@@ -74,6 +79,11 @@ type soakMetrics struct {
 	ContentionBursts  atomic.Int64
 	CrossAppBursts    atomic.Int64
 	BodyAssertions    atomic.Int64
+	AddonChecks       atomic.Int64
+	WorkerCronChecks  atomic.Int64
+	VolWritesAcked    atomic.Int64
+	SlowInFlightOK    atomic.Int64
+	SwapWSReconnects  atomic.Int64
 	NemesisKillSrv    atomic.Int64
 	NemesisKillCtr    atomic.Int64
 	NemesisKillPrune  atomic.Int64
@@ -322,9 +332,14 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 		Deploys:         e.metrics.Deploys.Load(),
 		Rollbacks:       e.metrics.Rollbacks.Load(),
 		SecretImports:   e.metrics.SecretImports.Load(),
-		CrossAppBursts:  e.metrics.CrossAppBursts.Load(),
-		BodyAssertions:  e.metrics.BodyAssertions.Load(),
-		NemesisTotal:    e.metrics.nemesisTotal(),
+		CrossAppBursts:   e.metrics.CrossAppBursts.Load(),
+		BodyAssertions:   e.metrics.BodyAssertions.Load(),
+		AddonChecks:      e.metrics.AddonChecks.Load(),
+		WorkerCronChecks: e.metrics.WorkerCronChecks.Load(),
+		VolWritesAcked:   e.metrics.VolWritesAcked.Load(),
+		SlowInFlightOK:   e.metrics.SlowInFlightOK.Load(),
+		SwapWSReconnects: e.metrics.SwapWSReconnects.Load(),
+		NemesisTotal:     e.metrics.nemesisTotal(),
 		IsolationChecks: e.metrics.IsolationChecks.Load(),
 		HTTPReqs:        httpReqs,
 		HTTP5xx:         http5xx,
@@ -494,14 +509,17 @@ func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
 		e.metrics.NemesisDriftCheck.Load(),
 		e.metrics.NemesisNFTables.Load(), e.metrics.NemesisEgress.Load(),
 		e.metrics.NemesisUserMgr.Load())
-	fmt.Fprintf(&b, "Checks:            isolation=%d security=%d adversarial=%d zero_leak=%d stats=%d (peak_stats_rss=%d KB)\n",
+	fmt.Fprintf(&b, "Checks:            isolation=%d security=%d adversarial=%d zero_leak=%d stats=%d addon=%d worker_cron=%d vol_writes=%d (peak_stats_rss=%d KB)\n",
 		e.metrics.IsolationChecks.Load(), e.metrics.SecurityChecks.Load(), e.metrics.AdversarialChecks.Load(),
-		e.metrics.ZeroLeakSweeps.Load(), e.metrics.StatsChecks.Load(), e.metrics.PeakStatsRSSKB.Load())
+		e.metrics.ZeroLeakSweeps.Load(), e.metrics.StatsChecks.Load(), e.metrics.AddonChecks.Load(),
+		e.metrics.WorkerCronChecks.Load(), e.metrics.VolWritesAcked.Load(), e.metrics.PeakStatsRSSKB.Load())
 	if prober != nil {
-		fmt.Fprintf(&b, "Live Prober:       http_req=%d http_5xx=%d body_assert=%d body_err=%d ws_frames=%d ws_drops=%d\n",
+		fmt.Fprintf(&b, "Live Prober:       http_req=%d http_5xx=%d body_assert=%d body_err=%d slow_ok=%d ws_frames=%d ws_drops=%d swap_ws_reconnect=%d\n",
 			prober.httpTotal.Load(), prober.httpUnexpected5xx.Load(),
 			e.metrics.BodyAssertions.Load(), prober.httpBodyMismatches.Load(),
-			prober.wsFrames.Load(), prober.wsUnexpectedDrops.Load())
+			e.metrics.SlowInFlightOK.Load(),
+			prober.wsFrames.Load(), prober.wsUnexpectedDrops.Load(),
+			e.metrics.SwapWSReconnects.Load())
 	}
 	fmt.Fprintf(&b, "Total Failures:    %d\n", len(failures))
 	for _, cat := range slices.Sorted(maps.Keys(byCat)) {

@@ -37,7 +37,10 @@ func traefikHTTPClient(host string) *http.Client {
 type appProbeState struct {
 	strict        bool
 	gen           uint64
+	strictOffGen  uint64 // bumped only on strict->false or Traefik pause (not allowedBodies updates)
 	allowedBodies map[string]struct{} // immutable set; nil/empty skips body assertion
+	pinnedVer     string              // non-empty when allowedBodies has a single pinned APP_VER
+	pinnedAt      time.Time
 }
 
 type liveProber struct {
@@ -81,6 +84,8 @@ func (p *liveProber) SetStrictHTTP(app string, strict bool) {
 	st.strict = strict
 	if !strict {
 		st.allowedBodies = nil
+		st.pinnedVer = ""
+		st.strictOffGen++
 	}
 	st.gen++
 }
@@ -90,6 +95,7 @@ func (p *liveProber) SetStrictHTTP(app string, strict bool) {
 // while keeping strict 5xx checks enabled.
 func (p *liveProber) SetStrictHTTPBodies(app string, bodies ...string) {
 	var allowed map[string]struct{}
+	var singleBody string
 	for _, b := range bodies {
 		b = strings.TrimSpace(b)
 		if b == "" {
@@ -99,12 +105,25 @@ func (p *liveProber) SetStrictHTTPBodies(app string, bodies ...string) {
 			allowed = make(map[string]struct{}, len(bodies))
 		}
 		allowed[b] = struct{}{}
+		singleBody = b
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	st := p.ensureAppLocked(app)
 	st.strict = true
 	st.allowedBodies = allowed
+	if len(allowed) == 1 {
+		if ver, _, ok := strings.Cut(singleBody, ":"); ok && ver != "" {
+			if st.pinnedVer != ver {
+				st.pinnedVer = ver
+				st.pinnedAt = time.Now()
+			}
+		} else {
+			st.pinnedVer = ""
+		}
+	} else {
+		st.pinnedVer = ""
+	}
 	st.gen++
 }
 
@@ -113,6 +132,7 @@ func (p *liveProber) SetTraefikPaused(paused bool) {
 	p.traefikPause.Store(paused)
 	for _, st := range p.apps {
 		st.gen++
+		st.strictOffGen++
 	}
 	p.wsGen.Add(1)
 	p.mu.Unlock()
@@ -132,6 +152,12 @@ func (p *liveProber) StrictApps() []string {
 }
 
 func (p *liveProber) Start(parent context.Context, apps []string, wsApp string) {
+	p.StartWithSwap(parent, apps, wsApp, "")
+}
+
+// StartWithSwap starts the HTTP probers, untouched sibling WS prober, and—when swapApp is
+// non-empty—both the in-flight slow HTTP (/slow?ms=1500) and swapped-app WS reconnect probers.
+func (p *liveProber) StartWithSwap(parent context.Context, apps []string, wsApp, swapApp string) {
 	ctx, cancel := context.WithCancel(parent)
 	p.cancel = cancel
 
@@ -143,6 +169,14 @@ func (p *liveProber) Start(parent context.Context, apps []string, wsApp string) 
 	if wsApp != "" {
 		p.wg.Go(func() {
 			p.runWSProbe(ctx, wsApp)
+		})
+	}
+	if swapApp != "" {
+		p.wg.Go(func() {
+			p.runSlowHTTPProbe(ctx, swapApp)
+		})
+		p.wg.Go(func() {
+			p.runSwapWSProbe(ctx, swapApp)
 		})
 	}
 }
@@ -165,6 +199,257 @@ func (p *liveProber) strictState(app string) (bool, uint64, map[string]struct{})
 		return false, st.gen, nil
 	}
 	return st.strict, st.gen, st.allowedBodies
+}
+
+func (p *liveProber) strictOffState(app string) (strict bool, offGen uint64, pinnedVer string, pinnedAt time.Time) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	st := p.apps[app]
+	if st == nil {
+		return false, 0, "", time.Time{}
+	}
+	if p.traefikPause.Load() {
+		return false, st.strictOffGen, "", time.Time{}
+	}
+	return st.strict, st.strictOffGen, st.pinnedVer, st.pinnedAt
+}
+
+// runSlowHTTPProbe continuously sends 1.5s in-flight GET /slow?ms=1500 requests against app
+// while strict probing is active, asserting that blue-green cutovers drain cleanly with 0 5xx
+// or premature disconnects (using strictOffGen so allowed-set narrowing does not discard requests
+// that genuinely spanned a cutover).
+func (p *liveProber) runSlowHTTPProbe(ctx context.Context, app string) {
+	host := app + ".sublet.test"
+	client := traefikHTTPClient(host)
+	client.Timeout = 10 * time.Second
+
+	for ctx.Err() == nil {
+		strict, startOffGen, _, _ := p.strictOffState(app)
+		if !strict {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(150 * time.Millisecond):
+			}
+			continue
+		}
+
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/slow?ms=1500", nil)
+		resp, err := client.Do(req)
+		stillStrict, endOffGen, _, _ := p.strictOffState(app)
+		sameWindow := stillStrict && endOffGen == startOffGen
+		if err != nil {
+			if sameWindow && ctx.Err() == nil {
+				n := p.httpUnexpected5xx.Add(1)
+				if n <= 10 {
+					p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_slow_err",
+						"in-flight slow GET /slow?ms=1500 on live blue-green app %s failed: %v", app, err)
+				}
+			}
+			continue
+		}
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if !sameWindow {
+			continue
+		}
+		body := strings.TrimSpace(string(bodyBytes))
+		if resp.StatusCode != http.StatusOK || !strings.HasPrefix(body, "SLOW_OK:") {
+			n := p.httpUnexpected5xx.Add(1)
+			if n <= 10 {
+				p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_slow_status",
+					"in-flight slow GET /slow?ms=1500 on live app %s returned status=%d body=%q", app, resp.StatusCode, body)
+			}
+			continue
+		}
+		p.env.metrics.SlowInFlightOK.Add(1)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+// runSwapWSProbe maintains a WebSocket to a blue-green swapped app, asserting that when the
+// old slot drains and closes the connection, the client promptly reconnects to the new APP_VER.
+func (p *liveProber) runSwapWSProbe(ctx context.Context, app string) {
+	host := app + ".sublet.test"
+	var lastVer string
+	var disconnectedAt time.Time
+	var disconnectGen uint64
+	var reconnectErrs atomic.Int64
+
+	for ctx.Err() == nil {
+		strict, startOffGen, _, _ := p.strictOffState(app)
+		if !strict {
+			disconnectedAt = time.Time{}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(150 * time.Millisecond):
+			}
+			continue
+		}
+
+		conn, br, err := dialTraefikWS(ctx, host, "/ws")
+		if err != nil {
+			stillStrict, endOffGen, _, _ := p.strictOffState(app)
+			if stillStrict && endOffGen == startOffGen && ctx.Err() == nil {
+				if disconnectedAt.IsZero() || disconnectGen != startOffGen {
+					disconnectedAt = time.Now()
+					disconnectGen = startOffGen
+				} else if time.Since(disconnectedAt) > 10*time.Second {
+					if reconnectErrs.Add(1) <= 5 {
+						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "swap_ws_reconnect_err",
+							"swapped-app WebSocket on %s failed to reconnect within 10s: %v", app, err)
+					}
+					disconnectedAt = time.Now()
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+			continue
+		}
+		disconnectedAt = time.Time{}
+
+		staleReported := false
+		for ctx.Err() == nil {
+			stillStrict, curOffGen, pinnedVer, pinnedAt := p.strictOffState(app)
+			if !stillStrict || curOffGen != startOffGen {
+				break
+			}
+			_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+			if err := writeMaskedClientFrame(conn, 0x1, []byte("ver")); err != nil {
+				break
+			}
+			op, reply, err := readServerWSFrame(br)
+			if err != nil || op != 0x1 {
+				break
+			}
+			gotVer, ok := strings.CutPrefix(strings.TrimSpace(string(reply)), "ver:")
+			if ok && gotVer != "" {
+				if lastVer != "" && gotVer != lastVer {
+					p.env.metrics.SwapWSReconnects.Add(1)
+				}
+				lastVer = gotVer
+				if pinnedVer != "" && gotVer != pinnedVer && !pinnedAt.IsZero() && time.Since(pinnedAt) > 10*time.Second && !staleReported {
+					staleReported = true
+					if reconnectErrs.Add(1) <= 5 {
+						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "swap_ws_stale_ver",
+							"swapped-app WebSocket on %s stayed on old APP_VER=%q >10s after pinned APP_VER=%q", app, gotVer, pinnedVer)
+					}
+				}
+			}
+			select {
+			case <-ctx.Done():
+				_ = conn.Close()
+				return
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+		_ = conn.Close()
+	}
+}
+
+// volWriter continuously appends fsynced monotonic sequence numbers to POST /vol/append
+// on app while enabled (strictly gated on app being live with /data volume mounted).
+type volWriter struct {
+	env *soakEnv
+	app string
+
+	mu      sync.Mutex
+	enabled bool
+	batch   int
+	seq     int64
+	acked   []string
+
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+func newVolWriter(env *soakEnv, app string) *volWriter {
+	return &volWriter{env: env, app: app}
+}
+
+func (w *volWriter) Start(parent context.Context) {
+	ctx, cancel := context.WithCancel(parent)
+	w.cancel = cancel
+	w.wg.Go(func() {
+		w.run(ctx)
+	})
+}
+
+func (w *volWriter) Stop() {
+	if w.cancel != nil {
+		w.cancel()
+	}
+	w.wg.Wait()
+}
+
+func (w *volWriter) ResetBatch(batch int) {
+	w.mu.Lock()
+	w.enabled = false
+	w.batch = batch
+	w.seq = 0
+	w.acked = nil
+	w.mu.Unlock()
+}
+
+func (w *volWriter) SetEnabled(enabled bool) {
+	w.mu.Lock()
+	w.enabled = enabled
+	w.mu.Unlock()
+}
+
+func (w *volWriter) Acked() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.acked)
+}
+
+func (w *volWriter) run(ctx context.Context) {
+	host := w.app + ".sublet.test"
+	client := traefikHTTPClient(host)
+	ticker := time.NewTicker(120 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			w.mu.Lock()
+			if !w.enabled {
+				w.mu.Unlock()
+				continue
+			}
+			batch := w.batch
+			w.seq++
+			id := fmt.Sprintf("b%d-%d", batch, w.seq)
+			w.mu.Unlock()
+
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+host+"/vol/append?seq="+id, nil)
+			resp, err := client.Do(req)
+			if err != nil {
+				continue
+			}
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && strings.TrimSpace(string(b)) == "ACK:"+id {
+				w.mu.Lock()
+				if w.batch == batch {
+					w.acked = append(w.acked, id)
+					w.env.metrics.VolWritesAcked.Add(1)
+				}
+				w.mu.Unlock()
+			}
+		}
+	}
 }
 
 func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
