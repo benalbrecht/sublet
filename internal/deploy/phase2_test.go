@@ -325,14 +325,16 @@ command = "work"
 }
 
 func TestPhase2RecreateExclusiveWindowAndAutoRollbackRestoresAll(t *testing.T) {
-	healthy := true
+	var unitDir string
 	fr := &fakeRunner{}
-	eng, _, traefikDir := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
-		if healthy {
+	eng, uDir, traefikDir := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		raw, err := os.ReadFile(filepath.Join(unitDir, quadlet.WebUnitFile("rec", state.SlotBlue)))
+		if err == nil && strings.Contains(string(raw), ":v1") {
 			return httpResp(http.StatusOK), nil
 		}
 		return httpResp(http.StatusServiceUnavailable), nil
 	})
+	unitDir = uDir
 
 	v1 := []byte(`
 app = "rec"
@@ -363,7 +365,6 @@ command = "clean-v1"
 
 	// Deploy v2 with release hook and failing healthcheck (auto_rollback=true by default).
 	fr.cmds = nil
-	healthy = false
 	v2 := []byte(`
 app = "rec"
 domains = ["v2.example.com"]

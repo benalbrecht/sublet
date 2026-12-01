@@ -744,6 +744,17 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 			if err := e.resetAndStart(ctx, p.sd, "restart", svc); err != nil {
 				return fmt.Errorf("%w (auto-rollback start previous slot failed: %w)", cause, err)
 			}
+			prevHealthPath := p.m.Web.Healthcheck
+			prevTimeout := p.m.DeployTimeoutDuration()
+			if prevRaw, loadErr := tx.LoadManifest(); loadErr == nil {
+				if prevM, parseErr := manifest.Parse(prevRaw); parseErr == nil {
+					prevHealthPath = prevM.Web.Healthcheck
+					prevTimeout = prevM.DeployTimeoutDuration()
+				}
+			}
+			if _, err := e.waitCandidateReady(ctx, p.sd, svc, p.targetPort, prevHealthPath, prevTimeout); err != nil {
+				return fmt.Errorf("%w (auto-rollback previous slot healthcheck failed: %w)", cause, err)
+			}
 			prevWorkers, prevCrons := workerAndCronNamesFromUnits(p.prevUnits)
 			if _, err := e.startWorkersAndCron(ctx, p.sd, p.m.App, prevWorkers, prevCrons, "restart"); err != nil {
 				return fmt.Errorf("%w (auto-rollback restore workers/cron failed: %w)", cause, err)

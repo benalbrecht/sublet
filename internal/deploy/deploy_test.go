@@ -356,16 +356,18 @@ command = "npm run cleanup"
 }
 
 func TestRecreateAutoRollbackTrueAndFalse(t *testing.T) {
-	var healthy atomic.Bool
-	healthy.Store(true)
+	var unitDir string
 	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-		if healthy.Load() {
+		raw, err := os.ReadFile(filepath.Join(unitDir, quadlet.WebUnitFile("sqliteapp", state.SlotBlue)))
+		if err == nil && (strings.Contains(string(raw), ":v1") || strings.Contains(string(raw), ":v4")) {
 			return httpResp(http.StatusOK), nil
 		}
 		return httpResp(http.StatusServiceUnavailable), nil
 	})
 	fr := &fakeRunner{secrets: map[string]struct{}{}}
-	eng, unitDir, traefikDir := newTestEngine(t, fr, rt)
+	var traefikDir string
+	eng, uDir, tDir := newTestEngine(t, fr, rt)
+	unitDir, traefikDir = uDir, tDir
 
 	// 1. Default auto_rollback = true restores v1 unit on v2 healthcheck failure.
 	mAutoTrue := []byte(`
@@ -387,7 +389,6 @@ healthcheck = "/health"
 		t.Fatalf("expected retry middleware in recreate route:\n%s", routeRaw)
 	}
 
-	healthy.Store(false)
 	_, err = eng.Deploy(t.Context(), Request{ManifestRaw: mAutoTrue, Image: "localhost/sublet-sqliteapp:v2", LocalImage: true})
 	if err == nil || !strings.Contains(err.Error(), "auto-rolled back") {
 		t.Fatalf("expected auto-rollback error, got %v", err)
@@ -442,7 +443,6 @@ healthcheck = "/health"
 	}
 
 	// Recovery via redeploy works cleanly once healthy.
-	healthy.Store(true)
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mAutoFalse, Image: "localhost/sublet-sqliteapp:v4", LocalImage: true}); err != nil {
 		t.Fatalf("recovery deploy after auto_rollback=false failed: %v", err)
 	}
@@ -807,7 +807,7 @@ func TestReleaseHookEntrypointOverrideAndTimeoutCleanup(t *testing.T) {
 		return httpResp(http.StatusOK), nil
 	})
 	var runArgs []string
-	var rmCtr string
+	var rmCtrs []string
 	fr := &fakeRunner{secrets: map[string]struct{}{}}
 	eng, _, _ := newTestEngine(t, fr, rt)
 	// Override Runner so systemd-run podman run blocks until hookCtx expires, proving deploy_timeout is enforced.
@@ -818,7 +818,7 @@ func TestReleaseHookEntrypointOverrideAndTimeoutCleanup(t *testing.T) {
 			return backend.Result{}, ctx.Err()
 		}
 		if cmd.Name == "podman" && len(cmd.Args) >= 3 && cmd.Args[0] == "rm" && cmd.Args[1] == "-f" {
-			rmCtr = cmd.Args[2]
+			rmCtrs = append(rmCtrs, cmd.Args[2])
 		}
 		return fr.Run(ctx, cmd)
 	})
@@ -832,8 +832,8 @@ func TestReleaseHookEntrypointOverrideAndTimeoutCleanup(t *testing.T) {
 	if !strings.Contains(joined, "--wait --collect --pipe") || !strings.Contains(joined, "--entrypoint ") || !strings.Contains(joined, "--name app_hookto_release_") {
 		t.Fatalf("expected systemd-run + --entrypoint + --name in release hook args, got: %v", runArgs)
 	}
-	if !strings.HasPrefix(rmCtr, "app_hookto_release_") {
-		t.Fatalf("expected timed-out release container force-removed via podman rm -f, got %q", rmCtr)
+	if !slices.ContainsFunc(rmCtrs, func(s string) bool { return strings.HasPrefix(s, "app_hookto_release_") }) {
+		t.Fatalf("expected timed-out release container force-removed via podman rm -f, got %v", rmCtrs)
 	}
 }
 
