@@ -277,6 +277,11 @@ func (p *liveProber) runSlowHTTPProbe(ctx context.Context, app string) {
 					}
 				}
 			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
 			continue
 		}
 		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
