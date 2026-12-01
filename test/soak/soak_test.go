@@ -995,16 +995,16 @@ func TestSoakHegelLifecycle(t *testing.T) {
 	elapsed := time.Since(start)
 	if hegelDur >= 4*time.Minute {
 		env.checkCoverageGates(t, map[string]int64{
-			"deploys":            env.metrics.Deploys.Load(),
-			"rollbacks":          env.metrics.Rollbacks.Load(),
-			"secrets":            env.metrics.Secrets.Load(),
-			"secret_imports":     env.metrics.SecretImports.Load(),
-			"body_assertions":    env.metrics.BodyAssertions.Load(),
-			"addon_checks":       env.metrics.AddonChecks.Load(),
-			"worker_checks":      env.metrics.WorkerChecks.Load(),
-			"cron_checks":        env.metrics.CronChecks.Load(),
-			"isolation_checks":   env.metrics.IsolationChecks.Load(),
-			"zero_leak_sweeps":   env.metrics.ZeroLeakSweeps.Load(),
+			"deploys":          env.metrics.Deploys.Load(),
+			"rollbacks":        env.metrics.Rollbacks.Load(),
+			"secrets":          env.metrics.Secrets.Load(),
+			"secret_imports":   env.metrics.SecretImports.Load(),
+			"body_assertions":  env.metrics.BodyAssertions.Load(),
+			"addon_checks":     env.metrics.AddonChecks.Load(),
+			"worker_checks":    env.metrics.WorkerChecks.Load(),
+			"cron_checks":      env.metrics.CronChecks.Load(),
+			"isolation_checks": env.metrics.IsolationChecks.Load(),
+			"zero_leak_sweeps": env.metrics.ZeroLeakSweeps.Load(),
 		})
 	}
 	if env.failureCount() > 0 {
@@ -1062,7 +1062,7 @@ func TestSoakChaosDuration(t *testing.T) {
 		t.Fatalf("wsApp route not ready: %v", err)
 	}
 	env.baselineMount = env.countFuseMounts(t.Context())
-	hostHasSwap := env.hostHasSwap(t.Context())
+	hostHasSwap := env.hostHasSwap()
 	if hostHasSwap {
 		t.Logf("Note: host has swap enabled (/proc/swaps); skipping OOM-kill fault gate")
 	}
