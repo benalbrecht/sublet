@@ -66,7 +66,7 @@ func defaultStatNetNS(path string) (netnsID, error) {
 	if err := unix.Stat(path, &st); err != nil {
 		return netnsID{}, err
 	}
-	return netnsID{dev: uint64(st.Dev), ino: st.Ino}, nil // #nosec G115 -- Stat_t.Dev is int32 on darwin and uint64 on linux
+	return netnsID{dev: uint64(st.Dev), ino: st.Ino}, nil //nolint:unconvert,gosec // Stat_t.Dev is int32 on darwin and uint64 on linux
 }
 
 type dnsSnapshot struct {
