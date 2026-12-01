@@ -921,7 +921,7 @@ func TestSoakHegelLifecycle(t *testing.T) {
 	if hegelDur == 0 && cases == 0 {
 		t.Skip("SOAK_HEGEL_CASES=0 and SOAK_HEGEL_DURATION unset; skipping Hegel soak")
 	}
-	steps := envInt("SOAK_HEGEL_STEPS", 8)
+	steps := envInt("SOAK_HEGEL_STEPS", 10)
 
 	seed := envSeed()
 	t.Logf("Starting Hegel soak: seed=%d cases=%d duration=%s steps=%d", seed, cases, hegelDur, steps)
@@ -1127,9 +1127,9 @@ func TestSoakHegelLifecycle(t *testing.T) {
 		extraFailures = failedRounds
 	}
 	env.appendHistory("hegel", elapsed, int64(rounds), int64(totalPassed+failedRounds), prober, extraFailures)
-	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d rollbacks=%d secret_imports=%d addon=%d worker=%d cron=%d http_req=%d http_5xx=%d body_assert=%d body_err=%d ws_frames=%d ws_drops=%d isolation=%d",
+	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d rollbacks=%d secret_imports=%d hegel_nemeses=%d addon=%d worker=%d cron=%d http_req=%d http_5xx=%d body_assert=%d body_err=%d ws_frames=%d ws_drops=%d isolation=%d",
 		seed, elapsed.Round(time.Millisecond), rounds, totalPassed, cases, hegelDur, failedRounds,
-		env.metrics.Rollbacks.Load(), env.metrics.SecretImports.Load(),
+		env.metrics.Rollbacks.Load(), env.metrics.SecretImports.Load(), env.metrics.HegelNemeses.Load(),
 		env.metrics.AddonChecks.Load(), env.metrics.WorkerChecks.Load(), env.metrics.CronChecks.Load(),
 		prober.httpTotal.Load(), prober.httpUnexpected5xx.Load(), env.metrics.BodyAssertions.Load(), prober.httpBodyMismatches.Load(),
 		prober.wsFrames.Load(), prober.wsUnexpectedDrops.Load(),

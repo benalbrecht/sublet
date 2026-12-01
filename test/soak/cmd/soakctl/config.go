@@ -20,7 +20,7 @@ const (
 	defaultMaxConsecutiveFail = 3
 	defaultMaxDiskPct         = 85
 	defaultHegelCases         = 3
-	defaultHegelSteps         = 8
+	defaultHegelSteps         = 10
 	minGoTimeout              = 45 * time.Minute
 	goTimeoutBuffer           = 30 * time.Minute
 	hardTimeoutBuffer         = 5 * time.Minute
