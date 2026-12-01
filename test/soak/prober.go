@@ -34,19 +34,25 @@ func traefikHTTPClient(host string) *http.Client {
 	}
 }
 
+type appProbeState struct {
+	strict        bool
+	gen           uint64
+	allowedBodies map[string]struct{} // immutable set; nil/empty skips body assertion
+}
+
 type liveProber struct {
 	env *soakEnv
 
 	mu           sync.RWMutex
-	strictApps   map[string]bool // app -> true when expecting 0 HTTP 5xx (live blue-green steady/cutover)
-	traefikPause atomic.Bool     // true during intentional Traefik restart Nemesis
-	httpGen      atomic.Uint64   // monotonic generation bumped on any strict/pause transition
-	wsGen        atomic.Uint64   // monotonic generation bumped on Traefik pause transitions
+	apps         map[string]*appProbeState
+	traefikPause atomic.Bool   // true during intentional Traefik restart Nemesis
+	wsGen        atomic.Uint64 // monotonic generation bumped on Traefik pause transitions
 
-	httpTotal         atomic.Int64
-	httpUnexpected5xx atomic.Int64
-	wsFrames          atomic.Int64
-	wsUnexpectedDrops atomic.Int64
+	httpTotal          atomic.Int64
+	httpUnexpected5xx  atomic.Int64
+	httpBodyMismatches atomic.Int64
+	wsFrames           atomic.Int64
+	wsUnexpectedDrops  atomic.Int64
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -54,26 +60,60 @@ type liveProber struct {
 
 func newLiveProber(env *soakEnv) *liveProber {
 	return &liveProber{
-		env:        env,
-		strictApps: map[string]bool{},
+		env:  env,
+		apps: map[string]*appProbeState{},
 	}
+}
+
+func (p *liveProber) ensureAppLocked(app string) *appProbeState {
+	st := p.apps[app]
+	if st == nil {
+		st = &appProbeState{}
+		p.apps[app] = st
+	}
+	return st
 }
 
 func (p *liveProber) SetStrictHTTP(app string, strict bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if strict {
-		p.strictApps[app] = true
-	} else {
-		delete(p.strictApps, app)
+	st := p.ensureAppLocked(app)
+	st.strict = strict
+	if !strict {
+		st.allowedBodies = nil
 	}
-	p.httpGen.Add(1)
+	st.gen++
+}
+
+// SetStrictHTTPBodies enables strict HTTP probing for app and constrains GET / responses
+// to HTTP 200 with a trimmed body in bodies. Passing no non-empty bodies disables body matching
+// while keeping strict 5xx checks enabled.
+func (p *liveProber) SetStrictHTTPBodies(app string, bodies ...string) {
+	var allowed map[string]struct{}
+	for _, b := range bodies {
+		b = strings.TrimSpace(b)
+		if b == "" {
+			continue
+		}
+		if allowed == nil {
+			allowed = make(map[string]struct{}, len(bodies))
+		}
+		allowed[b] = struct{}{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.ensureAppLocked(app)
+	st.strict = true
+	st.allowedBodies = allowed
+	st.gen++
 }
 
 func (p *liveProber) SetTraefikPaused(paused bool) {
 	p.mu.Lock()
 	p.traefikPause.Store(paused)
-	p.httpGen.Add(1)
+	for _, st := range p.apps {
+		st.gen++
+	}
 	p.wsGen.Add(1)
 	p.mu.Unlock()
 }
@@ -81,7 +121,14 @@ func (p *liveProber) SetTraefikPaused(paused bool) {
 func (p *liveProber) StrictApps() []string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return slices.Sorted(maps.Keys(p.strictApps))
+	var strict []string
+	for app, st := range p.apps {
+		if st.strict {
+			strict = append(strict, app)
+		}
+	}
+	slices.Sort(strict)
+	return strict
 }
 
 func (p *liveProber) Start(parent context.Context, apps []string, wsApp string) {
@@ -107,14 +154,17 @@ func (p *liveProber) Stop() {
 	p.wg.Wait()
 }
 
-func (p *liveProber) strictState(app string) (bool, uint64) {
+func (p *liveProber) strictState(app string) (bool, uint64, map[string]struct{}) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	gen := p.httpGen.Load()
-	if p.traefikPause.Load() {
-		return false, gen
+	st := p.apps[app]
+	if st == nil {
+		return false, 0, nil
 	}
-	return p.strictApps[app], gen
+	if p.traefikPause.Load() {
+		return false, st.gen, nil
+	}
+	return st.strict, st.gen, st.allowedBodies
 }
 
 func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
@@ -128,7 +178,7 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			strict, startGen := p.strictState(app)
+			strict, startGen, allowed := p.strictState(app)
 			if !strict {
 				continue
 			}
@@ -139,8 +189,8 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 			p.httpTotal.Add(1)
 			resp, err := client.Do(req)
 			// Re-check strictness and generation after request completes so an in-flight probe
-			// started before a pause/disable transition cannot falsely trip after it resumes.
-			stillStrict, endGen := p.strictState(app)
+			// started before a pause/disable/allowed-set transition cannot falsely trip.
+			stillStrict, endGen, _ := p.strictState(app)
 			sameGen := stillStrict && endGen == startGen
 			if err != nil {
 				if sameGen && ctx.Err() == nil {
@@ -152,13 +202,36 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 				}
 				continue
 			}
-			_, _ = io.Copy(io.Discard, resp.Body)
+			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
-			if resp.StatusCode >= 500 && sameGen {
+			if !sameGen {
+				continue
+			}
+			if resp.StatusCode >= 500 {
 				n := p.httpUnexpected5xx.Add(1)
 				if n <= 10 {
 					p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_5xx",
 						"unexpected HTTP %d on live blue-green app %s", resp.StatusCode, app)
+				}
+				continue
+			}
+			if len(allowed) > 0 {
+				body := strings.TrimSpace(string(bodyBytes))
+				p.env.metrics.BodyAssertions.Add(1)
+				if resp.StatusCode != http.StatusOK {
+					n := p.httpBodyMismatches.Add(1)
+					if n <= 10 {
+						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_status_mismatch",
+							"unexpected HTTP %d on live app %s (body=%q allowed=%v)",
+							resp.StatusCode, app, body, slices.Sorted(maps.Keys(allowed)))
+					}
+				} else if _, ok := allowed[body]; !ok {
+					n := p.httpBodyMismatches.Add(1)
+					if n <= 10 {
+						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_body_mismatch",
+							"unexpected body on live app %s: got=%q allowed=%v",
+							app, body, slices.Sorted(maps.Keys(allowed)))
+					}
 				}
 			}
 		}
