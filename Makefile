@@ -24,7 +24,7 @@ TRAEFIK_PKG_SRCS := packaging/nfpm-traefik.yaml packaging/systemd/sublet-traefik
 STATS_GO_SRCS    := $(shell find stats -type f -name '*.go') stats/go.mod stats/go.sum
 STATS_PKG_SRCS   := packaging/nfpm-stats.yaml packaging/systemd/sublet-stats.service $(wildcard packaging/scripts/stats-*.sh) $(shell find packaging/stats -type f)
 
-.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-client vm-test-lifecycle vm-soak clean print-nfpm-version
+.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-client vm-test-lifecycle vm-soak vm-doctor vm-runtime vm-builder clean print-nfpm-version
 
 ## Print the nfpm version pinned for Debian package builds.
 print-nfpm-version:
@@ -170,6 +170,26 @@ vm-test-client:
 ## Run v1->v2 .deb upgrade, nftables restart/reload, and full reboot lifecycle E2E test on the Debian 13 VM.
 vm-test-lifecycle:
 	SUBLET_VM=$(SUBLET_VM) NFPM=$(NFPM) ./test/packaging/vm_upgrade_reboot.sh
+
+define _vm_run_as
+	@cmd='$(subst ','\'',$(2))'; \
+	printf 'export XDG_RUNTIME_DIR=/run/user/$$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$$(id -u)/bus\n%s\n' "$$cmd" | \
+	ssh $(SUBLET_VM) 'cd /tmp && sudo -u $(1) bash -s'
+endef
+
+## Run `sudo sublet doctor --probe` on the Debian 13 test VM.
+vm-doctor:
+	ssh $(SUBLET_VM) 'cd /tmp && sudo sublet doctor --probe'
+
+## Run an ad-hoc command as sublet-runtime on the Debian 13 VM (cd /tmp + XDG_RUNTIME_DIR/DBUS set).
+## Example: make vm-runtime CMD='systemctl --user list-units "app_*"'
+vm-runtime:
+	$(call _vm_run_as,sublet-runtime,$(or $(value CMD),sublet status))
+
+## Run an ad-hoc command as sublet-builder on the Debian 13 VM (cd /tmp + XDG_RUNTIME_DIR/DBUS set).
+## Example: make vm-builder CMD='podman images'
+vm-builder:
+	$(call _vm_run_as,sublet-builder,$(or $(value CMD),podman images))
 
 ## Run the Tier 2/3 Hegel + chaos soak suite on the Debian 13 test VM and sync .soak/ ledger back locally.
 vm-soak: vm-sync
