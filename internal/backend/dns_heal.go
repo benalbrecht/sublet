@@ -132,10 +132,15 @@ func resolveLiveRootlessNetNS(ops dnsHealOps) (netnsID, bool) {
 	if err != nil || pausePID <= 0 {
 		return netnsID{}, false
 	}
-	relNetNS := strings.TrimPrefix(filepath.Join(ops.runtimeDir, "containers", "networks", "rootless-netns", "rootless-netns"), "/")
+	hostPath := filepath.Join(ops.runtimeDir, "containers", "networks", "rootless-netns", "rootless-netns")
+	relNetNS := strings.TrimPrefix(hostPath, "/")
 	nsPath := filepath.Join(ops.procRoot, strconv.Itoa(pausePID), "root", relNetNS)
 	ns, err := ops.statNetNS(nsPath)
 	if err != nil {
+		return netnsID{}, false
+	}
+	// Guard against an unmounted tmpfs stub (same device/inode as the host mountpoint).
+	if hostStub, hostErr := ops.statNetNS(hostPath); hostErr == nil && ns.dev == hostStub.dev {
 		return netnsID{}, false
 	}
 	return ns, true

@@ -208,3 +208,17 @@ func TestHealNetworkDNS_DuplicateLivePIDs(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveLiveRootlessNetNS_IgnoresUnmountedTmpfsStub(t *testing.T) {
+	t.Parallel()
+	tmpfsStub := netnsID{dev: 54, ino: 141617}
+	b, _, _, nsMap := setupFakeDNSRuntime(t, 1002, &tmpfsStub, "9001", []string{"app_a_net"}, []fakeProcSpec{
+		{pid: 9001, uid: 1002, comm: "aardvark-dns", ns: netnsID{dev: 4, ino: 4026532455}},
+	})
+	hostStubPath := filepath.Join(b.dnsOps.runtimeDir, "containers", "networks", "rootless-netns", "rootless-netns")
+	nsMap[hostStubPath] = tmpfsStub
+
+	if _, ok := resolveLiveRootlessNetNS(*b.dnsOps); ok {
+		t.Fatal("expected unmounted tmpfs stub (matching host dev) to report hasLiveNetNS=false")
+	}
+}
