@@ -12,11 +12,15 @@ CCCC ?= $(shell command -v cccc 2>/dev/null || echo $(HOME)/.cargo/bin/cccc)
 
 SUBLET_VM        ?= debian@192.168.0.102
 VM_DIR           ?= ~/sublet
+VM_SOAK_DIR      ?= ~/sublet-soak
+SOAK_UNIT        ?= sublet-soak
 VM_PATH          := /usr/local/go/bin:$$HOME/go/bin:$$PATH
 SOAK_DURATION       ?= 2m
 SOAK_HEGEL_DURATION ?=
 SOAK_HEGEL_CASES    ?= 3
 SOAK_HEGEL_STEPS    ?= 6
+SOAK_TIMEOUT        ?= 13h
+SOAK_RUN            ?=
 
 SUBLET_GO_SRCS   := $(shell find cmd internal -type f -name '*.go') go.mod go.sum
 SUBLET_PKG_SRCS  := packaging/nfpm.yaml packaging/egress.toml packaging/logrotate-deploys.conf $(shell find packaging/apparmor packaging/scripts packaging/systemd packaging/sysusers.d packaging/tmpfiles.d -type f)
@@ -24,7 +28,7 @@ TRAEFIK_PKG_SRCS := packaging/nfpm-traefik.yaml packaging/systemd/sublet-traefik
 STATS_GO_SRCS    := $(shell find stats -type f -name '*.go') stats/go.mod stats/go.sum
 STATS_PKG_SRCS   := packaging/nfpm-stats.yaml packaging/systemd/sublet-stats.service $(wildcard packaging/scripts/stats-*.sh) $(shell find packaging/stats -type f)
 
-.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-client vm-test-lifecycle vm-soak vm-doctor vm-runtime vm-builder clean print-nfpm-version
+.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-unit vm-test-client vm-test-lifecycle vm-soak vm-soak-start vm-soak-status vm-soak-logs vm-soak-stop vm-soak-collect vm-doctor vm-runtime vm-builder clean print-nfpm-version
 
 ## Print the nfpm version pinned for Debian package builds.
 print-nfpm-version:
@@ -144,31 +148,52 @@ test-isolation:
 test-soak:
 	@test "$$($(GO) env GOOS)" = linux || { echo "test-soak requires Linux" >&2; exit 1; }
 	SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS) \
-		$(GO) test -count=1 -v -race -timeout=13h -tags=podman,soak ./test/soak/...
+		$(GO) test -count=1 -v -race -timeout=$(SOAK_TIMEOUT) -tags=podman,soak $(if $(SOAK_RUN),-run '$(SOAK_RUN)',) ./test/soak/...
 
-## Sync local repository to the Debian 13 test VM.
+define _vm_soak_env
+	SUBLET_VM="$(SUBLET_VM)" VM_SOAK_DIR="$(VM_SOAK_DIR)" SOAK_UNIT="$(SOAK_UNIT)" \
+	SOAK_DURATION="$(SOAK_DURATION)" SOAK_HEGEL_DURATION="$(SOAK_HEGEL_DURATION)" \
+	SOAK_HEGEL_CASES="$(SOAK_HEGEL_CASES)" SOAK_HEGEL_STEPS="$(SOAK_HEGEL_STEPS)" \
+	SOAK_SEED="$(SOAK_SEED)" SOAK_RUN="$(SOAK_RUN)" \
+	$(if $(filter command line environment,$(origin SOAK_TIMEOUT)),SOAK_TIMEOUT="$(SOAK_TIMEOUT)",)
+endef
+
+define _vm_check_no_soak
+	@SUBLET_VM="$(SUBLET_VM)" SOAK_UNIT="$(SOAK_UNIT)" bash ./test/soak/vm_soak.sh guard
+endef
+
+## Sync local repository to the Debian 13 test VM (safe while a background soak runs in $(VM_SOAK_DIR)).
 vm-sync:
 	rsync -az --delete --exclude '.git' --exclude '.soak/' --exclude '$(BIN_DIR)/' --exclude '$(DIST_DIR)/' ./ $(SUBLET_VM):$(VM_DIR)/
 
 ## Copy and install both .deb packages on the Debian 13 test VM.
 vm-install-deb: debs
+	$(_vm_check_no_soak)
 	scp $(DIST_DIR)/sublet_$(VERSION)_amd64.deb $(DIST_DIR)/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb $(SUBLET_VM):/tmp/
 	ssh $(SUBLET_VM) 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/sublet_$(VERSION)_amd64.deb /tmp/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb && rm -f /tmp/sublet_$(VERSION)_amd64.deb /tmp/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb'
 
 ## Build and install all three .deb packages (sublet, sublet-traefik, sublet-stats) directly on the Linux VM (CGO + gcc available).
 vm-install-all-debs: vm-sync
+	$(_vm_check_no_soak)
 	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && command -v nfpm >/dev/null 2>&1 || go install github.com/goreleaser/nfpm/v2/cmd/nfpm@$(NFPM_VERSION) && cd $(VM_DIR) && make deb deb-traefik deb-stats && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --reinstall ./dist/sublet_$(VERSION)_amd64.deb ./dist/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb ./dist/sublet-stats_$(VERSION)_amd64.deb'
+
+## Run build, vet, and Tier 1 unit/stats tests on the Debian 13 VM (safe while a background soak is active).
+vm-test-unit: vm-sync
+	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && cd $(VM_DIR) && make build vet test-unit test-stats'
 
 ## Run build, vet, and all test tiers on the Debian 13 test VM.
 vm-test: vm-sync
+	$(_vm_check_no_soak)
 	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && cd $(VM_DIR) && make build vet test-unit test-stats test-podman test-isolation'
 
 ## Run local client (macOS/Linux) -> Debian 13 VM real SSH/rsync E2E tests (`--host` doctor, deploy, cutover, diagnose).
 vm-test-client:
+	$(_vm_check_no_soak)
 	SUBLET_VM=$(SUBLET_VM) $(GO) test -count=1 -v -race -tags=client_e2e ./test/client/...
 
 ## Run v1->v2 .deb upgrade, nftables restart/reload, and full reboot lifecycle E2E test on the Debian 13 VM.
 vm-test-lifecycle:
+	$(_vm_check_no_soak)
 	SUBLET_VM=$(SUBLET_VM) NFPM=$(NFPM) ./test/packaging/vm_upgrade_reboot.sh
 
 define _vm_run_as
@@ -191,14 +216,37 @@ vm-runtime:
 vm-builder:
 	$(call _vm_run_as,sublet-builder,$(or $(value CMD),podman images))
 
-## Run the Tier 2/3 Hegel + chaos soak suite on the Debian 13 test VM and sync .soak/ ledger back locally.
-vm-soak: vm-sync
+## Run the Tier 2/3 Hegel + chaos soak suite synchronously on the Debian 13 VM and sync .soak/ ledger back locally.
+vm-soak:
+	$(_vm_check_no_soak)
+	rsync -az --delete --exclude '.git' --exclude '.soak/' --exclude '$(BIN_DIR)/' --exclude '$(DIST_DIR)/' ./ $(SUBLET_VM):$(VM_SOAK_DIR)/
 	@git_sha="$$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"; \
 	rc=0; \
-	ssh $(SUBLET_VM) "export PATH=\"$(VM_PATH)\" SOAK_GIT_SHA=\"$$git_sha\" SOAK_SEED=\"$(SOAK_SEED)\" && cd $(VM_DIR) && make test-soak SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS)" || rc=$$?; \
+	ssh $(SUBLET_VM) "export PATH=\"$(VM_PATH)\" SOAK_GIT_SHA=\"$$git_sha\" SOAK_SEED=\"$(SOAK_SEED)\" && cd $(VM_SOAK_DIR) && make test-soak SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS) SOAK_TIMEOUT=$(SOAK_TIMEOUT) SOAK_RUN='$(SOAK_RUN)'" || rc=$$?; \
 	mkdir -p .soak; \
-	rsync -az $(SUBLET_VM):$(VM_DIR)/.soak/ .soak/ 2>/dev/null || true; \
+	rsync -az $(SUBLET_VM):$(VM_SOAK_DIR)/.soak/ .soak/ 2>/dev/null || true; \
 	exit $$rc
+
+## Start a detached background soak via systemd-run on the Debian 13 VM in $(VM_SOAK_DIR) (survives SSH disconnect).
+## Example: make vm-soak-start SOAK_DURATION=4h SOAK_HEGEL_DURATION=30m
+vm-soak-start:
+	@$(_vm_soak_env) bash ./test/soak/vm_soak.sh start
+
+## Check the status and recent log output of the background soak unit on the Debian 13 VM.
+vm-soak-status:
+	@$(_vm_soak_env) bash ./test/soak/vm_soak.sh status
+
+## Follow live journald logs for the background soak unit on the Debian 13 VM.
+vm-soak-logs:
+	@$(_vm_soak_env) bash ./test/soak/vm_soak.sh logs
+
+## Stop the background soak unit cleanly on the Debian 13 VM.
+vm-soak-stop:
+	@$(_vm_soak_env) bash ./test/soak/vm_soak.sh stop
+
+## Sync .soak/ ledger, failure bundles, and run logs back from the Debian 13 VM and print soak-stats.
+vm-soak-collect:
+	@$(_vm_soak_env) bash ./test/soak/vm_soak.sh collect
 
 ## Print cumulative soak hours, operation totals, and pass/fail breakdown from .soak/history.jsonl.
 soak-stats:
