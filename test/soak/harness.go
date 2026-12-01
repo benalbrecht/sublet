@@ -47,10 +47,13 @@ type soakHistoryRecord struct {
 	Deploys         int64   `json:"deploys"`
 	Rollbacks       int64   `json:"rollbacks"`
 	SecretImports   int64   `json:"secret_imports,omitzero"`
+	CrossAppBursts  int64   `json:"cross_app_bursts,omitzero"`
+	BodyAssertions  int64   `json:"body_assertions,omitzero"`
 	NemesisTotal    int64   `json:"nemesis_total"`
 	IsolationChecks int64   `json:"isolation_checks"`
 	HTTPReqs        int64   `json:"http_reqs"`
 	HTTP5xx         int64   `json:"http_5xx"`
+	HTTPBodyErrs    int64   `json:"http_body_errs,omitzero"`
 	WSDrops         int64   `json:"ws_drops"`
 	PeakStatsRSSKB  int64   `json:"peak_stats_rss_kb"`
 	Failures        int     `json:"failures"`
@@ -69,6 +72,8 @@ type soakMetrics struct {
 	Prunes            atomic.Int64
 	Removes           atomic.Int64
 	ContentionBursts  atomic.Int64
+	CrossAppBursts    atomic.Int64
+	BodyAssertions    atomic.Int64
 	NemesisKillSrv    atomic.Int64
 	NemesisKillCtr    atomic.Int64
 	NemesisKillPrune  atomic.Int64
@@ -297,10 +302,11 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 	if totalFailures > 0 || e.t.Failed() {
 		result = "fail"
 	}
-	var httpReqs, http5xx, wsDrops int64
+	var httpReqs, http5xx, httpBodyErrs, wsDrops int64
 	if prober != nil {
 		httpReqs = prober.httpTotal.Load()
 		http5xx = prober.httpUnexpected5xx.Load()
+		httpBodyErrs = prober.httpBodyMismatches.Load()
 		wsDrops = prober.wsUnexpectedDrops.Load()
 	}
 	rec := soakHistoryRecord{
@@ -316,10 +322,13 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 		Deploys:         e.metrics.Deploys.Load(),
 		Rollbacks:       e.metrics.Rollbacks.Load(),
 		SecretImports:   e.metrics.SecretImports.Load(),
+		CrossAppBursts:  e.metrics.CrossAppBursts.Load(),
+		BodyAssertions:  e.metrics.BodyAssertions.Load(),
 		NemesisTotal:    e.metrics.nemesisTotal(),
 		IsolationChecks: e.metrics.IsolationChecks.Load(),
 		HTTPReqs:        httpReqs,
 		HTTP5xx:         http5xx,
+		HTTPBodyErrs:    httpBodyErrs,
 		WSDrops:         wsDrops,
 		PeakStatsRSSKB:  e.metrics.PeakStatsRSSKB.Load(),
 		Failures:        totalFailures,
@@ -476,8 +485,8 @@ func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
 		e.metrics.OpsTotal.Load(), e.metrics.Deploys.Load(), e.metrics.Rollbacks.Load(),
 		e.metrics.Secrets.Load(), e.metrics.SecretImports.Load(), e.metrics.Maintenance.Load(), e.metrics.StopStart.Load(),
 		e.metrics.Prunes.Load(), e.metrics.Removes.Load())
-	fmt.Fprintf(&b, "Contention bursts: %d | Full builder rebuilds: %d | Builder prunes: %d\n",
-		e.metrics.ContentionBursts.Load(), e.metrics.BuilderRebuilds.Load(), e.metrics.BuilderPrunes.Load())
+	fmt.Fprintf(&b, "Contention bursts: %d (cross_app=%d) | Full builder rebuilds: %d | Builder prunes: %d\n",
+		e.metrics.ContentionBursts.Load(), e.metrics.CrossAppBursts.Load(), e.metrics.BuilderRebuilds.Load(), e.metrics.BuilderPrunes.Load())
 	fmt.Fprintf(&b, "Nemesis faults:    kill_server=%d kill_ctr=%d kill_prune=%d kill_build=%d daemon_reload=%d traefik_restart=%d drift_check=%d nftables=%d egress_reload=%d user_mgr=%d\n",
 		e.metrics.NemesisKillSrv.Load(), e.metrics.NemesisKillCtr.Load(),
 		e.metrics.NemesisKillPrune.Load(), e.metrics.NemesisKillBuild.Load(),
@@ -489,8 +498,9 @@ func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
 		e.metrics.IsolationChecks.Load(), e.metrics.SecurityChecks.Load(), e.metrics.AdversarialChecks.Load(),
 		e.metrics.ZeroLeakSweeps.Load(), e.metrics.StatsChecks.Load(), e.metrics.PeakStatsRSSKB.Load())
 	if prober != nil {
-		fmt.Fprintf(&b, "Live Prober:       http_req=%d http_5xx=%d ws_frames=%d ws_drops=%d\n",
+		fmt.Fprintf(&b, "Live Prober:       http_req=%d http_5xx=%d body_assert=%d body_err=%d ws_frames=%d ws_drops=%d\n",
 			prober.httpTotal.Load(), prober.httpUnexpected5xx.Load(),
+			e.metrics.BodyAssertions.Load(), prober.httpBodyMismatches.Load(),
 			prober.wsFrames.Load(), prober.wsUnexpectedDrops.Load())
 	}
 	fmt.Fprintf(&b, "Total Failures:    %d\n", len(failures))

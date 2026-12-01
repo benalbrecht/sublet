@@ -16,6 +16,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/state"
 )
 
@@ -29,6 +30,171 @@ func (e *soakEnv) readMeta(ctx context.Context, app string) (state.Meta, bool, e
 		return state.Meta{}, true, fmt.Errorf("decode meta.toml for %s: %w", app, err)
 	}
 	return meta, true, nil
+}
+
+func (e *soakEnv) readReleaseManifest(ctx context.Context, app, releaseID string) (*manifest.Manifest, error) {
+	raw, _, err := e.runAs(ctx, "sublet-runtime", "", "cat",
+		filepath.Join("/var/lib/sublet/apps", app, "releases", releaseID, "sublet.toml"))
+	if err != nil {
+		return nil, err
+	}
+	return manifest.Parse([]byte(raw))
+}
+
+// checkCrossAppInvariants verifies pairwise disjoint UID offsets, loopback ports, and domains
+// across all active soak apps, confirms Traefik routes and live HTTP bodies match each app's
+// own active loopback backend (zero cross-app route overwrites), and checks uidmap.json parity.
+func (e *soakEnv) checkCrossAppInvariants(ctx context.Context, batch int, apps []string) {
+	uidOwner := make(map[int]string, len(apps))
+	portOwner := make(map[int]string, len(apps)*2)
+	domainOwner := make(map[string]string, len(apps)*2)
+	activeUIDs := make(map[string]int, len(apps))
+	var purgedApps []string
+
+	directClient := &http.Client{Timeout: 3 * time.Second}
+
+	for _, app := range apps {
+		meta, exists, metaErr := e.readMeta(ctx, app)
+		if exists && metaErr != nil {
+			e.recordFailure(batch, "meta_decode_err", "app %s has unreadable/corrupt meta.toml: %v", app, metaErr)
+			continue
+		}
+		if !exists {
+			purgedApps = append(purgedApps, app)
+			continue
+		}
+
+		if meta.UIDOffset > 0 {
+			if prev, dup := uidOwner[meta.UIDOffset]; dup {
+				e.recordFailure(batch, "cross_app_uid_collision",
+					"apps %s and %s share uid_offset %d", prev, app, meta.UIDOffset)
+			} else {
+				uidOwner[meta.UIDOffset] = app
+			}
+			if meta.Status != state.StatusPurging {
+				activeUIDs[app] = meta.UIDOffset
+			}
+		}
+
+		if meta.PortA > 0 || meta.PortB > 0 {
+			if meta.PortA == meta.PortB {
+				e.recordFailure(batch, "cross_app_port_collision",
+					"app %s has identical port_a and port_b (%d)", app, meta.PortA)
+			}
+			for _, port := range []int{meta.PortA, meta.PortB} {
+				if port < state.MinAppPort || port > state.MaxAppPort {
+					e.recordFailure(batch, "cross_app_port_range",
+						"app %s port %d outside [%d..%d]", app, port, state.MinAppPort, state.MaxAppPort)
+					continue
+				}
+				if prev, dup := portOwner[port]; dup {
+					e.recordFailure(batch, "cross_app_port_collision",
+						"apps %s and %s share loopback port %d", prev, app, port)
+				} else {
+					portOwner[port] = app
+				}
+			}
+		}
+
+		if meta.ActiveReleaseID != "" {
+			m, err := e.readReleaseManifest(ctx, app, meta.ActiveReleaseID)
+			if err != nil {
+				e.recordFailure(batch, "cross_app_manifest_read",
+					"failed to read active release %s manifest for %s: %v", meta.ActiveReleaseID, app, err)
+			} else {
+				for _, d := range m.Domains {
+					norm := strings.ToLower(strings.TrimSpace(d))
+					if prev, dup := domainOwner[norm]; dup {
+						e.recordFailure(batch, "cross_app_domain_collision",
+							"apps %s and %s both claim domain %q", prev, app, norm)
+					} else {
+						domainOwner[norm] = app
+					}
+				}
+			}
+		}
+
+		if meta.ActiveSlot == "" || (meta.Status != state.StatusRunning && meta.Status != state.StatusMaintenance) {
+			continue
+		}
+
+		routeRaw, _, routeErr := e.runAs(ctx, "sublet-runtime", "", "cat", filepath.Join("/var/lib/sublet/traefik/apps.d", app+".yml"))
+		if routeErr != nil || strings.TrimSpace(routeRaw) == "" {
+			e.recordFailure(batch, "cross_app_missing_route",
+				"active app %s (status=%q slot=%s) is missing Traefik route", app, meta.Status, meta.ActiveSlot)
+			continue
+		}
+		if meta.Maintenance {
+			continue
+		}
+
+		wantURL := fmt.Sprintf("http://127.0.0.1:%d", meta.ActivePort())
+		if !strings.Contains(routeRaw, wantURL) {
+			e.recordFailure(batch, "cross_app_route_port",
+				"app %s Traefik route does not point to active port URL %s", app, wantURL)
+			continue
+		}
+
+		// Verify live Traefik response body matches the app's own direct loopback backend.
+		directReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, wantURL+"/", nil)
+		directResp, dErr := directClient.Do(directReq)
+		if dErr != nil {
+			e.recordFailure(batch, "cross_app_direct_err", "direct GET %s/ for %s failed: %v", wantURL, app, dErr)
+			continue
+		}
+		directBodyBytes, _ := io.ReadAll(io.LimitReader(directResp.Body, 4096))
+		_ = directResp.Body.Close()
+		directBody := strings.TrimSpace(string(directBodyBytes))
+		if directResp.StatusCode != http.StatusOK || directBody == "" {
+			e.recordFailure(batch, "cross_app_direct_status",
+				"direct GET %s/ for %s returned status=%d body=%q", wantURL, app, directResp.StatusCode, directBody)
+			continue
+		}
+
+		host := app + ".sublet.test"
+		traefikClient := traefikHTTPClient(host)
+		tReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/", nil)
+		tResp, tErr := traefikClient.Do(tReq)
+		if tErr != nil {
+			e.recordFailure(batch, "cross_app_traefik_err", "Traefik GET https://%s/ failed: %v", host, tErr)
+			continue
+		}
+		tBodyBytes, _ := io.ReadAll(io.LimitReader(tResp.Body, 4096))
+		_ = tResp.Body.Close()
+		tBody := strings.TrimSpace(string(tBodyBytes))
+		e.metrics.BodyAssertions.Add(1)
+		if tResp.StatusCode != http.StatusOK || tBody != directBody {
+			e.recordFailure(batch, "cross_app_route_body_mismatch",
+				"Traefik route for %s served status=%d body=%q, want status=200 body=%q (direct %s)",
+				app, tResp.StatusCode, tBody, directBody, wantURL)
+		}
+	}
+
+	if existsOut, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -f /var/lib/sublet/egress/uidmap.json && echo yes || true`); strings.TrimSpace(existsOut) == "yes" {
+		raw, stderr, err := e.runAs(ctx, "root", "", "cat", "/var/lib/sublet/egress/uidmap.json")
+		if err != nil {
+			e.recordFailure(batch, "cross_app_uidmap_read", "failed to read /var/lib/sublet/egress/uidmap.json: %v (%s)", err, stderr)
+			return
+		}
+		var um state.UIDMapFile
+		if uErr := json.Unmarshal([]byte(raw), &um); uErr != nil {
+			e.recordFailure(batch, "cross_app_uidmap_invalid", "invalid JSON in /var/lib/sublet/egress/uidmap.json: %v", uErr)
+			return
+		}
+		for app, wantOff := range activeUIDs {
+			gotOff, ok := um.Apps[app]
+			if !ok || gotOff != wantOff {
+				e.recordFailure(batch, "cross_app_uidmap_mismatch",
+					"uidmap.json for active app %s has present=%v uid_offset=%d, want %d", app, ok, gotOff, wantOff)
+			}
+		}
+		for _, app := range purgedApps {
+			if off, stillPresent := um.Apps[app]; stillPresent {
+				e.recordFailure(batch, "cross_app_uidmap_stale",
+					"purged app %s still present in uidmap.json (uid_offset=%d)", app, off)
+			}
+		}
+	}
 }
 
 // checkAppConsistency verifies reboot-safe single web unit, meta.toml <-> Traefik parity,

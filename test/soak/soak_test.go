@@ -16,11 +16,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"hegel.dev/go/hegel"
 
+	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
 )
 
@@ -53,6 +55,7 @@ func envSeed() int64 {
 
 type manifestOpts struct {
 	App          string
+	ExtraDomains []string
 	Version      string
 	Strategy     string // "blue-green" or "recreate"
 	AutoRollback bool
@@ -67,7 +70,14 @@ type manifestOpts struct {
 func renderManifest(o manifestOpts) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "app = %q\n", o.App)
-	fmt.Fprintf(&b, "domains = [%q]\n\n", o.App+".sublet.test")
+	doms := make([]string, 0, 1+len(o.ExtraDomains))
+	doms = append(doms, fmt.Sprintf("%q", o.App+".sublet.test"))
+	for _, d := range o.ExtraDomains {
+		if strings.TrimSpace(d) != "" {
+			doms = append(doms, fmt.Sprintf("%q", d))
+		}
+	}
+	fmt.Fprintf(&b, "domains = [%s]\n\n", strings.Join(doms, ", "))
 	fmt.Fprintf(&b, "[env]\nAPP_VER = %q\n", o.Version)
 	if o.FailHealth {
 		fmt.Fprintf(&b, "FAIL_HEALTH = \"1\"\n")
@@ -131,6 +141,48 @@ func waitTraefikStatus(ctx context.Context, host string, wantStatus int, timeout
 	return fmt.Errorf("timed out waiting for https://%s/ status=%d (last status=%d err=%v)", host, wantStatus, lastStatus, lastErr)
 }
 
+func waitTraefikBody(ctx context.Context, host, wantBody string, timeout time.Duration) error {
+	wantBody = strings.TrimSpace(wantBody)
+	client := traefikHTTPClient(host)
+	deadline := time.Now().Add(timeout)
+	var lastStatus int
+	var lastBody string
+	var lastErr error
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/", nil)
+		resp, err := client.Do(req)
+		if err == nil {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			lastStatus = resp.StatusCode
+			lastBody = strings.TrimSpace(string(b))
+			if resp.StatusCode == http.StatusOK && (wantBody == "" || lastBody == wantBody) {
+				return nil
+			}
+		} else {
+			lastErr = err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for https://%s/ body=%q (last status=%d body=%q err=%v)",
+		host, wantBody, lastStatus, lastBody, lastErr)
+}
+
+func fetchDirectBody(ctx context.Context, port int) (string, error) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/", port), nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("direct GET :%d/ returned HTTP %d", port, resp.StatusCode)
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
 func waitDirectHealth(ctx context.Context, port int, timeout time.Duration) error {
 	client := &http.Client{Timeout: 2 * time.Second}
 	url := fmt.Sprintf("http://127.0.0.1:%d/healthz", port)
@@ -162,6 +214,7 @@ func waitDirectHealth(ctx context.Context, port int, timeout time.Duration) erro
 type releaseExpectation struct {
 	ver        string
 	secretHash string
+	strategy   string
 	withVolume bool
 	withWorker bool
 	withCron   bool
@@ -201,6 +254,21 @@ func (a *appTracker) isLive() bool {
 	return a.deployed && !a.stopped && !a.maintenance && !a.failed
 }
 
+func (a *appTracker) expectedBody() string {
+	if len(a.releases) == 0 {
+		return ""
+	}
+	cur := a.releases[len(a.releases)-1]
+	return cur.ver + ":" + cur.secretHash
+}
+
+func (a *appTracker) prevRelease() (releaseExpectation, bool) {
+	if len(a.releases) < 2 {
+		return releaseExpectation{}, false
+	}
+	return a.releases[len(a.releases)-2], true
+}
+
 func (a *appTracker) setSecret(val string) {
 	a.pendingSecretHash = secretHash(val)
 }
@@ -209,7 +277,7 @@ func (a *appTracker) unsetSecret() {
 	a.pendingSecretHash = secretHash("")
 }
 
-func (a *appTracker) recordDeployOK(ver string, withVol, withWorker, withCron, withAddon bool) {
+func (a *appTracker) recordDeployOK(ver, strategy string, withVol, withWorker, withCron, withAddon bool) {
 	a.deployed = true
 	a.stopped = false
 	a.failed = false
@@ -222,6 +290,7 @@ func (a *appTracker) recordDeployOK(ver string, withVol, withWorker, withCron, w
 	a.releases = append(a.releases, releaseExpectation{
 		ver:        ver,
 		secretHash: a.liveSecretHash,
+		strategy:   strategy,
 		withVolume: withVol,
 		withWorker: withWorker,
 		withCron:   withCron,
@@ -242,6 +311,7 @@ func (a *appTracker) recordRollbackOK() {
 		a.releases = append(a.releases, releaseExpectation{
 			ver:        prev.ver,
 			secretHash: a.liveSecretHash,
+			strategy:   prev.strategy,
 			withVolume: prev.withVolume,
 			withWorker: prev.withWorker,
 			withCron:   prev.withCron,
@@ -255,6 +325,89 @@ func (a *appTracker) resetUndeployed() {
 	*a = appTracker{
 		pendingSecretHash: emptyHash,
 		liveSecretHash:    emptyHash,
+	}
+}
+
+// reconcileAppTracker syncs an appTracker from on-disk state.Meta, release manifests,
+// and live loopback GET / after concurrent contention bursts.
+func reconcileAppTracker(ctx context.Context, env *soakEnv, app string, st *appTracker, secretHint string) {
+	meta, exists, metaErr := env.readMeta(ctx, app)
+	if !exists || metaErr != nil {
+		st.resetUndeployed()
+		return
+	}
+	prevPending := st.pendingSecretHash
+	syncPendingSecret := func() {
+		activeName, hasAPIKey := meta.ActiveSecrets["API_KEY"]
+		if !hasAPIKey {
+			st.unsetSecret()
+			return
+		}
+		if secretHint != "" {
+			if wantName, err := secrets.VersionedName(app, "API_KEY", secrets.NewSecretValue(secretHint)); err == nil && activeName == wantName {
+				st.setSecret(secretHint)
+				return
+			}
+		}
+		st.pendingSecretHash = prevPending
+	}
+	if meta.EffectiveStatus() == state.StatusUndeployed || meta.ActiveSlot == "" {
+		st.resetUndeployed()
+		syncPendingSecret()
+		return
+	}
+
+	st.deployed = true
+	st.stopped = meta.Status == state.StatusStopped
+	st.failed = meta.Status == state.StatusFailed
+	st.maintenance = meta.Maintenance
+	st.deploysOK = len(meta.Releases)
+	syncPendingSecret()
+
+	// Reconstruct up to the 2 most recent releases (oldest -> newest) from meta.Releases (newest -> oldest).
+	var rebuilt []releaseExpectation
+	limit := min(len(meta.Releases), 2)
+	for i := limit - 1; i >= 0; i-- {
+		relID := meta.Releases[i]
+		m, err := env.readReleaseManifest(ctx, app, relID)
+		if err != nil {
+			continue
+		}
+		strat := string(m.Deploy.Strategy)
+		if strat == "" {
+			strat = "blue-green"
+		}
+		rebuilt = append(rebuilt, releaseExpectation{
+			ver:        m.Env["APP_VER"],
+			secretHash: st.liveSecretHash,
+			strategy:   strat,
+			withVolume: len(m.Web.Volumes) > 0,
+			withWorker: len(m.Workers) > 0,
+			withCron:   len(m.Cron) > 0,
+			withAddon:  len(m.Addons) > 0,
+		})
+	}
+	if len(rebuilt) > 0 {
+		cur := &rebuilt[len(rebuilt)-1]
+		st.withVolume = cur.withVolume
+		st.withWorker = cur.withWorker
+		st.withCron = cur.withCron
+		st.withAddon = cur.withAddon
+		if (meta.Status == state.StatusRunning || meta.Status == state.StatusMaintenance) && meta.ActivePort() >= state.MinAppPort {
+			if body, err := fetchDirectBody(ctx, meta.ActivePort()); err == nil {
+				if ver, hash, ok := strings.Cut(body, ":"); ok && ver != "" && hash != "" {
+					cur.ver = ver
+					cur.secretHash = hash
+					st.liveSecretHash = hash
+				}
+			}
+		}
+		st.releases = rebuilt
+	} else {
+		st.withVolume = app == "soak-a"
+		st.withWorker = false
+		st.withCron = false
+		st.withAddon = false
 	}
 }
 
@@ -289,16 +442,23 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 	withAddon := hegel.Draw(tc, hegel.Booleans())
 	fault := hegel.Draw(tc, hegel.SampledFrom([]string{"none", "none", "none", "healthcheck", "release"}))
 
-	if m.prober != nil && (strat == "recreate" || !st.isLive()) {
-		m.prober.SetStrictHTTP(app, false)
-	}
-
 	m.seq++
 	img := m.env.fixtures.imageV1
 	if m.seq%2 == 0 {
 		img = m.env.fixtures.imageV2
 	}
 	ver := fmt.Sprintf("h%d", m.seq)
+	oldBody := st.expectedBody()
+	candBody := ver + ":" + st.pendingSecretHash
+	wasLiveBG := strat == "blue-green" && st.isLive()
+	if m.prober != nil {
+		if wasLiveBG {
+			m.prober.SetStrictHTTPBodies(app, oldBody, candBody)
+		} else {
+			m.prober.SetStrictHTTP(app, false)
+		}
+	}
+
 	rel := ""
 	if fault == "release" {
 		rel = "/app release-fail"
@@ -332,9 +492,14 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 			tc.Errorf("healthy deploy for %s (%s) failed: %v (%s)", app, strat, err, stderr)
 			return
 		}
-		st.recordDeployOK(ver, withVol, withWorker, withCron, withAddon)
-		if m.prober != nil && !st.maintenance && waitTraefikStatus(m.ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
-			m.prober.SetStrictHTTP(app, true)
+		st.recordDeployOK(ver, strat, withVol, withWorker, withCron, withAddon)
+		if m.prober != nil && !st.maintenance {
+			wantBody := st.expectedBody()
+			if waitTraefikBody(m.ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
+				m.prober.SetStrictHTTPBodies(app, wantBody)
+			} else {
+				m.prober.SetStrictHTTP(app, false)
+			}
 		}
 	} else {
 		if err == nil {
@@ -346,6 +511,8 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 			if m.prober != nil {
 				m.prober.SetStrictHTTP(app, false)
 			}
+		} else if wasLiveBG && m.prober != nil {
+			m.prober.SetStrictHTTPBodies(app, oldBody)
 		}
 	}
 }
@@ -391,24 +558,43 @@ func (m *liveHegelSM) RuleSecret(tc hegel.TestCase) {
 }
 
 func (m *liveHegelSM) RuleRollback(tc hegel.TestCase) {
-	app := hegel.Draw(tc, hegel.SampledFrom(m.apps))
-	st := m.states[app]
-	if !st.deployed || st.deploysOK < 2 {
+	var eligible []string
+	for _, a := range m.apps {
+		if st := m.states[a]; st.deployed && st.deploysOK >= 2 {
+			eligible = append(eligible, a)
+		}
+	}
+	if len(eligible) == 0 {
 		return
 	}
+	app := hegel.Draw(tc, hegel.SampledFrom(eligible))
+	st := m.states[app]
 	m.env.metrics.OpsTotal.Add(1)
 	m.env.metrics.Rollbacks.Add(1)
+	prevRel, hasPrev := st.prevRelease()
 	if m.prober != nil {
-		m.prober.SetStrictHTTP(app, false)
+		if st.isLive() && hasPrev && prevRel.strategy == "blue-green" {
+			m.prober.SetStrictHTTPBodies(app, st.expectedBody(), prevRel.ver+":"+st.pendingSecretHash)
+		} else {
+			m.prober.SetStrictHTTP(app, false)
+		}
 	}
 	m.env.logAction("hegel[r%d]: rollback %s", m.round, app)
 	if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "rollback", app); err != nil {
+		if m.prober != nil {
+			m.prober.SetStrictHTTP(app, false)
+		}
 		tc.Errorf("rollback %s failed: %v (%s)", app, err, stderr)
 		return
 	}
 	st.recordRollbackOK()
-	if m.prober != nil && !st.maintenance && waitTraefikStatus(m.ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
-		m.prober.SetStrictHTTP(app, true)
+	if m.prober != nil && !st.maintenance {
+		wantBody := st.expectedBody()
+		if waitTraefikBody(m.ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
+			m.prober.SetStrictHTTPBodies(app, wantBody)
+		} else {
+			m.prober.SetStrictHTTP(app, false)
+		}
 	}
 }
 
@@ -450,8 +636,11 @@ func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
 				return
 			}
 			st.maintenance = false
-			if m.prober != nil && waitTraefikStatus(m.ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
-				m.prober.SetStrictHTTP(app, true)
+			if m.prober != nil {
+				wantBody := st.expectedBody()
+				if waitTraefikBody(m.ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
+					m.prober.SetStrictHTTPBodies(app, wantBody)
+				}
 			}
 		} else if err == nil {
 			tc.Errorf("maintenance %s off unexpectedly succeeded (stopped=%v failed=%v)", app, st.stopped, st.failed)
@@ -485,8 +674,11 @@ func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
 			}
 			st.stopped = false
 			st.failed = false
-			if m.prober != nil && !st.maintenance && waitTraefikStatus(m.ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
-				m.prober.SetStrictHTTP(app, true)
+			if m.prober != nil && !st.maintenance {
+				wantBody := st.expectedBody()
+				if waitTraefikBody(m.ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
+					m.prober.SetStrictHTTPBodies(app, wantBody)
+				}
 			}
 		} else if err == nil {
 			tc.Errorf("start %s unexpectedly succeeded while in failed state", app)
@@ -661,10 +853,11 @@ func TestSoakHegelLifecycle(t *testing.T) {
 						env.subletBin, "_server", "deploy", "--app", targetApp, "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("hiso%d", round)); dErr != nil {
 						ht.Errorf("hegel isolation prep deploy %s failed: %v (%s)", targetApp, dErr, stderr)
 					} else {
-						targetSt.recordDeployOK(fmt.Sprintf("h-iso-%d", round), true, false, false, false)
+						targetSt.recordDeployOK(fmt.Sprintf("h-iso-%d", round), "blue-green", true, false, false, false)
 					}
 				}
 				beforeIso := env.failureCount()
+				env.checkCrossAppInvariants(t.Context(), round, env.allManagedApps())
 				env.checkIsolationUnderChurn(t.Context(), round, targetApp)
 				env.checkSecurityBoundaries(t.Context(), round, targetApp)
 				env.checkStatsHealth(t.Context(), round)
@@ -725,23 +918,25 @@ func TestSoakHegelLifecycle(t *testing.T) {
 			"rollbacks":        env.metrics.Rollbacks.Load(),
 			"secrets":          env.metrics.Secrets.Load(),
 			"secret_imports":   env.metrics.SecretImports.Load(),
+			"body_assertions":  env.metrics.BodyAssertions.Load(),
 			"isolation_checks": env.metrics.IsolationChecks.Load(),
 			"zero_leak_sweeps": env.metrics.ZeroLeakSweeps.Load(),
 		})
 	}
 	if env.failureCount() > 0 {
-		t.Errorf("Hegel soak recorded %d background/checker failure(s) (http_5xx=%d ws_drops=%d)",
-			env.failureCount(), prober.httpUnexpected5xx.Load(), prober.wsUnexpectedDrops.Load())
+		t.Errorf("Hegel soak recorded %d background/checker failure(s) (http_5xx=%d body_err=%d ws_drops=%d)",
+			env.failureCount(), prober.httpUnexpected5xx.Load(), prober.httpBodyMismatches.Load(), prober.wsUnexpectedDrops.Load())
 	}
 	extraFailures := 0
 	if env.failureCount() == 0 {
 		extraFailures = failedRounds
 	}
 	env.appendHistory("hegel", elapsed, int64(rounds), int64(totalPassed+failedRounds), prober, extraFailures)
-	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d rollbacks=%d secret_imports=%d http_req=%d http_5xx=%d ws_frames=%d ws_drops=%d isolation=%d",
+	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d rollbacks=%d secret_imports=%d http_req=%d http_5xx=%d body_assert=%d body_err=%d ws_frames=%d ws_drops=%d isolation=%d",
 		seed, elapsed.Round(time.Millisecond), rounds, totalPassed, cases, hegelDur, failedRounds,
 		env.metrics.Rollbacks.Load(), env.metrics.SecretImports.Load(),
-		prober.httpTotal.Load(), prober.httpUnexpected5xx.Load(), prober.wsFrames.Load(), prober.wsUnexpectedDrops.Load(),
+		prober.httpTotal.Load(), prober.httpUnexpected5xx.Load(), env.metrics.BodyAssertions.Load(), prober.httpBodyMismatches.Load(),
+		prober.wsFrames.Load(), prober.wsUnexpectedDrops.Load(),
 		env.metrics.IsolationChecks.Load())
 }
 
@@ -758,7 +953,7 @@ func TestSoakChaosDuration(t *testing.T) {
 	seed := envSeed()
 	rng := rand.New(rand.NewPCG(uint64(seed), uint64(seed)^0x9e3779b97f4a7c15))
 
-	soakApps := []string{"soak-a", "soak-a-v2"}
+	soakApps := []string{"soak-a", "soak-a-v2", "soak-b", "soak-c"}
 	const wsApp = "soak-ws"
 
 	t.Logf("Starting timed chaos soak: duration=%s batch_ops=%d seed=%d", duration, batchOps, seed)
@@ -795,11 +990,9 @@ func TestSoakChaosDuration(t *testing.T) {
 		env.metrics.Batches.Store(int64(batch))
 		env.logAction("=== BATCH %d START (remaining=%s) ===", batch, time.Until(deadline).Round(time.Second))
 
-		states := map[string]*appTracker{
-			"soak-a":    newAppTracker(),
-			"soak-a-v2": newAppTracker(),
-		}
+		states := make(map[string]*appTracker, len(soakApps))
 		for _, app := range soakApps {
+			states[app] = newAppTracker()
 			prober.SetStrictHTTP(app, false)
 		}
 
@@ -817,9 +1010,10 @@ func TestSoakChaosDuration(t *testing.T) {
 			env.subletBin, "_server", "deploy", "--app", "soak-a", "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("b%di", batch)); err != nil {
 			env.recordFailure(batch, "batch_init_deploy", "initial deploy soak-a failed: %v (%s)", err, stderr)
 		} else {
-			states["soak-a"].recordDeployOK(initVer, true, false, false, false)
-			if waitTraefikStatus(t.Context(), "soak-a.sublet.test", http.StatusOK, 5*time.Second) == nil {
-				prober.SetStrictHTTP("soak-a", true)
+			states["soak-a"].recordDeployOK(initVer, "blue-green", true, false, false, false)
+			wantBody := states["soak-a"].expectedBody()
+			if waitTraefikBody(t.Context(), "soak-a.sublet.test", wantBody, 8*time.Second) == nil {
+				prober.SetStrictHTTPBodies("soak-a", wantBody)
 			}
 		}
 
@@ -830,24 +1024,24 @@ func TestSoakChaosDuration(t *testing.T) {
 
 			roll := rng.IntN(100)
 			switch {
-			case roll < 38:
+			case roll < 36:
 				// Deploy (blue-green, recreate, auto_rollback, occasional fault or full builder rebuild)
 				seq++
 				runChaosDeploy(t.Context(), env, prober, rng, batch, seq, app, st)
-			case roll < 50:
+			case roll < 48:
 				// Secret set / import / unset with tracked sentinel
 				seq++
 				runChaosSecret(t.Context(), env, rng, batch, seq, app, st)
-			case roll < 60:
+			case roll < 58:
 				// Rollback
 				runChaosRollback(t.Context(), env, prober, batch, app, st)
-			case roll < 68:
+			case roll < 65:
 				// Maintenance on / off
 				runChaosMaintenance(t.Context(), env, prober, rng, batch, app, st)
-			case roll < 76:
+			case roll < 72:
 				// Stop / Start
 				runChaosStopStart(t.Context(), env, prober, rng, batch, app, st)
-			case roll < 82:
+			case roll < 78:
 				// Runtime or builder prune
 				if rng.IntN(4) == 0 {
 					env.metrics.BuilderPrunes.Add(1)
@@ -862,10 +1056,14 @@ func TestSoakChaosDuration(t *testing.T) {
 						env.recordFailure(batch, "prune_err", "_prune runtime failed: %v (%s)", err, stderr)
 					}
 				}
-			case roll < 90:
-				// Concurrent contention burst (2-3 overlapping commands, including occasional rm --purge-data on soak-a-v2)
+			case roll < 84:
+				// Same-app concurrent contention burst (2-3 overlapping commands, including occasional rm --purge-data)
 				seq++
 				runContentionBurst(t.Context(), env, prober, rng, batch, seq, app, st)
+			case roll < 90:
+				// Cross-app concurrent contention burst across sibling apps + duplicate-domain race
+				seq++
+				runCrossAppContentionBurst(t.Context(), env, prober, rng, batch, seq, states)
 			default:
 				// Nemesis fault injection + recovery check
 				seq++
@@ -879,6 +1077,7 @@ func TestSoakChaosDuration(t *testing.T) {
 			env.checkAppConsistency(t.Context(), batch, app)
 		}
 		env.checkStatusNoDrift(t.Context(), batch, soakApps)
+		env.checkCrossAppInvariants(t.Context(), batch, env.allManagedApps())
 		env.checkNoSecretLeaks(t.Context(), batch)
 
 		// Guarantee soak-a is live with /data volume for Tier 3 isolation & durability checks under churn.
@@ -896,7 +1095,7 @@ func TestSoakChaosDuration(t *testing.T) {
 				env.subletBin, "_server", "deploy", "--app", "soak-a", "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("b%diso", batch)); err != nil {
 				env.recordFailure(batch, "iso_prep_deploy", "end-of-batch isolation prep deploy for soak-a failed: %v (%s)", err, stderr)
 			} else {
-				soakA.recordDeployOK(isoVer, true, false, false, false)
+				soakA.recordDeployOK(isoVer, "blue-green", true, false, false, false)
 			}
 		}
 		env.checkVolumeDurability(t.Context(), batch, "soak-a", fmt.Sprintf("init-b%d-init", batch))
@@ -942,6 +1141,8 @@ func TestSoakChaosDuration(t *testing.T) {
 			"stop_start":        env.metrics.StopStart.Load(),
 			"prunes":            env.metrics.Prunes.Load(),
 			"contention_bursts": env.metrics.ContentionBursts.Load(),
+			"cross_app_bursts":  env.metrics.CrossAppBursts.Load(),
+			"body_assertions":   env.metrics.BodyAssertions.Load(),
 			"nemesis_total":     env.metrics.nemesisTotal(),
 			"isolation_checks":  env.metrics.IsolationChecks.Load(),
 			"zero_leak_sweeps":  env.metrics.ZeroLeakSweeps.Load(),
@@ -1027,8 +1228,13 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 		ReleaseHook:  rel,
 	})
 
-	// Only keep strict HTTP 5xx probing enabled during hitless blue-green cutovers on already-live apps.
-	if strat == "recreate" || !st.isLive() {
+	// Only keep strict HTTP 5xx + body assertions enabled during hitless blue-green cutovers on already-live apps.
+	oldBody := st.expectedBody()
+	candBody := ver + ":" + st.pendingSecretHash
+	wasLiveBG := strat == "blue-green" && st.isLive()
+	if wasLiveBG {
+		prober.SetStrictHTTPBodies(app, oldBody, candBody)
+	} else {
 		prober.SetStrictHTTP(app, false)
 	}
 
@@ -1047,9 +1253,15 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 			prober.SetStrictHTTP(app, false)
 			return
 		}
-		st.recordDeployOK(ver, withVol, withWorker, withCron, withAddon)
-		if !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
-			prober.SetStrictHTTP(app, true)
+		st.recordDeployOK(ver, strat, withVol, withWorker, withCron, withAddon)
+		if !st.maintenance {
+			wantBody := st.expectedBody()
+			if err := waitTraefikBody(ctx, app+".sublet.test", wantBody, 8*time.Second); err != nil {
+				env.recordFailure(batch, "deploy_body_settle", "deploy %s did not settle to body %q: %v", app, wantBody, err)
+				prober.SetStrictHTTP(app, false)
+			} else {
+				prober.SetStrictHTTPBodies(app, wantBody)
+			}
 		}
 	} else {
 		if err == nil {
@@ -1059,6 +1271,8 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 			st.stopped = false
 			st.failed = true
 			prober.SetStrictHTTP(app, false)
+		} else if wasLiveBG {
+			prober.SetStrictHTTPBodies(app, oldBody)
 		}
 	}
 	env.checkAppConsistency(ctx, batch, app)
@@ -1099,7 +1313,14 @@ func runChaosRollback(ctx context.Context, env *soakEnv, prober *liveProber, bat
 		return
 	}
 	env.metrics.Rollbacks.Add(1)
-	prober.SetStrictHTTP(app, false)
+	oldBody := st.expectedBody()
+	prevRel, hasPrev := st.prevRelease()
+	wasLiveBG := st.isLive() && hasPrev && prevRel.strategy == "blue-green"
+	if wasLiveBG {
+		prober.SetStrictHTTPBodies(app, oldBody, prevRel.ver+":"+st.pendingSecretHash)
+	} else {
+		prober.SetStrictHTTP(app, false)
+	}
 	env.logAction("op: rollback %s", app)
 	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "rollback", app); err != nil {
 		// Rollback can legitimately fail if the previous release used a pruned builder tag or failed release;
@@ -1107,11 +1328,22 @@ func runChaosRollback(ctx context.Context, env *soakEnv, prober *liveProber, bat
 		if !strings.Contains(stderr, "no previous release") {
 			env.recordFailure(batch, "rollback_err", "rollback %s failed: %v (%s)", app, err, stderr)
 		}
+		if wasLiveBG {
+			prober.SetStrictHTTPBodies(app, oldBody)
+		} else {
+			prober.SetStrictHTTP(app, false)
+		}
 		return
 	}
 	st.recordRollbackOK()
-	if !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
-		prober.SetStrictHTTP(app, true)
+	if !st.maintenance {
+		wantBody := st.expectedBody()
+		if err := waitTraefikBody(ctx, app+".sublet.test", wantBody, 8*time.Second); err != nil {
+			env.recordFailure(batch, "rollback_body_settle", "rollback %s did not settle to body %q: %v", app, wantBody, err)
+			prober.SetStrictHTTP(app, false)
+		} else {
+			prober.SetStrictHTTPBodies(app, wantBody)
+		}
 	}
 	env.checkAppConsistency(ctx, batch, app)
 }
@@ -1141,10 +1373,11 @@ func runChaosMaintenance(ctx context.Context, env *soakEnv, prober *liveProber, 
 			env.recordFailure(batch, "maint_503_err", "maintenance on for %s did not return 503: %v", app, err)
 		}
 	} else {
-		if err := waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second); err != nil {
-			env.recordFailure(batch, "maint_200_err", "maintenance off for %s did not restore 200: %v", app, err)
+		wantBody := st.expectedBody()
+		if err := waitTraefikBody(ctx, app+".sublet.test", wantBody, 8*time.Second); err != nil {
+			env.recordFailure(batch, "maint_200_err", "maintenance off for %s did not restore body %q: %v", app, wantBody, err)
 		} else {
-			prober.SetStrictHTTP(app, true)
+			prober.SetStrictHTTPBodies(app, wantBody)
 		}
 	}
 }
@@ -1180,8 +1413,11 @@ func runChaosStopStart(ctx context.Context, env *soakEnv, prober *liveProber, rn
 			return
 		}
 		st.stopped = false
-		if !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
-			prober.SetStrictHTTP(app, true)
+		if !st.maintenance {
+			wantBody := st.expectedBody()
+			if waitTraefikBody(ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
+				prober.SetStrictHTTPBodies(app, wantBody)
+			}
 		}
 	}
 	env.checkAppConsistency(ctx, batch, app)
@@ -1200,9 +1436,10 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 	raw1 := renderManifest(manifestOpts{App: app, Version: fmt.Sprintf("c%da", seq), Strategy: "blue-green", WithVolume: app == "soak-a"})
 	raw2 := renderManifest(manifestOpts{App: app, Version: fmt.Sprintf("c%db", seq), Strategy: "blue-green", WithVolume: app == "soak-a"})
 
-	// Exercise concurrent rm --purge-data vs deploy/secret on soak-a-v2 (~25% of bursts)
-	// to stress apps/.locks/<app>.lock + Store.FinalizePurge under real Podman/systemd load.
-	withPurgeRace := app == "soak-a-v2" && rng.IntN(4) == 0
+	// Exercise concurrent rm --purge-data vs deploy/secret on non-soak-a apps (~25% of bursts)
+	// to stress apps/.locks/<app>.lock + Store.FinalizePurge under real Podman/systemd load
+	// while preserving soak-a's /data volume marker for end-of-batch durability checks.
+	withPurgeRace := app != "soak-a" && rng.IntN(4) == 0
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		_, _, _ = env.runAs(ctx, "sublet-runtime", raw1, env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV1, "--git-sha", fmt.Sprintf("c%da", seq))
@@ -1226,25 +1463,119 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 	}
 	wg.Wait()
 
-	// After concurrent operations settle, reconcile local tracker with actual meta.toml and verify invariants.
-	meta, exists, _ := env.readMeta(ctx, app)
-	if !exists || meta.EffectiveStatus() == state.StatusUndeployed || meta.ActiveSlot == "" {
-		st.resetUndeployed()
-	} else {
-		st.deployed = true
-		st.stopped = meta.Status == state.StatusStopped
-		st.failed = meta.Status == state.StatusFailed
-		st.maintenance = meta.Maintenance
-		st.withVolume = app == "soak-a"
-		st.deploysOK++
-		if _, hasAPIKey := meta.ActiveSecrets["API_KEY"]; hasAPIKey {
-			st.setSecret(sentinel)
+	// After concurrent operations settle, reconcile local tracker with actual meta.toml,
+	// release manifests, and live GET / body, then verify invariants.
+	reconcileAppTracker(ctx, env, app, st, sentinel)
+	env.checkAppConsistency(ctx, batch, app)
+	if st.isLive() {
+		wantBody := st.expectedBody()
+		if waitTraefikBody(ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
+			prober.SetStrictHTTPBodies(app, wantBody)
 		}
 	}
-	env.checkAppConsistency(ctx, batch, app)
-	if st.isLive() && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
-		prober.SetStrictHTTP(app, true)
+}
+
+// runCrossAppContentionBurst fires concurrent deploy, rm --purge-data, secret set --stdin,
+// and _prune operations across distinct sibling apps in parallel to genuinely contend on
+// .alloc.lock, UID-slice allocation, loopback port allocation, and domain claims, including
+// an intentional duplicate-domain race where at most one app may succeed.
+func runCrossAppContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, states map[string]*appTracker) {
+	env.metrics.CrossAppBursts.Add(1)
+
+	// Keep soak-a untouched so its live strict HTTP + body prober continues asserting
+	// zero cross-app route interference while sibling apps contend in parallel.
+	peers := []string{"soak-a-v2", "soak-b", "soak-c"}
+	for _, p := range peers {
+		prober.SetStrictHTTP(p, false)
 	}
+
+	raceDomain := fmt.Sprintf("soak-race-%d.sublet.test", seq)
+	sentinelA2 := fmt.Sprintf("SOAK_SENTINEL_XA2_%d", seq)
+	sentinelB := fmt.Sprintf("SOAK_SENTINEL_XB_%d", seq)
+	env.trackSentinel(sentinelA2)
+	env.trackSentinel(sentinelB)
+	env.logAction("op: cross-app contention burst (seq=%d race_domain=%s)", seq, raceDomain)
+
+	rawB := renderManifest(manifestOpts{
+		App:          "soak-b",
+		ExtraDomains: []string{raceDomain},
+		Version:      fmt.Sprintf("xb%d", seq),
+		Strategy:     "blue-green",
+	})
+	rawC := renderManifest(manifestOpts{
+		App:          "soak-c",
+		ExtraDomains: []string{raceDomain},
+		Version:      fmt.Sprintf("xc%d", seq),
+		Strategy:     "blue-green",
+	})
+	rawA2 := renderManifest(manifestOpts{
+		App:      "soak-a-v2",
+		Version:  fmt.Sprintf("xa2-%d", seq),
+		Strategy: "blue-green",
+	})
+
+	purgeA2 := states["soak-a-v2"].deployed && rng.IntN(2) == 0
+	doSecretB := rng.IntN(2) == 0
+
+	var bOK, cOK atomic.Bool
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if _, _, err := env.runAs(ctx, "sublet-runtime", rawB,
+			env.subletBin, "_server", "deploy", "--app", "soak-b", "--local", "--image", env.fixtures.imageV1, "--git-sha", fmt.Sprintf("xb%d", seq)); err == nil {
+			bOK.Store(true)
+		}
+	})
+	wg.Go(func() {
+		if _, _, err := env.runAs(ctx, "sublet-runtime", rawC,
+			env.subletBin, "_server", "deploy", "--app", "soak-c", "--local", "--image", env.fixtures.imageV2, "--git-sha", fmt.Sprintf("xc%d", seq)); err == nil {
+			cOK.Store(true)
+		}
+	})
+	wg.Go(func() {
+		if purgeA2 {
+			_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "rm", "--purge-data", "soak-a-v2")
+		} else {
+			_, _, _ = env.runAs(ctx, "sublet-runtime", sentinelA2+"\n", env.subletBin, "secret", "set", "--stdin", "soak-a-v2", "API_KEY")
+			_, _, _ = env.runAs(ctx, "sublet-runtime", rawA2,
+				env.subletBin, "_server", "deploy", "--app", "soak-a-v2", "--local", "--image", env.fixtures.imageV1, "--git-sha", fmt.Sprintf("xa2%d", seq))
+		}
+	})
+	wg.Go(func() {
+		if doSecretB {
+			_, _, _ = env.runAs(ctx, "sublet-runtime", sentinelB+"\n", env.subletBin, "secret", "set", "--stdin", "soak-b", "API_KEY")
+		} else {
+			_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "_prune", "--role", "runtime")
+		}
+	})
+	wg.Wait()
+
+	if bOK.Load() && cOK.Load() {
+		env.recordFailure(batch, "cross_app_dup_domain_race",
+			"both soak-b and soak-c succeeded claiming duplicate domain %s concurrently", raceDomain)
+	}
+
+	hints := map[string]string{
+		"soak-a-v2": sentinelA2,
+		"soak-b":    sentinelB,
+		"soak-c":    "",
+	}
+	for _, p := range peers {
+		hint := ""
+		if p == "soak-a-v2" && !purgeA2 {
+			hint = hints[p]
+		} else if p == "soak-b" && doSecretB {
+			hint = hints[p]
+		}
+		reconcileAppTracker(ctx, env, p, states[p], hint)
+		env.checkAppConsistency(ctx, batch, p)
+		if states[p].isLive() {
+			wantBody := states[p].expectedBody()
+			if waitTraefikBody(ctx, p+".sublet.test", wantBody, 8*time.Second) == nil {
+				prober.SetStrictHTTPBodies(p, wantBody)
+			}
+		}
+	}
+	env.checkCrossAppInvariants(ctx, batch, env.allManagedApps())
 }
 
 // runNemesisFault injects real OS/runtime chaos (SIGKILL mid-deploy, SIGKILL container,
@@ -1283,10 +1614,13 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 				"recovery deploy on %s after SIGKILL failed: %v (%s)", app, err, stderr)
 			return
 		}
-		st.recordDeployOK(recVer, app == "soak-a", false, false, false)
+		st.recordDeployOK(recVer, "blue-green", app == "soak-a", false, false, false)
 		env.checkAppConsistency(ctx, batch, app)
-		if !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
-			prober.SetStrictHTTP(app, true)
+		if !st.maintenance {
+			wantBody := st.expectedBody()
+			if waitTraefikBody(ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
+				prober.SetStrictHTTPBodies(app, wantBody)
+			}
 		}
 
 	case 1:
@@ -1303,10 +1637,11 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		// Always wait for systemd Restart=on-failure to revive the container — via Traefik when live,
 		// or via the direct loopback port when maintenance mode is active (so Traefik serves 503).
 		if !st.maintenance {
-			if err := waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 10*time.Second); err != nil {
-				env.recordFailure(batch, "nemesis_ctr_revive", "container for %s did not revive after podman kill: %v", app, err)
+			wantBody := st.expectedBody()
+			if err := waitTraefikBody(ctx, app+".sublet.test", wantBody, 10*time.Second); err != nil {
+				env.recordFailure(batch, "nemesis_ctr_revive", "container for %s did not revive with body %q after podman kill: %v", app, wantBody, err)
 			} else {
-				prober.SetStrictHTTP(app, true)
+				prober.SetStrictHTTPBodies(app, wantBody)
 			}
 		} else if meta, ok, err := env.readMeta(ctx, app); err == nil && ok && meta.ActivePort() >= 18000 {
 			if err := waitDirectHealth(ctx, meta.ActivePort(), 10*time.Second); err != nil {
@@ -1416,8 +1751,11 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 			return
 		}
 		env.checkStatusNoDrift(ctx, batch, []string{app})
-		if !st.maintenance && waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 5*time.Second) == nil {
-			prober.SetStrictHTTP(app, true)
+		if !st.maintenance {
+			wantBody := st.expectedBody()
+			if waitTraefikBody(ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
+				prober.SetStrictHTTPBodies(app, wantBody)
+			}
 		}
 
 	case 7:
