@@ -252,7 +252,7 @@ jobs:
       - name: Run Client -> Host SSH/rsync E2E tests
         env:
           SUBLET_VM: 127.0.0.1
-        run: make vm-test-client
+        run: make test-client
 
       - name: Dump host diagnostics on failure
         if: failure()

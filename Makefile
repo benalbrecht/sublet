@@ -29,7 +29,7 @@ TRAEFIK_PKG_SRCS := packaging/nfpm-traefik.yaml packaging/systemd/sublet-traefik
 STATS_GO_SRCS    := $(shell find stats -type f -name '*.go') stats/go.mod stats/go.sum
 STATS_PKG_SRCS   := packaging/nfpm-stats.yaml packaging/systemd/sublet-stats.service $(wildcard packaging/scripts/stats-*.sh) $(shell find packaging/stats -type f)
 
-.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-unit vm-test-client vm-test-lifecycle vm-soak vm-soak-start vm-soak-status vm-soak-logs vm-soak-stop vm-soak-collect vm-soak-enospc vm-soak-reboot vm-soak-scale fleet-status fleet-start fleet-stop fleet-roll fleet-collect fleet-doctor vm-doctor vm-runtime vm-builder clean print-nfpm-version
+.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-client test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-unit vm-test-client vm-test-lifecycle vm-soak vm-soak-start vm-soak-status vm-soak-logs vm-soak-stop vm-soak-collect vm-soak-enospc vm-soak-reboot vm-soak-scale fleet-status fleet-start fleet-stop fleet-roll fleet-collect fleet-doctor vm-doctor vm-runtime vm-builder clean print-nfpm-version
 
 ## Print the nfpm version pinned for Debian package builds.
 print-nfpm-version:
@@ -146,6 +146,10 @@ test-isolation:
 	@test "$$($(GO) env GOOS)" = linux || { echo "test-isolation requires Linux" >&2; exit 1; }
 	$(GO) test -count=1 -v -race -tags=isolation ./test/isolation/...
 
+## Client -> Host SSH/rsync E2E tests (`--host` doctor, deploy, cutover, diagnose) against $(SUBLET_VM).
+test-client:
+	SUBLET_VM=$(SUBLET_VM) $(GO) test -count=1 -v -race -tags=client_e2e ./test/client/...
+
 ## Overnight Soak (Tier 2/3 Hegel + Timed Mini-Jepsen chaos, opt-in).
 test-soak:
 	@test "$$($(GO) env GOOS)" = linux || { echo "test-soak requires Linux" >&2; exit 1; }
@@ -222,7 +226,7 @@ vm-test: vm-sync
 ## Run local client (macOS/Linux) -> Debian 13 VM real SSH/rsync E2E tests (`--host` doctor, deploy, cutover, diagnose).
 vm-test-client:
 	$(_vm_check_no_soak)
-	SUBLET_VM=$(SUBLET_VM) $(GO) test -count=1 -v -race -tags=client_e2e ./test/client/...
+	$(MAKE) --no-print-directory test-client SUBLET_VM=$(SUBLET_VM)
 
 ## Run v1->v2 .deb upgrade, nftables restart/reload, and full reboot lifecycle E2E test on the Debian 13 VM.
 vm-test-lifecycle:
