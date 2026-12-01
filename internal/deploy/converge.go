@@ -152,7 +152,15 @@ func (e *Engine) stopUnitFilesOrdered(ctx context.Context, sd backend.SystemdTar
 		runOne(t, sd.SystemctlCmd("disable", "--now", t.unit))
 	}
 	for _, t := range containers {
+		beforeFailed := len(failed)
 		runOne(t, sd.SystemctlCmd("stop", t.unit))
+		// Best-effort cleanup of any Exited (-1) container left behind when systemd
+		// TimeoutStopSec SIGKILLs conmon (e.g. a container that ignored SIGTERM).
+		if len(failed) == beforeFailed && e.Backend != nil && e.Runner != nil {
+			if base, ok := strings.CutSuffix(t.file, ".container"); ok {
+				_, _ = e.Runner.Run(ctx, e.Backend.ForceRemoveContainerCmd("systemd-"+base))
+			}
+		}
 	}
 	for _, t := range networks {
 		runOne(t, sd.SystemctlCmd("stop", t.unit))

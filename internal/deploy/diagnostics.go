@@ -201,7 +201,11 @@ func (e *Engine) wrapCandidateFailure(ctx context.Context, p *deployPlan, target
 	if volHint := e.volumeOwnerHint(p); volHint != "" {
 		details = append(details, "hint: "+volHint)
 	}
-	if lines := e.readCandidateLogTail(diagCtx, p, targetSvc); len(lines) > 0 {
+	lines := e.readCandidateLogTail(diagCtx, p, targetSvc)
+	if logsIndicateOOM(lines) && !strings.Contains(strings.ToLower(summary), "oom-kill") {
+		summary = fmt.Sprintf("%s (OOM-killed; increase [resources] memory)", summary)
+	}
+	if len(lines) > 0 {
 		details = append(details, fmt.Sprintf("recent logs (%s):\n  %s", targetSvc, strings.Join(lines, "\n  ")))
 	}
 	return &CandidateFailureError{
@@ -209,6 +213,16 @@ func (e *Engine) wrapCandidateFailure(ctx context.Context, p *deployPlan, target
 		Detail:  strings.Join(details, "\n"),
 		Cause:   cause,
 	}
+}
+
+func logsIndicateOOM(lines []string) bool {
+	for _, line := range lines {
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "killed by the oom killer") || strings.Contains(lower, "oom-kill") {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) readCandidateLogTail(ctx context.Context, p *deployPlan, targetSvc string) []string {
