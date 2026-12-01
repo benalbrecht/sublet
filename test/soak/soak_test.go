@@ -118,6 +118,38 @@ func renderManifest(o manifestOpts) string {
 	return b.String()
 }
 
+func checkTraefikStatus(ctx context.Context, host string, wantStatus int) error {
+	client := traefikHTTPClient(host)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("GET https://%s/ failed: %w", host, err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != wantStatus {
+		return fmt.Errorf("GET https://%s/ returned status=%d, want %d", host, resp.StatusCode, wantStatus)
+	}
+	return nil
+}
+
+func checkTraefikBody(ctx context.Context, host, wantBody string) error {
+	wantBody = strings.TrimSpace(wantBody)
+	client := traefikHTTPClient(host)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("GET https://%s/ failed: %w", host, err)
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	gotBody := strings.TrimSpace(string(b))
+	if resp.StatusCode != http.StatusOK || (wantBody != "" && gotBody != wantBody) {
+		return fmt.Errorf("GET https://%s/ returned status=%d body=%q, want status=200 body=%q", host, resp.StatusCode, gotBody, wantBody)
+	}
+	return nil
+}
+
 func waitTraefikStatus(ctx context.Context, host string, wantStatus int, timeout time.Duration) error {
 	client := traefikHTTPClient(host)
 	deadline := time.Now().Add(timeout)
@@ -493,12 +525,17 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 			return
 		}
 		st.recordDeployOK(ver, strat, withVol, withWorker, withCron, withAddon)
-		if m.prober != nil && !st.maintenance {
+		if !st.maintenance {
 			wantBody := st.expectedBody()
-			if waitTraefikBody(m.ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
+			if err := checkTraefikBody(m.ctx, app+".sublet.test", wantBody); err != nil {
+				if m.prober != nil {
+					m.prober.SetStrictHTTP(app, false)
+				}
+				tc.Errorf("post-deploy immediate Traefik check for %s failed: %v", app, err)
+				return
+			}
+			if m.prober != nil {
 				m.prober.SetStrictHTTPBodies(app, wantBody)
-			} else {
-				m.prober.SetStrictHTTP(app, false)
 			}
 		}
 	} else {
@@ -588,12 +625,17 @@ func (m *liveHegelSM) RuleRollback(tc hegel.TestCase) {
 		return
 	}
 	st.recordRollbackOK()
-	if m.prober != nil && !st.maintenance {
+	if !st.maintenance {
 		wantBody := st.expectedBody()
-		if waitTraefikBody(m.ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
+		if err := checkTraefikBody(m.ctx, app+".sublet.test", wantBody); err != nil {
+			if m.prober != nil {
+				m.prober.SetStrictHTTP(app, false)
+			}
+			tc.Errorf("post-rollback immediate Traefik check for %s failed: %v", app, err)
+			return
+		}
+		if m.prober != nil {
 			m.prober.SetStrictHTTPBodies(app, wantBody)
-		} else {
-			m.prober.SetStrictHTTP(app, false)
 		}
 	}
 }
@@ -622,6 +664,9 @@ func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
 				return
 			}
 			st.maintenance = true
+			if err := checkTraefikStatus(m.ctx, app+".sublet.test", http.StatusServiceUnavailable); err != nil {
+				tc.Errorf("maintenance %s on immediate 503 check failed: %v", app, err)
+			}
 		} else if err == nil {
 			tc.Errorf("maintenance %s on unexpectedly succeeded (stopped=%v failed=%v)", app, st.stopped, st.failed)
 		}
@@ -636,11 +681,16 @@ func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
 				return
 			}
 			st.maintenance = false
-			if m.prober != nil {
-				wantBody := st.expectedBody()
-				if waitTraefikBody(m.ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
-					m.prober.SetStrictHTTPBodies(app, wantBody)
+			wantBody := st.expectedBody()
+			if err := checkTraefikBody(m.ctx, app+".sublet.test", wantBody); err != nil {
+				if m.prober != nil {
+					m.prober.SetStrictHTTP(app, false)
 				}
+				tc.Errorf("maintenance %s off immediate Traefik check failed: %v", app, err)
+				return
+			}
+			if m.prober != nil {
+				m.prober.SetStrictHTTPBodies(app, wantBody)
 			}
 		} else if err == nil {
 			tc.Errorf("maintenance %s off unexpectedly succeeded (stopped=%v failed=%v)", app, st.stopped, st.failed)
@@ -674,9 +724,16 @@ func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
 			}
 			st.stopped = false
 			st.failed = false
-			if m.prober != nil && !st.maintenance {
+			if !st.maintenance {
 				wantBody := st.expectedBody()
-				if waitTraefikBody(m.ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
+				if err := checkTraefikBody(m.ctx, app+".sublet.test", wantBody); err != nil {
+					if m.prober != nil {
+						m.prober.SetStrictHTTP(app, false)
+					}
+					tc.Errorf("start %s immediate Traefik check failed: %v", app, err)
+					return
+				}
+				if m.prober != nil {
 					m.prober.SetStrictHTTPBodies(app, wantBody)
 				}
 			}
@@ -752,7 +809,7 @@ func TestSoakHegelLifecycle(t *testing.T) {
 		env.subletBin, "_server", "deploy", "--app", wsApp, "--local", "--image", fx.imageV1, "--git-sha", "hwsv1"); err != nil {
 		t.Fatalf("deploy sibling wsApp %s failed: %v (%s)", wsApp, err, stderr)
 	}
-	if err := waitTraefikStatus(t.Context(), wsApp+".sublet.test", http.StatusOK, 8*time.Second); err != nil {
+	if err := checkTraefikStatus(t.Context(), wsApp+".sublet.test", http.StatusOK); err != nil {
 		t.Fatalf("wsApp route not ready: %v", err)
 	}
 	env.baselineMount = env.countFuseMounts(t.Context())
@@ -973,7 +1030,7 @@ func TestSoakChaosDuration(t *testing.T) {
 		env.subletBin, "_server", "deploy", "--app", wsApp, "--local", "--image", fx.imageV1, "--git-sha", "wsv1"); err != nil {
 		t.Fatalf("deploy sibling wsApp %s failed: %v (%s)", wsApp, err, stderr)
 	}
-	if err := waitTraefikStatus(t.Context(), wsApp+".sublet.test", http.StatusOK, 8*time.Second); err != nil {
+	if err := checkTraefikStatus(t.Context(), wsApp+".sublet.test", http.StatusOK); err != nil {
 		t.Fatalf("wsApp route not ready: %v", err)
 	}
 	env.baselineMount = env.countFuseMounts(t.Context())
@@ -1012,7 +1069,9 @@ func TestSoakChaosDuration(t *testing.T) {
 		} else {
 			states["soak-a"].recordDeployOK(initVer, "blue-green", true, false, false, false)
 			wantBody := states["soak-a"].expectedBody()
-			if waitTraefikBody(t.Context(), "soak-a.sublet.test", wantBody, 8*time.Second) == nil {
+			if err := checkTraefikBody(t.Context(), "soak-a.sublet.test", wantBody); err != nil {
+				env.recordFailure(batch, "batch_init_body", "initial deploy soak-a immediate Traefik check failed: %v", err)
+			} else {
 				prober.SetStrictHTTPBodies("soak-a", wantBody)
 			}
 		}
@@ -1256,8 +1315,8 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 		st.recordDeployOK(ver, strat, withVol, withWorker, withCron, withAddon)
 		if !st.maintenance {
 			wantBody := st.expectedBody()
-			if err := waitTraefikBody(ctx, app+".sublet.test", wantBody, 8*time.Second); err != nil {
-				env.recordFailure(batch, "deploy_body_settle", "deploy %s did not settle to body %q: %v", app, wantBody, err)
+			if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
+				env.recordFailure(batch, "deploy_body_settle", "deploy %s immediate Traefik check failed: %v", app, err)
 				prober.SetStrictHTTP(app, false)
 			} else {
 				prober.SetStrictHTTPBodies(app, wantBody)
@@ -1338,8 +1397,8 @@ func runChaosRollback(ctx context.Context, env *soakEnv, prober *liveProber, bat
 	st.recordRollbackOK()
 	if !st.maintenance {
 		wantBody := st.expectedBody()
-		if err := waitTraefikBody(ctx, app+".sublet.test", wantBody, 8*time.Second); err != nil {
-			env.recordFailure(batch, "rollback_body_settle", "rollback %s did not settle to body %q: %v", app, wantBody, err)
+		if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
+			env.recordFailure(batch, "rollback_body_settle", "rollback %s immediate Traefik check failed: %v", app, err)
 			prober.SetStrictHTTP(app, false)
 		} else {
 			prober.SetStrictHTTPBodies(app, wantBody)
@@ -1369,13 +1428,13 @@ func runChaosMaintenance(ctx context.Context, env *soakEnv, prober *liveProber, 
 	}
 	st.maintenance = on
 	if on {
-		if err := waitTraefikStatus(ctx, app+".sublet.test", http.StatusServiceUnavailable, 5*time.Second); err != nil {
-			env.recordFailure(batch, "maint_503_err", "maintenance on for %s did not return 503: %v", app, err)
+		if err := checkTraefikStatus(ctx, app+".sublet.test", http.StatusServiceUnavailable); err != nil {
+			env.recordFailure(batch, "maint_503_err", "maintenance on for %s immediate 503 check failed: %v", app, err)
 		}
 	} else {
 		wantBody := st.expectedBody()
-		if err := waitTraefikBody(ctx, app+".sublet.test", wantBody, 8*time.Second); err != nil {
-			env.recordFailure(batch, "maint_200_err", "maintenance off for %s did not restore body %q: %v", app, wantBody, err)
+		if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
+			env.recordFailure(batch, "maint_200_err", "maintenance off for %s immediate Traefik check failed: %v", app, err)
 		} else {
 			prober.SetStrictHTTPBodies(app, wantBody)
 		}
@@ -1415,7 +1474,10 @@ func runChaosStopStart(ctx context.Context, env *soakEnv, prober *liveProber, rn
 		st.stopped = false
 		if !st.maintenance {
 			wantBody := st.expectedBody()
-			if waitTraefikBody(ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
+			if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
+				env.recordFailure(batch, "start_body_settle", "start %s immediate Traefik check failed: %v", app, err)
+				prober.SetStrictHTTP(app, false)
+			} else {
 				prober.SetStrictHTTPBodies(app, wantBody)
 			}
 		}
@@ -1469,7 +1531,10 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 	env.checkAppConsistency(ctx, batch, app)
 	if st.isLive() {
 		wantBody := st.expectedBody()
-		if waitTraefikBody(ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
+		if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
+			env.recordFailure(batch, "contention_body_settle", "post-contention immediate Traefik check for %s failed: %v", app, err)
+			prober.SetStrictHTTP(app, false)
+		} else {
 			prober.SetStrictHTTPBodies(app, wantBody)
 		}
 	}
@@ -1570,7 +1635,10 @@ func runCrossAppContentionBurst(ctx context.Context, env *soakEnv, prober *liveP
 		env.checkAppConsistency(ctx, batch, p)
 		if states[p].isLive() {
 			wantBody := states[p].expectedBody()
-			if waitTraefikBody(ctx, p+".sublet.test", wantBody, 8*time.Second) == nil {
+			if err := checkTraefikBody(ctx, p+".sublet.test", wantBody); err != nil {
+				env.recordFailure(batch, "cross_app_body_settle", "post-cross-app immediate Traefik check for %s failed: %v", p, err)
+				prober.SetStrictHTTP(p, false)
+			} else {
 				prober.SetStrictHTTPBodies(p, wantBody)
 			}
 		}
@@ -1614,11 +1682,16 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 				"recovery deploy on %s after SIGKILL failed: %v (%s)", app, err, stderr)
 			return
 		}
-		st.recordDeployOK(recVer, "blue-green", app == "soak-a", false, false, false)
+		// Reconcile from on-disk meta/releases rather than calling recordDeployOK because
+		// the SIGKILLed deploy may or may not have committed meta.toml before dying.
+		reconcileAppTracker(ctx, env, app, st, "")
 		env.checkAppConsistency(ctx, batch, app)
-		if !st.maintenance {
+		if st.isLive() {
 			wantBody := st.expectedBody()
-			if waitTraefikBody(ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
+			if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
+				env.recordFailure(batch, "nemesis_recover_body", "post-SIGKILL recovery deploy immediate Traefik check for %s failed: %v", app, err)
+				prober.SetStrictHTTP(app, false)
+			} else {
 				prober.SetStrictHTTPBodies(app, wantBody)
 			}
 		}
@@ -1753,7 +1826,10 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		env.checkStatusNoDrift(ctx, batch, []string{app})
 		if !st.maintenance {
 			wantBody := st.expectedBody()
-			if waitTraefikBody(ctx, app+".sublet.test", wantBody, 8*time.Second) == nil {
+			if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
+				env.recordFailure(batch, "nemesis_drift_body", "post-drift start immediate Traefik check for %s failed: %v", app, err)
+				prober.SetStrictHTTP(app, false)
+			} else {
 				prober.SetStrictHTTPBodies(app, wantBody)
 			}
 		}

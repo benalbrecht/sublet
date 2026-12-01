@@ -18,6 +18,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/traefik"
 )
 
 func (e *soakEnv) readMeta(ctx context.Context, app string) (state.Meta, bool, error) {
@@ -533,7 +534,7 @@ func (e *soakEnv) checkSecurityBoundaries(ctx context.Context, batch int, appA s
 		}
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		wantSvc := fmt.Sprintf(`"service":"app-%s-%s"`, appA, meta.ActiveSlot)
+		wantSvc := fmt.Sprintf(`"service":%q`, traefik.ServiceName(appA, meta.ActiveSlot, meta.Maintenance))
 		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), wantSvc) {
 			e.recordFailure(batch, "traefik_api_slot", "GET /api/http/routers/app-%s@file status=%d body=%q want %s", appA, resp.StatusCode, string(body), wantSvc)
 		}
