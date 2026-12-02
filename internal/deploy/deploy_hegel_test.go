@@ -71,6 +71,7 @@ func (r *statefulRunner) Run(ctx context.Context, cmd backend.Cmd) (backend.Resu
 			r.restartedNetwork = true
 		}
 		if strings.Contains(last, "_web-") && r.failStartWeb {
+			r.failStartWeb = false
 			return backend.Result{}, errors.New("injected web start failure")
 		}
 		if strings.Contains(last, "_worker-") && r.failWorkerRes {
@@ -81,24 +82,26 @@ func (r *statefulRunner) Run(ctx context.Context, cmd backend.Cmd) (backend.Resu
 }
 
 type appExpected struct {
-	hasDeployed     bool
-	stopped         bool // true when stopped explicitly or via recreate auto_rollback=false
-	webUnitAbsent   bool // true when recreate auto_rollback=false removed the candidate web unit
-	maintenance     bool
-	successCount    int
-	expectedSlot    state.Slot
-	expectedPort    int
-	expectedImage   string
-	expectedID      int
-	expectedUID     int
-	expectedPortA   int
-	expectedPortB   int
-	hasWorker       bool
-	hasCron         bool
-	strayOldWebSlot state.Slot // non-empty when a prior blue/green drain failed and preserved old web unit (without [Install])
-	secretValues    map[string]string
-	secretsClean    bool
-	eventCount      int
+	hasDeployed       bool
+	stopped           bool // true when stopped explicitly or via recreate auto_rollback=false
+	webUnitAbsent     bool // true when recreate auto_rollback=false removed the candidate web unit
+	maintenance       bool
+	successCount      int
+	expectedSlot      state.Slot
+	expectedPort      int
+	expectedImage     string
+	expectedID        int
+	expectedUID       int
+	expectedPortA     int
+	expectedPortB     int
+	hasWorker         bool
+	hasCron           bool
+	strayOldWebSlot   state.Slot // non-empty when a prior blue/green drain failed and preserved old web unit (without [Install])
+	strayOldWebActive bool       // true while the stray old web unit is still running in systemd
+	workerDrifted     bool       // true when a prior deploy hit faultWorkerRestart and left worker inactive
+	secretValues      map[string]string
+	secretsClean      bool
+	eventCount        int
 }
 
 type deployStateMachine struct {
@@ -109,7 +112,8 @@ type deployStateMachine struct {
 	runner           *statefulRunner
 	unitDir          string
 	traefikDir       string
-	healthy          bool
+	unhealthyApp     string
+	unhealthyImage   string
 	deploySeq        int
 	allRawSecretVals map[string]struct{}
 }
@@ -234,7 +238,13 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 		b.WriteString("[cron.nightly]\non_calendar = \"daily\"\ncommand = \"npm run cleanup\"\n")
 	}
 
-	m.healthy = fault != faultHealthcheck
+	if fault == faultHealthcheck {
+		m.unhealthyApp = app
+		m.unhealthyImage = img
+	} else {
+		m.unhealthyApp = ""
+		m.unhealthyImage = ""
+	}
 	m.runner.failRelease = fault == faultReleaseHook
 	m.runner.failStartWeb = fault == faultStartWeb
 	m.runner.failWorkerRes = fault == faultWorkerRestart
@@ -246,6 +256,7 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	m.runner.restartedNetwork = false
 
 	prevDeployed := st.hasDeployed
+	prevStopped := st.stopped
 	prevSlot := st.expectedSlot
 
 	res, err := m.eng.Deploy(m.t.Context(), Request{
@@ -263,7 +274,8 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	m.runner.failWorkerRes = false
 	m.runner.failDrainSlot = ""
 	m.runner.networkMissing = false
-	m.healthy = true
+	m.unhealthyApp = ""
+	m.unhealthyImage = ""
 
 	meta, loadErr := m.eng.Store.LoadMeta(app)
 	if loadErr != nil {
@@ -291,9 +303,13 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 		st.hasCron = withCron
 		if fault == faultDrain {
 			st.strayOldWebSlot = prevSlot
+			st.strayOldWebActive = !prevStopped
+			st.workerDrifted = false
 			st.secretsClean = false // surviving old web unit intentionally protects its referenced secrets
 		} else {
 			st.strayOldWebSlot = ""
+			st.strayOldWebActive = false
+			st.workerDrifted = true
 			st.secretsClean = true
 		}
 		return
@@ -317,6 +333,8 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 			if !autoRollback || st.webUnitAbsent {
 				st.stopped = true
 				st.webUnitAbsent = true
+				st.strayOldWebActive = false
+				st.workerDrifted = false
 			}
 		}
 		return
@@ -348,6 +366,8 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	st.hasWorker = withWorker
 	st.hasCron = withCron
 	st.strayOldWebSlot = ""
+	st.strayOldWebActive = false
+	st.workerDrifted = false
 	st.secretsClean = true
 }
 
@@ -373,11 +393,14 @@ func (m *deployStateMachine) RuleStopAndStart(tc hegel.TestCase) {
 			tc.Errorf("Stop(%q) failed: %v", app, err)
 		}
 		st.stopped = true
+		st.strayOldWebActive = false
+		st.workerDrifted = false
 	} else {
 		if err := m.eng.Start(m.t.Context(), app); err != nil {
 			tc.Errorf("Start(%q) failed: %v", app, err)
 		}
 		st.stopped = false
+		st.workerDrifted = false
 	}
 }
 
@@ -414,6 +437,8 @@ func (m *deployStateMachine) RuleRollback(tc hegel.TestCase) {
 	st.hasWorker = len(prevManifest.Workers) > 0
 	st.hasCron = len(prevManifest.Cron) > 0
 	st.strayOldWebSlot = ""
+	st.strayOldWebActive = false
+	st.workerDrifted = false
 	st.secretsClean = true
 }
 
@@ -578,6 +603,61 @@ func (m *deployStateMachine) InvariantDeploySafety(tc hegel.TestCase) {
 			}
 		}
 	}
+
+	m.checkLiveStatusInvariant(tc)
+}
+
+func (m *deployStateMachine) unitHasImage(app, img string) bool {
+	want := "Image=" + img + "\n"
+	for _, slot := range []state.Slot{state.SlotBlue, state.SlotGreen} {
+		raw, err := quadlet.ReadTargetUnit(m.eng.Backend.Systemd(), quadlet.WebUnitFile(app, slot))
+		if err == nil && strings.Contains(string(raw), want) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *deployStateMachine) checkLiveStatusInvariant(tc hegel.TestCase) {
+	apps, err := m.eng.Store.ListApps()
+	if err != nil {
+		tc.Errorf("ListApps() failed: %v", err)
+		return
+	}
+	if len(apps) == 0 {
+		return
+	}
+	live := QueryLiveStatus(m.t.Context(), m.eng.Backend.Systemd(), m.runner, apps)
+	for _, meta := range apps {
+		st := m.models[meta.App]
+		if !st.hasDeployed {
+			continue
+		}
+		ls, ok := live[meta.App]
+		if !ok {
+			tc.Errorf("QueryLiveStatus missing app %q", meta.App)
+			continue
+		}
+		if st.stopped {
+			if ls.Active == "active" {
+				tc.Errorf("%q live status active while stopped: %+v", meta.App, ls)
+			}
+			if ls.Drifted {
+				tc.Errorf("%q live status drifted while stopped: %+v", meta.App, ls)
+			}
+			continue
+		}
+		if ls.Active != "active" {
+			tc.Errorf("%q live status = %q while running, want active: %+v", meta.App, ls.Active, ls)
+		}
+		if st.strayOldWebActive {
+			if !ls.Drifted || !strings.Contains(ls.Display, "stray "+string(st.strayOldWebSlot)) {
+				tc.Errorf("%q expected stray %s drift in live status, got %+v", meta.App, st.strayOldWebSlot, ls)
+			}
+		} else if !st.workerDrifted && ls.Drifted {
+			tc.Errorf("%q unexpected live status drift while healthy: %+v", meta.App, ls)
+		}
+	}
 }
 
 func TestHegelDeployStateMachine(t *testing.T) {
@@ -594,7 +674,6 @@ func TestHegelDeployStateMachine(t *testing.T) {
 				"api-v2": {secretValues: map[string]string{}},
 			},
 			runner:           runner,
-			healthy:          true,
 			allRawSecretVals: map[string]struct{}{},
 		}
 
@@ -630,10 +709,10 @@ func TestHegelDeployStateMachine(t *testing.T) {
 			Runner:    runner,
 			Secrets:   secrets.NewManager(b, runner),
 			HTTPClient: &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-				if sm.healthy {
-					return httpResp(http.StatusOK), nil
+				if sm.unhealthyImage != "" && sm.unitHasImage(sm.unhealthyApp, sm.unhealthyImage) {
+					return httpResp(http.StatusServiceUnavailable), nil
 				}
-				return httpResp(http.StatusServiceUnavailable), nil
+				return httpResp(http.StatusOK), nil
 			})},
 			PollInterval: 2 * time.Millisecond,
 			CutoverDelay: -1,
