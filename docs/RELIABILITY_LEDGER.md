@@ -16,6 +16,7 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| [`REL-013`](#rel-013--_rejoin-net-restarts-live-sibling-web-slot-during-blue-green-deploy) | `verifying` | `cmd` | `_rejoin-net` restarts live sibling web slot during blue-green deploy | `8106bae` | pending |
 | [`REL-012`](#rel-012--o11y-uds-otlp-503--so_peercred-subuid-resolution-mismatch) | `verifying` | `o11y/stats/soak` | O11y UDS OTLP 503 & `SO_PEERCRED` subuid resolution mismatch | `0c98219` | `0c98219`, `e79280a` |
 | [`REL-011`](#rel-011--rapid-sublet-nftablesservice-restarts-hit-systemd-start-limit) | `verifying` | `packaging/soak` | Rapid `sublet-nftables.service` restarts hit systemd start-limit | `5c73e5e` | `3a9088d` |
 | [`REL-010`](#rel-010--crash-mid-rm---purge-data-leaves-unrecoverable-missing-metatoml) | `verifying` | `state/deploy` | Crash mid-`rm --purge-data` leaves unrecoverable missing `meta.toml` | `5c73e5e` | `3a9088d` |
@@ -41,8 +42,8 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 | `scale_doctor` | `REL-007` | `sublet doctor --probe` failing `runtime-dns` after `user@<uid>.service` restart at scale. |
 | `worker_unit_inactive` | `REL-007`, `REL-009` | Worker caught in `deactivating` / `activating (start-pre)` after `_rejoin-net` cascade or stale reconcile. |
 | `fault_crash_diagnose_err` | `REL-007` | Post-`GET /crash` `sublet diagnose` failing because web/addon entered `failed` during `_rejoin-net`. |
-| `http_5xx`, `http_slow_status`, `http_probe_err` | `REL-001`, `REL-007` | Early runs: unconfirmed Traefik swaps (`REL-001`). Later `0c98219` runs: downstream cascade of `REL-007`. |
-| `availability_window_violation` | `REL-001`, `REL-007` | Offline wide-event prober check flagging unexcused `502` or timeout outside disruptive nemesis windows. |
+| `http_5xx`, `http_slow_status`, `http_probe_err` | `REL-001`, `REL-007`, `REL-013` | Early runs: unconfirmed Traefik swaps (`REL-001`). `0c98219`: `REL-007` cascade. `8106bae`: `_rejoin-net` restarting live sibling web slot during blue-green deploy (`REL-013`). |
+| `availability_window_violation` | `REL-001`, `REL-007`, `REL-013` | Offline wide-event prober check flagging unexcused `502` or timeout outside disruptive nemesis windows. |
 | `scale_route_body`, `deploy_body_settle`, `missing_route`, `http_status_mismatch` | `REL-001` | Route propagation / stale backend / `purging` status race before `publishRoute` confirmation & fencing. |
 | `scale_o11y_emit`, `isolation_o11y_sopeercred` | `REL-012` | OTLP UDS `503` or unauthorized UID slice not denied due to subuid base mismatch. |
 | `nemesis_rm_recover` | `REL-010` | Idempotent `rm --purge-data` after `SIGKILL` failing with `statat apps/<app>/meta.toml: no such file`. |
@@ -63,6 +64,19 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ### Rootless Podman Networking, NetNS & `aardvark-dns`
 
+#### `REL-013` — `_rejoin-net` restarts live sibling web slot during blue-green deploy
+- **Status:** `verifying` (fix staged locally) · **Subsystem:** `cmd`
+- **Symptoms:** `http_5xx` (1x), `http_slow_status` (1x), `availability_window_violation` (3x covering `http_5xx`, `http_slow_status`, and `swap_ws_err`) during a healthy blue-green deploy on a live app.
+  - `unexpected HTTP 502 on live blue-green app soak-a`
+  - `in-flight slow GET /slow?ms=1500 on live app soak-a returned status=502 body="Bad Gateway"`
+  - `ws upgrade failed: "HTTP/1.1 502 Bad Gateway" (<nil>)`
+- **Representative Evidence:**
+  - `20261202-110152-sublet-soak-3-chaos` (`ubuntu-26.04`, `8106bae`, seed `1796209312189456424`, batch `35`, `11:26:30.144Z`–`11:26:30.348Z`) — 204ms HTTP 502 burst while `soak-a` deployed `v402` (`blue -> green`).
+- **Root Cause:** After another container crash triggered a fresh `rootless-netns` (see `REL-007`), `soak-a`'s live `app_soak-a_web-blue.service` was flagged by `DisplacedAppUnits`. When blue-green deploy `v402` started candidate `app_soak-a_web-green.service`, its `ExecStartPost` (`_rejoin-net --phase post --exclude app_soak-a_web-green.service`) only excluded `%n` (`web-green`) and issued `systemctl --user restart --no-block app_soak-a_web-blue.service` ~400ms before `web-green` passed healthcheck and Traefik cut over. The same gap existed in `--phase pre` and for scheduled `cron-*` ticks.
+- **Fix:** Update `_rejoin-net` (`cmd/sublet/cmd_internal.go`) to: (1) serialize per-app `pre`/`post` invocations via `flock` (`<app>.lock`), (2) skip `web-*` units when invoked by `web-*`, `cron-*`, or `worker-*` (workers/crons have no `NetworkAlias`, while `addon-*`/`egress`/`o11y` keep automatic `web-*` healing), and (3) emit structured repair-only logs (`netns_ino`, `ref_count`, `units`) via `backend.NetNSStatus`.
+- **Regression Guards:** `TestInternalRejoinNetRoleExclusionsAndLogging`, `TestInternalRejoinNetConcurrentSerialization`, `TestInternalRejoinNetSIGKILLMidPreRecovery`.
+- **Invariant:** `_rejoin-net` must serialize per-app state transitions via `flock` and must never stop or restart `app_<app>_web-*.service` when invoked by `web-*`, `cron-*`, or `worker-*`.
+
 #### `REL-007` — Rootless-netns split-brain, `aardvark-dns` orphans & `_rejoin-net` ref-count=0 teardown
 - **Status:** `verifying` (rolled on `8106bae`) · **Subsystem:** `backend/quadlet/cmd/doctor`
 - **Symptoms:** `addon_dns_err` (74x / 6 runs), `worker_unit_inactive` (19x / 1 run), `fault_crash_diagnose_err` (6x / 3 runs), `scale_doctor` (3x / 3 runs), plus cascading `http_5xx`, `http_slow_status`, `status_live_drift`, `nemesis_pause_body`, `cross_app_direct_err`, `volume_durability_err`, and `isolation_pos_ctrl`.
@@ -74,7 +88,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
   - `20261202-004908-sublet-soak-3-scale` (`ubuntu-26.04`, `5c73e5e`, seed `1796172547956853083`) — `doctor --probe` failing after `user@1002.service` restart at scale.
   - `20261202-093127-sublet-soak-3-hegel` (`ubuntu-26.04`, `0c98219`, seed `1796203886705292549`) — `worker-bg` stuck in `deactivating` / `activating (start-pre)` right after `podman kill` on `web`.
   - `20261202-092516-sublet-soak-1-chaos` (`debian-13`, `0c98219`, seed `1796203515064875162`) — `GET /crash` on `soak-a` leaving `app_soak-a_web-green.service` in `failed` state (batch 138 cascade).
-- **Root Cause:** Rootless Podman shares a single `rootless-netns` (and `aardvark-dns` instance) across bridge-networked containers for `sublet-runtime`. After `user@<uid>.service` restarts, dead pause processes, or container crashes, Podman can create a fresh `rootless-netns` while sibling containers remain pinned to an orphaned netns (split-brain DNS/routing). In addition, issuing `systemctl --user restart` on displaced siblings from `ExecStartPost` could temporarily drive Podman's global `rootless-netns/ref-count` to `0`, causing Podman to tear down the live netns mid-recovery and cascade unit failures.
+- **Root Cause:** Rootless Podman shares a single `rootless-netns` (and `aardvark-dns` instance) across bridge-networked containers for `sublet-runtime`. Bisection on Podman `5.4.2` (Debian 13) and `5.7.0` (Ubuntu 26.04) confirmed an upstream rootless Podman bug: when a bridge container with `--uidmap`/`--gidmap` exits spontaneously (crash or `podman kill`, unlike graceful `podman stop`), `conmon`'s cleanup wipes `rootless-netns/ref-count` and unmounts `rootless-netns` even while other bridge containers are still running (`ref-count == 2..3`), stranding surviving containers in the old netns. In addition, `user@<uid>.service` restarts can leave a dead pause process, and issuing `systemctl --user restart` on displaced siblings from `ExecStartPost` could temporarily drive `ref-count` to `0`.
 - **Evolution & Fixes:**
   - `187fcbd` — initial `_heal-dns` for orphaned `aardvark-dns` netns drift.
   - `7855680` — ignore unmounted tmpfs stub when resolving live `rootless-netns`.

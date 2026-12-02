@@ -817,8 +817,8 @@ func TestNetNSRejoinStatus(t *testing.T) {
 	live := netnsID{dev: 4, ino: 4026532001, ctime: time.Now()}
 
 	bNoLive, _, _, _ := setupFakeDNSRuntime(t, 1002, nil, "", nil, nil)
-	if hasLive, rc := bNoLive.NetNSRejoinStatus(); hasLive || rc != 0 {
-		t.Fatalf("without live netns: got (%v, %d), want (false, 0)", hasLive, rc)
+	if st := bNoLive.NetNSRejoinStatus(); st.Live || st.RefCount != 0 || st.Inode != 0 {
+		t.Fatalf("without live netns: got %+v, want zero NetNSStatus", st)
 	}
 
 	bLive, _, _, _ := setupFakeDNSRuntime(t, 1002, &live, "5001", nil, nil)
@@ -829,7 +829,7 @@ func TestNetNSRejoinStatus(t *testing.T) {
 	if err := os.WriteFile(refPath, []byte("3\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if hasLive, rc := bLive.NetNSRejoinStatus(); !hasLive || rc != 3 {
-		t.Fatalf("with live netns + ref-count=3: got (%v, %d), want (true, 3)", hasLive, rc)
+	if st := bLive.NetNSRejoinStatus(); !st.Live || st.RefCount != 3 || st.Inode != live.ino {
+		t.Fatalf("with live netns + ref-count=3: got %+v, want {Live:true RefCount:3 Inode:%d}", st, live.ino)
 	}
 }
