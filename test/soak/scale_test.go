@@ -79,7 +79,7 @@ func TestSoakScale(t *testing.T) {
 
 	// Verify all N hosts answer 200 OK with exact expected body through Traefik + cross-app invariants.
 	verifyAllScaleBodies(ctx, env, 1, apps, expectedBody, 15*time.Second)
-	verifyScaleAddons(ctx, env, 1, addonApps)
+	verifyScaleAddons(ctx, env, 1, addonApps, hasO11y)
 	env.checkCrossAppInvariants(ctx, 1, apps)
 
 	// 2. Rolling wave 2: blue-green redeploy half the apps to v2 to verify zero stale routes under N-app load.
@@ -146,7 +146,7 @@ func TestSoakScale(t *testing.T) {
 		} else {
 			convergeTimeout := max(45*time.Second, time.Duration(nApps)*2*time.Second)
 			verifyAllScaleBodies(ctx, env, 3, apps, expectedBody, convergeTimeout)
-			verifyScaleAddons(ctx, env, 3, addonApps)
+			verifyScaleAddons(ctx, env, 3, addonApps, hasO11y)
 			t.Logf("Scale %s restart -> 100%% convergence (%d apps, %d addons) in %s",
 				userSvc, nApps, len(addonApps), time.Since(restartStart).Round(time.Millisecond))
 			env.checkStatusNoDrift(ctx, 3, apps)
@@ -207,36 +207,46 @@ func verifyAllScaleBodies(ctx context.Context, env *soakEnv, batch int, apps []s
 	})
 }
 
-func verifyScaleAddons(ctx context.Context, env *soakEnv, batch int, addonApps map[string]bool) {
+func verifyScaleAddons(ctx context.Context, env *soakEnv, batch int, addonApps map[string]bool, hasO11y bool) {
 	for app := range addonApps {
 		meta, ok, err := env.readMeta(ctx, app)
 		if err != nil || !ok || meta.ActivePort() < 18000 {
 			env.recordFailure(batch, "scale_addon_meta", "cannot read active port for addon app %s: ok=%v err=%v", app, ok, err)
 			continue
 		}
-		client := &http.Client{Timeout: 5 * time.Second}
-		var lastErr error
-		deadline := time.Now().Add(15 * time.Second)
-		for time.Now().Before(deadline) {
-			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/addon", meta.ActivePort()), nil)
-			resp, rErr := client.Do(req)
-			if rErr == nil {
-				var buf [64]byte
-				n, _ := resp.Body.Read(buf[:])
-				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK && strings.TrimSpace(string(buf[:n])) == "ADDON_OK" {
-					env.metrics.AddonChecks.Add(1)
-					lastErr = nil
-					break
-				}
-				lastErr = fmt.Errorf("status=%d body=%q", resp.StatusCode, strings.TrimSpace(string(buf[:n])))
-			} else {
-				lastErr = rErr
-			}
-			time.Sleep(250 * time.Millisecond)
+		if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/addon", "ADDON_OK", 15*time.Second); err != nil {
+			env.recordFailure(batch, "scale_addon_dns", "addon check failed for %s: %v", app, err)
+		} else {
+			env.metrics.AddonChecks.Add(1)
 		}
-		if lastErr != nil {
-			env.recordFailure(batch, "scale_addon_dns", "addon check failed for %s: %v", app, lastErr)
+		if hasO11y {
+			if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/otlp-emit", "OTLP_OK", 15*time.Second); err != nil {
+				env.recordFailure(batch, "scale_o11y_emit", "o11y /otlp-emit failed for %s: %v", app, err)
+			}
 		}
 	}
+}
+
+func pollLocalEndpoint(ctx context.Context, port int, path, wantBody string, timeout time.Duration) error {
+	client := &http.Client{Timeout: 5 * time.Second}
+	var lastErr error
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d%s", port, path), nil)
+		resp, rErr := client.Do(req)
+		if rErr == nil {
+			var buf [64]byte
+			n, _ := resp.Body.Read(buf[:])
+			_ = resp.Body.Close()
+			got := strings.TrimSpace(string(buf[:n]))
+			if resp.StatusCode == http.StatusOK && got == wantBody {
+				return nil
+			}
+			lastErr = fmt.Errorf("status=%d body=%q", resp.StatusCode, got)
+		} else {
+			lastErr = rErr
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return lastErr
 }

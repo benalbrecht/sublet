@@ -708,13 +708,13 @@ func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
 	fmt.Fprintf(&b, "Fixture faults:    boot_delay_ok=%d boot_delay_timeout=%d exit_on_boot=%d crash_revive=%d oom_kill=%d ignore_sigterm=%d\n",
 		e.metrics.FaultBootDelayOK.Load(), e.metrics.FaultBootDelayTimeout.Load(), e.metrics.FaultExitOnBoot.Load(),
 		e.metrics.FaultCrashRevive.Load(), e.metrics.FaultOOMKill.Load(), e.metrics.FaultIgnoreSIGTERM.Load())
-	fmt.Fprintf(&b, "Nemesis faults:    kill_server=%d kill_ctr=%d kill_prune=%d kill_build=%d kill_rollback=%d kill_rm=%d kill_secret=%d kill_egress=%d daemon_reload=%d traefik_restart=%d drift_check=%d nftables=%d egress_reload=%d user_mgr=%d\n",
+	fmt.Fprintf(&b, "Nemesis faults:    kill_server=%d kill_ctr=%d kill_prune=%d kill_build=%d kill_rollback=%d kill_rm=%d kill_secret=%d kill_egress=%d daemon_reload=%d traefik_restart=%d stats_restart=%d drift_check=%d nftables=%d egress_reload=%d user_mgr=%d\n",
 		e.metrics.NemesisKillSrv.Load(), e.metrics.NemesisKillCtr.Load(),
 		e.metrics.NemesisKillPrune.Load(), e.metrics.NemesisKillBuild.Load(),
 		e.metrics.NemesisKillRollback.Load(), e.metrics.NemesisKillRm.Load(),
 		e.metrics.NemesisKillSecret.Load(), e.metrics.NemesisKillEgress.Load(),
 		e.metrics.NemesisReload.Load(), e.metrics.NemesisTraefik.Load(),
-		e.metrics.NemesisDriftCheck.Load(),
+		e.metrics.NemesisRestartStats.Load(), e.metrics.NemesisDriftCheck.Load(),
 		e.metrics.NemesisNFTables.Load(), e.metrics.NemesisEgress.Load(),
 		e.metrics.NemesisUserMgr.Load())
 	fmt.Fprintf(&b, "Checks:            isolation=%d security=%d adversarial=%d zero_leak=%d stats=%d addon=%d worker=%d cron=%d vol_writes=%d (peak_stats_rss=%d KB)\n",

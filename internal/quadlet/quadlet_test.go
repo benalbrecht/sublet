@@ -630,16 +630,18 @@ metrics_interval = "20s"
 		}
 	}
 
-	// Verify egress alias "otel" conflict is rejected when telemetry is enabled.
-	if _, err := RenderApp(RenderOptions{
-		Manifest:   m,
-		Meta:       meta,
-		Backend:    b,
-		Image:      "localhost/sublet-obs:v1",
-		Slot:       state.SlotBlue,
-		HostPort:   18002,
-		EgressSpec: &egress.AppSidecarSpec{Aliases: []string{"otel"}, Routes: []egress.SidecarRoute{{Port: 443, SocketRelPath: "sni/sni.sock"}}},
-	}); err == nil {
-		t.Fatal("expected egress alias 'otel' conflict with telemetry sidecar")
+	// Verify egress alias "otel" and "web" conflicts are rejected when telemetry + metrics_path are enabled.
+	for _, badAlias := range []string{"otel", "web"} {
+		if _, err := RenderApp(RenderOptions{
+			Manifest:   m,
+			Meta:       meta,
+			Backend:    b,
+			Image:      "localhost/sublet-obs:v1",
+			Slot:       state.SlotBlue,
+			HostPort:   18002,
+			EgressSpec: &egress.AppSidecarSpec{Aliases: []string{badAlias}, Routes: []egress.SidecarRoute{{Port: 443, SocketRelPath: "sni/sni.sock"}}},
+		}); err == nil {
+			t.Fatalf("expected egress alias %q conflict with telemetry sidecar", badAlias)
+		}
 	}
 }

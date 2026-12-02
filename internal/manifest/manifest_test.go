@@ -319,6 +319,8 @@ metrics_interval = "15s"
 	bad := []string{
 		// Addon named "otel" conflicts with reserved telemetry alias.
 		"app = \"x\"\ndomains = [\"x.example.com\"]\n[web]\nport = 8080\n[addons.otel]\nimage = \"alpine:3\"\n[telemetry]\notlp = true\n",
+		// Addon named "web" conflicts with reserved web alias when metrics_path is enabled.
+		"app = \"x\"\ndomains = [\"x.example.com\"]\n[web]\nport = 8080\n[addons.web]\nimage = \"alpine:3\"\n[telemetry]\nmetrics_path = \"/metrics\"\n",
 		// metrics_path must start with '/'.
 		"app = \"x\"\ndomains = [\"x.example.com\"]\n[web]\nport = 8080\n[telemetry]\nmetrics_path = \"metrics\"\n",
 		// metrics_path rejects query/whitespace.

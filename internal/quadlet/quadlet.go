@@ -402,6 +402,9 @@ func validateRenderOptions(opts RenderOptions) error {
 			if opts.HasO11y() && alias == manifest.O11yNetworkAlias {
 				return fmt.Errorf("egress alias %q conflicts with reserved telemetry sidecar alias in app %q", alias, opts.Manifest.App)
 			}
+			if opts.HasO11y() && opts.Manifest.Telemetry.MetricsPath != "" && alias == "web" {
+				return fmt.Errorf("egress alias %q conflicts with reserved web network alias used by telemetry.metrics_path in app %q", alias, opts.Manifest.App)
+			}
 		}
 	}
 	return nil

@@ -390,6 +390,9 @@ func (m *Manifest) validateTelemetry() error {
 		return fmt.Errorf("addons.%s conflicts with reserved telemetry sidecar network alias %q", O11yNetworkAlias, O11yNetworkAlias)
 	}
 	if m.Telemetry.MetricsPath != "" {
+		if _, conflict := m.Addons["web"]; conflict {
+			return fmt.Errorf("addons.web conflicts with reserved web network alias used by telemetry.metrics_path")
+		}
 		if err := validate.NoControlChars(m.Telemetry.MetricsPath); err != nil {
 			return fmt.Errorf("telemetry.metrics_path: %w", err)
 		}
