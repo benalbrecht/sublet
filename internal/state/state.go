@@ -747,7 +747,54 @@ func (s *Store) RecoverPurge(app string) (bool, error) {
 	return s.recoverMissingAppPurgeLocked(app)
 }
 
+// FinalizeOrRecoverPurge completes a purge under strict .alloc.lock -> app.lock ordering
+// across all metadata states: normal StatusPurging, missing meta.toml, or corrupt meta.toml.
+// It fails closed if a healthy non-purging meta.toml exists (ErrNotPurging) or if a Traefik
+// route file still exists on disk. Returns cleaned=true when any directory, domain, or uidmap
+// state was actually removed.
+func (s *Store) FinalizeOrRecoverPurge(app string) (bool, error) {
+	if err := validate.AppName(app); err != nil {
+		return false, err
+	}
+	allocLock, err := s.acquireLock(filepath.Join("apps", ".alloc.lock"))
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = allocLock.unlock() }()
+
+	appLock, err := s.acquireLock(appLockRelPath(app))
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = appLock.unlock() }()
+
+	meta, err := s.LoadMeta(app)
+	if err == nil {
+		if meta.EffectiveStatus() != StatusPurging {
+			return false, fmt.Errorf("%w: cannot finalize purge for %q: status is %q", ErrNotPurging, app, meta.EffectiveStatus())
+		}
+		if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
+			return false, fmt.Errorf("purge app %q: %w", app, err)
+		}
+		if err := s.clearDomainsAndWriteUIDMapLocked(app); err != nil {
+			return false, fmt.Errorf("update state after purging %q: %w", app, err)
+		}
+		return true, nil
+	}
+	// Missing or corrupt meta.toml: recover residual app dir, domains, and uidmap (verifying
+	// no live Traefik route remains before releasing domains).
+	return s.recoverMissingAppPurgeLocked(app)
+}
+
 func (s *Store) recoverMissingAppPurgeLocked(app string) (bool, error) {
+	_, routeExists, routeErr := s.readRouteDomains(app)
+	if routeErr != nil {
+		return false, fmt.Errorf("read route before recovering purge for %q: %w", app, routeErr)
+	}
+	if routeExists {
+		return false, fmt.Errorf("cannot recover purge for %q: traefik route is still present", app)
+	}
+
 	dirRemoved := false
 	appDir := filepath.Join("apps", app)
 	if _, err := s.root.Stat(appDir); err == nil {

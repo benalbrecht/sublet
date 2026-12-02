@@ -414,11 +414,23 @@ func (r *Rootless) ExecContainerCmd(unitBase string, interactive bool, cmdArgs [
 	}
 }
 
-// ForceRemoveContainerCmd builds a `podman rm -f <ctrName>` command for cleaning up timed-out containers.
+// ForceRemoveContainerCmd builds a `podman rm -f --ignore -- <ctrName>` command so
+// already-removed containers exit 0 while real Podman/storage errors still fail closed.
 func (r *Rootless) ForceRemoveContainerCmd(ctrName string) Cmd {
 	return Cmd{
 		Name: "podman",
-		Args: []string{"rm", "-f", ctrName},
+		Args: []string{"rm", "-f", "--ignore", "--", ctrName},
+		Env:  r.Systemd().Env,
+	}
+}
+
+// ListAppContainersCmd lists all containers (running or exited) belonging to app,
+// matching both Quadlet-managed (`systemd-app_<app>_*`) and one-off release containers
+// (`app_<app>_release_*`). Because validate.AppName forbids `_`, the prefix is disjoint across apps.
+func (r *Rootless) ListAppContainersCmd(app string) Cmd {
+	return Cmd{
+		Name: "podman",
+		Args: []string{"ps", "-a", "--filter", fmt.Sprintf("name=^(systemd-)?app_%s_", app), "--format", "{{.Names}}"},
 		Env:  r.Systemd().Env,
 	}
 }

@@ -183,6 +183,7 @@ type Backend interface {
 	OneOffRunCmd(spec OneOffRunSpec) Cmd
 	ExecContainerCmd(unitBase string, interactive bool, cmdArgs []string) Cmd
 	ForceRemoveContainerCmd(ctrName string) Cmd
+	ListAppContainersCmd(app string) Cmd
 	InspectContainerLabelCmd(ctrName, labelKey string) Cmd
 	BuildScopeArgs(memLimit, cpuQuota string) []string
 }

@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/validate"
@@ -40,21 +43,16 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		}
 	}()
 
+	sd := e.Backend.Systemd()
+	if purgeData {
+		return e.removePurge(ctx, sd, app, &ev, fail)
+	}
+
 	teardown := func(tx *state.AppTx) error {
 		meta := tx.Meta()
 		ev.SlotFrom = string(meta.ActiveSlot)
 		ev.Image = meta.ActiveImage
 
-		if purgeData {
-			if err := meta.Apply(state.EventPurgeBegin); err != nil {
-				return fail("state", err)
-			}
-			if err := tx.SaveMeta(meta); err != nil {
-				return fail("state", err)
-			}
-		}
-
-		sd := e.Backend.Systemd()
 		if err := e.teardownRuntime(ctx, sd, app, true); err != nil {
 			return fail("stop", err)
 		}
@@ -63,10 +61,8 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		meta.ActiveSecrets = map[string]string{}
 		meta.SecretUpdated = map[string]string{}
 		meta.ActiveImage = ""
-		if !purgeData {
-			if err := meta.Apply(state.EventRemove); err != nil {
-				return fail("state", err)
-			}
+		if err := meta.Apply(state.EventRemove); err != nil {
+			return fail("state", err)
 		}
 		if e.Secrets != nil {
 			pruned, err := e.Secrets.PruneUnused(ctx, meta)
@@ -75,42 +71,16 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 			}
 			ev.SecretsPruned = len(pruned)
 		}
-
 		if err := tx.SaveMeta(meta); err != nil {
 			return fail("state", err)
-		}
-		if purgeData {
-			volDir := filepath.Join(e.Store.BaseDir(), "apps", app, "volumes")
-			if err := e.Backend.PurgeVolumeDir(ctx, volDir); err != nil {
-				return fail("state", err)
-			}
 		}
 		return nil
 	}
 
-	var (
-		err         error
-		authDomains []string
-	)
-	if purgeData {
-		err = e.Store.WithAppForPurge(app, teardown)
-		if err == nil {
-			err = e.Store.FinalizePurge(app)
-		} else if errors.Is(err, state.ErrAppNotFound) {
-			cleaned, recErr := e.Store.RecoverPurge(app)
-			if recErr != nil && !errors.Is(recErr, state.ErrNotPurging) {
-				return fail("state", recErr)
-			}
-			if recErr == nil && cleaned && e.OnDomainsChanged != nil {
-				e.OnDomainsChanged(ctx, app, nil)
-			}
-			return fail("state", err)
-		}
-	} else {
-		err = e.Store.WithExistingApp(app, teardown)
-		if err == nil {
-			authDomains, err = syncAppDomainsWithRetry(ctx, e.Store, app, "")
-		}
+	var authDomains []string
+	err := e.Store.WithExistingApp(app, teardown)
+	if err == nil {
+		authDomains, err = syncAppDomainsWithRetry(ctx, e.Store, app, "")
 	}
 	if err != nil {
 		if ev.ErrorStage == "" {
@@ -123,4 +93,99 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		e.OnDomainsChanged(ctx, app, authDomains)
 	}
 	return nil
+}
+
+// removePurge runs a unified, lock-safe purge flow across healthy, missing-meta, and
+// corrupt-meta apps:
+//  1. Under app.lock ONLY (never acquiring .alloc.lock), probe local/runtime state and run
+//     disk-only teardownRuntime, secret pruning, volume unshare removal, and telemetry cleanup.
+//  2. Outside app.lock, run FinalizeOrRecoverPurge (.alloc.lock -> app.lock) to delete
+//     apps/<app>, clear .alloc.state domains, and refresh uidmap.json.
+func (e *Engine) removePurge(ctx context.Context, sd backend.SystemdTarget, app string, ev *telemetry.DeployEvent, fail func(string, error) error) error {
+	hasLocalState := false
+	lockErr := e.Store.WithAppLock(app, func(tx *state.AppTx, metaErr error) error {
+		hasLocal, probeErr := e.hasLocalAppStateLocked(sd, app, tx, metaErr)
+		if probeErr != nil {
+			return fail("state", probeErr)
+		}
+		hasLocalState = hasLocal
+		if !hasLocalState {
+			return nil
+		}
+		if tx != nil {
+			meta := tx.Meta()
+			ev.SlotFrom = string(meta.ActiveSlot)
+			ev.Image = meta.ActiveImage
+			if err := meta.Apply(state.EventPurgeBegin); err != nil {
+				return fail("state", err)
+			}
+			if err := tx.SaveMeta(meta); err != nil {
+				return fail("state", err)
+			}
+		}
+		if err := e.teardownRuntime(ctx, sd, app, true); err != nil {
+			return fail("stop", err)
+		}
+		if e.Secrets != nil {
+			pruned, err := e.Secrets.PruneUnused(ctx, &state.Meta{App: app})
+			if err != nil {
+				return fail("secrets", fmt.Errorf("prune app secrets: %w", err))
+			}
+			ev.SecretsPruned = len(pruned)
+		}
+		volDir := filepath.Join(e.Store.BaseDir(), "apps", app, "volumes")
+		if err := e.Backend.PurgeVolumeDir(ctx, volDir); err != nil {
+			return fail("state", err)
+		}
+		if e.Telemetry != nil {
+			if err := e.Telemetry.RemoveApp(app); err != nil {
+				return fail("state", err)
+			}
+		}
+		return nil
+	})
+	if lockErr != nil {
+		if ev.ErrorStage == "" {
+			return fail("state", lockErr)
+		}
+		return lockErr
+	}
+
+	cleaned, err := e.Store.FinalizeOrRecoverPurge(app)
+	if err != nil {
+		return fail("state", err)
+	}
+	if !hasLocalState && !cleaned {
+		return fail("state", fmt.Errorf("app %q: %w", app, state.ErrAppNotFound))
+	}
+	if e.OnDomainsChanged != nil {
+		e.OnDomainsChanged(ctx, app, nil)
+	}
+	return nil
+}
+
+// hasLocalAppStateLocked checks only local/runtime state (never .alloc.state) while
+// holding app.lock, preserving strict .alloc.lock -> app.lock ordering.
+func (e *Engine) hasLocalAppStateLocked(sd backend.SystemdTarget, app string, tx *state.AppTx, metaErr error) (bool, error) {
+	if tx != nil || (metaErr != nil && !errors.Is(metaErr, os.ErrNotExist)) {
+		return true, nil
+	}
+	if _, err := os.Stat(filepath.Join(e.Store.BaseDir(), "apps", app)); err == nil {
+		return true, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if units, err := quadlet.ListTargetUnits(sd, app); err != nil {
+		return false, err
+	} else if len(units) > 0 {
+		return true, nil
+	}
+	if e.Traefik != nil {
+		if _, exists, err := e.Traefik.ReadDomains(app); err != nil {
+			return false, err
+		} else if exists {
+			return true, nil
+		}
+	}
+	return false, nil
 }
