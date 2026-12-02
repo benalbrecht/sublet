@@ -647,3 +647,135 @@ func TestEnsureAppRepairsMissingUIDMapOnRetry(t *testing.T) {
 		t.Fatalf("expected uidmap generation to increase: initial=%d repaired=%d", initialMap.Generation, repaired.Generation)
 	}
 }
+
+func TestRecoverPurgeMidRemoveAllAndLiveClaimPreservation(t *testing.T) {
+	baseDir := t.TempDir()
+	uidMapDir := t.TempDir()
+	store, err := Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.EgressUIDMapDir = uidMapDir
+
+	uidFn := func(id int) int { return id*65536 + 1 }
+
+	// 1. Allocate an app and commit a domain.
+	if err := store.WithEnsuredApp("ghost", uidFn, func(_ *AppTx) error { return nil }); err != nil {
+		t.Fatalf("WithEnsuredApp: %v", err)
+	}
+	claimID, err := store.ClaimDomains("ghost", []string{"ghost.example.com"})
+	if err != nil {
+		t.Fatalf("ClaimDomains: %v", err)
+	}
+	if err := store.CommitDomains("ghost", claimID, []string{"ghost.example.com"}); err != nil {
+		t.Fatalf("CommitDomains: %v", err)
+	}
+
+	// 2. While meta.toml still exists (even in StatusPurging), RecoverPurge must refuse with ErrNotPurging
+	//    and leave apps/ghost untouched.
+	if err := store.WithAppForPurge("ghost", func(tx *AppTx) error {
+		m := tx.Meta()
+		if err := m.Apply(EventPurgeBegin); err != nil {
+			return err
+		}
+		return tx.SaveMeta(m)
+	}); err != nil {
+		t.Fatalf("mark purging: %v", err)
+	}
+	if cleaned, err := store.RecoverPurge("ghost"); !errors.Is(err, ErrNotPurging) || cleaned {
+		t.Fatalf("expected (false, ErrNotPurging) when meta.toml exists, got (%v, %v)", cleaned, err)
+	}
+	if _, err := store.LoadMeta("ghost"); err != nil {
+		t.Fatalf("RecoverPurge must not delete apps/ghost while meta.toml exists: %v", err)
+	}
+
+	// 3. Simulate SIGKILL mid-RemoveAll: meta.toml is deleted, but a residual file remains under apps/ghost/,
+	//    and a concurrent deploy has reserved a live-PID PendingClaim for "ghost" while a crashed deploy
+	//    left a dead-PID PendingClaim.
+	if err := os.Remove(filepath.Join(baseDir, "apps", "ghost", "meta.toml")); err != nil {
+		t.Fatal(err)
+	}
+	residual := filepath.Join(baseDir, "apps", "ghost", "volumes", "leftover.txt")
+	if err := os.MkdirAll(filepath.Dir(residual), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(residual, []byte("leftover"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a live-PID claim (current process) and a dead-PID claim (PID 99999999).
+	liveClaimID, err := store.ClaimDomains("ghost", []string{"new-ghost.example.com"})
+	if err != nil {
+		t.Fatalf("live ClaimDomains: %v", err)
+	}
+	store.PIDAlive = func(pid int) bool { return pid == os.Getpid() }
+	allocLock, err := store.acquireLock(filepath.Join("apps", ".alloc.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.loadAllocStateLocked()
+	if err != nil {
+		_ = allocLock.unlock()
+		t.Fatal(err)
+	}
+	st.PendingClaims["dead-claim"] = DomainClaim{App: "ghost", Domains: []string{"dead.example.com"}, PID: 99999999}
+	if err := store.saveAllocStateLocked(st); err != nil {
+		_ = allocLock.unlock()
+		t.Fatal(err)
+	}
+	_ = allocLock.unlock()
+
+	// 4. WithAppForPurge must return ErrAppNotFound (and os.ErrNotExist).
+	if err := store.WithAppForPurge("ghost", func(_ *AppTx) error { return nil }); !errors.Is(err, ErrAppNotFound) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ErrAppNotFound+os.ErrNotExist from WithAppForPurge, got %v", err)
+	}
+
+	// 5. RecoverPurge must delete residual apps/ghost, clear committed domains + dead-PID claim,
+	//    rewrite uidmap.json without "ghost", and PRESERVE the live-PID PendingClaim.
+	cleaned, err := store.RecoverPurge("ghost")
+	if err != nil || !cleaned {
+		t.Fatalf("RecoverPurge(ghost) = (%v, %v), want (true, nil)", cleaned, err)
+	}
+	if _, err := os.Stat(filepath.Join(baseDir, "apps", "ghost")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected residual apps/ghost dir to be deleted, stat err=%v", err)
+	}
+	committed, err := store.CommittedDomains()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := committed["ghost.example.com"]; exists {
+		t.Fatalf("expected committed domain ghost.example.com to be cleared, got %v", committed)
+	}
+	stAfter, err := store.loadAllocStateLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := stAfter.PendingClaims[liveClaimID]; !ok {
+		t.Fatalf("RecoverPurge deleted live-PID PendingClaim %q", liveClaimID)
+	}
+	if _, ok := stAfter.PendingClaims["dead-claim"]; ok {
+		t.Fatalf("RecoverPurge failed to prune dead-PID PendingClaim")
+	}
+	rawUID, err := os.ReadFile(filepath.Join(uidMapDir, UIDMapFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var um UIDMapFile
+	if err := json.Unmarshal(rawUID, &um); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := um.Apps["ghost"]; ok {
+		t.Fatalf("expected ghost removed from uidmap.json, got %+v", um.Apps)
+	}
+
+	// 6. Calling RecoverPurge again (or on a typo) must be a clean no-op (cleaned=false, err=nil).
+	cleaned2, err := store.RecoverPurge("ghost")
+	if err != nil || cleaned2 {
+		t.Fatalf("second RecoverPurge(ghost) = (%v, %v), want (false, nil)", cleaned2, err)
+	}
+	cleanedTypo, err := store.RecoverPurge("nonexistent-typo")
+	if err != nil || cleanedTypo {
+		t.Fatalf("RecoverPurge(nonexistent-typo) = (%v, %v), want (false, nil)", cleanedTypo, err)
+	}
+}

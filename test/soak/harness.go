@@ -183,14 +183,53 @@ type soakEnv struct {
 	wsApp     string
 	events    *eventLog
 
-	mu                sync.Mutex
-	actions           []string
-	hasSentinels      atomic.Bool // true once any SOAK_SENTINEL_* secret has been set
-	skipCleanupOnExit bool        // set by TestSoakRebootPrep so deployed apps survive into reboot
-	failures          []failureRecord
-	bundleCount   int
-	baselineMount int
-	metrics       soakMetrics
+	mu                  sync.Mutex
+	actions             []string
+	hasSentinels        atomic.Bool // true once any SOAK_SENTINEL_* secret has been set
+	skipCleanupOnExit   bool        // set by TestSoakRebootPrep so deployed apps survive into reboot
+	failures            []failureRecord
+	bundleCount         int
+	baselineMount       int
+	metrics             soakMetrics
+	nftablesMu          sync.Mutex
+	lastNFTablesRestart time.Time
+}
+
+// tryClaimNFTablesCooldown atomically reserves a distro nftables.service restart slot
+// without blocking. Returns false if the previous restart was less than minInterval ago.
+func (e *soakEnv) tryClaimNFTablesCooldown(minInterval time.Duration) bool {
+	e.nftablesMu.Lock()
+	defer e.nftablesMu.Unlock()
+	now := time.Now()
+	if !e.lastNFTablesRestart.IsZero() && now.Sub(e.lastNFTablesRestart) < minInterval {
+		return false
+	}
+	e.lastNFTablesRestart = now
+	return true
+}
+
+// waitNFTablesCooldown waits until at least minInterval has elapsed since the last
+// distro nftables.service restart (shared with async callers), then claims the next slot.
+func (e *soakEnv) waitNFTablesCooldown(ctx context.Context, minInterval time.Duration) error {
+	for {
+		e.nftablesMu.Lock()
+		now := time.Now()
+		var wait time.Duration
+		if !e.lastNFTablesRestart.IsZero() {
+			wait = minInterval - now.Sub(e.lastNFTablesRestart)
+		}
+		if wait <= 0 {
+			e.lastNFTablesRestart = now
+			e.nftablesMu.Unlock()
+			return nil
+		}
+		e.nftablesMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
 }
 
 func resolveSoakDir() string {

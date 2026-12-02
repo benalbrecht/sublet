@@ -21,6 +21,8 @@ import (
 	"github.com/benalbrecht/sublet/internal/egress"
 )
 
+const distroNFTablesCooldown = 2500 * time.Millisecond
+
 // nemesisRestartNFTables restarts nftables.service (when installed) and verifies
 // sublet-nftables.service immediately preserves inet sublet_egress and live egress blocking.
 func nemesisRestartNFTables(ctx context.Context, env *soakEnv, batch int) {
@@ -29,6 +31,10 @@ func nemesisRestartNFTables(ctx context.Context, env *soakEnv, batch int) {
 	env.logAction("nemesis: systemctl restart nftables -> verify sublet-nftables preserves egress block")
 
 	if _, _, err := env.runAs(ctx, "root", "", "systemctl", "is-enabled", "nftables.service"); err == nil {
+		if cErr := env.waitNFTablesCooldown(ctx, distroNFTablesCooldown); cErr != nil {
+			span.End("ok", "cooldown canceled")
+			return
+		}
 		if _, stderr, rErr := env.runAs(ctx, "root", "", "systemctl", "restart", "nftables.service"); rErr != nil {
 			span.End("error", rErr.Error())
 			env.recordFailure(batch, "nemesis_nftables_restart", "systemctl restart nftables.service failed: %v (%s)", rErr, stderr)
@@ -181,10 +187,57 @@ func nemesisKillEgress(ctx context.Context, env *soakEnv, batch int) {
 	}
 }
 
+func parseSystemdShowProps(out string) map[string]string {
+	props := make(map[string]string, 4)
+	for line := range strings.SplitSeq(out, "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
+			props[k] = v
+		}
+	}
+	return props
+}
+
+// waitBootConvergeSucceeded waits until sublet-boot-converge.service completes successfully
+// (ActiveState=active, SubState=exited) after a user@<runtime_uid>.service restart.
+// It tolerates transient initial /run/user/<uid>/bus errors and fails fast if the unit fails.
+func waitBootConvergeSucceeded(ctx context.Context, env *soakEnv, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	showCmd := `export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user show -p ActiveState,SubState,Result sublet-boot-converge.service`
+	var lastState string
+	var lastErr error
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		out, stderr, err := env.runAs(ctx, "sublet-runtime", "", "bash", "-c", showCmd)
+		if err != nil {
+			lastErr = fmt.Errorf("%v (%s)", err, strings.TrimSpace(stderr))
+			time.Sleep(250 * time.Millisecond)
+			continue
+		}
+		props := parseSystemdShowProps(out)
+		active, sub, res := props["ActiveState"], props["SubState"], props["Result"]
+		lastState = fmt.Sprintf("ActiveState=%s SubState=%s Result=%s", active, sub, res)
+		lastErr = nil
+		if active == "active" && sub == "exited" {
+			return nil
+		}
+		if active == "failed" || (active == "inactive" && res != "" && res != "success") {
+			return fmt.Errorf("sublet-boot-converge.service failed (%s)", lastState)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	dnsCmd := `export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user show -p ActiveState,SubState,Result sublet-dns-heal.service`
+	dnsOut, _, dnsErr := env.runAs(ctx, "sublet-runtime", "", "bash", "-c", dnsCmd)
+	dnsSummary := "unavailable"
+	if dnsErr == nil {
+		dp := parseSystemdShowProps(dnsOut)
+		dnsSummary = fmt.Sprintf("ActiveState=%s SubState=%s Result=%s", dp["ActiveState"], dp["SubState"], dp["Result"])
+	}
+	return fmt.Errorf("timed out waiting for sublet-boot-converge.service (%s; err=%v; sublet-dns-heal.service: %s)", lastState, lastErr, dnsSummary)
+}
+
 // nemesisRestartRuntimeUserManager restarts user@<runtime_uid>.service while pausing
 // strict live HTTP/WS assertions for the brief expected container restart window, then
-// verifies full recovery via Traefik and `sublet diagnose`.
-func nemesisRestartRuntimeUserManager(ctx context.Context, env *soakEnv, prober *liveProber, batch int) {
+// verifies boot convergence, full HTTP/addon recovery, and `sublet diagnose`.
+func nemesisRestartRuntimeUserManager(ctx context.Context, env *soakEnv, prober *liveProber, batch int, states map[string]*appTracker) {
 	uidOut, _, err := env.runAs(ctx, "root", "", "id", "-u", "sublet-runtime")
 	if err != nil || strings.TrimSpace(uidOut) == "" {
 		return
@@ -211,15 +264,46 @@ func nemesisRestartRuntimeUserManager(ctx context.Context, env *soakEnv, prober 
 		env.recordFailure(batch, "nemesis_usermgr_restart", "systemctl restart %s failed: %v (%s)", svc, err, stderr)
 		return
 	}
+	if err := waitBootConvergeSucceeded(ctx, env, 30*time.Second); err != nil {
+		spanResult, spanErr = "error", err.Error()
+		env.recordFailure(batch, "nemesis_usermgr_converge", "boot converge failed after %s restart: %v", svc, err)
+		return
+	}
 	if err := waitTraefikStatus(ctx, env.wsApp+".sublet.test", http.StatusOK, 15*time.Second); err != nil {
 		spanResult, spanErr = "error", err.Error()
 		env.recordFailure(batch, "nemesis_usermgr_recover", "wsApp %s did not recover after %s restart: %v", env.wsApp, svc, err)
 		return
 	}
+
+	httpApps := make(map[string]struct{})
 	for _, app := range prober.StrictApps() {
+		httpApps[app] = struct{}{}
+	}
+	for app, st := range states {
+		if st != nil && st.isLive() {
+			httpApps[app] = struct{}{}
+		}
+	}
+	for _, app := range slices.Sorted(maps.Keys(httpApps)) {
 		if err := waitTraefikStatus(ctx, app+".sublet.test", http.StatusOK, 15*time.Second); err != nil {
 			spanResult, spanErr = "error", err.Error()
-			env.recordFailure(batch, "nemesis_usermgr_recover", "strict app %s did not recover after %s restart: %v", app, svc, err)
+			env.recordFailure(batch, "nemesis_usermgr_recover", "live app %s did not recover after %s restart: %v", app, svc, err)
+		}
+	}
+	for _, app := range slices.Sorted(maps.Keys(states)) {
+		st := states[app]
+		if st == nil || !st.deployed || st.stopped || st.failed || !st.withAddon {
+			continue
+		}
+		meta, ok, mErr := env.readMeta(ctx, app)
+		if mErr != nil || !ok || meta.ActivePort() < 18000 {
+			spanResult, spanErr = "error", fmt.Sprintf("readMeta %s failed", app)
+			env.recordFailure(batch, "nemesis_usermgr_addon", "cannot read active port for addon app %s after %s restart: ok=%v err=%v", app, svc, ok, mErr)
+			continue
+		}
+		if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/addon", "ADDON_OK", 15*time.Second); err != nil {
+			spanResult, spanErr = "error", err.Error()
+			env.recordFailure(batch, "nemesis_usermgr_addon", "addon endpoint for %s did not recover after %s restart: %v", app, svc, err)
 		}
 	}
 	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "diagnose", "--json", env.wsApp); err != nil {
@@ -524,32 +608,56 @@ func (c *asyncNemesisController) fireOne(parentCtx context.Context) {
 		span.End("ok", "")
 
 	case 2:
-		span := c.env.events.Begin(soakEvent{Actor: "nemesis", Op: "async_nftables_restart", Batch: batch, Impact: "none"})
-		c.env.metrics.NemesisAsyncNFTables.Add(1)
-		c.env.logAction("async-nemesis: systemctl restart nftables -> verify egress block")
 		if _, _, err := c.env.runAs(cmdCtx, "root", "", "systemctl", "is-enabled", "nftables.service"); err == nil {
+			if !c.env.tryClaimNFTablesCooldown(distroNFTablesCooldown) {
+				// Avoid sleeping under fgMu.RLock() or tripping distro nftables.service StartLimitBurst;
+				// fall back non-blockingly to daemon-reload (matching case 1's inactive-egress fallback).
+				span := c.env.events.Begin(soakEvent{Actor: "nemesis", Op: "async_daemon_reload", Batch: batch, Impact: "none"})
+				c.env.metrics.NemesisAsyncReload.Add(1)
+				if _, stderr, rErr := c.env.runAs(cmdCtx, "sublet-runtime", "", "bash", "-c",
+					`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user daemon-reload`); rErr != nil {
+					span.End("error", rErr.Error())
+					c.env.recordFailure(batch, "async_daemon_reload", "async daemon-reload fallback failed: %v (%s)", rErr, stderr)
+					return
+				}
+				span.End("ok", "")
+				return
+			}
+			span := c.env.events.Begin(soakEvent{Actor: "nemesis", Op: "async_nftables_restart", Batch: batch, Impact: "none"})
+			c.env.metrics.NemesisAsyncNFTables.Add(1)
+			c.env.logAction("async-nemesis: systemctl restart nftables -> verify egress block")
 			if _, stderr, rErr := c.env.runAs(cmdCtx, "root", "", "systemctl", "restart", "nftables.service"); rErr != nil {
 				span.End("error", rErr.Error())
 				c.env.recordFailure(batch, "async_nftables_restart", "async systemctl restart nftables.service failed: %v (%s)", rErr, stderr)
 				return
 			}
-		} else if _, stderr, rErr := c.env.runAs(cmdCtx, "root", "", "systemctl", "restart", "sublet-nftables.service"); rErr != nil {
+			c.verifyNFTablesAfterAsync(cmdCtx, batch, span)
+			return
+		}
+		span := c.env.events.Begin(soakEvent{Actor: "nemesis", Op: "async_nftables_restart", Batch: batch, Impact: "none"})
+		c.env.metrics.NemesisAsyncNFTables.Add(1)
+		c.env.logAction("async-nemesis: systemctl restart sublet-nftables -> verify egress block")
+		if _, stderr, rErr := c.env.runAs(cmdCtx, "root", "", "systemctl", "restart", "sublet-nftables.service"); rErr != nil {
 			span.End("error", rErr.Error())
 			c.env.recordFailure(batch, "async_nftables_restart", "async systemctl restart sublet-nftables.service failed: %v (%s)", rErr, stderr)
 			return
 		}
-		if out, stderr, err := c.env.runAs(cmdCtx, "root", "", "nft", "list", "table", "inet", "sublet_egress"); err != nil || !strings.Contains(out, "169.254.0.0/16") {
-			span.End("error", "inet sublet_egress missing")
-			c.env.recordFailure(batch, "async_nftables_wiped", "inet sublet_egress missing after async firewall restart: err=%v stderr=%s", err, stderr)
-			return
-		}
-		if _, stderr, err := c.env.runAs(cmdCtx, "sublet-runtime", "", c.env.subletBin, "_egress-probe"); err != nil {
-			span.End("error", err.Error())
-			c.env.recordFailure(batch, "async_nftables_probe", "live _egress-probe failed after async nftables restart: %v (%s)", err, stderr)
-			return
-		}
-		span.End("ok", "")
+		c.verifyNFTablesAfterAsync(cmdCtx, batch, span)
 	}
+}
+
+func (c *asyncNemesisController) verifyNFTablesAfterAsync(cmdCtx context.Context, batch int, span *opSpan) {
+	if out, stderr, err := c.env.runAs(cmdCtx, "root", "", "nft", "list", "table", "inet", "sublet_egress"); err != nil || !strings.Contains(out, "169.254.0.0/16") {
+		span.End("error", "inet sublet_egress missing")
+		c.env.recordFailure(batch, "async_nftables_wiped", "inet sublet_egress missing after async firewall restart: err=%v stderr=%s", err, stderr)
+		return
+	}
+	if _, stderr, err := c.env.runAs(cmdCtx, "sublet-runtime", "", c.env.subletBin, "_egress-probe"); err != nil {
+		span.End("error", err.Error())
+		c.env.recordFailure(batch, "async_nftables_probe", "live _egress-probe failed after async nftables restart: %v (%s)", err, stderr)
+		return
+	}
+	span.End("ok", "")
 }
 
 // armResumeWatchdog arms an independent systemd transient timer outside the soak unit's

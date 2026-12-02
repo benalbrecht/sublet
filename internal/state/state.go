@@ -68,11 +68,21 @@ const (
 	StatusPurging     AppStatus = "purging"
 )
 
+// ErrAppNotFound is returned when a state operation targets an app whose metadata does not exist.
+var ErrAppNotFound = errors.New("app not found")
+
 // ErrAppPurging is returned when a non-purge mutation targets an app in StatusPurging.
 var ErrAppPurging = errors.New("app is currently being purged")
 
 // ErrNotPurging is returned by FinalizePurge when the target app exists but is not in StatusPurging.
 var ErrNotPurging = errors.New("app is not in purging state")
+
+func wrapAppNotFound(app string, err error) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("app %q: %w (%w)", app, ErrAppNotFound, err)
+	}
+	return err
+}
 
 // Meta stores immutable per-app allocations plus active slot, status, release ring,
 // volume owners, and secret versions.
@@ -235,7 +245,7 @@ func (s *Store) WithExistingApp(app string, fn func(tx *AppTx) error) error {
 	}
 	metaPath := filepath.Join("apps", app, "meta.toml")
 	if _, err := s.root.Stat(metaPath); err != nil {
-		return err
+		return wrapAppNotFound(app, err)
 	}
 	lock, err := s.acquireLock(appLockRelPath(app))
 	if err != nil {
@@ -245,7 +255,7 @@ func (s *Store) WithExistingApp(app string, fn func(tx *AppTx) error) error {
 
 	meta, err := s.LoadMeta(app)
 	if err != nil {
-		return err
+		return wrapAppNotFound(app, err)
 	}
 	if meta.EffectiveStatus() == StatusPurging {
 		return fmt.Errorf("app %q: %w", app, ErrAppPurging)
@@ -262,7 +272,7 @@ func (s *Store) WithAppForPurge(app string, fn func(tx *AppTx) error) error {
 	}
 	metaPath := filepath.Join("apps", app, "meta.toml")
 	if _, err := s.root.Stat(metaPath); err != nil {
-		return err
+		return wrapAppNotFound(app, err)
 	}
 	lock, err := s.acquireLock(appLockRelPath(app))
 	if err != nil {
@@ -272,7 +282,7 @@ func (s *Store) WithAppForPurge(app string, fn func(tx *AppTx) error) error {
 
 	meta, err := s.LoadMeta(app)
 	if err != nil {
-		return err
+		return wrapAppNotFound(app, err)
 	}
 	return fn(&AppTx{store: s, app: app, meta: meta})
 }
@@ -670,7 +680,8 @@ func (s *Store) FinalizePurge(app string) error {
 	meta, err := s.LoadMeta(app)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return s.clearDomainsAndWriteUIDMapLocked(app)
+			_, recErr := s.recoverMissingAppPurgeLocked(app)
+			return recErr
 		}
 		return err
 	}
@@ -684,6 +695,66 @@ func (s *Store) FinalizePurge(app string) error {
 		return fmt.Errorf("update state after purging %q: %w", app, err)
 	}
 	return nil
+}
+
+// RecoverPurge cleans up residual state left behind if a prior FinalizePurge was
+// interrupted (e.g. SIGKILL mid-RemoveAll after meta.toml was deleted, or after RemoveAll
+// before domains/uidmap were updated). It acts ONLY when meta.toml is absent; if meta.toml
+// exists for any status (including StatusPurging, where teardown may not have run), it
+// refuses with ErrNotPurging without modifying apps/<app>.
+func (s *Store) RecoverPurge(app string) (bool, error) {
+	if err := validate.AppName(app); err != nil {
+		return false, err
+	}
+	allocLock, err := s.acquireLock(filepath.Join("apps", ".alloc.lock"))
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = allocLock.unlock() }()
+
+	appLock, err := s.acquireLock(appLockRelPath(app))
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = appLock.unlock() }()
+
+	if _, err := s.LoadMeta(app); err == nil {
+		return false, fmt.Errorf("%w: cannot recover purge for %q: metadata exists", ErrNotPurging, app)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	return s.recoverMissingAppPurgeLocked(app)
+}
+
+func (s *Store) recoverMissingAppPurgeLocked(app string) (bool, error) {
+	dirRemoved := false
+	appDir := filepath.Join("apps", app)
+	if _, err := s.root.Stat(appDir); err == nil {
+		if err := s.root.RemoveAll(appDir); err != nil {
+			return false, fmt.Errorf("purge residual app dir %q: %w", app, err)
+		}
+		dirRemoved = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("stat residual app dir %q: %w", app, err)
+	}
+
+	st, err := s.loadAllocStateLocked()
+	if err != nil {
+		return false, err
+	}
+	domainsChanged := s.pruneAppDomainsAndDeadClaimsLocked(&st, app)
+	uidMapDirty := s.uidMapNeedsCleanupForApp(app)
+	if !dirRemoved && !domainsChanged && !uidMapDirty {
+		return false, nil
+	}
+	st.UIDGen++
+	if err := s.saveAllocStateLocked(st); err != nil {
+		return false, fmt.Errorf("update state after recovering purge for %q: %w", app, err)
+	}
+	if err := s.writeUIDMapLocked(st.UIDGen); err != nil {
+		return false, fmt.Errorf("write uidmap after recovering purge for %q: %w", app, err)
+	}
+	return true, nil
 }
 
 // PurgeApp deletes apps/<app> (including volumes and state) inside *os.Root under .alloc.lock

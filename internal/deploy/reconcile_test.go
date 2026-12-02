@@ -122,22 +122,22 @@ command = "work --v2"
 	// Simulate host reboot (no containers running) before running ReconcileConverge.
 	fr.DropAllContainers()
 
-	// Converge must restart web-green and worker-jobs and confirm route.
+	// Converge must start (not restart) stopped web-green and worker-jobs and confirm route.
 	fr.cmds = nil
 	if err := eng.ReconcileConverge(t.Context()); err != nil {
 		t.Fatalf("ReconcileConverge: %v", err)
 	}
 	sawStartGreen, sawStartWorker := false, false
 	for _, c := range fr.cmds {
-		if strings.Contains(c, "restart app_demo_web-green.service") {
+		if strings.Contains(c, "start app_demo_web-green.service") && !strings.Contains(c, "restart app_demo_web-green.service") {
 			sawStartGreen = true
 		}
-		if strings.Contains(c, "restart app_demo_worker-jobs.service") {
+		if strings.Contains(c, "start app_demo_worker-jobs.service") && !strings.Contains(c, "restart app_demo_worker-jobs.service") {
 			sawStartWorker = true
 		}
 	}
 	if !sawStartGreen || !sawStartWorker {
-		t.Fatalf("expected converge to restart web-green and worker-jobs, cmds=%v", fr.cmds)
+		t.Fatalf("expected converge to start web-green and worker-jobs without redundant restart, cmds=%v", fr.cmds)
 	}
 }
 
@@ -313,7 +313,7 @@ func TestReconcileConvergeIdempotentAfterStartFailure(t *testing.T) {
 
 	failFirstStart := true
 	fr.failWhen = func(cmd backend.Cmd) error {
-		if failFirstStart && cmd.Name == "systemctl" && strings.Contains(strings.Join(cmd.Args, " "), "restart app_demo_web-blue.service") {
+		if failFirstStart && cmd.Name == "systemctl" && strings.Contains(strings.Join(cmd.Args, " "), "start app_demo_web-blue.service") {
 			failFirstStart = false
 			return errors.New("injected transient start failure")
 		}
@@ -332,12 +332,12 @@ func TestReconcileConvergeIdempotentAfterStartFailure(t *testing.T) {
 	}
 	sawStart := false
 	for _, c := range fr.cmds {
-		if strings.Contains(c, "restart app_demo_web-blue.service") {
+		if strings.Contains(c, "start app_demo_web-blue.service") && !strings.Contains(c, "restart app_demo_web-blue.service") {
 			sawStart = true
 		}
 	}
 	if !sawStart {
-		t.Fatalf("expected second ReconcileConverge to still restart stopped web-blue despite no file diffs, cmds=%v", fr.cmds)
+		t.Fatalf("expected second ReconcileConverge to still start stopped web-blue despite no file diffs, cmds=%v", fr.cmds)
 	}
 }
 
@@ -579,5 +579,73 @@ func TestStopThenDeployRecoversCorruptRelease(t *testing.T) {
 		LocalImage:  true,
 	}); err != nil {
 		t.Fatalf("recovery Deploy after Stop failed: %v", err)
+	}
+}
+
+func TestConvergeOneUnitFallsThroughToRestartOnExitedContainer(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	eng.Store.RouteDomains = eng.Traefik.ReadDomains
+
+	manifestRaw := []byte("app = \"flaky\"\ndomains = [\"flaky.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-flaky:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("initial deploy: %v", err)
+	}
+
+	// Simulate a container that exits immediately on `start` (matching hash, running=false),
+	// then comes up cleanly on `restart`.
+	fr.DropAllContainers()
+	sd := eng.Backend.Systemd()
+	unitFile := quadlet.WebUnitFile("flaky", state.SlotBlue)
+	units, err := quadlet.ReadAllTargetUnits(sd, "flaky")
+	if err != nil {
+		t.Fatalf("ReadAllTargetUnits: %v", err)
+	}
+	desired := units[unitFile]
+	wantHash := quadlet.ExtractUnitHash(desired)
+	if wantHash == "" {
+		t.Fatal("expected non-empty unit hash")
+	}
+
+	fr.cmds = nil
+	// Intercept the post-start `podman inspect` to simulate a container that exited
+	// immediately after `start` with a matching unit hash (running=false, got==want),
+	// verifying convergeOneUnit falls through to `restart` rather than returning nil.
+	seenStart := false
+	simulatedExit := false
+	origFailWhen := fr.failWhen
+	fr.failWhen = func(cmd backend.Cmd) error {
+		args := strings.Join(cmd.Args, " ")
+		if cmd.Name == "systemctl" && strings.Contains(args, "start app_flaky_web-blue.service") && !strings.Contains(args, "restart") {
+			seenStart = true
+		} else if seenStart && !simulatedExit && cmd.Name == "podman" && strings.Contains(args, "inspect") {
+			simulatedExit = true
+			fr.SetContainer("systemd-app_flaky_web-blue", false, map[string]string{"sublet.unit_hash": wantHash})
+		}
+		if origFailWhen != nil {
+			return origFailWhen(cmd)
+		}
+		return nil
+	}
+
+	if err := eng.convergeOneUnit(t.Context(), sd, unitFile, desired, "app_flaky_web-blue.service", false); err != nil {
+		t.Fatalf("convergeOneUnit: %v", err)
+	}
+	sawStart, sawRestart := false, false
+	for _, c := range fr.cmds {
+		if strings.Contains(c, "restart app_flaky_web-blue.service") {
+			sawRestart = true
+		} else if strings.Contains(c, "start app_flaky_web-blue.service") {
+			sawStart = true
+		}
+	}
+	if !sawStart || !sawRestart {
+		t.Fatalf("expected start followed by restart fallback when container exited after start, cmds=%v", fr.cmds)
 	}
 }

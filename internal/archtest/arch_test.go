@@ -328,6 +328,7 @@ func TestNoBlankDiscardedStateErrors(t *testing.T) {
 		"CommitDomains":           true,
 		"CommitDomainsForRelease": true,
 		"FinalizePurge":           true,
+		"RecoverPurge":            true,
 	}
 	for _, pkg := range []string{"cmd", "internal"} {
 		walkProdGoFiles(t, pkg, func(rel string, fset *token.FileSet, file *ast.File) {

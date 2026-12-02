@@ -175,12 +175,27 @@ func (s *Store) bumpAndWriteUIDMapLocked() error {
 	return s.writeUIDMapLocked(st.UIDGen)
 }
 
+func (s *Store) pruneAppDomainsAndDeadClaimsLocked(st *allocState, app string) bool {
+	changed := clearAppDomainsFromState(st, app, false)
+	for id, claim := range st.PendingClaims {
+		if claim.App != app {
+			continue
+		}
+		if s.isPIDAlive(claim.PID) {
+			continue
+		}
+		delete(st.PendingClaims, id)
+		changed = true
+	}
+	return changed
+}
+
 func (s *Store) clearDomainsAndWriteUIDMapLocked(app string) error {
 	st, err := s.loadAllocStateLocked()
 	if err != nil {
 		return err
 	}
-	clearAppDomainsFromState(&st, app, true)
+	s.pruneAppDomainsAndDeadClaimsLocked(&st, app)
 	st.UIDGen++
 	if err := s.saveAllocStateLocked(st); err != nil {
 		return err
@@ -275,4 +290,32 @@ func (s *Store) uidMapHasApp(app string, expectedOffset int) bool {
 	}
 	off, ok := payload.Apps[app]
 	return ok && off == expectedOffset
+}
+
+// uidMapNeedsCleanupForApp reports whether uidmap.json currently lists app (by key presence)
+// or is unreadable/corrupt and needs to be rewritten. A missing uidmap.json returns false.
+func (s *Store) uidMapNeedsCleanupForApp(app string) bool {
+	var (
+		raw []byte
+		err error
+	)
+	if s.EgressUIDMapDir == "" {
+		raw, err = s.root.ReadFile(filepath.Join(EgressUIDMapDirName, UIDMapFileName))
+	} else {
+		root, openErr := os.OpenRoot(s.EgressUIDMapDir)
+		if openErr != nil {
+			return !errors.Is(openErr, os.ErrNotExist)
+		}
+		raw, err = root.ReadFile(UIDMapFileName)
+		_ = root.Close()
+	}
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	var payload UIDMapFile
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return true
+	}
+	_, ok := payload.Apps[app]
+	return ok
 }

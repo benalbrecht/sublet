@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"time"
@@ -92,6 +93,15 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		err = e.Store.WithAppForPurge(app, teardown)
 		if err == nil {
 			err = e.Store.FinalizePurge(app)
+		} else if errors.Is(err, state.ErrAppNotFound) {
+			cleaned, recErr := e.Store.RecoverPurge(app)
+			if recErr != nil && !errors.Is(recErr, state.ErrNotPurging) {
+				return fail("state", recErr)
+			}
+			if recErr == nil && cleaned && e.OnDomainsChanged != nil {
+				e.OnDomainsChanged(ctx, app, nil)
+			}
+			return fail("state", err)
 		}
 	} else {
 		err = e.Store.WithExistingApp(app, teardown)
