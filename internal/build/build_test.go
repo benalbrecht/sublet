@@ -62,7 +62,7 @@ func TestBuildAndStageAndPull(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildAndStage failed: %v", err)
 	}
-	if res.Image != "localhost/sublet-myapp:a1b2c3d" || !strings.HasPrefix(res.StageName, "myapp-a1b2c3d-") {
+	if res.Image != "localhost/sublet-myapp:a1b2c3d" || !strings.HasPrefix(res.StageName, "myapp_a1b2c3d_") {
 		t.Fatalf("unexpected BuildResult: %+v", res)
 	}
 

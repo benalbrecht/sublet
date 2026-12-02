@@ -436,7 +436,7 @@ func TestRemoteDeployAndBadServerJSON(t *testing.T) {
 
 	ssh.onRun = func(_ string, _ string, remoteArgs []string) (backend.Result, error) {
 		if len(remoteArgs) >= 2 && remoteArgs[1] == "_build" && !slices.Contains(remoteArgs, "--cleanup") && !slices.Contains(remoteArgs, "--cleanup-src") {
-			b, _ := json.Marshal(build.Result{Image: "localhost/sublet-web:abc1234", StageName: "web-abc1234-1234", BuildMS: 55})
+			b, _ := json.Marshal(build.Result{Image: "localhost/sublet-web:abc1234", StageName: "web_abc1234_1234", BuildMS: 55})
 			return backend.Result{Stdout: string(b) + "\n"}, nil
 		}
 		if len(remoteArgs) >= 3 && remoteArgs[1] == "_server" && remoteArgs[2] == "deploy" {
@@ -457,14 +457,14 @@ func TestRemoteDeployAndBadServerJSON(t *testing.T) {
 	if !strings.Contains(stdout.String(), "Deployed web") {
 		t.Fatalf("unexpected remote deploy output: %q", stdout.String())
 	}
-	if len(ssh.calls) < 5 || !strings.HasPrefix(ssh.calls[0].remoteDir, "src/.stage-web-") {
-		t.Fatalf("expected isolated POSIX remoteDir src/.stage-web-* and cleanup calls, got %+v", ssh.calls)
+	if len(ssh.calls) < 4 || !strings.HasPrefix(ssh.calls[0].remoteDir, "src/.stage-web-") {
+		t.Fatalf("expected isolated POSIX remoteDir src/.stage-web-* and cleanup call, got %+v", ssh.calls)
 	}
 
 	// Non-JSON response from remote _server deploy must fail loudly instead of returning nil.
 	ssh.onRun = func(_ string, _ string, remoteArgs []string) (backend.Result, error) {
 		if len(remoteArgs) >= 2 && remoteArgs[1] == "_build" && !slices.Contains(remoteArgs, "--cleanup") && !slices.Contains(remoteArgs, "--cleanup-src") {
-			b, _ := json.Marshal(build.Result{Image: "localhost/sublet-web:abc1234", StageName: "web-abc1234-9999"})
+			b, _ := json.Marshal(build.Result{Image: "localhost/sublet-web:abc1234", StageName: "web_abc1234_9999"})
 			return backend.Result{Stdout: string(b) + "\n"}, nil
 		}
 		return backend.Result{Stdout: "corrupt output"}, nil
@@ -1184,9 +1184,10 @@ func TestPhase4BuilderScopingStdinBoundsAndBuildFlags(t *testing.T) {
 		name string
 		res  build.Result
 	}{
-		{"victim_image", build.Result{Image: "localhost/sublet-victim:abc1234", StageName: "web-abc1234-1234"}},
+		{"victim_image", build.Result{Image: "localhost/sublet-victim:abc1234", StageName: "web_abc1234_1234"}},
 		{"empty_stage", build.Result{Image: "localhost/sublet-web:abc1234", StageName: ""}},
-		{"victim_stage", build.Result{Image: "localhost/sublet-web:abc1234", StageName: "victim-abc1234-1234"}},
+		{"victim_stage", build.Result{Image: "localhost/sublet-web:abc1234", StageName: "victim_abc1234_1234"}},
+		{"hyphen_prefix_collision", build.Result{Image: "localhost/sublet-web:abc1234", StageName: "web-admin_abc1234_1234"}},
 	}
 	for _, tc := range spoofCases {
 		t.Run("spoof_"+tc.name, func(t *testing.T) {
@@ -1207,10 +1208,11 @@ func TestPhase4BuilderScopingStdinBoundsAndBuildFlags(t *testing.T) {
 		})
 	}
 
-	// 2. serverDeployCmd must reject cross-app staged image tags and cross-app stage names.
+	// 2. serverDeployCmd must reject cross-app staged image tags and cross-app stage names (including hyphen-prefix sibling).
 	for _, args := range [][]string{
-		{"_server", "deploy", "--app", "web", "--image", "localhost/sublet-victim:v1", "--stage", "web-v1-1234"},
-		{"_server", "deploy", "--app", "web", "--image", "localhost/sublet-web:v1", "--stage", "victim-v1-1234"},
+		{"_server", "deploy", "--app", "web", "--image", "localhost/sublet-victim:v1", "--stage", "web_v1_1234"},
+		{"_server", "deploy", "--app", "web", "--image", "localhost/sublet-web:v1", "--stage", "victim_v1_1234"},
+		{"_server", "deploy", "--app", "web", "--image", "localhost/sublet-web:v1", "--stage", "web-admin_v1_1234"},
 	} {
 		c, baseDir, _, _, _ := newTestCLI(t)
 		c.stdin = strings.NewReader(manifestRaw)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
@@ -77,10 +78,13 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		return nil
 	}
 
-	var authDomains []string
+	var (
+		authDomains []string
+		domChanged  bool
+	)
 	err := e.Store.WithExistingApp(app, teardown)
 	if err == nil {
-		authDomains, err = syncAppDomainsWithRetry(ctx, e.Store, app, "")
+		authDomains, domChanged, err = syncAppDomainsWithRetry(ctx, e.Store, app, "")
 	}
 	if err != nil {
 		if ev.ErrorStage == "" {
@@ -89,7 +93,9 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		return err
 	}
 
-	if e.OnDomainsChanged != nil {
+	// Suppress OnDomainsChanged if a concurrent redeploy superseded this plain rm
+	// (authDomains non-empty and unchanged by our sync).
+	if e.OnDomainsChanged != nil && (domChanged || len(authDomains) == 0) {
 		e.OnDomainsChanged(ctx, app, authDomains)
 	}
 	return nil
@@ -104,7 +110,7 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 func (e *Engine) removePurge(ctx context.Context, sd backend.SystemdTarget, app string, ev *telemetry.DeployEvent, fail func(string, error) error) error {
 	hasLocalState := false
 	lockErr := e.Store.WithAppLock(app, func(tx *state.AppTx, metaErr error) error {
-		hasLocal, probeErr := e.hasLocalAppStateLocked(sd, app, tx, metaErr)
+		hasLocal, probeErr := e.hasLocalAppStateLocked(ctx, sd, app, tx, metaErr)
 		if probeErr != nil {
 			return fail("state", probeErr)
 		}
@@ -166,24 +172,36 @@ func (e *Engine) removePurge(ctx context.Context, sd backend.SystemdTarget, app 
 
 // hasLocalAppStateLocked checks only local/runtime state (never .alloc.state) while
 // holding app.lock, preserving strict .alloc.lock -> app.lock ordering.
-func (e *Engine) hasLocalAppStateLocked(sd backend.SystemdTarget, app string, tx *state.AppTx, metaErr error) (bool, error) {
+func (e *Engine) hasLocalAppStateLocked(ctx context.Context, sd backend.SystemdTarget, app string, tx *state.AppTx, metaErr error) (bool, error) {
 	if tx != nil || (metaErr != nil && !errors.Is(metaErr, os.ErrNotExist)) {
 		return true, nil
 	}
-	if _, err := os.Stat(filepath.Join(e.Store.BaseDir(), "apps", app)); err == nil {
-		return true, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, err
+	if exists, err := e.Store.AppDirExists(app); err != nil || exists {
+		return exists, err
 	}
-	if units, err := quadlet.ListTargetUnits(sd, app); err != nil {
-		return false, err
-	} else if len(units) > 0 {
-		return true, nil
+	if units, err := quadlet.ListTargetUnits(sd, app); err != nil || len(units) > 0 {
+		return len(units) > 0, err
 	}
 	if e.Traefik != nil {
-		if _, exists, err := e.Traefik.ReadDomains(app); err != nil {
-			return false, err
-		} else if exists {
+		if _, exists, err := e.Traefik.ReadDomains(app); err != nil || exists {
+			return exists, err
+		}
+	}
+	if e.Telemetry != nil {
+		if exists, err := e.Telemetry.AppLogDirExists(app); err != nil || exists {
+			return exists, err
+		}
+	}
+	if e.Secrets != nil {
+		if exists, err := e.Secrets.HasAppSecrets(ctx, app); err == nil && exists {
+			return true, nil
+		}
+	}
+	if e.Backend != nil && e.Runner != nil {
+		cmdCtx, cancel := context.WithTimeout(ctx, defaultCmdTimeout)
+		res, err := e.Runner.Run(cmdCtx, e.Backend.ListAppContainersCmd(app))
+		cancel()
+		if err == nil && strings.TrimSpace(res.Stdout) != "" {
 			return true, nil
 		}
 	}

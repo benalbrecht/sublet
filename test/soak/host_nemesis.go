@@ -378,6 +378,10 @@ func nemesisKillRollback(ctx context.Context, env *soakEnv, prober *liveProber, 
 // crash) so `sublet-reconcile@` and `sublet-boot-converge` must repair the crashed state
 // without any follow-up recovery deploy.
 func nemesisKillDeployAndRestartUserManager(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, states map[string]*appTracker) {
+	st := states[app]
+	if st == nil {
+		return
+	}
 	env.metrics.NemesisKillSrv.Add(1)
 	prober.SetStrictHTTP(app, false)
 
@@ -386,7 +390,17 @@ func nemesisKillDeployAndRestartUserManager(ctx context.Context, env *soakEnv, p
 	if seq%2 == 0 {
 		img = env.fixtures.imageV1
 	}
-	raw := renderManifest(manifestOpts{App: app, Version: ver, Strategy: "blue-green", WithVolume: app == "soak-a"})
+	var addonImg string
+	if st.withAddon {
+		addonImg = env.fixtures.imageV1
+	}
+	raw := renderManifest(manifestOpts{
+		App:          app,
+		Version:      ver,
+		Strategy:     "blue-green",
+		WithVolume:   app == "soak-a",
+		WithAddonImg: addonImg,
+	})
 	delay := time.Duration(80+rng.IntN(450)) * time.Millisecond
 	env.logAction("nemesis: SIGKILL deploy %s after %s -> restart user@runtime.service", app, delay)
 
@@ -401,8 +415,11 @@ func nemesisKillDeployAndRestartUserManager(ctx context.Context, env *soakEnv, p
 		_ = cmd.Wait()
 	}
 
-	// Immediately restart user@<uid>.service so boot reconciliation repairs the crashed state.
+	// Reconcile tracker before restarting user@<uid>.service so addon/body checks match
+	// whichever release (pre-crash or newly committed) won the SaveMeta race.
+	reconcileAppTracker(ctx, env, app, st, "")
 	nemesisRestartRuntimeUserManager(ctx, env, prober, batch, states)
+	env.checkAppConsistency(ctx, batch, app)
 }
 
 // nemesisKillRm sends SIGKILL to an in-flight `sublet rm --purge-data` on a non-soak-a app

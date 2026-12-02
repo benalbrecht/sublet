@@ -60,13 +60,11 @@ func PromoteSourceStage(srcRoot, app, stageBase string) error {
 		}
 	}
 	tmpLink := ".link-" + app + "-" + strings.ToLower(rand.Text()[:8])
-	tmpPath := filepath.Join(srcRoot, tmpLink)
-	dstPath := filepath.Join(srcRoot, app)
-	if err := os.Symlink(stageBase, tmpPath); err != nil {
+	if err := root.Symlink(stageBase, tmpLink); err != nil {
 		return fmt.Errorf("create src symlink %q: %w", tmpLink, err)
 	}
-	if err := os.Rename(tmpPath, dstPath); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := root.Rename(tmpLink, app); err != nil {
+		_ = root.Remove(tmpLink)
 		return fmt.Errorf("promote src symlink %q -> %q: %w", app, stageBase, err)
 	}
 	return nil
@@ -76,7 +74,17 @@ func PromoteSourceStage(srcRoot, app, stageBase string) error {
 // by any `<app>` symlink in srcRoot, so cleanup and prune never create dangling symlinks.
 func ActiveSourceStageTargets(srcRoot string) map[string]struct{} {
 	active := map[string]struct{}{}
-	entries, err := os.ReadDir(srcRoot)
+	root, err := os.OpenRoot(srcRoot)
+	if err != nil {
+		return active
+	}
+	defer root.Close()
+	f, err := root.Open(".")
+	if err != nil {
+		return active
+	}
+	entries, err := f.ReadDir(-1)
+	_ = f.Close()
 	if err != nil {
 		return active
 	}
@@ -84,7 +92,7 @@ func ActiveSourceStageTargets(srcRoot string) map[string]struct{} {
 		if e.Type()&os.ModeSymlink == 0 {
 			continue
 		}
-		target, err := os.Readlink(filepath.Join(srcRoot, e.Name()))
+		target, err := root.Readlink(e.Name())
 		if err != nil {
 			continue
 		}
@@ -146,11 +154,21 @@ func StageName(app, tag string) (string, error) {
 	}
 	var nonce [4]byte
 	_, _ = rand.Read(nonce[:])
-	name := fmt.Sprintf("%s-%s-%s", app, tag, hex.EncodeToString(nonce[:]))
+	// Use `_` as separator because validate.AppName forbids `_`, making stage names
+	// strictly disjoint across apps (e.g. `web_*` can never match `web-admin_*`).
+	name := fmt.Sprintf("%s_%s_%s", app, tag, hex.EncodeToString(nonce[:]))
 	if err := ValidateStageName(name); err != nil {
 		return "", err
 	}
 	return name, nil
+}
+
+// StageBelongsToApp reports whether stageName is a valid stage artifact scoped strictly to app.
+func StageBelongsToApp(stageName, app string) bool {
+	if validate.AppName(app) != nil || ValidateStageName(stageName) != nil {
+		return false
+	}
+	return strings.HasPrefix(stageName, app+"_")
 }
 
 // ImageTag returns the canonical local OCI image tag "localhost/sublet-<app>:<tag>".
