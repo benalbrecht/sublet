@@ -333,6 +333,10 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 		if err == nil {
 			tc.Errorf("Deploy #%d with fault=%d unexpectedly succeeded: %+v", m.deploySeq, fault, res)
 		}
+		if strat == manifest.StrategyBlueGreen && prevDeployed && (fault == faultHealthcheck || fault == faultStartWeb) {
+			// Blue-green failure explicitly stops the candidate web slot (which is the inactive/stray slot).
+			st.strayOldWebActive = false
+		}
 		if strat == manifest.StrategyRecreate && prevDeployed && (fault == faultHealthcheck || fault == faultStartWeb || fault == faultReleaseHook) {
 			// Recreate stops all pre-existing app containers (including any stray inactive slot)
 			// before entering the faulted stage; auto-rollback restarts only the active release.
