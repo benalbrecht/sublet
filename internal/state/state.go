@@ -394,18 +394,48 @@ func defaultPortAvailable(port int) bool {
 }
 
 func (s *Store) allocateIDAndPortsLocked(st allocState) (id, portA, portB int, updated allocState, err error) {
+	usedIDs, usedPorts, err := s.collectUsedIDsAndPortsLocked()
+	if err != nil {
+		return 0, 0, 0, allocState{}, err
+	}
+
+	chosenID, err := pickNextAppID(st.NextID, usedIDs)
+	if err != nil {
+		return 0, 0, 0, allocState{}, err
+	}
+
+	portAvail := s.PortAvailable
+	if portAvail == nil {
+		portAvail = defaultPortAvailable
+	}
+	chosenPortA, err := pickNextPortPair(st.NextPort, usedPorts, portAvail)
+	if err != nil {
+		return 0, 0, 0, allocState{}, err
+	}
+
+	updated = st
+	updated.NextID = (chosenID % MaxAppID) + 1
+	nextPort := chosenPortA + 2
+	if nextPort > MaxAppPort-1 {
+		nextPort = MinAppPort
+	}
+	updated.NextPort = nextPort
+	return chosenID, chosenPortA, chosenPortA + 1, updated, nil
+}
+
+func (s *Store) collectUsedIDsAndPortsLocked() (usedIDs, usedPorts map[int]struct{}, err error) {
 	f, err := s.root.Open("apps")
 	if err != nil {
-		return 0, 0, 0, allocState{}, fmt.Errorf("open apps dir: %w", err)
+		return nil, nil, fmt.Errorf("open apps dir: %w", err)
 	}
 	defer f.Close()
 
 	entries, err := f.ReadDir(-1)
 	if err != nil {
-		return 0, 0, 0, allocState{}, fmt.Errorf("readdir apps: %w", err)
+		return nil, nil, fmt.Errorf("readdir apps: %w", err)
 	}
-	usedIDs := make(map[int]struct{}, len(entries))
-	usedPorts := make(map[int]struct{}, len(entries)*2)
+	usedIDs = make(map[int]struct{}, len(entries))
+	usedPorts = make(map[int]struct{}, len(entries)*2)
 	for _, e := range entries {
 		if !e.IsDir() || validate.AppName(e.Name()) != nil {
 			continue
@@ -415,7 +445,7 @@ func (s *Store) allocateIDAndPortsLocked(st allocState) (id, portA, portB int, u
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			return 0, 0, 0, allocState{}, fmt.Errorf("read meta for %q: %w", e.Name(), err)
+			return nil, nil, fmt.Errorf("read meta for %q: %w", e.Name(), err)
 		}
 		usedIDs[meta.ID] = struct{}{}
 		if meta.PortA > 0 {
@@ -425,36 +455,31 @@ func (s *Store) allocateIDAndPortsLocked(st allocState) (id, portA, portB int, u
 			usedPorts[meta.PortB] = struct{}{}
 		}
 	}
+	return usedIDs, usedPorts, nil
+}
 
-	// 1. Monotonic ID allocation with wraparound across [1, MaxAppID].
-	startID := st.NextID
+// pickNextAppID performs monotonic ID allocation with wraparound across [1, MaxAppID].
+func pickNextAppID(startID int, usedIDs map[int]struct{}) (int, error) {
 	if startID < 1 || startID > MaxAppID {
 		startID = 1
 	}
-	chosenID := 0
 	for i := range MaxAppID {
 		cand := ((startID - 1 + i) % MaxAppID) + 1
 		if _, exists := usedIDs[cand]; !exists {
-			chosenID = cand
-			break
+			return cand, nil
 		}
 	}
-	if chosenID == 0 {
-		return 0, 0, 0, allocState{}, fmt.Errorf("app ID pool exhausted (max %d concurrent apps)", MaxAppID)
-	}
+	return 0, fmt.Errorf("app ID pool exhausted (max %d concurrent apps)", MaxAppID)
+}
 
-	// 2. Decoupled even/odd port pair allocation across [MinAppPort, MaxAppPort] with
-	// live loopback bind-probe so ports occupied by foreign host services are skipped.
-	portAvail := s.PortAvailable
-	if portAvail == nil {
-		portAvail = defaultPortAvailable
-	}
+// pickNextPortPair performs decoupled even/odd port pair allocation across [MinAppPort, MaxAppPort]
+// with live loopback bind-probing so ports occupied by foreign host services are skipped.
+func pickNextPortPair(nextPort int, usedPorts map[int]struct{}, portAvail func(int) bool) (int, error) {
 	numPairs := (MaxAppPort - MinAppPort + 1) / 2
 	startPairIdx := 0
-	if st.NextPort >= MinAppPort && st.NextPort <= MaxAppPort-1 && st.NextPort%2 == 0 {
-		startPairIdx = (st.NextPort - MinAppPort) / 2
+	if nextPort >= MinAppPort && nextPort <= MaxAppPort-1 && nextPort%2 == 0 {
+		startPairIdx = (nextPort - MinAppPort) / 2
 	}
-	chosenPortA := 0
 	for i := range numPairs {
 		pairIdx := (startPairIdx + i) % numPairs
 		pA := MinAppPort + 2*pairIdx
@@ -468,21 +493,9 @@ func (s *Store) allocateIDAndPortsLocked(st allocState) (id, portA, portB int, u
 		if !portAvail(pA) || !portAvail(pB) {
 			continue
 		}
-		chosenPortA = pA
-		break
+		return pA, nil
 	}
-	if chosenPortA == 0 {
-		return 0, 0, 0, allocState{}, fmt.Errorf("no free loopback port pair available in %d..%d", MinAppPort, MaxAppPort)
-	}
-
-	updated = st
-	updated.NextID = (chosenID % MaxAppID) + 1
-	nextPort := chosenPortA + 2
-	if nextPort > MaxAppPort-1 {
-		nextPort = MinAppPort
-	}
-	updated.NextPort = nextPort
-	return chosenID, chosenPortA, chosenPortA + 1, updated, nil
+	return 0, fmt.Errorf("no free loopback port pair available in %d..%d", MinAppPort, MaxAppPort)
 }
 
 // LoadMeta reads apps/<app>/meta.toml through *os.Root.

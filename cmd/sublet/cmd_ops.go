@@ -50,26 +50,7 @@ func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
 		live = deploy.QueryLiveStatus(ctx, b.Systemd(), c.runner, apps)
 	}
 
-	var egCfg *egress.Config
-	if cfgPath := cmp.Or(c.egressConfigPath, egress.DefaultConfigPath); cfgPath != "" {
-		if loaded, egErr := egress.LoadConfig(cfgPath); egErr == nil {
-			egCfg = loaded
-		}
-	}
-	hasAnyEgress := false
-	egressByApp := make(map[string]string, len(apps))
-	if egCfg != nil {
-		for _, a := range apps {
-			if spec := egCfg.SpecForApp(a.App); spec != nil && len(spec.Services) > 0 {
-				hasAnyEgress = true
-				names := make([]string, 0, len(spec.Services))
-				for _, svc := range spec.Services {
-					names = append(names, svc.Name)
-				}
-				egressByApp[a.App] = strings.Join(names, ",")
-			}
-		}
-	}
+	egressByApp, hasAnyEgress := loadStatusEgressMap(c, apps)
 
 	if hasAnyEgress {
 		fmt.Fprintf(c.stdout, "%-20s %-6s %-11s %-24s %-8s %-10s %-18s %s\n", "APP", "ID", "DESIRED", "LIVE", "SLOT", "PORT", "EGRESS", "IMAGE")
@@ -77,13 +58,7 @@ func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
 		fmt.Fprintf(c.stdout, "%-20s %-6s %-11s %-24s %-8s %-10s %s\n", "APP", "ID", "DESIRED", "LIVE", "SLOT", "PORT", "IMAGE")
 	}
 	for _, a := range apps {
-		liveStr := "unknown"
-		if ls, ok := live[a.App]; ok && ls.Display != "" {
-			liveStr = ls.Display
-			if ls.Drifted {
-				liveStr += " !"
-			}
-		}
+		liveStr := formatLiveStatus(live, a.App)
 		if hasAnyEgress {
 			fmt.Fprintf(c.stdout, "%-20s %-6d %-11s %-24s %-8s %-10d %-18s %s\n",
 				a.App, a.ID, a.EffectiveStatus(), liveStr, a.ActiveSlot, a.ActivePort(), cmp.Or(egressByApp[a.App], "-"), cmp.Or(a.ActiveImage, "-"))
@@ -93,6 +68,41 @@ func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
 		}
 	}
 	return nil
+}
+
+func loadStatusEgressMap(c *cli, apps []*state.Meta) (map[string]string, bool) {
+	cfgPath := cmp.Or(c.egressConfigPath, egress.DefaultConfigPath)
+	if cfgPath == "" {
+		return nil, false
+	}
+	egCfg, err := egress.LoadConfig(cfgPath)
+	if err != nil {
+		return nil, false
+	}
+	egressByApp := make(map[string]string, len(apps))
+	for _, a := range apps {
+		spec := egCfg.SpecForApp(a.App)
+		if spec == nil || len(spec.Services) == 0 {
+			continue
+		}
+		names := make([]string, 0, len(spec.Services))
+		for _, svc := range spec.Services {
+			names = append(names, svc.Name)
+		}
+		egressByApp[a.App] = strings.Join(names, ",")
+	}
+	return egressByApp, len(egressByApp) > 0
+}
+
+func formatLiveStatus(live map[string]deploy.LiveStatus, app string) string {
+	ls, ok := live[app]
+	if !ok || ls.Display == "" {
+		return "unknown"
+	}
+	if ls.Drifted {
+		return ls.Display + " !"
+	}
+	return ls.Display
 }
 
 type maintenanceCmd struct {

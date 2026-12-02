@@ -53,14 +53,7 @@ func ParseUnitFile(filename string) (UnitMeta, bool) {
 	if !ok || validate.AppName(app) != nil {
 		return UnitMeta{}, false
 	}
-	var ext string
-	for _, candidate := range []string{".container", ".network", ".timer", ".service"} {
-		if base, cut := strings.CutSuffix(tail, candidate); cut {
-			tail = base
-			ext = candidate
-			break
-		}
-	}
+	tail, ext := stripUnitExt(tail)
 	if ext == "" {
 		return UnitMeta{}, false
 	}
@@ -72,33 +65,43 @@ func ParseUnitFile(filename string) (UnitMeta, bool) {
 		return UnitMeta{App: app, Role: "net", Ext: ext}, true
 	case tail == "egress" && (ext == ".container" || ext == ".service"):
 		return UnitMeta{App: app, Role: "egress", Ext: ext}, true
-	case strings.HasPrefix(tail, "web-"):
-		slot := state.Slot(strings.TrimPrefix(tail, "web-"))
-		if !slot.Valid() || (ext != ".container" && ext != ".service") {
+	default:
+		return parseNamedUnitRole(app, tail, ext)
+	}
+}
+
+func stripUnitExt(tail string) (string, string) {
+	for _, candidate := range []string{".container", ".network", ".timer", ".service"} {
+		if base, ok := strings.CutSuffix(tail, candidate); ok {
+			return base, candidate
+		}
+	}
+	return tail, ""
+}
+
+func parseNamedUnitRole(app, tail, ext string) (UnitMeta, bool) {
+	role, name, ok := strings.Cut(tail, "-")
+	if !ok {
+		return UnitMeta{}, false
+	}
+	isContainerOrService := ext == ".container" || ext == ".service"
+	switch role {
+	case "web":
+		if !state.Slot(name).Valid() || !isContainerOrService {
 			return UnitMeta{}, false
 		}
-		return UnitMeta{App: app, Role: "web", Name: string(slot), Ext: ext}, true
-	case strings.HasPrefix(tail, "addon-"):
-		name := strings.TrimPrefix(tail, "addon-")
-		if validate.ServiceName(name) != nil || (ext != ".container" && ext != ".service") {
+	case "addon", "worker":
+		if validate.ServiceName(name) != nil || !isContainerOrService {
 			return UnitMeta{}, false
 		}
-		return UnitMeta{App: app, Role: "addon", Name: name, Ext: ext}, true
-	case strings.HasPrefix(tail, "worker-"):
-		name := strings.TrimPrefix(tail, "worker-")
-		if validate.ServiceName(name) != nil || (ext != ".container" && ext != ".service") {
+	case "cron":
+		if validate.ServiceName(name) != nil || (!isContainerOrService && ext != ".timer") {
 			return UnitMeta{}, false
 		}
-		return UnitMeta{App: app, Role: "worker", Name: name, Ext: ext}, true
-	case strings.HasPrefix(tail, "cron-"):
-		name := strings.TrimPrefix(tail, "cron-")
-		if validate.ServiceName(name) != nil || (ext != ".container" && ext != ".timer" && ext != ".service") {
-			return UnitMeta{}, false
-		}
-		return UnitMeta{App: app, Role: "cron", Name: name, Ext: ext}, true
 	default:
 		return UnitMeta{}, false
 	}
+	return UnitMeta{App: app, Role: role, Name: name, Ext: ext}, true
 }
 
 // BelongsToApp reports whether filename is a valid Sublet unit belonging strictly to app.

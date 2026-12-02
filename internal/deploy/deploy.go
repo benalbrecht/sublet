@@ -799,43 +799,7 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 		return cause
 
 	case p.m.EffectiveAutoRollback():
-		webFile := quadlet.WebUnitFile(p.m.App, p.targetSlot)
-		_, _ = e.stopUnitFilesOrdered(ctx, p.sd, []string{webFile}, defaultCmdTimeout)
-		if err := e.restoreUnitSnapshot(ctx, p); err != nil {
-			return fmt.Errorf("%w (auto-rollback restore units failed: %w)", cause, err)
-		}
-		if p.prior == priorRunning {
-			svc := quadlet.WebServiceName(p.m.App, p.targetSlot)
-			if err := e.resetAndStart(ctx, p.sd, "restart", svc); err != nil {
-				return fmt.Errorf("%w (auto-rollback start previous slot failed: %w)", cause, err)
-			}
-			prevHealthPath := p.m.Web.Healthcheck
-			prevTimeout := p.m.DeployTimeoutDuration()
-			if prevRaw, loadErr := tx.LoadManifest(); loadErr == nil {
-				if prevM, parseErr := manifest.Parse(prevRaw); parseErr == nil {
-					prevHealthPath = prevM.Web.Healthcheck
-					prevTimeout = prevM.DeployTimeoutDuration()
-				}
-			}
-			if _, err := e.waitCandidateReady(ctx, p.sd, svc, p.targetPort, prevHealthPath, prevTimeout); err != nil {
-				return fmt.Errorf("%w (auto-rollback previous slot healthcheck failed: %w)", cause, err)
-			}
-			prevWorkers, prevCrons := workerAndCronNamesFromUnits(p.prevUnits)
-			if err := e.startWorkersAndCron(ctx, p.sd, p.m.App, prevWorkers, prevCrons, "restart"); err != nil {
-				return fmt.Errorf("%w (auto-rollback restore workers/cron failed: %w)", cause, err)
-			}
-			if len(p.prevRoute) > 0 {
-				if err := e.Traefik.WriteRaw(p.m.App, p.prevRoute); err != nil {
-					return fmt.Errorf("%w (auto-rollback restore traefik route failed: %w)", cause, err)
-				}
-			}
-		} else {
-			_ = e.Traefik.RemoveApp(p.m.App)
-		}
-		if p.releaseHookRan {
-			return fmt.Errorf("%w (auto-rolled back to previous release; note: deploy.release already executed)", cause)
-		}
-		return fmt.Errorf("%w (auto-rolled back to previous release)", cause)
+		return e.autoRollbackRecreate(ctx, tx, p, cause)
 
 	default:
 		// auto_rollback = false: enforce the full StatusFailed invariant via disk-only teardownRuntime
@@ -848,6 +812,55 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 		}
 		return fmt.Errorf("%w (auto_rollback=false: app marked failed, all units stopped, and route removed; fix and redeploy or run `sublet rollback`)", cause)
 	}
+}
+
+func (e *Engine) autoRollbackRecreate(ctx context.Context, tx *state.AppTx, p *deployPlan, cause error) error {
+	webFile := quadlet.WebUnitFile(p.m.App, p.targetSlot)
+	_, _ = e.stopUnitFilesOrdered(ctx, p.sd, []string{webFile}, defaultCmdTimeout)
+	if err := e.restoreUnitSnapshot(ctx, p); err != nil {
+		return fmt.Errorf("%w (auto-rollback restore units failed: %w)", cause, err)
+	}
+	if p.prior == priorRunning {
+		if err := e.restartPriorRecreateUnits(ctx, tx, p, cause); err != nil {
+			return err
+		}
+	} else {
+		_ = e.Traefik.RemoveApp(p.m.App)
+	}
+	if p.releaseHookRan {
+		return fmt.Errorf("%w (auto-rolled back to previous release; note: deploy.release already executed)", cause)
+	}
+	return fmt.Errorf("%w (auto-rolled back to previous release)", cause)
+}
+
+func (e *Engine) restartPriorRecreateUnits(ctx context.Context, tx *state.AppTx, p *deployPlan, cause error) error {
+	svc := quadlet.WebServiceName(p.m.App, p.targetSlot)
+	if err := e.resetAndStart(ctx, p.sd, "restart", svc); err != nil {
+		return fmt.Errorf("%w (auto-rollback start previous slot failed: %w)", cause, err)
+	}
+	prevHealthPath, prevTimeout := prevHealthcheckConfig(tx, p.m)
+	if _, err := e.waitCandidateReady(ctx, p.sd, svc, p.targetPort, prevHealthPath, prevTimeout); err != nil {
+		return fmt.Errorf("%w (auto-rollback previous slot healthcheck failed: %w)", cause, err)
+	}
+	prevWorkers, prevCrons := workerAndCronNamesFromUnits(p.prevUnits)
+	if err := e.startWorkersAndCron(ctx, p.sd, p.m.App, prevWorkers, prevCrons, "restart"); err != nil {
+		return fmt.Errorf("%w (auto-rollback restore workers/cron failed: %w)", cause, err)
+	}
+	if len(p.prevRoute) > 0 {
+		if err := e.Traefik.WriteRaw(p.m.App, p.prevRoute); err != nil {
+			return fmt.Errorf("%w (auto-rollback restore traefik route failed: %w)", cause, err)
+		}
+	}
+	return nil
+}
+
+func prevHealthcheckConfig(tx *state.AppTx, fallback *manifest.Manifest) (string, time.Duration) {
+	if prevRaw, loadErr := tx.LoadManifest(); loadErr == nil {
+		if prevM, parseErr := manifest.Parse(prevRaw); parseErr == nil {
+			return prevM.Web.Healthcheck, prevM.DeployTimeoutDuration()
+		}
+	}
+	return fallback.Web.Healthcheck, fallback.DeployTimeoutDuration()
 }
 
 func cloneMeta(m *state.Meta) *state.Meta {

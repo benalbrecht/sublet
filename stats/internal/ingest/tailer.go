@@ -196,44 +196,7 @@ func (t *Tailer) readBoundedLines(path string) ([]string, store.TailOffset, bool
 
 	// Rotation detected: drain unread tail of <path>.1 while its inode still matches prev.Inode.
 	if prev.Inode != 0 && prev.Inode != curInode {
-		var lines []string
-		budget := int64(maxTailBytesPerFileRun)
-
-		rotatedPath := path + ".1"
-		if rotFI, err := os.Stat(rotatedPath); err == nil {
-			if rotStat, ok := rotFI.Sys().(*syscall.Stat_t); ok && rotStat.Ino == prev.Inode && rotFI.Size() > prev.Offset {
-				rotLines, newRotOffset, rotBytesRead, readErr := readFileChunk(rotatedPath, prev.Offset, budget)
-				if readErr == nil {
-					lines = append(lines, rotLines...)
-					if rotBytesRead >= budget {
-						// Still hitting the per-run byte cap on <path>.1: keep cursor on prev.Inode
-						// so the next poll drains the remainder without skipping or duplicating.
-						return lines, store.TailOffset{
-							Path:   path,
-							Inode:  prev.Inode,
-							Offset: newRotOffset,
-						}, true
-					}
-					// Finished draining <path>.1 (reached EOF or an immutable trailing partial line
-					// without '\n'): transition to the new inode at offset 0 with remaining budget.
-					budget -= rotBytesRead
-				}
-			}
-		}
-
-		var newCurOffset int64
-		if curSize > 0 && budget > 0 {
-			curLines, off, _, readErr := readFileChunk(path, 0, budget)
-			if readErr == nil {
-				lines = append(lines, curLines...)
-				newCurOffset = off
-			}
-		}
-		return lines, store.TailOffset{
-			Path:   path,
-			Inode:  curInode,
-			Offset: newCurOffset,
-		}, true
+		return readRotatedLines(path, prev, curInode, curSize)
 	}
 
 	offset := prev.Offset
@@ -257,6 +220,56 @@ func (t *Tailer) readBoundedLines(path string) ([]string, store.TailOffset, bool
 		return nil, store.TailOffset{}, false
 	}
 	return lines, store.TailOffset{Path: path, Inode: curInode, Offset: newOffset}, true
+}
+
+func readRotatedLines(path string, prev store.TailOffset, curInode uint64, curSize int64) ([]string, store.TailOffset, bool) {
+	var lines []string
+	budget := int64(maxTailBytesPerFileRun)
+
+	if rotLines, newRotOffset, rotBytesRead, ok := drainRotatedPredecessor(path+".1", prev, budget); ok {
+		lines = append(lines, rotLines...)
+		if rotBytesRead >= budget {
+			// Still hitting the per-run byte cap on <path>.1: keep cursor on prev.Inode
+			// so the next poll drains the remainder without skipping or duplicating.
+			return lines, store.TailOffset{
+				Path:   path,
+				Inode:  prev.Inode,
+				Offset: newRotOffset,
+			}, true
+		}
+		// Finished draining <path>.1 (reached EOF or an immutable trailing partial line
+		// without '\n'): transition to the new inode at offset 0 with remaining budget.
+		budget -= rotBytesRead
+	}
+
+	var newCurOffset int64
+	if curSize > 0 && budget > 0 {
+		if curLines, off, _, readErr := readFileChunk(path, 0, budget); readErr == nil {
+			lines = append(lines, curLines...)
+			newCurOffset = off
+		}
+	}
+	return lines, store.TailOffset{
+		Path:   path,
+		Inode:  curInode,
+		Offset: newCurOffset,
+	}, true
+}
+
+func drainRotatedPredecessor(rotatedPath string, prev store.TailOffset, budget int64) (lines []string, newOffset, bytesRead int64, ok bool) {
+	rotFI, err := os.Stat(rotatedPath)
+	if err != nil {
+		return nil, 0, 0, false
+	}
+	rotStat, statOK := rotFI.Sys().(*syscall.Stat_t)
+	if !statOK || rotStat.Ino != prev.Inode || rotFI.Size() <= prev.Offset {
+		return nil, 0, 0, false
+	}
+	lines, newOffset, bytesRead, err = readFileChunk(rotatedPath, prev.Offset, budget)
+	if err != nil {
+		return nil, 0, 0, false
+	}
+	return lines, newOffset, bytesRead, true
 }
 
 func readFileChunk(path string, offset, maxBytes int64) (lines []string, newOffset, bytesRead int64, err error) {
