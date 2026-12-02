@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"os"
@@ -647,5 +648,95 @@ func TestConvergeOneUnitFallsThroughToRestartOnExitedContainer(t *testing.T) {
 	}
 	if !sawStart || !sawRestart {
 		t.Fatalf("expected start followed by restart fallback when container exited after start, cmds=%v", fr.cmds)
+	}
+}
+
+func TestReconcilePrunesUncommittedWebSlotForStoppedApp(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	eng.Store.RouteDomains = eng.Traefik.ReadDomains
+
+	manifestRaw := []byte("app = \"stoppedapp\"\ndomains = [\"stoppedapp.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-stoppedapp:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("initial deploy: %v", err)
+	}
+	if err := eng.Stop(t.Context(), "stoppedapp"); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+
+	sd := eng.Backend.Systemd()
+	blueFile := quadlet.WebUnitFile("stoppedapp", state.SlotBlue)
+	greenFile := quadlet.WebUnitFile("stoppedapp", state.SlotGreen)
+	greenPath := filepath.Join(sd.UnitDir, greenFile)
+
+	// Simulate SIGKILL mid-blue-green deploy onto a stopped app: uncommitted green unit left on disk.
+	if err := os.WriteFile(greenPath, []byte("[Unit]\nDescription=orphan green\n[Install]\nWantedBy=default.target\n"), 0o600); err != nil {
+		t.Fatalf("write orphan green unit: %v", err)
+	}
+
+	if err := eng.ReconcilePrestart(t.Context(), "stoppedapp"); err != nil {
+		t.Fatalf("ReconcilePrestart: %v", err)
+	}
+	if _, err := os.Stat(greenPath); !os.IsNotExist(err) {
+		t.Fatalf("expected ReconcilePrestart to prune uncommitted %s, stat err=%v", greenFile, err)
+	}
+	if _, err := os.Stat(filepath.Join(sd.UnitDir, blueFile)); err != nil {
+		t.Fatalf("expected committed %s to remain on disk: %v", blueFile, err)
+	}
+
+	// Re-inject uncommitted green unit and verify ReconcileConverge also prunes it.
+	if err := os.WriteFile(greenPath, []byte("[Unit]\nDescription=orphan green\n"), 0o600); err != nil {
+		t.Fatalf("re-write orphan green unit: %v", err)
+	}
+	if err := eng.ReconcileConverge(t.Context()); err != nil {
+		t.Fatalf("ReconcileConverge: %v", err)
+	}
+	if _, err := os.Stat(greenPath); !os.IsNotExist(err) {
+		t.Fatalf("expected ReconcileConverge to prune uncommitted %s, stat err=%v", greenFile, err)
+	}
+}
+
+func TestReconcileConvergeHealsMissingUIDMapEntry(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+
+	var wantOffset int
+	if err := eng.Store.WithEnsuredApp("orphan-alloc", func(id int) int { return (id-1)*65536 + 1 }, func(tx *state.AppTx) error {
+		wantOffset = tx.Meta().UIDOffset
+		return nil
+	}); err != nil {
+		t.Fatalf("WithEnsuredApp: %v", err)
+	}
+
+	// Simulate SIGKILL between saveMetaUnlocked and writeUIDMapLocked: uidmap.json lacks orphan-alloc.
+	uidMapPath := filepath.Join(eng.Store.BaseDir(), "egress", "uidmap.json")
+	if err := os.WriteFile(uidMapPath, []byte(`{"generation":1,"apps":{}}`), 0o640); err != nil {
+		t.Fatalf("overwrite stale uidmap.json: %v", err)
+	}
+
+	if err := eng.ReconcileConverge(t.Context()); err != nil {
+		t.Fatalf("ReconcileConverge: %v", err)
+	}
+
+	raw, err := os.ReadFile(uidMapPath)
+	if err != nil {
+		t.Fatalf("read uidmap.json: %v", err)
+	}
+	var got struct {
+		Apps map[string]int `json:"apps"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal uidmap.json: %v", err)
+	}
+	if got.Apps["orphan-alloc"] != wantOffset {
+		t.Fatalf("uidmap.json for orphan-alloc = %d, want %d (raw=%s)", got.Apps["orphan-alloc"], wantOffset, raw)
 	}
 }
