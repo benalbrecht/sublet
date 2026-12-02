@@ -49,11 +49,11 @@ command = "work --v2"
 	if err != nil {
 		t.Fatalf("v1 deploy: %v", err)
 	}
-	v1WebBytes, err := quadlet.ReadUnit(unitDir, quadlet.WebUnitFile("demo", res1.ActiveSlot))
+	v1WebBytes, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), quadlet.WebUnitFile("demo", res1.ActiveSlot))
 	if err != nil {
 		t.Fatal(err)
 	}
-	v1WorkerBytes, err := quadlet.ReadUnit(unitDir, quadlet.WorkerUnitFile("demo", "jobs"))
+	v1WorkerBytes, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), quadlet.WorkerUnitFile("demo", "jobs"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ command = "work --v2"
 	// - old web-blue still on disk WITH [Install]
 	// - new web-green on disk WITHOUT [Install]
 	// - worker-jobs still on v1 unit content
-	if err := quadlet.WriteUnits(unitDir, "demo", map[string]string{
+	if err := quadlet.WriteTargetUnits(eng.Backend.Systemd(), "demo", map[string]string{
 		quadlet.WebUnitFile("demo", state.SlotBlue): string(v1WebBytes),
 		quadlet.WorkerUnitFile("demo", "jobs"):      string(v1WorkerBytes),
 	}); err != nil {
@@ -90,7 +90,7 @@ command = "work --v2"
 	}
 
 	// Active web-green must be restored with [Install] and v2 image.
-	gotGreen, err := quadlet.ReadUnit(unitDir, quadlet.WebUnitFile("demo", state.SlotGreen))
+	gotGreen, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), quadlet.WebUnitFile("demo", state.SlotGreen))
 	if err != nil {
 		t.Fatalf("read web-green after prestart: %v", err)
 	}
@@ -98,7 +98,7 @@ command = "work --v2"
 		t.Fatalf("web-green not restored to v2 + [Install]:\n%s", gotGreen)
 	}
 	// Worker must be restored to v2 (not stale v1).
-	gotWorker, err := quadlet.ReadUnit(unitDir, quadlet.WorkerUnitFile("demo", "jobs"))
+	gotWorker, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), quadlet.WorkerUnitFile("demo", "jobs"))
 	if err != nil {
 		t.Fatalf("read worker after prestart: %v", err)
 	}
@@ -106,7 +106,7 @@ command = "work --v2"
 		t.Fatalf("worker not restored to v2:\n%s", gotWorker)
 	}
 	// Obsolete web-blue must be removed from disk and canceled with stop --no-block.
-	if _, err := quadlet.ReadUnit(unitDir, quadlet.WebUnitFile("demo", state.SlotBlue)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), quadlet.WebUnitFile("demo", state.SlotBlue)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected obsolete web-blue removed, got err=%v", err)
 	}
 	sawCancelBlue := false
@@ -187,7 +187,6 @@ func TestReconcileRestoresInterruptedRecreateWithoutRunningReleaseHook(t *testin
 		return httpResp(http.StatusOK), nil
 	})
 	eng.Store.RouteDomains = eng.Traefik.ReadDomains
-	unitDir := eng.Backend.Systemd().UnitDir
 
 	v1Manifest := []byte(`
 app = "demo"
@@ -210,7 +209,7 @@ healthcheck = "/healthz"
 	// Simulate crash in verifyRecreateCandidate after overwriting web-blue with candidate v2
 	// and OmitWebAutostart=true, BEFORE SaveMeta.
 	corruptCandidate := "[Unit]\nDescription=cand\n[Container]\nImage=localhost/sublet-demo:v2\n"
-	if err := quadlet.WriteUnits(unitDir, "demo", map[string]string{
+	if err := quadlet.WriteTargetUnits(eng.Backend.Systemd(), "demo", map[string]string{
 		quadlet.WebUnitFile("demo", state.SlotBlue): corruptCandidate,
 	}); err != nil {
 		t.Fatal(err)
@@ -224,7 +223,7 @@ healthcheck = "/healthz"
 		t.Fatalf("ReconcileConverge: %v", err)
 	}
 
-	gotWeb, err := quadlet.ReadUnit(unitDir, quadlet.WebUnitFile("demo", state.SlotBlue))
+	gotWeb, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), quadlet.WebUnitFile("demo", state.SlotBlue))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +248,6 @@ func TestReconcilePreservesDeployedSecrets(t *testing.T) {
 		return httpResp(http.StatusOK), nil
 	})
 	eng.Store.RouteDomains = eng.Traefik.ReadDomains
-	unitDir := eng.Backend.Systemd().UnitDir
 
 	// Seed secret v1 before deploy.
 	if err := eng.Store.WithEnsuredApp("demo", eng.Backend.UIDOffsetForApp, func(tx *state.AppTx) error {
@@ -281,7 +279,7 @@ func TestReconcilePreservesDeployedSecrets(t *testing.T) {
 		t.Fatalf("ReconcilePrestart: %v", err)
 	}
 	for _, f := range []string{quadlet.WebUnitFile("demo", res.ActiveSlot), quadlet.WorkerUnitFile("demo", "jobs")} {
-		raw, err := quadlet.ReadUnit(unitDir, f)
+		raw, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), f)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -407,7 +405,7 @@ func TestReconcileSiblingIsolationAndBrandNewAppPrestart(t *testing.T) {
 		t.Fatal("expected ReconcileConverge to report errors for broken siblings")
 	}
 	// Healthy sibling must still have been repaired with [Install].
-	gotHealthy, readErr := quadlet.ReadUnit(unitDir, quadlet.WebUnitFile("healthy", state.SlotBlue))
+	gotHealthy, readErr := quadlet.ReadTargetUnit(eng.Backend.Systemd(), quadlet.WebUnitFile("healthy", state.SlotBlue))
 	if readErr != nil {
 		t.Fatal(readErr)
 	}
@@ -471,7 +469,6 @@ func TestReconcileConvergeRetryReplacesActiveStaleWorker(t *testing.T) {
 		return httpResp(http.StatusOK), nil
 	})
 	eng.Store.RouteDomains = eng.Traefik.ReadDomains
-	unitDir := eng.Backend.Systemd().UnitDir
 
 	v1Manifest := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[deploy]\ndeploy_timeout = \"1s\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v1\"\n")
 	v2Manifest := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[deploy]\ndeploy_timeout = \"1s\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v2\"\n")
@@ -479,7 +476,7 @@ func TestReconcileConvergeRetryReplacesActiveStaleWorker(t *testing.T) {
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v1Manifest, Image: "localhost/sublet-demo:v1", LocalImage: true}); err != nil {
 		t.Fatalf("v1 deploy: %v", err)
 	}
-	v1WorkerUnit, err := quadlet.ReadUnit(unitDir, quadlet.WorkerUnitFile("demo", "jobs"))
+	v1WorkerUnit, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), quadlet.WorkerUnitFile("demo", "jobs"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +485,7 @@ func TestReconcileConvergeRetryReplacesActiveStaleWorker(t *testing.T) {
 	}
 
 	// Simulate stale worker v1 on disk AND actively running v1 in systemd/Podman.
-	if err := quadlet.WriteUnits(unitDir, "demo", map[string]string{
+	if err := quadlet.WriteTargetUnits(eng.Backend.Systemd(), "demo", map[string]string{
 		quadlet.WorkerUnitFile("demo", "jobs"): string(v1WorkerUnit),
 	}); err != nil {
 		t.Fatal(err)
@@ -502,7 +499,7 @@ func TestReconcileConvergeRetryReplacesActiveStaleWorker(t *testing.T) {
 		}
 		joined := strings.Join(cmd.Args, " ")
 		if strings.Contains(joined, "restart app_demo_worker-jobs.service") {
-			raw, _ := quadlet.ReadUnit(unitDir, quadlet.WorkerUnitFile("demo", "jobs"))
+			raw, _ := quadlet.ReadTargetUnit(eng.Backend.Systemd(), quadlet.WorkerUnitFile("demo", "jobs"))
 			if strings.Contains(string(raw), "--v2") {
 				runningWorkerVersion = "v2"
 			} else {

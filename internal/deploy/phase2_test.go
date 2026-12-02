@@ -21,7 +21,7 @@ import (
 
 func TestPhase2FailedBlueGreenDrainPreservesUnitStripsInstallProtectsSecretsAndWarns(t *testing.T) {
 	fr := &fakeRunner{secrets: map[string]struct{}{}}
-	eng, unitDir, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
 		return httpResp(http.StatusOK), nil
 	})
 
@@ -108,14 +108,14 @@ command = "cleanup"
 	}
 
 	// Old blue web unit MUST remain on disk WITHOUT [Install], while active green HAS [Install].
-	oldWebRaw, err := quadlet.ReadUnit(unitDir, "app_demo_web-blue.container")
+	oldWebRaw, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), "app_demo_web-blue.container")
 	if err != nil {
 		t.Fatalf("expected surviving app_demo_web-blue.container on disk: %v", err)
 	}
 	if strings.Contains(string(oldWebRaw), "[Install]") || strings.Contains(string(oldWebRaw), "WantedBy=default.target") {
 		t.Fatalf("old web-blue unit still has [Install] after SaveMeta:\n%s", oldWebRaw)
 	}
-	newWebRaw, err := quadlet.ReadUnit(unitDir, "app_demo_web-green.container")
+	newWebRaw, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), "app_demo_web-green.container")
 	if err != nil {
 		t.Fatalf("read active web-green unit: %v", err)
 	}
@@ -124,7 +124,7 @@ command = "cleanup"
 	}
 
 	// Workers and cron MUST still have converged to v2 best-effort!
-	workerRaw, err := quadlet.ReadUnit(unitDir, "app_demo_worker-jobs.container")
+	workerRaw, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), "app_demo_worker-jobs.container")
 	if err != nil || !strings.Contains(string(workerRaw), "Image=localhost/sublet-demo:v2") {
 		t.Fatalf("worker did not converge to v2: err=%v\n%s", err, workerRaw)
 	}
@@ -190,7 +190,7 @@ command = "cleanup"
 func TestPhase2AddonDiffRestartAndSymmetricRollback(t *testing.T) {
 	healthy := true
 	fr := &fakeRunner{}
-	eng, unitDir, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
 		if healthy {
 			return httpResp(http.StatusOK), nil
 		}
@@ -255,7 +255,7 @@ image = "docker.io/library/redis:7.4-alpine"
 	if addonRestarts != 2 {
 		t.Fatalf("expected 2 restarts of modified addon redis (stage + rollback), got %d; cmds=%v", addonRestarts, fr.cmds)
 	}
-	addonRaw, err := quadlet.ReadUnit(unitDir, "app_shop_addon-redis.container")
+	addonRaw, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), "app_shop_addon-redis.container")
 	if err != nil || !strings.Contains(string(addonRaw), "Image=docker.io/library/redis:7-alpine") {
 		t.Fatalf("expected addon unit restored to redis:7-alpine; err=%v\n%s", err, addonRaw)
 	}
@@ -625,7 +625,7 @@ func TestPhase2SaveMetaFailureRollsBackBlueGreenAndRecreate(t *testing.T) {
 		t.Run(strat, func(t *testing.T) {
 			fr := &fakeRunner{}
 			var onV2Health func()
-			eng, unitDir, traefikDir := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+			eng, _, traefikDir := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
 				if onV2Health != nil {
 					onV2Health()
 				}
@@ -648,7 +648,7 @@ healthcheck = "/healthz"
 			if err != nil {
 				t.Fatal(err)
 			}
-			v1Web, err := quadlet.ReadUnit(unitDir, "app_meta_web-blue.container")
+			v1Web, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), "app_meta_web-blue.container")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -688,7 +688,7 @@ healthcheck = "/healthz"
 			if string(gotRoute) != string(v1Route) {
 				t.Fatalf("Traefik route was not rolled back on SaveMeta failure:\nwant:\n%s\ngot:\n%s", v1Route, gotRoute)
 			}
-			gotWeb, err := quadlet.ReadUnit(unitDir, "app_meta_web-blue.container")
+			gotWeb, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), "app_meta_web-blue.container")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -708,7 +708,7 @@ healthcheck = "/healthz"
 
 func TestPhase2RemoveStopFailureAbortsAndClearsDomains(t *testing.T) {
 	fr := &fakeRunner{}
-	eng, unitDir, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
 		return httpResp(http.StatusOK), nil
 	})
 
@@ -755,7 +755,7 @@ healthcheck = "/healthz"
 	if meta.EffectiveStatus() != state.StatusPurging {
 		t.Fatalf("expected StatusPurging, got %s", meta.EffectiveStatus())
 	}
-	if _, err := quadlet.ReadUnit(unitDir, "app_other_web-blue.container"); err != nil {
+	if _, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), "app_other_web-blue.container"); err != nil {
 		t.Fatalf("expected unit file preserved when stop aborted purge: %v", err)
 	}
 

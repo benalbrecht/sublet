@@ -111,7 +111,7 @@ func TestHegelQuadletTopologyAndAutostartInvariants(t *testing.T) {
 		if err != nil {
 			ht.Fatalf("RenderApp(full) failed: %v", err)
 		}
-		quadlets, _ := SplitUnits(fullUnits)
+		quadlets, _ := splitUnits(fullUnits)
 		orphanFile := WebUnitFile(app, activeSlot.Other())
 		if hasOrphanSlot {
 			orphanOpts := opts
@@ -125,8 +125,8 @@ func TestHegelQuadletTopologyAndAutostartInvariants(t *testing.T) {
 		}
 
 		unitDir := t.TempDir()
-		if err := WriteUnits(unitDir, app, quadlets); err != nil {
-			ht.Fatalf("WriteUnits: %v", err)
+		if err := writeUnits(unitDir, app, quadlets); err != nil {
+			ht.Fatalf("writeUnits: %v", err)
 		}
 		if _, err := DisableAppAutostart(unitDir, app); err != nil {
 			ht.Fatalf("DisableAppAutostart: %v", err)
@@ -138,9 +138,9 @@ func TestHegelQuadletTopologyAndAutostartInvariants(t *testing.T) {
 			if !strings.HasSuffix(name, ".container") {
 				continue
 			}
-			raw, err := ReadUnit(unitDir, name)
+			raw, err := readUnit(unitDir, name)
 			if err != nil {
-				ht.Fatalf("ReadUnit(%s): %v", name, err)
+				ht.Fatalf("readUnit(%s): %v", name, err)
 			}
 			if strings.Contains(string(raw), "[Install]") {
 				ht.Fatalf("%s still has [Install] after DisableAppAutostart", name)
@@ -154,9 +154,9 @@ func TestHegelQuadletTopologyAndAutostartInvariants(t *testing.T) {
 			if !strings.HasSuffix(name, ".container") {
 				continue
 			}
-			raw, err := ReadUnit(unitDir, name)
+			raw, err := readUnit(unitDir, name)
 			if err != nil {
-				ht.Fatalf("ReadUnit(%s): %v", name, err)
+				ht.Fatalf("readUnit(%s): %v", name, err)
 			}
 			u, _ := ParseUnitFile(name)
 			if name == orphanFile || u.Role == "cron" {

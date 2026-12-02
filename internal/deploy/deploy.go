@@ -524,7 +524,7 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 	p.stagedUnits = make(map[string]string, len(p.candidateUnits))
 
 	if len(initialUnits) > 0 {
-		if err := quadlet.WriteUnits(p.sd.UnitDir, p.m.App, initialUnits); err != nil {
+		if err := quadlet.WriteTargetUnits(p.sd, p.m.App, initialUnits); err != nil {
 			return "quadlet", fmt.Errorf("write candidate quadlets: %w", err)
 		}
 		maps.Copy(p.stagedUnits, initialUnits)
@@ -618,7 +618,7 @@ func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
 	// to any surviving unit.
 	var detachErr error
 	if len(added) > 0 && len(modified) > 0 {
-		detachWriteErr := quadlet.WriteUnits(p.sd.UnitDir, p.m.App, modified)
+		detachWriteErr := quadlet.WriteTargetUnits(p.sd, p.m.App, modified)
 		detachReloadErr := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload"))
 		detachErr = errors.Join(detachWriteErr, detachReloadErr)
 	}
@@ -762,7 +762,7 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 		// and reload the new web unit (with [Install] omitted until commit).
 		webFile := quadlet.WebUnitFile(p.m.App, p.targetSlot)
 		if webContent, ok := p.candidateUnits[webFile]; ok {
-			if err := quadlet.WriteUnits(p.sd.UnitDir, p.m.App, map[string]string{webFile: webContent}); err != nil {
+			if err := quadlet.WriteTargetUnits(p.sd, p.m.App, map[string]string{webFile: webContent}); err != nil {
 				return "quadlet", e.handleRecreateFailure(ctx, tx, p, fmt.Errorf("write recreate web quadlet: %w", err))
 			}
 			p.stagedUnits[webFile] = webContent
@@ -934,7 +934,7 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 	// and prune excess release directories. Any error here is a post-commit warning.
 	newWebFile := quadlet.WebUnitFile(p.m.App, p.targetSlot)
 	if newWebContent, ok := p.fullUnits[newWebFile]; ok {
-		if err := quadlet.WriteUnits(p.sd.UnitDir, p.m.App, map[string]string{newWebFile: newWebContent}); err != nil {
+		if err := quadlet.WriteTargetUnits(p.sd, p.m.App, map[string]string{newWebFile: newWebContent}); err != nil {
 			p.addWarning("quadlet", fmt.Errorf("promote active web autostart: %w", err))
 		}
 	}
@@ -967,7 +967,7 @@ func (e *Engine) drainOldBlueGreenSlot(ctx context.Context, p *deployPlan, ev *t
 		keepFiles[oldWebFile] = true
 		return
 	}
-	if err := quadlet.RemoveUnit(p.sd.UnitDir, oldWebFile); err != nil {
+	if err := quadlet.RemoveTargetUnit(p.sd, oldWebFile); err != nil {
 		p.addWarning("drain", fmt.Errorf("remove old slot unit: %w", err))
 		return
 	}

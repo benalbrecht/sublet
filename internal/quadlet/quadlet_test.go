@@ -232,11 +232,11 @@ image = "docker.io/library/redis:7-alpine"
 	_ = os.WriteFile(filepath.Join(unitDir, "app_api_worker-old.container"), []byte("stale"), 0o644)
 	_ = os.WriteFile(filepath.Join(unitDir, "app_api-v2_web-blue.container"), []byte("sibling"), 0o644)
 
-	removed, err := SyncUnits(unitDir, "api", units, map[string]struct{}{
+	removed, err := syncUnits(unitDir, "api", units, map[string]struct{}{
 		"app_api_web-blue.container": {},
 	})
 	if err != nil {
-		t.Fatalf("SyncUnits failed: %v", err)
+		t.Fatalf("syncUnits failed: %v", err)
 	}
 	if !slices.Equal(removed, []string{"app_api_worker-old.container"}) {
 		t.Fatalf("unexpected removed units: %v", removed)
@@ -248,21 +248,21 @@ image = "docker.io/library/redis:7-alpine"
 		t.Fatal("prefix-overlapping sibling app api-v2 unit was deleted!")
 	}
 
-	// Verify ReadUnit, ListAppUnits, and RemoveUnit.
-	if raw, err := ReadUnit(unitDir, "app_api_web-blue.container"); err != nil || string(raw) != "old-blue" {
-		t.Fatalf("ReadUnit = (%q, %v)", raw, err)
+	// Verify readUnit, listAppUnits, and removeUnit.
+	if raw, err := readUnit(unitDir, "app_api_web-blue.container"); err != nil || string(raw) != "old-blue" {
+		t.Fatalf("readUnit = (%q, %v)", raw, err)
 	}
-	if listed, err := ListAppUnits(unitDir, "api-v2"); err != nil || !slices.Equal(listed, []string{"app_api-v2_web-blue.container"}) {
-		t.Fatalf("ListAppUnits(api-v2) = (%v, %v)", listed, err)
+	if listed, err := listAppUnits(unitDir, "api-v2"); err != nil || !slices.Equal(listed, []string{"app_api-v2_web-blue.container"}) {
+		t.Fatalf("listAppUnits(api-v2) = (%v, %v)", listed, err)
 	}
-	if err := RemoveUnit(unitDir, "app_api_web-blue.container"); err != nil {
-		t.Fatalf("RemoveUnit failed: %v", err)
+	if err := removeUnit(unitDir, "app_api_web-blue.container"); err != nil {
+		t.Fatalf("removeUnit failed: %v", err)
 	}
-	if err := RemoveUnit(unitDir, "app_api_web-blue.container"); err != nil {
-		t.Fatalf("idempotent RemoveUnit failed: %v", err)
+	if err := removeUnit(unitDir, "app_api_web-blue.container"); err != nil {
+		t.Fatalf("idempotent removeUnit failed: %v", err)
 	}
-	if err := RemoveUnit(unitDir, "../escape.container"); err == nil {
-		t.Fatal("expected RemoveUnit to reject invalid filename")
+	if err := removeUnit(unitDir, "../escape.container"); err == nil {
+		t.Fatal("expected removeUnit to reject invalid filename")
 	}
 
 	// Verify SyncTargetUnits / ListTargetUnits split .timer units into SystemdDir and Quadlets into UnitDir.
@@ -458,9 +458,9 @@ command = "./nightly"
 	if err != nil {
 		t.Fatal(err)
 	}
-	quadlets, _ := SplitUnits(units)
+	quadlets, _ := splitUnits(units)
 	quadlets[WebUnitFile("demo", state.SlotGreen)] = candUnits[WebUnitFile("demo", state.SlotGreen)]
-	if err := WriteUnits(unitDir, "demo", quadlets); err != nil {
+	if err := writeUnits(unitDir, "demo", quadlets); err != nil {
 		t.Fatal(err)
 	}
 
@@ -480,9 +480,9 @@ command = "./nightly"
 		WorkerUnitFile("demo", "bg"),
 		CronUnitFile("demo", "nightly"),
 	} {
-		raw, err := ReadUnit(unitDir, f)
+		raw, err := readUnit(unitDir, f)
 		if err != nil {
-			t.Fatalf("ReadUnit(%s): %v", f, err)
+			t.Fatalf("readUnit(%s): %v", f, err)
 		}
 		if strings.Contains(string(raw), "[Install]") || strings.Contains(string(raw), "WantedBy=") {
 			t.Fatalf("%s still contains [Install] after disable:\n%s", f, raw)
@@ -496,21 +496,54 @@ command = "./nightly"
 		t.Fatalf("EnableAppAutostart = (%v, %v), want (true, nil)", changed, err)
 	}
 	for _, f := range []string{WebUnitFile("demo", state.SlotBlue), AddonUnitFile("demo", "redis"), WorkerUnitFile("demo", "bg")} {
-		raw, err := ReadUnit(unitDir, f)
+		raw, err := readUnit(unitDir, f)
 		if err != nil {
-			t.Fatalf("ReadUnit(%s): %v", f, err)
+			t.Fatalf("readUnit(%s): %v", f, err)
 		}
 		if string(raw) != quadlets[f] {
 			t.Fatalf("%s mismatch after re-enable:\ngot:\n%s\nwant:\n%s", f, raw, quadlets[f])
 		}
 	}
 	for _, f := range []string{WebUnitFile("demo", state.SlotGreen), CronUnitFile("demo", "nightly")} {
-		raw, err := ReadUnit(unitDir, f)
+		raw, err := readUnit(unitDir, f)
 		if err != nil {
-			t.Fatalf("ReadUnit(%s): %v", f, err)
+			t.Fatalf("readUnit(%s): %v", f, err)
 		}
 		if strings.Contains(string(raw), "[Install]") {
 			t.Fatalf("%s must NOT gain [Install] on EnableAppAutostart(blue):\n%s", f, raw)
 		}
+	}
+
+	// 4. Verify ReadTargetUnit and RemoveTargetUnit route .timer to TimerDir and .container to UnitDir.
+	sd := backend.SystemdTarget{
+		UserMode:   true,
+		UnitDir:    t.TempDir(),
+		SystemdDir: t.TempDir(),
+	}
+	timerFile := CronTimerName("demo", "nightly")
+	webFile := WebUnitFile("demo", state.SlotBlue)
+	if err := WriteTargetUnits(sd, "demo", map[string]string{
+		webFile:   "web-content",
+		timerFile: "timer-content",
+	}); err != nil {
+		t.Fatalf("WriteTargetUnits: %v", err)
+	}
+	if got, err := ReadTargetUnit(sd, timerFile); err != nil || string(got) != "timer-content" {
+		t.Fatalf("ReadTargetUnit(timer) = (%q, %v)", got, err)
+	}
+	if got, err := ReadTargetUnit(sd, webFile); err != nil || string(got) != "web-content" {
+		t.Fatalf("ReadTargetUnit(web) = (%q, %v)", got, err)
+	}
+	if err := RemoveTargetUnit(sd, timerFile); err != nil {
+		t.Fatalf("RemoveTargetUnit(timer): %v", err)
+	}
+	if _, err := ReadTargetUnit(sd, timerFile); err == nil {
+		t.Fatal("expected timer removed from TimerDir")
+	}
+	if err := RemoveTargetUnit(sd, webFile); err != nil {
+		t.Fatalf("RemoveTargetUnit(web): %v", err)
+	}
+	if _, err := ReadTargetUnit(sd, webFile); err == nil {
+		t.Fatal("expected web removed from UnitDir")
 	}
 }

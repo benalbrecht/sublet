@@ -96,7 +96,7 @@ volumes = ["redis-data:/data"]
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := quadlet.WriteUnits(b.Systemd().UnitDir, "shop", map[string]string{
+	if err := quadlet.WriteTargetUnits(b.Systemd(), "shop", map[string]string{
 		"app_shop_web-blue.container": "[Container]\nImage=localhost/sublet-shop:v1\n",
 		"app_shop_egress.container":   "[Container]\nImage=scratch\n",
 	}); err != nil {
@@ -256,7 +256,7 @@ func TestDiagnoseNetworkDriftAndFailedPurgingStates(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := quadlet.WriteUnits(b.Systemd().UnitDir, "netdrift", map[string]string{
+	if err := quadlet.WriteTargetUnits(b.Systemd(), "netdrift", map[string]string{
 		"app_netdrift_net.network":        "[Network]\nNetworkName=app_netdrift_net\n",
 		"app_netdrift_web-blue.container": "[Container]\nImage=localhost/sublet-netdrift:v1\n",
 	}); err != nil {
