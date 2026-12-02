@@ -80,10 +80,14 @@ func defaultStatNetNS(path string) (netnsID, error) {
 	if err := unix.Stat(path, &st); err != nil {
 		return netnsID{}, err
 	}
+	var ctime time.Time
+	if st.Ctim.Sec > 0 {
+		ctime = time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec)) //nolint:unconvert // Sec/Nsec are int64 on linux/amd64
+	}
 	return netnsID{
 		dev:   uint64(st.Dev), //nolint:unconvert,gosec // Stat_t.Dev is int32 on darwin and uint64 on linux
 		ino:   st.Ino,
-		ctime: time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec)), //nolint:unconvert // Sec/Nsec are int64 on linux/amd64
+		ctime: ctime,
 	}, nil
 }
 
@@ -108,7 +112,7 @@ func inspectNetworkDNS(uid int, ops dnsHealOps) (dnsSnapshot, bool, error) {
 	}
 
 	var snap dnsSnapshot
-	liveNS, hasLive := resolveLiveRootlessNetNS(ops)
+	liveNS, liveNSPath, hasLive := resolveLiveRootlessNetNSWithPath(ops)
 	snap.hasLiveNetNS = hasLive
 	snap.liveNS = liveNS
 
@@ -139,7 +143,33 @@ func inspectNetworkDNS(uid int, ops dnsHealOps) (dnsSnapshot, bool, error) {
 	slices.Sort(snap.liveNetnsPids)
 	slices.Sort(snap.orphanedPids)
 	slices.Sort(snap.pinnedOldPids)
+	if snap.hasLiveNetNS && !hasValidTimestamp(snap.liveNS.ctime) {
+		snap.liveNS.ctime = fallbackLiveNetNSCreationTime(ops, pidFile, liveNSPath, snap)
+	}
 	return snap, true, nil
+}
+
+func hasValidTimestamp(t time.Time) bool {
+	return !t.IsZero() && t.Unix() > 0
+}
+
+// fallbackLiveNetNSCreationTime resolves a creation timestamp for liveNS on kernels
+// where nsfs leaves i_ctime as 0 (1970-01-01). It prefers aardvark.pid's ctime when
+// aardvark.pid belongs to a live aardvark-dns in liveNS (written once on startup,
+// never drifts on subsequent container starts), falling back to the tmpfs parent
+// directory's ctime only when no live aardvark-dns exists yet.
+func fallbackLiveNetNSCreationTime(ops dnsHealOps, pidFile, liveNSPath string, snap dnsSnapshot) time.Time {
+	if snap.hasPIDFile && slices.Contains(snap.liveNetnsPids, snap.pidFromFile) {
+		if st, err := ops.statNetNS(pidFile); err == nil && hasValidTimestamp(st.ctime) {
+			return st.ctime
+		}
+	}
+	if len(snap.liveNetnsPids) == 0 && liveNSPath != "" {
+		if st, err := ops.statNetNS(filepath.Dir(liveNSPath)); err == nil && hasValidTimestamp(st.ctime) {
+			return st.ctime
+		}
+	}
+	return time.Time{}
 }
 
 // resolveLiveRootlessNetNS returns the nsfs (dev, ino) of the live rootless-netns.
@@ -148,27 +178,32 @@ func inspectNetworkDNS(uid int, ops dnsHealOps) (dnsSnapshot, bool, error) {
 // underlying tmpfs mountpoint inode instead of the nsfs inode. Traversing through
 // /proc/<pausePid>/root resolves the actual nsfs bind-mount for both sublet-runtime and root.
 func resolveLiveRootlessNetNS(ops dnsHealOps) (netnsID, bool) {
+	ns, _, ok := resolveLiveRootlessNetNSWithPath(ops)
+	return ns, ok
+}
+
+func resolveLiveRootlessNetNSWithPath(ops dnsHealOps) (netnsID, string, bool) {
 	pausePIDPath := filepath.Join(ops.runtimeDir, "libpod", "tmp", "pause.pid")
 	raw, err := os.ReadFile(pausePIDPath) // #nosec G304 -- fixed runtime path under /run/user/<uid>
 	if err != nil {
-		return netnsID{}, false
+		return netnsID{}, "", false
 	}
 	pausePID, err := strconv.Atoi(strings.TrimSpace(string(raw)))
 	if err != nil || pausePID <= 0 {
-		return netnsID{}, false
+		return netnsID{}, "", false
 	}
 	hostPath := filepath.Join(ops.runtimeDir, "containers", "networks", "rootless-netns", "rootless-netns")
 	relNetNS := strings.TrimPrefix(hostPath, "/")
 	nsPath := filepath.Join(ops.procRoot, strconv.Itoa(pausePID), "root", relNetNS)
 	ns, err := ops.statNetNS(nsPath)
 	if err != nil {
-		return netnsID{}, false
+		return netnsID{}, "", false
 	}
 	// Guard against an unmounted tmpfs stub (same device/inode as the host mountpoint).
 	if hostStub, hostErr := ops.statNetNS(hostPath); hostErr == nil && ns.dev == hostStub.dev {
-		return netnsID{}, false
+		return netnsID{}, "", false
 	}
-	return ns, true
+	return ns, nsPath, true
 }
 
 func findAardvarkPIDs(procRoot string, wantUID int) []int {
@@ -311,7 +346,7 @@ func (r *Rootless) DisplacedAppUnits(ctx context.Context, app string) ([]string,
 	if err != nil || !exists || len(snap.pinnedOldPids) == 0 {
 		return nil, err
 	}
-	if snap.hasLiveNetNS && snap.liveNS.ctime.IsZero() {
+	if snap.hasLiveNetNS && (snap.liveNS.ctime.IsZero() || snap.liveNS.ctime.Unix() <= 0) {
 		return nil, nil
 	}
 
@@ -541,7 +576,10 @@ func cleanAardvarkDir(ctx context.Context, aardvarkDir string, snap dnsSnapshot,
 		}
 	}
 
-	if ops.liveNetNSIPs == nil || (len(snap.orphanedPids) == 0 && len(snap.pinnedOldPids) == 0 && !snap.hasPIDFile) {
+	if ops.liveNetNSIPs == nil {
+		return nil
+	}
+	if len(snap.liveNetnsPids) > 0 && len(snap.orphanedPids) == 0 && len(snap.pinnedOldPids) == 0 && !snap.hasPIDFile {
 		return nil
 	}
 

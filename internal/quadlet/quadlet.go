@@ -500,7 +500,7 @@ func writeBridgeDNSStartupHooks(w *systemdWriter, app string, multi bool) {
 		return
 	}
 	w.kv("ExecStartPre", "-/usr/bin/sublet _heal-dns")
-	w.kv("ExecStartPost", fmt.Sprintf("-/usr/bin/sublet _rejoin-net --app %s", app))
+	w.kvNoSpecifier("ExecStartPost", fmt.Sprintf("-/usr/bin/sublet _rejoin-net --app %s --exclude %%n", app))
 }
 
 func renderNetwork(app string) string {
