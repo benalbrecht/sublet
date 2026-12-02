@@ -3,8 +3,10 @@ package backend
 import (
 	"cmp"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,17 +19,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// ErrNetworkDNSPinned is returned by CheckNetworkDNS when an older aardvark-dns
+// process outside the current rootless-netns is still keeping active container
+// bridge interfaces alive and therefore must not be killed automatically.
+var ErrNetworkDNSPinned = errors.New("running containers are still attached to an older Podman network")
+
 type netnsID struct {
 	dev uint64
 	ino uint64
 }
 
 type dnsHealOps struct {
-	runtimeDir string
-	procRoot   string
-	statNetNS  func(path string) (netnsID, error)
-	signalProc func(pid int, sig syscall.Signal) error
-	sleep      func(time.Duration)
+	runtimeDir   string
+	procRoot     string
+	statNetNS    func(path string) (netnsID, error)
+	signalProc   func(pid int, sig syscall.Signal) error
+	sleep        func(time.Duration)
+	liveNetNSIPs func(ctx context.Context, wantIno uint64) (map[netip.Addr]struct{}, bool)
 }
 
 func (r *Rootless) resolvedDNSOps() (dnsHealOps, bool) {
@@ -53,11 +61,12 @@ func (r *Rootless) resolvedDNSOps() (dnsHealOps, bool) {
 		return dnsHealOps{}, false
 	}
 	return dnsHealOps{
-		runtimeDir: fmt.Sprintf("/run/user/%d", r.uid),
-		procRoot:   "/proc",
-		statNetNS:  defaultStatNetNS,
-		signalProc: syscall.Kill,
-		sleep:      time.Sleep,
+		runtimeDir:   fmt.Sprintf("/run/user/%d", r.uid),
+		procRoot:     "/proc",
+		statNetNS:    defaultStatNetNS,
+		signalProc:   syscall.Kill,
+		sleep:        time.Sleep,
+		liveNetNSIPs: r.probeLiveRootlessNetNSIPs,
 	}, true
 }
 
@@ -71,10 +80,12 @@ func defaultStatNetNS(path string) (netnsID, error) {
 
 type dnsSnapshot struct {
 	hasLiveNetNS  bool
+	liveNS        netnsID
 	hasPIDFile    bool
 	pidFromFile   int
 	liveNetnsPids []int
 	orphanedPids  []int
+	pinnedOldPids []int
 }
 
 func inspectNetworkDNS(uid int, ops dnsHealOps) (dnsSnapshot, bool, error) {
@@ -90,6 +101,7 @@ func inspectNetworkDNS(uid int, ops dnsHealOps) (dnsSnapshot, bool, error) {
 	var snap dnsSnapshot
 	liveNS, hasLive := resolveLiveRootlessNetNS(ops)
 	snap.hasLiveNetNS = hasLive
+	snap.liveNS = liveNS
 
 	pidFile := filepath.Join(aardvarkDir, "aardvark.pid")
 	if raw, err := os.ReadFile(pidFile); err == nil { // #nosec G304 -- fixed runtime path under /run/user/<uid>
@@ -106,14 +118,18 @@ func inspectNetworkDNS(uid int, ops dnsHealOps) (dnsSnapshot, bool, error) {
 		if err != nil {
 			continue
 		}
-		if snap.hasLiveNetNS && ns == liveNS {
+		switch {
+		case snap.hasLiveNetNS && ns == liveNS:
 			snap.liveNetnsPids = append(snap.liveNetnsPids, pid)
-		} else {
+		case netnsHasActiveVeths(ops.procRoot, pid):
+			snap.pinnedOldPids = append(snap.pinnedOldPids, pid)
+		default:
 			snap.orphanedPids = append(snap.orphanedPids, pid)
 		}
 	}
 	slices.Sort(snap.liveNetnsPids)
 	slices.Sort(snap.orphanedPids)
+	slices.Sort(snap.pinnedOldPids)
 	return snap, true, nil
 }
 
@@ -211,6 +227,9 @@ func (r *Rootless) CheckNetworkDNS(_ context.Context) error {
 	if len(snap.orphanedPids) > 0 {
 		return fmt.Errorf("orphaned aardvark-dns process(es) %v running outside live rootless-netns (live_netns=%v)", snap.orphanedPids, snap.hasLiveNetNS)
 	}
+	if len(snap.pinnedOldPids) > 0 {
+		return fmt.Errorf("%w (DNS PID %v); redeploy or restart affected apps to move them to the current network", ErrNetworkDNSPinned, snap.pinnedOldPids)
+	}
 	if snap.hasLiveNetNS && len(snap.liveNetnsPids) > 1 && snap.hasPIDFile && slices.Contains(snap.liveNetnsPids, snap.pidFromFile) {
 		return fmt.Errorf("duplicate aardvark-dns processes %v in rootless-netns (aardvark.pid=%d)", snap.liveNetnsPids, snap.pidFromFile)
 	}
@@ -221,8 +240,10 @@ func (r *Rootless) CheckNetworkDNS(_ context.Context) error {
 // user@<uid>.service restart that stopped podman-pause-*.scope while preserving
 // /run/user/<uid>/libpod/tmp/alive) and reaps orphaned or duplicate rootless
 // aardvark-dns processes whose network namespace no longer matches the live
-// rootless-netns. When rootless-netns is live, existing per-network DNS config
-// files are preserved.
+// rootless-netns. Any older aardvark-dns process still pinning active container
+// veth interfaces is preserved so live container networking is never severed,
+// while stale aardvark.pid and per-network files whose gateway IPs are absent
+// from the live rootless-netns are pruned so new containers can start cleanly.
 func (r *Rootless) HealNetworkDNS(ctx context.Context) error {
 	ops, ok := r.resolvedDNSOps()
 	if !ok {
@@ -262,7 +283,7 @@ func (r *Rootless) HealNetworkDNS(ctx context.Context) error {
 		}
 	}
 
-	return cleanAardvarkDir(aardvarkDir, snap)
+	return cleanAardvarkDir(ctx, aardvarkDir, snap, ops)
 }
 
 func (r *Rootless) healPodmanPause(ctx context.Context, ops dnsHealOps) error {
@@ -396,7 +417,7 @@ func terminateProc(ops dnsHealOps, pid int) {
 	_ = ops.signalProc(pid, syscall.SIGKILL)
 }
 
-func cleanAardvarkDir(aardvarkDir string, snap dnsSnapshot) error {
+func cleanAardvarkDir(ctx context.Context, aardvarkDir string, snap dnsSnapshot, ops dnsHealOps) error {
 	root, err := os.OpenRoot(aardvarkDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -407,7 +428,9 @@ func cleanAardvarkDir(aardvarkDir string, snap dnsSnapshot) error {
 	defer func() { _ = root.Close() }()
 
 	if !snap.hasLiveNetNS {
-		// No bridge containers / rootless-netns active: safe to clear aardvark.pid and stale network files.
+		// No live rootless-netns active: clear aardvark.pid and stale network files so the
+		// next fresh rootless-netns starts cleanly (any pinned older aardvark-dns keeps its
+		// in-memory config because it only reloads on SIGHUP).
 		entries, err := os.ReadDir(aardvarkDir)
 		if err != nil {
 			return err
@@ -421,11 +444,196 @@ func cleanAardvarkDir(aardvarkDir string, snap dnsSnapshot) error {
 		return nil
 	}
 
-	// rootless-netns is live: preserve per-network DNS config files; only remove stale aardvark.pid.
-	if snap.hasPIDFile && !slices.Contains(snap.liveNetnsPids, snap.pidFromFile) {
+	// If a healthy aardvark-dns already matches aardvark.pid inside liveNS, take the
+	// zero-subprocess fast path.
+	if snap.hasPIDFile && slices.Contains(snap.liveNetnsPids, snap.pidFromFile) {
+		return nil
+	}
+
+	if snap.hasPIDFile {
 		if err := root.Remove("aardvark.pid"); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
+
+	if ops.liveNetNSIPs == nil || (len(snap.orphanedPids) == 0 && len(snap.pinnedOldPids) == 0 && !snap.hasPIDFile) {
+		return nil
+	}
+
+	// Inverted snapshot-before-probe order: snapshot existing network files BEFORE querying
+	// liveNS IPs so a concurrent container start writing a new file after the snapshot is
+	// never pruned.
+	candidates := snapshotAardvarkNetFiles(root, aardvarkDir)
+	if len(candidates) == 0 {
+		return nil
+	}
+	liveIPs, ok := ops.liveNetNSIPs(ctx, snap.liveNS.ino)
+	if !ok {
+		return nil
+	}
+	for name, bindIPs := range candidates {
+		if anyAddrMissing(bindIPs, liveIPs) {
+			_ = root.Remove(name)
+		}
+	}
 	return nil
+}
+
+// netnsHasActiveVeths reports whether the network namespace of pid still has any
+// veth* interfaces (indicating running containers attached to bridges in that netns).
+// ENOENT means the process already exited (false); any other error fails safe (true)
+// so we never blindly kill an aardvark-dns process we could not inspect.
+func netnsHasActiveVeths(procRoot string, pid int) bool {
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "net", "dev")) // #nosec G304 -- /proc/<pid>/net/dev
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		iface, _, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(strings.TrimSpace(iface), "veth") {
+			return true
+		}
+	}
+	return false
+}
+
+func snapshotAardvarkNetFiles(root *os.Root, aardvarkDir string) map[string][]netip.Addr {
+	entries, err := os.ReadDir(aardvarkDir)
+	if err != nil {
+		return nil
+	}
+	out := make(map[string][]netip.Addr)
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || name == "aardvark.pid" {
+			continue
+		}
+		raw, err := root.ReadFile(name)
+		if err != nil {
+			continue
+		}
+		if addrs, ok := parseAardvarkBindIPs(string(raw)); ok {
+			out[name] = addrs
+		}
+	}
+	return out
+}
+
+// parseAardvarkBindIPs parses line 1 of an aardvark-dns per-network config file:
+// `<bind_ip1>[,<bind_ip2>...] [upstream_dns...]`.
+func parseAardvarkBindIPs(content string) ([]netip.Addr, bool) {
+	firstLine, _, _ := strings.Cut(content, "\n")
+	fields := strings.Fields(firstLine)
+	if len(fields) == 0 {
+		return nil, false
+	}
+	var addrs []netip.Addr
+	for tok := range strings.SplitSeq(fields[0], ",") {
+		addr, err := netip.ParseAddr(strings.TrimSpace(tok))
+		if err != nil {
+			return nil, false
+		}
+		addrs = append(addrs, addr.Unmap())
+	}
+	return addrs, len(addrs) > 0
+}
+
+func anyAddrMissing(want []netip.Addr, live map[netip.Addr]struct{}) bool {
+	for _, addr := range want {
+		if _, ok := live[addr]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+const (
+	fibTrieMarker = "---FIB---"
+	ifInet6Marker = "---INET6---"
+)
+
+func (r *Rootless) probeLiveRootlessNetNSIPs(ctx context.Context, wantIno uint64) (map[netip.Addr]struct{}, bool) {
+	res, err := r.runner.Run(ctx, Cmd{
+		Name: "podman",
+		Args: []string{
+			"unshare", "--rootless-netns", "sh", "-c",
+			"readlink /proc/self/ns/net; echo " + fibTrieMarker + "; cat /proc/self/net/fib_trie 2>/dev/null; echo " + ifInet6Marker + "; cat /proc/self/net/if_inet6 2>/dev/null",
+		},
+		Env: r.Systemd().Env,
+		Dir: "/",
+	})
+	if err != nil {
+		return nil, false
+	}
+	return parseLiveNetNSProbe(res.Stdout, wantIno)
+}
+
+func parseLiveNetNSProbe(stdout string, wantIno uint64) (map[netip.Addr]struct{}, bool) {
+	firstLine, rest, ok := strings.Cut(stdout, "\n")
+	if !ok {
+		return nil, false
+	}
+	gotIno, ok := parseNetNSLinkInode(strings.TrimSpace(firstLine))
+	if !ok || gotIno != wantIno {
+		return nil, false
+	}
+	_, afterFib, ok := strings.Cut(rest, fibTrieMarker+"\n")
+	if !ok {
+		return nil, false
+	}
+	fibSection, inet6Section, _ := strings.Cut(afterFib, ifInet6Marker+"\n")
+	addrs := make(map[netip.Addr]struct{})
+	parseFibTrieLocalIPv4(fibSection, addrs)
+	parseIfInet6(inet6Section, addrs)
+	return addrs, true
+}
+
+func parseNetNSLinkInode(link string) (uint64, bool) {
+	inner, ok := strings.CutPrefix(link, "net:[")
+	if !ok {
+		return 0, false
+	}
+	inner, ok = strings.CutSuffix(inner, "]")
+	if !ok {
+		return 0, false
+	}
+	ino, err := strconv.ParseUint(inner, 10, 64)
+	return ino, err == nil
+}
+
+func parseFibTrieLocalIPv4(content string, out map[netip.Addr]struct{}) {
+	var lastIP string
+	for line := range strings.SplitSeq(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(trimmed, "|-- "); ok {
+			lastIP = strings.TrimSpace(rest)
+			continue
+		}
+		if strings.HasPrefix(trimmed, "+-- ") || strings.HasSuffix(trimmed, ":") {
+			lastIP = ""
+			continue
+		}
+		if lastIP != "" && strings.Contains(trimmed, "host LOCAL") {
+			if addr, err := netip.ParseAddr(lastIP); err == nil {
+				out[addr.Unmap()] = struct{}{}
+			}
+		}
+	}
+}
+
+func parseIfInet6(content string, out map[netip.Addr]struct{}) {
+	for line := range strings.SplitSeq(content, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || len(fields[0]) != 32 {
+			continue
+		}
+		raw, err := hex.DecodeString(fields[0])
+		if err != nil || len(raw) != 16 {
+			continue
+		}
+		out[netip.AddrFrom16([16]byte(raw)).Unmap()] = struct{}{}
+	}
 }

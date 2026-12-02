@@ -581,11 +581,15 @@ func (d *Doctor) checkRuntimeDNS(ctx context.Context) CheckResult {
 				Hint:    "Run `sudo sublet doctor` to verify rootless aardvark-dns health.",
 			}
 		}
+		hint := fmt.Sprintf("Run `sudo -u %s sublet _heal-dns` (or redeploy an app) to reap orphaned aardvark-dns processes.", d.RuntimeUser)
+		if errors.Is(err, backend.ErrNetworkDNSPinned) {
+			hint = fmt.Sprintf("Redeploy or restart affected apps so they rejoin the current Podman network, then run `sudo -u %s sublet _heal-dns`.", d.RuntimeUser)
+		}
 		return CheckResult{
 			Name:    "runtime-dns",
 			Status:  StatusFail,
 			Message: err.Error(),
-			Hint:    fmt.Sprintf("Run `sudo -u %s sublet _heal-dns` (or redeploy an app) to reap orphaned aardvark-dns processes.", d.RuntimeUser),
+			Hint:    hint,
 		}
 	}
 	return CheckResult{
