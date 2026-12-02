@@ -169,11 +169,15 @@ func (e *Engine) stopUnitFilesOrdered(ctx context.Context, sd backend.SystemdTar
 	for _, t := range containers {
 		beforeFailed := len(failed)
 		runOne(t, sd.SystemctlCmd("stop", t.unit))
-		// Best-effort cleanup of any Exited (-1) container left behind when systemd
-		// TimeoutStopSec SIGKILLs conmon (e.g. a container that ignored SIGTERM).
+		// Clean up any container left behind after stop (e.g. Exited (-1) after TimeoutStopSec
+		// SIGKILLs conmon). ForceRemoveContainerCmd uses `--ignore` so already-absent containers
+		// exit 0 while wedged containers or storage errors fail closed.
 		if len(failed) == beforeFailed && e.Backend != nil && e.Runner != nil {
 			if base, ok := strings.CutSuffix(t.file, ".container"); ok {
-				_, _ = e.Runner.Run(ctx, e.Backend.ForceRemoveContainerCmd("systemd-"+base))
+				if rmErr := e.runCmd(ctx, stopTimeout, e.Backend.ForceRemoveContainerCmd("systemd-"+base)); rmErr != nil {
+					failed = append(failed, t.file)
+					errs = append(errs, fmt.Errorf("remove container systemd-%s: %w", base, rmErr))
+				}
 			}
 		}
 	}
@@ -214,6 +218,10 @@ func (e *Engine) teardownRuntime(ctx context.Context, sd backend.SystemdTarget, 
 		return nil
 	}
 
+	if err := e.sweepOrphanAppContainers(ctx, app); err != nil {
+		return err
+	}
+
 	if _, err := quadlet.SyncTargetUnits(sd, app, map[string]string{}, nil); err != nil {
 		return fmt.Errorf("remove quadlet units: %w", err)
 	}
@@ -224,6 +232,34 @@ func (e *Engine) teardownRuntime(ctx context.Context, sd backend.SystemdTarget, 
 		return err
 	}
 	return nil
+}
+
+// sweepOrphanAppContainers finds and force-removes any containers belonging to app whose
+// Quadlet unit files were already deleted (or stranded one-off release containers).
+func (e *Engine) sweepOrphanAppContainers(ctx context.Context, app string) error {
+	if e.Backend == nil || e.Runner == nil {
+		return nil
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, defaultCmdTimeout)
+	res, err := e.Runner.Run(cmdCtx, e.Backend.ListAppContainersCmd(app))
+	cancel()
+	if err != nil {
+		return fmt.Errorf("list containers for %q: %w", app, err)
+	}
+	var errs []error
+	for line := range strings.SplitSeq(res.Stdout, "\n") {
+		name := strings.TrimSpace(line)
+		if name == "" {
+			continue
+		}
+		if !strings.HasPrefix(name, "systemd-app_"+app+"_") && !strings.HasPrefix(name, "app_"+app+"_") {
+			continue
+		}
+		if rmErr := e.runCmd(ctx, defaultCmdTimeout, e.Backend.ForceRemoveContainerCmd(name)); rmErr != nil {
+			errs = append(errs, fmt.Errorf("remove orphan container %s: %w", name, rmErr))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // recreatePreHookUnits returns all on-disk web, worker, and cron (.timer and .container)

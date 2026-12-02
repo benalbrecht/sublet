@@ -294,8 +294,7 @@ func (s *Store) isOwnerUndeployedOrPurging(owner string) bool {
 	if err != nil || meta.ActiveReleaseID == "" {
 		return false
 	}
-	st := meta.EffectiveStatus()
-	return st == StatusPurging || st == StatusUndeployed
+	return meta.Status == StatusPurging || meta.Status == StatusUndeployed
 }
 
 func (s *Store) reconcileConflictingClaimsLocked(st *allocState, selfApp string, wantSet map[string]struct{}, inFlightMsg bool) (repaired bool, err error) {

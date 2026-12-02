@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/state"
 )
 
@@ -62,12 +63,11 @@ func TestRemovePurgeRecoveryHandlesMissingMetaAndErrors(t *testing.T) {
 		t.Fatalf("OnDomainsChanged must not be called when RecoverPurge fails, got %d", hookCalls)
 	}
 
-	// 4. Restore EgressUIDMapDir -> retry Remove(..., true) cleans residual state, fires OnDomainsChanged,
-	//    and returns ErrAppNotFound.
+	// 4. Restore EgressUIDMapDir -> retry Remove(..., true) cleans all residual state
+	//    (route, units, app dir, domains, telemetry), fires OnDomainsChanged, and returns nil.
 	eng.Store.EgressUIDMapDir = origUIDDir
-	err = eng.Remove(t.Context(), "ghost", true)
-	if !errors.Is(err, state.ErrAppNotFound) {
-		t.Fatalf("expected ErrAppNotFound after successful purge recovery, got %v", err)
+	if err := eng.Remove(t.Context(), "ghost", true); err != nil {
+		t.Fatalf("expected nil after successful purge recovery, got %v", err)
 	}
 	if hookCalls != 1 {
 		t.Fatalf("expected 1 OnDomainsChanged call after successful purge recovery, got %d", hookCalls)
@@ -79,4 +79,99 @@ func TestRemovePurgeRecoveryHandlesMissingMetaAndErrors(t *testing.T) {
 	if _, ok := committed["ghost.example.com"]; ok {
 		t.Fatalf("expected ghost.example.com cleared after Remove purge recovery, got %v", committed)
 	}
+	if _, exists, _ := eng.Traefik.ReadDomains("ghost"); exists {
+		t.Fatal("expected ghost Traefik route removed during missing-meta purge recovery")
+	}
+	if _, err := os.Stat(filepath.Join(eng.Store.BaseDir(), "apps", "ghost")); !os.IsNotExist(err) {
+		t.Fatalf("expected ghost app dir removed, stat err=%v", err)
+	}
+}
+
+func TestRemovePurgeDisagreementCorruptMetaOrphanContainersAndWedgedRM(t *testing.T) {
+	t.Run("corrupt_meta_purges_cleanly_and_preserves_sibling_uidmap", func(t *testing.T) {
+		fr := &fakeRunner{}
+		eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+			return httpResp(http.StatusOK), nil
+		})
+		eng.Store.RouteDomains = eng.Traefik.ReadDomains
+
+		mA := []byte("app = \"healthy\"\ndomains = [\"healthy.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+		mB := []byte("app = \"corrupt\"\ndomains = [\"corrupt.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mA, Image: "localhost/sublet-healthy:v1", LocalImage: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mB, Image: "localhost/sublet-corrupt:v1", LocalImage: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.Telemetry.EnsureAppLogFile("corrupt", "web.log"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Corrupt sibling meta.toml.
+		if err := os.WriteFile(filepath.Join(eng.Store.BaseDir(), "apps", "corrupt", "meta.toml"), []byte("[[[broken toml"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Healthy sibling purge must succeed and preserve corrupt's uidmap entry!
+		if err := eng.Remove(t.Context(), "healthy", true); err != nil {
+			t.Fatalf("purging healthy sibling failed when corrupt meta.toml existed: %v", err)
+		}
+		// Now purge the corrupt app itself: must clean route, units, telemetry logs, dir, and domains.
+		if err := eng.Remove(t.Context(), "corrupt", true); err != nil {
+			t.Fatalf("purging corrupt app failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(eng.Telemetry.Dir(), "apps", "corrupt")); !os.IsNotExist(err) {
+			t.Fatalf("expected corrupt telemetry log dir removed, stat err=%v", err)
+		}
+		if _, exists, _ := eng.Traefik.ReadDomains("corrupt"); exists {
+			t.Fatal("expected corrupt Traefik route removed")
+		}
+	})
+
+	t.Run("orphan_containers_swept_and_wedged_rm_fails_closed", func(t *testing.T) {
+		fr := &fakeRunner{}
+		eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+			return httpResp(http.StatusOK), nil
+		})
+		m := []byte("app = \"orp\"\ndomains = [\"orp.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-orp:v1", LocalImage: true}); err != nil {
+			t.Fatal(err)
+		}
+
+		var removedOrphans []string
+		failRM := true
+		eng.Runner = runnerFunc(func(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
+			if cmd.Name == "podman" && len(cmd.Args) > 0 && cmd.Args[0] == "ps" {
+				return backend.Result{Stdout: "systemd-app_orp_worker-stray\napp_orp_release_deadbeef\n"}, nil
+			}
+			if cmd.Name == "podman" && len(cmd.Args) > 0 && cmd.Args[0] == "rm" {
+				target := cmd.Args[len(cmd.Args)-1]
+				if failRM {
+					return backend.Result{Stderr: "storage lock timeout"}, errors.New("storage lock timeout")
+				}
+				removedOrphans = append(removedOrphans, target)
+				return backend.Result{}, nil
+			}
+			return fr.Run(ctx, cmd)
+		})
+
+		// Wedged podman rm -f --ignore must fail closed and preserve StatusPurging + meta.toml.
+		if err := eng.Remove(t.Context(), "orp", true); err == nil {
+			t.Fatal("expected purge to fail closed when podman rm -f --ignore fails")
+		}
+		meta, err := eng.Store.LoadMeta("orp")
+		if err != nil || meta.EffectiveStatus() != state.StatusPurging {
+			t.Fatalf("expected app preserved in StatusPurging after wedged rm, got meta=%+v err=%v", meta, err)
+		}
+
+		// Clear failure -> retry succeeds and sweeps both orphan Quadlet and release containers.
+		failRM = false
+		if err := eng.Remove(t.Context(), "orp", true); err != nil {
+			t.Fatalf("retry purge after wedged rm: %v", err)
+		}
+		joined := strings.Join(removedOrphans, ",")
+		if !strings.Contains(joined, "systemd-app_orp_worker-stray") || !strings.Contains(joined, "app_orp_release_deadbeef") {
+			t.Fatalf("expected both orphan containers force-removed, got %v", removedOrphans)
+		}
+	})
 }

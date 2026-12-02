@@ -116,6 +116,17 @@ func (s *Store) AppLogDir(app string) (string, error) {
 	return filepath.Join(s.dir, "apps", app), nil
 }
 
+// RemoveApp deletes an app's telemetry log directory (apps/<app>) strictly inside *os.Root.
+func (s *Store) RemoveApp(app string) error {
+	if err := validate.AppName(app); err != nil {
+		return err
+	}
+	if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove telemetry logs for %q: %w", app, err)
+	}
+	return nil
+}
+
 // EnsureAppLogFile creates apps/<app>/<filename> with mode 0640 inside *os.Root so
 // Podman's conmon (which otherwise forces 0600 on newly created k8s-file logs) preserves
 // group-readable permissions for sublet-stats.

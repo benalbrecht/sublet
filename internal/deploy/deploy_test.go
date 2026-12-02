@@ -833,7 +833,7 @@ func TestReleaseHookEntrypointOverrideAndTimeoutCleanup(t *testing.T) {
 			return backend.Result{}, ctx.Err()
 		}
 		if cmd.Name == "podman" && len(cmd.Args) >= 3 && cmd.Args[0] == "rm" && cmd.Args[1] == "-f" {
-			rmCtrs = append(rmCtrs, cmd.Args[2])
+			rmCtrs = append(rmCtrs, cmd.Args[len(cmd.Args)-1])
 		}
 		return fr.Run(ctx, cmd)
 	})

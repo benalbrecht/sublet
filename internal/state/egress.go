@@ -203,18 +203,68 @@ func (s *Store) clearDomainsAndWriteUIDMapLocked(app string) error {
 	return s.writeUIDMapLocked(st.UIDGen)
 }
 
-func (s *Store) writeUIDMapLocked(gen uint64) error {
-	apps, err := s.ListApps()
+func (s *Store) readCurrentUIDMap() map[string]int {
+	var (
+		raw []byte
+		err error
+	)
+	if s.EgressUIDMapDir == "" {
+		raw, err = s.root.ReadFile(filepath.Join(EgressUIDMapDirName, UIDMapFileName))
+	} else {
+		root, openErr := os.OpenRoot(s.EgressUIDMapDir)
+		if openErr != nil {
+			return nil
+		}
+		raw, err = root.ReadFile(UIDMapFileName)
+		_ = root.Close()
+	}
 	if err != nil {
+		return nil
+	}
+	var payload UIDMapFile
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil
+	}
+	return payload.Apps
+}
+
+func (s *Store) writeUIDMapLocked(gen uint64) error {
+	f, err := s.root.Open("apps")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return s.writeUIDMapPayload(UIDMapFile{Generation: gen, Apps: map[string]int{}})
+		}
 		return fmt.Errorf("list apps for uidmap: %w", err)
 	}
-	offsets := make(map[string]int, len(apps))
-	for _, a := range apps {
-		if err := validate.AppName(a.App); err != nil {
+	entries, readErr := f.ReadDir(-1)
+	_ = f.Close()
+	if readErr != nil {
+		return fmt.Errorf("list apps for uidmap: %w", readErr)
+	}
+
+	prevOffsets := s.readCurrentUIDMap()
+	offsets := make(map[string]int, len(entries))
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || validate.AppName(name) != nil {
 			continue
 		}
-		if a.UIDOffset >= 1 {
-			offsets[a.App] = a.UIDOffset
+		meta, loadErr := s.LoadMeta(name)
+		if loadErr != nil {
+			if errors.Is(loadErr, os.ErrNotExist) {
+				continue
+			}
+			// Corrupt sibling meta.toml: preserve its last known UIDOffset from uidmap.json
+			// so live egress/stats SO_PEERCRED attribution stays intact without blocking purge
+			// of healthy sibling apps or of the corrupt app itself.
+			if prev, ok := prevOffsets[name]; ok && prev >= 1 {
+				offsets[name] = prev
+			}
+			fmt.Fprintf(os.Stderr, "sublet: warning: corrupt meta.toml for %q; preserving existing uidmap entry\n", name)
+			continue
+		}
+		if meta.UIDOffset >= 1 {
+			offsets[meta.App] = meta.UIDOffset
 		}
 	}
 	return s.writeUIDMapPayload(UIDMapFile{

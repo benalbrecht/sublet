@@ -277,7 +277,7 @@ func TestOneOffExecAndForceRemoveCmds(t *testing.T) {
 		t.Fatalf("unexpected ExecContainerCmd: %+v", execCmd)
 	}
 	rmCmd := b.ForceRemoveContainerCmd("app_api_release_1234")
-	if rmCmd.Name != "podman" || !slices.Equal(rmCmd.Args, []string{"rm", "-f", "app_api_release_1234"}) {
+	if rmCmd.Name != "podman" || !slices.Equal(rmCmd.Args, []string{"rm", "-f", "--ignore", "--", "app_api_release_1234"}) {
 		t.Fatalf("unexpected ForceRemoveContainerCmd: %+v", rmCmd)
 	}
 }

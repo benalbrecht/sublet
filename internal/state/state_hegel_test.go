@@ -198,6 +198,7 @@ func (m *storeStateMachine) RuleCommitRelease(tc hegel.TestCase) {
 		stagedID = snap.ID
 		meta := tx.Meta()
 		meta.RecordRelease(snap.ID, DefaultReleaseRetention)
+		meta.Status = StatusRunning
 		if err := tx.SaveMeta(meta); err != nil {
 			return err
 		}
@@ -247,6 +248,9 @@ func (m *storeStateMachine) RuleStageUncommittedRelease(tc hegel.TestCase) {
 
 func (m *storeStateMachine) RuleClaimAndCommitDomains(tc hegel.TestCase) {
 	appName := hegel.Draw(tc, hegel.SampledFrom([]string{"alpha", "beta", "gamma", "delta", "web-1", "api-2"}))
+	if model, exists := m.apps[appName]; exists && model.purging {
+		tc.Assume(false)
+	}
 	pool := []string{"a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com"}
 	count := hegel.Draw(tc, hegel.Integers(1, 3))
 	cand := make([]string, 0, count)
@@ -313,6 +317,13 @@ func (m *storeStateMachine) RuleClaimAndAbortDomains(tc hegel.TestCase) {
 
 func (m *storeStateMachine) RuleClearDomains(tc hegel.TestCase) {
 	appName := hegel.Draw(tc, hegel.SampledFrom([]string{"alpha", "beta", "gamma", "delta", "web-1", "api-2"}))
+	if model, exists := m.apps[appName]; exists && !model.purging {
+		_ = m.store.WithExistingApp(appName, func(tx *AppTx) error {
+			meta := tx.Meta()
+			meta.Status = StatusUndeployed
+			return tx.SaveMeta(meta)
+		})
+	}
 	if err := m.store.ClearAppDomains(appName); err != nil {
 		tc.Errorf("ClearAppDomains(%q) failed: %v", appName, err)
 		return
