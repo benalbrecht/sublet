@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -102,7 +103,8 @@ func (cmd *internalHealDNSCmd) Execute(ctx context.Context, c *cli) error {
 }
 
 type internalRejoinNetCmd struct {
-	App string `name:"app" required:"" help:"Target app name for intra-app split-brain check."`
+	App     string `name:"app" required:"" help:"Target app name for intra-app split-brain check."`
+	Exclude string `name:"exclude" help:"Optional systemd unit name to exclude from restart (e.g. %n)."`
 }
 
 func (cmd *internalRejoinNetCmd) Execute(ctx context.Context, c *cli) error {
@@ -116,6 +118,12 @@ func (cmd *internalRejoinNetCmd) Execute(ctx context.Context, c *cli) error {
 	displaced, err := b.DisplacedAppUnits(ctx, cmd.App)
 	if err != nil || len(displaced) == 0 {
 		return err
+	}
+	if exclude := strings.TrimSpace(cmd.Exclude); exclude != "" {
+		displaced = slices.DeleteFunc(displaced, func(u string) bool { return u == exclude })
+	}
+	if len(displaced) == 0 {
+		return nil
 	}
 	args := append([]string{"restart", "--no-block"}, displaced...)
 	_, err = c.runner.Run(ctx, b.Systemd().SystemctlCmd(args...))

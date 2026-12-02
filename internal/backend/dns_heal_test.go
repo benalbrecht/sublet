@@ -714,4 +714,100 @@ func TestDisplacedAppUnits(t *testing.T) {
 			t.Fatalf("DisplacedAppUnits = %v, want %v", units, want)
 		}
 	})
+
+	t.Run("prefers live aardvark.pid ctime over drifted tmpfs parent dir ctime", func(t *testing.T) {
+		t.Parallel()
+		nsEpoch := netnsID{dev: 4, ino: 4026532001, ctime: time.Unix(0, 0)}
+		b, aardvarkDir, _, nsMap := setupFakeDNSRuntime(t, 1002, &nsEpoch, "6352", []string{"app_demo_net"}, []fakeProcSpec{
+			{pid: 6351, uid: 1002, comm: "aardvark-dns", ns: stale, netDev: sampleNetDevWithVeth},
+			{pid: 6352, uid: 1002, comm: "aardvark-dns", ns: nsEpoch, netDev: sampleNetDevWithVeth},
+		})
+		// aardvark.pid written once at liveAt; rootless-netns/ dir drifted 5 minutes forward!
+		nsMap[filepath.Join(aardvarkDir, "aardvark.pid")] = netnsID{dev: 54, ino: 888, ctime: liveAt}
+		relDir := strings.TrimPrefix(filepath.Join(b.dnsOps.runtimeDir, "containers", "networks", "rootless-netns"), "/")
+		nsMap[filepath.Join(b.dnsOps.procRoot, "4242", "root", relDir)] = netnsID{dev: 54, ino: 999, ctime: liveAt.Add(5 * time.Minute)}
+
+		runner := &displacedFakeRunner{
+			psOut: "cid1\ncid2\n",
+			inspOut: strings.Join([]string{
+				"systemd-app_demo_addon-cache\t2026-12-01T23:09:16.881460561Z",
+				"systemd-app_demo_web-blue\t2026-12-01T23:09:40.004529125Z",
+			}, "\n") + "\n",
+		}
+		b.runner = runner
+		units, err := b.DisplacedAppUnits(t.Context(), "demo")
+		if err != nil {
+			t.Fatalf("DisplacedAppUnits failed: %v", err)
+		}
+		// Only addon-cache (before liveAt) is displaced; web-blue (after liveAt, before drifted dir ctime) is NOT.
+		want := []string{"app_demo_addon-cache.service"}
+		if !slices.Equal(units, want) {
+			t.Fatalf("DisplacedAppUnits = %v, want %v", units, want)
+		}
+	})
+
+	t.Run("falls back to tmpfs parent dir ctime when nsfs ctime is unix epoch", func(t *testing.T) {
+		t.Parallel()
+		nsEpoch := netnsID{dev: 4, ino: 4026532001, ctime: time.Unix(0, 0)}
+		b, _, _, nsMap := setupFakeDNSRuntime(t, 1002, &nsEpoch, "6301", []string{"app_demo_net"}, []fakeProcSpec{
+			{pid: 6301, uid: 1002, comm: "aardvark-dns", ns: stale, netDev: sampleNetDevWithVeth},
+		})
+		relDir := strings.TrimPrefix(filepath.Join(b.dnsOps.runtimeDir, "containers", "networks", "rootless-netns"), "/")
+		nsMap[filepath.Join(b.dnsOps.procRoot, "4242", "root", relDir)] = netnsID{dev: 54, ino: 999, ctime: liveAt}
+
+		runner := &displacedFakeRunner{
+			psOut: "cid1\ncid2\n",
+			inspOut: strings.Join([]string{
+				"systemd-app_demo_addon-cache\t2026-12-01T23:09:16.881460561Z",
+				"systemd-app_demo_web-blue\t2026-12-01T23:09:40.004529125Z",
+			}, "\n") + "\n",
+		}
+		b.runner = runner
+		units, err := b.DisplacedAppUnits(t.Context(), "demo")
+		if err != nil {
+			t.Fatalf("DisplacedAppUnits failed: %v", err)
+		}
+		want := []string{"app_demo_addon-cache.service"}
+		if !slices.Equal(units, want) {
+			t.Fatalf("DisplacedAppUnits = %v, want %v", units, want)
+		}
+	})
+
+	t.Run("returns nil safely when both nsfs and parent dir have epoch ctime", func(t *testing.T) {
+		t.Parallel()
+		nsEpoch := netnsID{dev: 4, ino: 4026532001, ctime: time.Unix(0, 0)}
+		b, _, _, _ := setupFakeDNSRuntime(t, 1002, &nsEpoch, "6401", []string{"app_demo_net"}, []fakeProcSpec{
+			{pid: 6401, uid: 1002, comm: "aardvark-dns", ns: stale, netDev: sampleNetDevWithVeth},
+		})
+		runner := &displacedFakeRunner{psOut: "cid1\n"}
+		b.runner = runner
+		units, err := b.DisplacedAppUnits(t.Context(), "demo")
+		if err != nil {
+			t.Fatalf("DisplacedAppUnits unexpected error: %v", err)
+		}
+		if len(units) != 0 || len(runner.cmds) != 0 {
+			t.Fatalf("expected safe nil with 0 cmds on epoch ctime, got units=%v cmds=%v", units, runner.cmds)
+		}
+	})
+}
+
+func TestHealNetworkDNS_RetriesStaleNetPruneAfterPriorProbeFailure(t *testing.T) {
+	t.Parallel()
+	live := netnsID{dev: 4, ino: 4026532001}
+	// Simulate state after a prior HealNetworkDNS removed aardvark.pid and reaped orphans,
+	// but failed to probe liveNS IPs — leaving a stale network file with 0 live aardvark-dns PIDs.
+	b, aardvarkDir, _, _ := setupFakeDNSRuntime(t, 1002, &live, "", nil, nil)
+	if err := os.WriteFile(filepath.Join(aardvarkDir, "app_stale_net"), []byte("10.89.1.1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.dnsOps.liveNetNSIPs = func(_ context.Context, _ uint64) (map[netip.Addr]struct{}, bool) {
+		return map[netip.Addr]struct{}{netip.MustParseAddr("127.0.0.1"): {}}, true
+	}
+
+	if err := b.HealNetworkDNS(t.Context()); err != nil {
+		t.Fatalf("HealNetworkDNS failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(aardvarkDir, "app_stale_net")); !os.IsNotExist(err) {
+		t.Fatal("expected leftover stale app_stale_net removed on retry when 0 live aardvark-dns PIDs exist")
+	}
 }

@@ -849,3 +849,47 @@ func TestKongSchemaAndEdgeCases(t *testing.T) {
 		t.Fatalf("routes = %v, want %v", sidecarRoot.InternalEgressSidecar.Routes, wantRoutes)
 	}
 }
+
+type rejoinTestBackend struct {
+	backend.Backend
+	displaced []string
+}
+
+func (b *rejoinTestBackend) DisplacedAppUnits(_ context.Context, _ string) ([]string, error) {
+	return slices.Clone(b.displaced), nil
+}
+
+func TestInternalRejoinNetExcludesSelf(t *testing.T) {
+	t.Parallel()
+	runner := backendtest.NewRunner()
+	base := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir(), Runner: runner})
+	rb := &rejoinTestBackend{Backend: base}
+	c := &cli{
+		stdin:          strings.NewReader(""),
+		stdout:         io.Discard,
+		stderr:         io.Discard,
+		getenv:         func(string) string { return "" },
+		backendFactory: func() (backend.Backend, error) { return rb, nil },
+		runner:         runner,
+	}
+
+	// When only the invoking unit is returned, systemctl must not be invoked.
+	rb.displaced = []string{"app_demo_web-blue.service"}
+	if err := c.run(t.Context(), []string{"_rejoin-net", "--app", "demo", "--exclude", "app_demo_web-blue.service"}); err != nil {
+		t.Fatalf("_rejoin-net self-only failed: %v", err)
+	}
+	if cmds := runner.SnapshotCmds(); len(cmds) != 0 {
+		t.Fatalf("expected 0 systemctl calls when only self is displaced, got %+v", cmds)
+	}
+
+	// When sibling + self are returned, only the sibling is restarted with --no-block.
+	rb.displaced = []string{"app_demo_addon-cache.service", "app_demo_web-blue.service"}
+	if err := c.run(t.Context(), []string{"_rejoin-net", "--app", "demo", "--exclude", "app_demo_web-blue.service"}); err != nil {
+		t.Fatalf("_rejoin-net sibling failed: %v", err)
+	}
+	cmds := runner.SnapshotCmds()
+	wantArgs := []string{"--user", "restart", "--no-block", "app_demo_addon-cache.service"}
+	if len(cmds) != 1 || cmds[0].Name != "systemctl" || !slices.Equal(cmds[0].Args, wantArgs) {
+		t.Fatalf("expected systemctl %v, got %+v", wantArgs, cmds)
+	}
+}
