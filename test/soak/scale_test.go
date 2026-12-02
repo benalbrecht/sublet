@@ -37,13 +37,13 @@ func TestSoakScale(t *testing.T) {
 	}
 
 	env := newSoakEnv(t, "scale", seed, apps, "")
+	env.forceCleanupAll()
 	ctx := t.Context()
 	fix, err := env.buildFixtures(ctx)
 	if err != nil {
 		t.Fatalf("buildFixtures: %v", err)
 	}
 	env.fixtures = fix
-	env.cleanupApps(apps)
 
 	o11yOut, _, _ := env.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-o11y/otlp.sock && echo yes || true`)
 	hasO11y := strings.TrimSpace(o11yOut) == "yes"

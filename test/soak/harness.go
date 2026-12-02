@@ -645,8 +645,52 @@ func (e *soakEnv) cleanupApps(apps []string) {
 	_, _, _ = e.runAs(ctx, "sublet-builder", "", "bash", "-c", `rm -rf /var/lib/sublet/oci-stage/soak-* 2>/dev/null || true`)
 }
 
+// discoverStaleSoakApps returns any leftover soak-* app names present under
+// /var/lib/sublet/apps or as Quadlet unit files so forceCleanupAll never deletes
+// sublet-soak-* images out from under apps orphaned by a SIGTERMed prior suite.
+func (e *soakEnv) discoverStaleSoakApps(ctx context.Context) []string {
+	out, _, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
+		`for d in /var/lib/sublet/apps/soak-*; do
+			[ -d "$d" ] && basename "$d"
+		done
+		for u in /var/lib/sublet/runtime/.config/containers/systemd/app_soak-*; do
+			[ -e "$u" ] || continue
+			base="$(basename "$u")"
+			rest="${base#app_}"
+			echo "${rest%%_*}"
+		done`)
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	for line := range strings.SplitSeq(out, "\n") {
+		name := strings.TrimSpace(line)
+		if !strings.HasPrefix(name, "soak-") || strings.ContainsAny(name, "/ \t'\"\\") {
+			continue
+		}
+		seen[name] = struct{}{}
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
+func (e *soakEnv) allSoakAppsForCleanup(ctx context.Context) []string {
+	seen := make(map[string]struct{})
+	for _, app := range e.allManagedApps() {
+		seen[app] = struct{}{}
+	}
+	for _, app := range e.discoverStaleSoakApps(ctx) {
+		seen[app] = struct{}{}
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
 func (e *soakEnv) forceCleanupAll() {
-	e.cleanupApps(e.allManagedApps())
+	discCtx, discCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	apps := e.allSoakAppsForCleanup(discCtx)
+	discCancel()
+
+	e.cleanupApps(apps)
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	for _, u := range []string{"sublet-runtime", "sublet-builder"} {
