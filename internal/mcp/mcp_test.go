@@ -333,3 +333,53 @@ func TestMCPRollbackRunReleaseHookAndPostCommitWarning(t *testing.T) {
 		t.Fatalf("expected JSON Result with warning_stage in MCP error body, got:\n%s", body)
 	}
 }
+
+func TestTruncateTailBytesAndHistoryClamp(t *testing.T) {
+	short := "line1\nline2"
+	if got := truncateTailBytes(short, maxLogBytes); got != short {
+		t.Fatalf("short string modified: got %q, want %q", got, short)
+	}
+
+	line := strings.Repeat("x", 1024) + "\n"
+	big := strings.Repeat(line, 100) + "final-line"
+	got := truncateTailBytes(big, maxLogBytes)
+	if len(got) > maxLogBytes {
+		t.Fatalf("truncated length = %d, want <= %d", len(got), maxLogBytes)
+	}
+	if !strings.HasPrefix(got, "[truncated to last 64 KiB]\n") {
+		t.Fatalf("missing truncation header: %q", got[:min(len(got), 40)])
+	}
+	if !strings.HasSuffix(got, "final-line") {
+		t.Fatalf("expected trailing line to be preserved")
+	}
+
+	baseDir := t.TempDir()
+	store, err := state.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	tel, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tel.Close() })
+
+	telemetry.SetSkipSyncForTesting(t, true)
+	for range maxHistoryLimit + 15 {
+		if err := tel.RecordDeploy(telemetry.DeployEvent{App: "demo", Event: telemetry.EventDeploy, Result: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := &Server{
+		BaseDir: baseDir,
+		Engine:  &deploy.Engine{Store: store, Telemetry: tel},
+	}
+	res, _, err := srv.handleHistory(t.Context(), nil, historyInput{App: "demo", Limit: 9999})
+	if err != nil {
+		t.Fatalf("handleHistory failed: %v", err)
+	}
+	if gotCount := strings.Count(firstText(t, res), `"app":"demo"`); gotCount != maxHistoryLimit {
+		t.Fatalf("history event count = %d, want capped at %d", gotCount, maxHistoryLimit)
+	}
+}

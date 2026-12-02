@@ -126,15 +126,20 @@ type diagnoseInput struct {
 	App string `json:"app" jsonschema:"App name to diagnose"`
 }
 
+const (
+	maxHistoryLimit = 200
+	maxLogBytes     = 64 * 1024
+)
+
 type historyInput struct {
 	App   string `json:"app,omitempty" jsonschema:"Optional app name filter"`
-	Limit int    `json:"limit,omitempty" jsonschema:"Max events to return (default 20)"`
+	Limit int    `json:"limit,omitempty" jsonschema:"Max events to return (default 20, max 200)"`
 }
 
 type logsInput struct {
 	App     string `json:"app" jsonschema:"App name"`
 	Service string `json:"service,omitempty" jsonschema:"Optional service log name (e.g. web-blue, worker-default, addon-redis)"`
-	Lines   int    `json:"lines,omitempty" jsonschema:"Trailing lines to return (default 100, max 500)"`
+	Lines   int    `json:"lines,omitempty" jsonschema:"Trailing lines to return (default 100, max 500, output capped at 64 KiB)"`
 }
 
 type secretLsInput struct {
@@ -263,7 +268,7 @@ func (s *Server) handleHistory(_ context.Context, _ *sdkmcp.CallToolRequest, arg
 	if err := s.requireEngine(); err != nil {
 		return nil, nil, err
 	}
-	limit := cmp.Or(args.Limit, 20)
+	limit := min(max(cmp.Or(args.Limit, 20), 1), maxHistoryLimit)
 	if s.Engine.Telemetry == nil {
 		return jsonTextResult([]telemetry.DeployEvent{})
 	}
@@ -275,6 +280,19 @@ func (s *Server) handleHistory(_ context.Context, _ *sdkmcp.CallToolRequest, arg
 		events = []telemetry.DeployEvent{}
 	}
 	return jsonTextResult(events)
+}
+
+func truncateTailBytes(text string, maxBytes int) string {
+	if len(text) <= maxBytes {
+		return text
+	}
+	const prefix = "[truncated to last 64 KiB]\n"
+	keep := max(maxBytes-len(prefix), 0)
+	tail := text[len(text)-keep:]
+	if _, after, ok := strings.Cut(tail, "\n"); ok && len(after) > 0 {
+		tail = after
+	}
+	return prefix + tail
 }
 
 func (s *Server) handleLogs(_ context.Context, _ *sdkmcp.CallToolRequest, args logsInput) (*sdkmcp.CallToolResult, any, error) {
@@ -308,8 +326,9 @@ func (s *Server) handleLogs(_ context.Context, _ *sdkmcp.CallToolRequest, args l
 	if err != nil {
 		return nil, nil, err
 	}
+	text := truncateTailBytes(strings.Join(outLines, "\n"), maxLogBytes)
 	return &sdkmcp.CallToolResult{
-		Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: strings.Join(outLines, "\n")}},
+		Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: text}},
 	}, nil, nil
 }
 
