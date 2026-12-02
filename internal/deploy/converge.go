@@ -73,25 +73,38 @@ func desiredRoute(m *manifest.Manifest, slot state.Slot, port int, maintenance b
 
 // ensureAppNetwork repairs Podman Quadlet `RemainAfterExit=yes` drift where
 // `app_<app>_net` vanished from Podman storage while `app_<app>_net-network.service`
-// still reports `active (exited)`.
-func (e *Engine) ensureAppNetwork(ctx context.Context, sd backend.SystemdTarget, app string, hasNetwork bool) error {
+// still reports `active (exited)`. It also returns the set of systemd service units
+// for app whose running container is still attached to a displaced rootless-netns
+// after a Podman network namespace split-brain, so callers can restart them into
+// the live rootless-netns.
+func (e *Engine) ensureAppNetwork(ctx context.Context, sd backend.SystemdTarget, app string, hasNetwork bool) (map[string]bool, error) {
 	if !hasNetwork {
-		return nil
+		return nil, nil
 	}
 	if err := e.Backend.HealNetworkDNS(ctx); err != nil {
-		return fmt.Errorf("heal network DNS for %q: %w", app, err)
+		return nil, fmt.Errorf("heal network DNS for %q: %w", app, err)
 	}
 	exists, err := e.Backend.NetworkExists(ctx, app)
 	if err != nil {
-		return fmt.Errorf("check app network for %q: %w", app, err)
+		return nil, fmt.Errorf("check app network for %q: %w", app, err)
 	}
-	if exists {
-		return nil
+	if !exists {
+		if err := e.resetAndStart(ctx, sd, "restart", quadlet.NetworkServiceName(app)); err != nil {
+			return nil, fmt.Errorf("recreate missing app network for %q: %w", app, err)
+		}
 	}
-	if err := e.resetAndStart(ctx, sd, "restart", quadlet.NetworkServiceName(app)); err != nil {
-		return fmt.Errorf("recreate missing app network for %q: %w", app, err)
+	displacedSlice, err := e.Backend.DisplacedAppUnits(ctx, app)
+	if err != nil {
+		return nil, fmt.Errorf("check displaced containers for %q: %w", app, err)
 	}
-	return nil
+	if len(displacedSlice) == 0 {
+		return nil, nil
+	}
+	displaced := make(map[string]bool, len(displacedSlice))
+	for _, svc := range displacedSlice {
+		displaced[svc] = true
+	}
+	return displaced, nil
 }
 
 // startWorkersAndCron starts or restarts the given workers and enables/starts cron timers.

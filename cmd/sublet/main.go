@@ -79,6 +79,7 @@ type rootCLI struct {
 	InternalNFTablesSync  internalNFTablesSyncCmd  `cmd:"" name:"_nftables-sync" hidden:""`
 	InternalEgressProbe   internalEgressProbeCmd   `cmd:"" name:"_egress-probe" hidden:""`
 	InternalHealDNS       internalHealDNSCmd       `cmd:"" name:"_heal-dns" hidden:""`
+	InternalRejoinNet     internalRejoinNetCmd     `cmd:"" name:"_rejoin-net" hidden:""`
 	InternalReconcile     internalReconcileCmd     `cmd:"" name:"_reconcile" hidden:""`
 }
 

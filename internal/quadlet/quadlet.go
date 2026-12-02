@@ -491,6 +491,18 @@ func appBootDeps(app string) string {
 	return runtimeHealService + " " + ReconcileServiceName(app)
 }
 
+// writeBridgeDNSStartupHooks emits best-effort ExecStartPre/ExecStartPost hooks
+// on multi-container (bridge-networked) units so autonomous Restart=always
+// revivals heal stale aardvark-dns state before container start and restart any
+// sibling containers of app stranded in a displaced rootless-netns afterward.
+func writeBridgeDNSStartupHooks(w *systemdWriter, app string, multi bool) {
+	if !multi {
+		return
+	}
+	w.kv("ExecStartPre", "-/usr/bin/sublet _heal-dns")
+	w.kv("ExecStartPost", fmt.Sprintf("-/usr/bin/sublet _rejoin-net --app %s", app))
+}
+
 func renderNetwork(app string) string {
 	var w systemdWriter
 	w.section("Unit")
@@ -549,6 +561,7 @@ func renderEgress(opts RenderOptions, uidMap string, netLines []string) (string,
 	w.kv("Entrypoint", string(epRaw))
 
 	w.section("Service")
+	writeBridgeDNSStartupHooks(&w, m.App, true)
 	w.kv("Restart", "always")
 	w.kv("RestartSec", "1s")
 	w.kv("SuccessExitStatus", "143")
@@ -602,6 +615,7 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 	writeCommand(&w, m.Web.Command)
 
 	w.section("Service")
+	writeBridgeDNSStartupHooks(&w, m.App, m.IsMultiContainer() || opts.HasEgress())
 	w.kv("Restart", "always")
 	w.kv("RestartSec", "1s")
 	w.kv("SuccessExitStatus", "143")
@@ -640,6 +654,7 @@ func renderAddon(m *manifest.Manifest, name string, addon manifest.AddonConfig, 
 	}
 
 	w.section("Service")
+	writeBridgeDNSStartupHooks(&w, m.App, true)
 	w.kv("Restart", "always")
 	w.kv("RestartSec", "1s")
 	w.kv("SuccessExitStatus", "143")
@@ -691,6 +706,7 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 	writeCommand(&w, wk.Command)
 
 	w.section("Service")
+	writeBridgeDNSStartupHooks(&w, m.App, true)
 	w.kv("Restart", "always")
 	w.kv("RestartSec", "1s")
 	w.kv("SuccessExitStatus", "143")

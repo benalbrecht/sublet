@@ -25,8 +25,13 @@ import (
 var ErrNetworkDNSPinned = errors.New("running containers are still attached to an older Podman network")
 
 type netnsID struct {
-	dev uint64
-	ino uint64
+	dev   uint64
+	ino   uint64
+	ctime time.Time
+}
+
+func (n netnsID) sameNS(other netnsID) bool {
+	return n.dev == other.dev && n.ino == other.ino
 }
 
 type dnsHealOps struct {
@@ -75,7 +80,11 @@ func defaultStatNetNS(path string) (netnsID, error) {
 	if err := unix.Stat(path, &st); err != nil {
 		return netnsID{}, err
 	}
-	return netnsID{dev: uint64(st.Dev), ino: st.Ino}, nil //nolint:unconvert,gosec // Stat_t.Dev is int32 on darwin and uint64 on linux
+	return netnsID{
+		dev:   uint64(st.Dev), //nolint:unconvert,gosec // Stat_t.Dev is int32 on darwin and uint64 on linux
+		ino:   st.Ino,
+		ctime: time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec)), //nolint:unconvert // Sec/Nsec are int64 on linux/amd64
+	}, nil
 }
 
 type dnsSnapshot struct {
@@ -119,7 +128,7 @@ func inspectNetworkDNS(uid int, ops dnsHealOps) (dnsSnapshot, bool, error) {
 			continue
 		}
 		switch {
-		case snap.hasLiveNetNS && ns == liveNS:
+		case snap.hasLiveNetNS && ns.sameNS(liveNS):
 			snap.liveNetnsPids = append(snap.liveNetnsPids, pid)
 		case netnsHasActiveVeths(ops.procRoot, pid):
 			snap.pinnedOldPids = append(snap.pinnedOldPids, pid)
@@ -284,6 +293,82 @@ func (r *Rootless) HealNetworkDNS(ctx context.Context) error {
 	}
 
 	return cleanAardvarkDir(ctx, aardvarkDir, snap, ops)
+}
+
+// DisplacedAppUnits returns the sorted systemd unit names (e.g.
+// "app_myapp_addon-redis.service") of running containers belonging to app's
+// bridge network (`app_<app>_net`) that are still attached to an older,
+// displaced rootless-netns after a Podman network namespace split-brain.
+//
+// On the healthy fast path (no pinned older aardvark-dns processes), it
+// returns nil immediately without spawning any subprocesses.
+func (r *Rootless) DisplacedAppUnits(ctx context.Context, app string) ([]string, error) {
+	ops, ok := r.resolvedDNSOps()
+	if !ok {
+		return nil, nil
+	}
+	snap, exists, err := inspectNetworkDNS(r.uid, ops)
+	if err != nil || !exists || len(snap.pinnedOldPids) == 0 {
+		return nil, err
+	}
+	if snap.hasLiveNetNS && snap.liveNS.ctime.IsZero() {
+		return nil, nil
+	}
+
+	env := r.Systemd().Env
+	psRes, err := r.runner.Run(ctx, Cmd{
+		Name: "podman",
+		Args: []string{
+			"ps", "-q",
+			"--filter", "status=running",
+			"--filter", "network=app_" + app + "_net",
+		},
+		Env: env,
+		Dir: "/",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list running containers on app_%s_net: %w", app, err)
+	}
+	ids := strings.Fields(psRes.Stdout)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	inspectArgs := append([]string{
+		"inspect",
+		"--format", `{{.Name}}	{{.State.StartedAt.Format "2006-01-02T15:04:05.999999999Z07:00"}}`,
+	}, ids...)
+	insRes, err := r.runner.Run(ctx, Cmd{
+		Name: "podman",
+		Args: inspectArgs,
+		Env:  env,
+		Dir:  "/",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("inspect running containers on app_%s_net: %w", app, err)
+	}
+
+	prefix := "systemd-app_" + app + "_"
+	var units []string
+	for line := range strings.SplitSeq(insRes.Stdout, "\n") {
+		name, tsRaw, ok := strings.Cut(strings.TrimSpace(line), "\t")
+		if !ok {
+			continue
+		}
+		name = strings.TrimPrefix(strings.TrimSpace(name), "/")
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		if snap.hasLiveNetNS {
+			startedAt, pErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(tsRaw))
+			if pErr != nil || !startedAt.Before(snap.liveNS.ctime) {
+				continue
+			}
+		}
+		units = append(units, strings.TrimPrefix(name, "systemd-")+".service")
+	}
+	slices.Sort(units)
+	return slices.Compact(units), nil
 }
 
 func (r *Rootless) healPodmanPause(ctx context.Context, ops dnsHealOps) error {

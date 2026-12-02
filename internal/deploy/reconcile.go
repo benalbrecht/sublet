@@ -320,16 +320,17 @@ func (e *Engine) convergeRunningAppLocked(ctx context.Context, sd backend.System
 	}
 
 	hasNetwork := plan.fullUnits[quadlet.NetworkUnitFile(app)] != ""
-	if err := e.ensureAppNetwork(ctx, sd, app, hasNetwork); err != nil {
+	displaced, err := e.ensureAppNetwork(ctx, sd, app, hasNetwork)
+	if err != nil {
 		return false, err
 	}
-	if err := e.convergeInfraUnits(ctx, sd, plan); err != nil {
+	if err := e.convergeInfraUnits(ctx, sd, plan, displaced); err != nil {
 		return false, err
 	}
 
 	webFile := quadlet.WebUnitFile(app, plan.meta.ActiveSlot)
 	webSvc := quadlet.WebServiceName(app, plan.meta.ActiveSlot)
-	if err := e.convergeOneUnit(ctx, sd, webFile, plan.fullUnits[webFile], webSvc); err != nil {
+	if err := e.convergeOneUnit(ctx, sd, webFile, plan.fullUnits[webFile], webSvc, displaced[webSvc]); err != nil {
 		return false, err
 	}
 	if _, err := e.waitCandidateReady(ctx, sd, webSvc, plan.meta.ActivePort(), plan.manifest.Web.Healthcheck, plan.manifest.DeployTimeoutDuration()); err != nil {
@@ -345,34 +346,38 @@ func (e *Engine) convergeRunningAppLocked(ctx context.Context, sd backend.System
 	if err != nil {
 		return cleaned, err
 	}
-	return cleaned, e.convergeWorkersAndCron(ctx, sd, app, plan)
+	return cleaned, e.convergeWorkersAndCron(ctx, sd, app, plan, displaced)
 }
 
-func (e *Engine) convergeInfraUnits(ctx context.Context, sd backend.SystemdTarget, plan *committedRenderPlan) error {
+func (e *Engine) convergeInfraUnits(ctx context.Context, sd backend.SystemdTarget, plan *committedRenderPlan, displaced map[string]bool) error {
 	app := plan.meta.App
 	if plan.egressSpec != nil {
 		egFile := quadlet.EgressUnitFile(app)
-		if err := e.convergeOneUnit(ctx, sd, egFile, plan.fullUnits[egFile], quadlet.EgressServiceName(app)); err != nil {
+		egSvc := quadlet.EgressServiceName(app)
+		if err := e.convergeOneUnit(ctx, sd, egFile, plan.fullUnits[egFile], egSvc, displaced[egSvc]); err != nil {
 			return fmt.Errorf("egress sidecar: %w", err)
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(plan.manifest.Addons)) {
 		addonFile := quadlet.AddonUnitFile(app, name)
-		if err := e.convergeOneUnit(ctx, sd, addonFile, plan.fullUnits[addonFile], quadlet.AddonServiceName(app, name)); err != nil {
+		addonSvc := quadlet.AddonServiceName(app, name)
+		if err := e.convergeOneUnit(ctx, sd, addonFile, plan.fullUnits[addonFile], addonSvc, displaced[addonSvc]); err != nil {
 			return fmt.Errorf("addon %q: %w", name, err)
 		}
 	}
 	return nil
 }
 
-func (e *Engine) convergeOneUnit(ctx context.Context, sd backend.SystemdTarget, unitFile, desiredContent, svc string) error {
+func (e *Engine) convergeOneUnit(ctx context.Context, sd backend.SystemdTarget, unitFile, desiredContent, svc string, forceRestart bool) error {
 	want := quadlet.ExtractUnitHash(desiredContent)
-	running, got, inspected, err := e.inspectContainerUnitHash(ctx, unitFile)
-	if err != nil {
-		return fmt.Errorf("inspect %s: %w", svc, err)
-	}
-	if inspected && running && want != "" && got == want {
-		return nil
+	if !forceRestart {
+		running, got, inspected, err := e.inspectContainerUnitHash(ctx, unitFile)
+		if err != nil {
+			return fmt.Errorf("inspect %s: %w", svc, err)
+		}
+		if inspected && running && want != "" && got == want {
+			return nil
+		}
 	}
 	if err := e.resetAndStart(ctx, sd, "restart", svc); err != nil {
 		return fmt.Errorf("restart %s: %w", svc, err)
@@ -460,10 +465,11 @@ func (e *Engine) cleanupObsoleteAfterConverge(ctx context.Context, sd backend.Sy
 	return len(removed) > 0, errors.Join(stopErr, syncErr, netErr)
 }
 
-func (e *Engine) convergeWorkersAndCron(ctx context.Context, sd backend.SystemdTarget, app string, plan *committedRenderPlan) error {
+func (e *Engine) convergeWorkersAndCron(ctx context.Context, sd backend.SystemdTarget, app string, plan *committedRenderPlan, displaced map[string]bool) error {
 	for _, name := range slices.Sorted(maps.Keys(plan.manifest.Workers)) {
 		wf := quadlet.WorkerUnitFile(app, name)
-		if err := e.convergeOneUnit(ctx, sd, wf, plan.fullUnits[wf], quadlet.WorkerServiceName(app, name)); err != nil {
+		svc := quadlet.WorkerServiceName(app, name)
+		if err := e.convergeOneUnit(ctx, sd, wf, plan.fullUnits[wf], svc, displaced[svc]); err != nil {
 			return fmt.Errorf("worker %q: %w", name, err)
 		}
 	}
