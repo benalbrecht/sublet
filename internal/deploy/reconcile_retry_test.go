@@ -28,9 +28,9 @@ func reviewEngine(t *testing.T, apps ...string) (*Engine, *fakeRunner, string) {
 }
 
 func TestReviewReloadRetry(t *testing.T) {
-	e, fr, dir := reviewEngine(t, "demo")
+	e, fr, _ := reviewEngine(t, "demo")
 	file := quadlet.WorkerUnitFile("demo", "jobs")
-	desired, err := quadlet.ReadUnit(dir, file)
+	desired, err := quadlet.ReadTargetUnit(e.Backend.Systemd(), file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,7 @@ func TestReviewReloadRetry(t *testing.T) {
 	if old == string(desired) {
 		t.Fatal("fixture did not change")
 	}
-	if err := quadlet.WriteUnits(dir, "demo", map[string]string{file: old}); err != nil {
+	if err := quadlet.WriteTargetUnits(e.Backend.Systemd(), "demo", map[string]string{file: old}); err != nil {
 		t.Fatal(err)
 	}
 	// Model running & loaded worker at v1 hash.
@@ -58,7 +58,7 @@ func TestReviewReloadRetry(t *testing.T) {
 				failReload = false
 				return errors.New("injected reload failure before manager update")
 			}
-			data, err := quadlet.ReadUnit(dir, file)
+			data, err := quadlet.ReadTargetUnit(e.Backend.Systemd(), file)
 			if err != nil {
 				return err
 			}
@@ -74,7 +74,7 @@ func TestReviewReloadRetry(t *testing.T) {
 	if err := e.ReconcileConverge(t.Context()); err == nil || !strings.Contains(err.Error(), "injected reload failure") {
 		t.Fatalf("first converge: %v", err)
 	}
-	got, err := quadlet.ReadUnit(dir, file)
+	got, err := quadlet.ReadTargetUnit(e.Backend.Systemd(), file)
 	if err != nil || string(got) != string(desired) {
 		t.Fatalf("file not repaired: %v", err)
 	}
@@ -114,7 +114,7 @@ func TestReviewHealthySiblingRetry(t *testing.T) {
 }
 
 func TestReviewPostcommitWorkerRetry(t *testing.T) {
-	e, fr, dir := reviewEngine(t, "demo")
+	e, fr, _ := reviewEngine(t, "demo")
 	f := quadlet.WorkerUnitFile("demo", "jobs")
 	svc := quadlet.WorkerServiceName("demo", "jobs")
 	running := "v2"
@@ -127,7 +127,7 @@ func TestReviewPostcommitWorkerRetry(t *testing.T) {
 			refused = true
 			return errors.New("restart not dispatched")
 		}
-		raw, err := quadlet.ReadUnit(dir, f)
+		raw, err := quadlet.ReadTargetUnit(e.Backend.Systemd(), f)
 		if err == nil && strings.Contains(string(raw), "work --v3") {
 			running = "v3"
 		}
@@ -138,7 +138,7 @@ func TestReviewPostcommitWorkerRetry(t *testing.T) {
 	if res == nil || err == nil || !strings.Contains(err.Error(), "restart not dispatched") {
 		t.Fatalf("not the expected postcommit warning: %v, %v", res, err)
 	}
-	raw, err := quadlet.ReadUnit(dir, f)
+	raw, err := quadlet.ReadTargetUnit(e.Backend.Systemd(), f)
 	if err != nil || !strings.Contains(string(raw), "work --v3") {
 		t.Fatalf("missing v3 unit on disk: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestReviewPostcommitWorkerRetry(t *testing.T) {
 }
 
 func TestReviewPostcommitReloadFailWorkerRetry(t *testing.T) {
-	e, fr, dir := reviewEngine(t, "demo")
+	e, fr, _ := reviewEngine(t, "demo")
 	f := quadlet.WorkerUnitFile("demo", "jobs")
 	svc := quadlet.WorkerServiceName("demo", "jobs")
 	loaded := "v2"
@@ -162,7 +162,7 @@ func TestReviewPostcommitReloadFailWorkerRetry(t *testing.T) {
 			return nil
 		}
 		if slices.Contains(c.Args, "daemon-reload") {
-			raw, _ := quadlet.ReadUnit(dir, f)
+			raw, _ := quadlet.ReadTargetUnit(e.Backend.Systemd(), f)
 			if strings.Contains(string(raw), "work --v3") {
 				if failPostCutoverReload {
 					failPostCutoverReload = false
@@ -196,7 +196,7 @@ func TestReviewPostcommitReloadFailWorkerRetry(t *testing.T) {
 
 func TestReviewDeployPreservesPendingAddon(t *testing.T) {
 	fr := &fakeRunner{}
-	e, dir, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) { return httpResp(200), nil })
+	e, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) { return httpResp(200), nil })
 	e.Store.RouteDomains = e.Traefik.ReadDomains
 	m := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[addons.redis]\nimage = \"docker.io/library/redis:7-alpine\"\n")
 	deploy := func(image string) {
@@ -208,7 +208,7 @@ func TestReviewDeployPreservesPendingAddon(t *testing.T) {
 	deploy("localhost/sublet-demo:v1")
 	file := quadlet.AddonUnitFile("demo", "redis")
 	svc := quadlet.AddonServiceName("demo", "redis")
-	canonical, err := quadlet.ReadUnit(dir, file)
+	canonical, err := quadlet.ReadTargetUnit(e.Backend.Systemd(), file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +216,7 @@ func TestReviewDeployPreservesPendingAddon(t *testing.T) {
 	if stale == string(canonical) {
 		t.Fatal("wrong fixture")
 	}
-	if err := quadlet.WriteUnits(dir, "demo", map[string]string{file: stale}); err != nil {
+	if err := quadlet.WriteTargetUnits(e.Backend.Systemd(), "demo", map[string]string{file: stale}); err != nil {
 		t.Fatal(err)
 	}
 	staleHash := quadlet.UnitHash(stale)
@@ -233,7 +233,7 @@ func TestReviewDeployPreservesPendingAddon(t *testing.T) {
 			refused = true
 			return errors.New("addon restart not dispatched")
 		}
-		raw, err := quadlet.ReadUnit(dir, file)
+		raw, err := quadlet.ReadTargetUnit(e.Backend.Systemd(), file)
 		if err == nil && strings.Contains(string(raw), "redis:7-alpine") {
 			version = 7
 		}
@@ -253,16 +253,16 @@ func TestReviewDeployPreservesPendingAddon(t *testing.T) {
 }
 
 func TestHashReviewPrestartReloadRetry(t *testing.T) {
-	e, fr, dir := reviewEngine(t, "demo")
+	e, fr, _ := reviewEngine(t, "demo")
 	file := quadlet.WorkerUnitFile("demo", "jobs")
 	base := strings.TrimSuffix(file, ".container")
-	raw, err := quadlet.ReadUnit(dir, file)
+	raw, err := quadlet.ReadTargetUnit(e.Backend.Systemd(), file)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := quadlet.ExtractUnitHash(string(raw))
 	old := strings.ReplaceAll(strings.Replace(string(raw), "--v2", "--v1", 1), want, "0000000000000001")
-	if err := quadlet.WriteUnits(dir, "demo", map[string]string{file: old}); err != nil {
+	if err := quadlet.WriteTargetUnits(e.Backend.Systemd(), "demo", map[string]string{file: old}); err != nil {
 		t.Fatal(err)
 	}
 	fr.loadedHashes[base] = "0000000000000001"
@@ -305,7 +305,7 @@ func (r *hashReviewRunner) Run(ctx context.Context, c backend.Cmd) (backend.Resu
 }
 
 func TestHashReviewOverlappingDeploy(t *testing.T) {
-	e, fr, dir := reviewEngine(t, "demo")
+	e, fr, _ := reviewEngine(t, "demo")
 	file := quadlet.WorkerUnitFile("demo", "jobs")
 	base := strings.TrimSuffix(file, ".container")
 	const m = "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v3\"\n"
@@ -314,7 +314,7 @@ func TestHashReviewOverlappingDeploy(t *testing.T) {
 	r.afterReload = func() {
 		fr.failWhen = func(c backend.Cmd) error {
 			if c.Name == "systemctl" && slices.Contains(c.Args, "daemon-reload") {
-				raw, err := quadlet.ReadUnit(dir, file)
+				raw, err := quadlet.ReadTargetUnit(e.Backend.Systemd(), file)
 				if err == nil && strings.Contains(string(raw), "--v3") {
 					return errors.New("postcommit reload refused")
 				}
@@ -334,7 +334,7 @@ func TestHashReviewOverlappingDeploy(t *testing.T) {
 	if err := e.ReconcileConverge(t.Context()); err != nil {
 		t.Fatalf("retry ReconcileConverge: %v", err)
 	}
-	raw, err := quadlet.ReadUnit(dir, file)
+	raw, err := quadlet.ReadTargetUnit(e.Backend.Systemd(), file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,7 +346,7 @@ func TestHashReviewOverlappingDeploy(t *testing.T) {
 
 func TestHashReviewInspectErrorPropagated(t *testing.T) {
 	fr := &fakeRunner{}
-	e, dir, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) { return httpResp(200), nil })
+	e, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) { return httpResp(200), nil })
 	e.Store.RouteDomains = e.Traefik.ReadDomains
 	m := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[addons.redis]\nimage = \"docker.io/library/redis:7-alpine\"\n")
 	deploy := func(img string) error {
@@ -372,17 +372,16 @@ func TestHashReviewInspectErrorPropagated(t *testing.T) {
 	if err := e.ReconcileConverge(t.Context()); err == nil || !strings.Contains(err.Error(), "runtime storage temporarily unavailable") {
 		t.Fatalf("expected ReconcileConverge to propagate inspect error, got: %v", err)
 	}
-	_ = dir
 }
 
 func TestHashReviewBatchedCleanupReload(t *testing.T) {
-	e, fr, dir := reviewEngine(t, "one", "two")
+	e, fr, _ := reviewEngine(t, "one", "two")
 	for _, app := range []string{"one", "two"} {
-		orig, err := quadlet.ReadUnit(dir, quadlet.WorkerUnitFile(app, "jobs"))
+		orig, err := quadlet.ReadTargetUnit(e.Backend.Systemd(), quadlet.WorkerUnitFile(app, "jobs"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := quadlet.WriteUnits(dir, app, map[string]string{quadlet.WorkerUnitFile(app, "obsolete"): string(orig)}); err != nil {
+		if err := quadlet.WriteTargetUnits(e.Backend.Systemd(), app, map[string]string{quadlet.WorkerUnitFile(app, "obsolete"): string(orig)}); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -213,14 +213,14 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 		}
 
 		sd := e.Backend.Systemd()
-		if rawUnit, uErr := quadlet.ReadUnit(sd.UnitDir, quadlet.WebUnitFile(m.App, meta.ActiveSlot)); uErr != nil || len(rawUnit) == 0 {
+		if rawUnit, uErr := quadlet.ReadTargetUnit(sd, quadlet.WebUnitFile(m.App, meta.ActiveSlot)); uErr != nil || len(rawUnit) == 0 {
 			return fmt.Errorf("app %q has no active web unit (%s) on disk; redeploy a fix or run `sublet rollback %s`", app, quadlet.WebUnitFile(m.App, meta.ActiveSlot), app)
 		}
-		netUnit, netErr := quadlet.ReadUnit(sd.UnitDir, quadlet.NetworkUnitFile(m.App))
+		netUnit, netErr := quadlet.ReadTargetUnit(sd, quadlet.NetworkUnitFile(m.App))
 		if err := e.ensureAppNetwork(ctx, sd, m.App, netErr == nil && len(netUnit) > 0); err != nil {
 			return err
 		}
-		if egUnit, egErr := quadlet.ReadUnit(sd.UnitDir, quadlet.EgressUnitFile(m.App)); egErr == nil && len(egUnit) > 0 {
+		if egUnit, egErr := quadlet.ReadTargetUnit(sd, quadlet.EgressUnitFile(m.App)); egErr == nil && len(egUnit) > 0 {
 			if err := e.resetAndStart(ctx, sd, "start", quadlet.EgressServiceName(m.App)); err != nil {
 				return fmt.Errorf("start egress sidecar: %w", err)
 			}

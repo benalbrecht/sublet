@@ -79,7 +79,7 @@ func (e *Engine) RunCommand(app string, interactive bool, cmdArgs []string) (bac
 	// Use the app's deployed network topology on disk (not live egress.toml) so editing
 	// egress.toml before redeploying never breaks `sublet run` with a missing Podman network.
 	sd := e.Backend.Systemd()
-	netUnit, netErr := quadlet.ReadUnit(sd.UnitDir, quadlet.NetworkUnitFile(m.App))
+	netUnit, netErr := quadlet.ReadTargetUnit(sd, quadlet.NetworkUnitFile(m.App))
 	hasDeployedNet := netErr == nil && len(netUnit) > 0
 
 	volDir := filepath.Join(e.Store.BaseDir(), "apps", m.App, "volumes")

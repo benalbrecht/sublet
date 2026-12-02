@@ -97,7 +97,7 @@ func (f *fakeRunner) handleSystemdAndInspectLocked(cmd backend.Cmd) (backend.Res
 			clear(f.loadedHashes)
 			for _, ent := range entries {
 				if base, ok := strings.CutSuffix(ent.Name(), ".container"); ok {
-					if raw, rErr := quadlet.ReadUnit(f.unitDir, ent.Name()); rErr == nil {
+					if raw, rErr := quadlet.ReadTargetUnit(backend.SystemdTarget{UnitDir: f.unitDir}, ent.Name()); rErr == nil {
 						f.loadedHashes[base] = quadlet.ExtractUnitHash(string(raw))
 					}
 				}
@@ -701,7 +701,7 @@ func TestRollbackMaintenanceAndStopStart(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(traefikDir, "life.yml")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("expected traefik route removed on Stop")
 	}
-	if rawWeb, err := quadlet.ReadUnit(eng.Backend.Systemd().UnitDir, quadlet.WebUnitFile("life", state.SlotBlue)); err != nil || strings.Contains(string(rawWeb), "WantedBy=default.target") {
+	if rawWeb, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), quadlet.WebUnitFile("life", state.SlotBlue)); err != nil || strings.Contains(string(rawWeb), "WantedBy=default.target") {
 		t.Fatalf("expected Stopped web unit to have [Install] stripped (err=%v):\n%s", err, rawWeb)
 	}
 	if err := eng.SetMaintenance(t.Context(), "life", true); err == nil {
@@ -710,7 +710,7 @@ func TestRollbackMaintenanceAndStopStart(t *testing.T) {
 	if err := eng.Start(t.Context(), "life"); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if rawWeb, err := quadlet.ReadUnit(eng.Backend.Systemd().UnitDir, quadlet.WebUnitFile("life", state.SlotBlue)); err != nil || !strings.Contains(string(rawWeb), "WantedBy=default.target") {
+	if rawWeb, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), quadlet.WebUnitFile("life", state.SlotBlue)); err != nil || !strings.Contains(string(rawWeb), "WantedBy=default.target") {
 		t.Fatalf("expected Started web unit to restore [Install] WantedBy=default.target (err=%v):\n%s", err, rawWeb)
 	}
 	rawRoute, readErr := os.ReadFile(filepath.Join(traefikDir, "life.yml"))
@@ -855,7 +855,7 @@ func TestRecreateReleaseFailAfterAutoRollbackFalseCleansUpUnit(t *testing.T) {
 	})
 	failRelease := false
 	fr := &fakeRunner{secrets: map[string]struct{}{}}
-	eng, unitDir, _ := newTestEngine(t, fr, rt)
+	eng, _, _ := newTestEngine(t, fr, rt)
 	eng.Runner = runnerFunc(func(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
 		if failRelease && cmd.Name == "systemd-run" && slices.Contains(cmd.Args, "podman") && slices.Contains(cmd.Args, "run") {
 			return backend.Result{}, errors.New("injected release hook failure")
@@ -882,9 +882,9 @@ func TestRecreateReleaseFailAfterAutoRollbackFalseCleansUpUnit(t *testing.T) {
 		t.Fatal("expected release-hook failure")
 	}
 
-	units, err := quadlet.ListAppUnits(unitDir, "relrec")
+	units, err := quadlet.ListTargetUnits(eng.Backend.Systemd(), "relrec")
 	if err != nil {
-		t.Fatalf("ListAppUnits: %v", err)
+		t.Fatalf("ListTargetUnits: %v", err)
 	}
 	for _, u := range units {
 		if strings.Contains(u, "_web-") {
@@ -1316,7 +1316,7 @@ healthcheck = "/healthz"
 	}); err != nil {
 		t.Fatalf("v1 deploy failed: %v", err)
 	}
-	v1WebUnit, err := quadlet.ReadUnit(unitDir, "app_demo_web-blue.container")
+	v1WebUnit, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), "app_demo_web-blue.container")
 	if err != nil {
 		t.Fatalf("read v1 web unit: %v", err)
 	}
@@ -1331,13 +1331,13 @@ healthcheck = "/healthz"
 	runner.failWhen = func(cmd backend.Cmd) error {
 		desc := DescribeCmd(cmd)
 		if cmd.Name == "systemd-run" && strings.Contains(desc, "app_demo_release_") {
-			raw, _ := quadlet.ReadUnit(unitDir, "app_demo_web-blue.container")
+			raw, _ := quadlet.ReadTargetUnit(eng.Backend.Systemd(), "app_demo_web-blue.container")
 			webUnitDuringRelease = string(raw)
 			return errors.New("release hook exited 1")
 		}
 		if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "stop") && slices.Contains(cmd.Args, "app_demo_net-network.service") {
 			sawNetworkStop = true
-			raw, _ := quadlet.ReadUnit(unitDir, "app_demo_web-blue.container")
+			raw, _ := quadlet.ReadTargetUnit(eng.Backend.Systemd(), "app_demo_web-blue.container")
 			webUnitAtNetworkStop = string(raw)
 		}
 		return nil

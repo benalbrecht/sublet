@@ -808,9 +808,9 @@ func writeResources(w *systemdWriter, res manifest.ResourceConfig) {
 	}
 }
 
-// WriteUnits atomically writes desired Quadlet units for app into unitDir via *os.Root
-// without deleting any other existing units (used for pre-cutover candidate staging).
-func WriteUnits(unitDir, app string, desired map[string]string) error {
+// writeUnits atomically writes desired unit files for app into unitDir via *os.Root
+// without deleting any other existing units.
+func writeUnits(unitDir, app string, desired map[string]string) error {
 	if err := validate.AppName(app); err != nil {
 		return err
 	}
@@ -834,9 +834,9 @@ func WriteUnits(unitDir, app string, desired map[string]string) error {
 	return nil
 }
 
-// SyncUnits atomically writes desired Quadlet unit files into unitDir via *os.Root and deletes
+// syncUnits atomically writes desired unit files into unitDir via *os.Root and deletes
 // any stale units strictly belonging to app (via BelongsToApp) not in desired and not in preserve.
-func SyncUnits(unitDir, app string, desired map[string]string, preserve map[string]struct{}) ([]string, error) {
+func syncUnits(unitDir, app string, desired map[string]string, preserve map[string]struct{}) ([]string, error) {
 	if err := validate.AppName(app); err != nil {
 		return nil, err
 	}
@@ -845,7 +845,7 @@ func SyncUnits(unitDir, app string, desired map[string]string, preserve map[stri
 			return nil, nil
 		}
 	}
-	if err := WriteUnits(unitDir, app, desired); err != nil {
+	if err := writeUnits(unitDir, app, desired); err != nil {
 		return nil, err
 	}
 	root, err := os.OpenRoot(unitDir)
@@ -885,8 +885,8 @@ func SyncUnits(unitDir, app string, desired map[string]string, preserve map[stri
 	return removed, nil
 }
 
-// ListAppUnits returns all existing Quadlet unit filenames in unitDir belonging strictly to app.
-func ListAppUnits(unitDir, app string) ([]string, error) {
+// listAppUnits returns all existing unit filenames in unitDir belonging strictly to app.
+func listAppUnits(unitDir, app string) ([]string, error) {
 	if err := validate.AppName(app); err != nil {
 		return nil, err
 	}
@@ -919,10 +919,10 @@ func ListAppUnits(unitDir, app string) ([]string, error) {
 	return names, nil
 }
 
-// SplitUnits separates Quadlet unit files (.container, .network) from native systemd
+// splitUnits separates Quadlet unit files (.container, .network) from native systemd
 // unit files (.timer), which systemd discovers in SystemdDir (~/.config/systemd/user)
 // rather than UnitDir (~/.config/containers/systemd).
-func SplitUnits(units map[string]string) (quadlets, timers map[string]string) {
+func splitUnits(units map[string]string) (quadlets, timers map[string]string) {
 	quadlets = make(map[string]string, len(units))
 	timers = make(map[string]string)
 	for name, content := range units {
@@ -935,20 +935,27 @@ func SplitUnits(units map[string]string) (quadlets, timers map[string]string) {
 	return quadlets, timers
 }
 
+func targetDirForFile(sd backend.SystemdTarget, filename string) string {
+	if strings.HasSuffix(filename, ".timer") {
+		return sd.TimerDir()
+	}
+	return sd.UnitDir
+}
+
 // WriteTargetUnits writes Quadlet files (.container, .network) into sd.UnitDir and native
 // systemd .timer files into sd.TimerDir() without deleting any other files on disk.
 func WriteTargetUnits(sd backend.SystemdTarget, app string, units map[string]string) error {
 	if sd.TimerDir() == sd.UnitDir {
-		return WriteUnits(sd.UnitDir, app, units)
+		return writeUnits(sd.UnitDir, app, units)
 	}
-	quadlets, timers := SplitUnits(units)
+	quadlets, timers := splitUnits(units)
 	if len(quadlets) > 0 {
-		if err := WriteUnits(sd.UnitDir, app, quadlets); err != nil {
+		if err := writeUnits(sd.UnitDir, app, quadlets); err != nil {
 			return err
 		}
 	}
 	if len(timers) > 0 {
-		if err := WriteUnits(sd.TimerDir(), app, timers); err != nil {
+		if err := writeUnits(sd.TimerDir(), app, timers); err != nil {
 			return err
 		}
 	}
@@ -959,14 +966,14 @@ func WriteTargetUnits(sd backend.SystemdTarget, app string, units map[string]str
 // systemd .timer files into sd.TimerDir(), returning all removed unit filenames.
 func SyncTargetUnits(sd backend.SystemdTarget, app string, desired map[string]string, preserve map[string]struct{}) ([]string, error) {
 	if sd.TimerDir() == sd.UnitDir {
-		return SyncUnits(sd.UnitDir, app, desired, preserve)
+		return syncUnits(sd.UnitDir, app, desired, preserve)
 	}
-	quadlets, timers := SplitUnits(desired)
-	removedQ, err := SyncUnits(sd.UnitDir, app, quadlets, preserve)
+	quadlets, timers := splitUnits(desired)
+	removedQ, err := syncUnits(sd.UnitDir, app, quadlets, preserve)
 	if err != nil {
 		return removedQ, err
 	}
-	removedT, err := SyncUnits(sd.TimerDir(), app, timers, preserve)
+	removedT, err := syncUnits(sd.TimerDir(), app, timers, preserve)
 	removed := slices.Concat(removedQ, removedT)
 	slices.Sort(removed)
 	return removed, err
@@ -975,14 +982,14 @@ func SyncTargetUnits(sd backend.SystemdTarget, app string, desired map[string]st
 // ListTargetUnits returns all existing unit files belonging strictly to app across both
 // sd.UnitDir (Quadlet files) and sd.TimerDir() (native systemd .timer files).
 func ListTargetUnits(sd backend.SystemdTarget, app string) ([]string, error) {
-	names, err := ListAppUnits(sd.UnitDir, app)
+	names, err := listAppUnits(sd.UnitDir, app)
 	if err != nil {
 		return nil, err
 	}
 	if sd.TimerDir() == sd.UnitDir {
 		return names, nil
 	}
-	timerNames, err := ListAppUnits(sd.TimerDir(), app)
+	timerNames, err := listAppUnits(sd.TimerDir(), app)
 	if err != nil {
 		return nil, err
 	}
@@ -991,12 +998,24 @@ func ListTargetUnits(sd backend.SystemdTarget, app string) ([]string, error) {
 	return names, nil
 }
 
+// ReadTargetUnit reads a single unit file from sd.TimerDir() (for .timer) or sd.UnitDir
+// (for .container/.network) via *os.Root.
+func ReadTargetUnit(sd backend.SystemdTarget, filename string) ([]byte, error) {
+	return readUnit(targetDirForFile(sd, filename), filename)
+}
+
+// RemoveTargetUnit deletes a single unit file from sd.TimerDir() (for .timer) or sd.UnitDir
+// (for .container/.network) via *os.Root (idempotent).
+func RemoveTargetUnit(sd backend.SystemdTarget, filename string) error {
+	return removeUnit(targetDirForFile(sd, filename), filename)
+}
+
 // ReferencedSecrets returns all unique podman secret names referenced by `Secret=<name>,...`
 // directives in on-disk `.container` Quadlet units belonging to app. Used by runtime pruning
 // so a secret version still required by a running, stopped, or reboot-bootable unit is never
 // deleted between `sublet secret set` and the next `sublet deploy`.
 func ReferencedSecrets(unitDir, app string) ([]string, error) {
-	names, err := ListAppUnits(unitDir, app)
+	names, err := listAppUnits(unitDir, app)
 	if err != nil {
 		return nil, err
 	}
@@ -1005,7 +1024,7 @@ func ReferencedSecrets(unitDir, app string) ([]string, error) {
 		if !strings.HasSuffix(name, ".container") {
 			continue
 		}
-		raw, err := ReadUnit(unitDir, name)
+		raw, err := readUnit(unitDir, name)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
@@ -1028,8 +1047,8 @@ func ReferencedSecrets(unitDir, app string) ([]string, error) {
 	return out, nil
 }
 
-// ReadUnit reads a single Quadlet unit file inside unitDir via *os.Root.
-func ReadUnit(unitDir, filename string) ([]byte, error) {
+// readUnit reads a single unit file inside unitDir via *os.Root.
+func readUnit(unitDir, filename string) ([]byte, error) {
 	if _, ok := ParseUnitFile(filename); !ok {
 		return nil, fmt.Errorf("invalid unit filename %q", filename)
 	}
@@ -1041,8 +1060,8 @@ func ReadUnit(unitDir, filename string) ([]byte, error) {
 	return root.ReadFile(filename)
 }
 
-// RemoveUnit deletes a single unit file inside unitDir via *os.Root (idempotent).
-func RemoveUnit(unitDir, filename string) error {
+// removeUnit deletes a single unit file inside unitDir via *os.Root (idempotent).
+func removeUnit(unitDir, filename string) error {
 	if _, ok := ParseUnitFile(filename); !ok {
 		return fmt.Errorf("invalid unit filename %q", filename)
 	}
@@ -1069,11 +1088,7 @@ func ReadAllTargetUnits(sd backend.SystemdTarget, app string) (map[string]string
 	}
 	out := make(map[string]string, len(names))
 	for _, name := range names {
-		dir := sd.UnitDir
-		if strings.HasSuffix(name, ".timer") {
-			dir = sd.TimerDir()
-		}
-		raw, err := ReadUnit(dir, name)
+		raw, err := ReadTargetUnit(sd, name)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
@@ -1128,7 +1143,7 @@ func updateAppAutostart(unitDir, app string, enabled bool, match func(UnitMeta) 
 	if err := validate.AppName(app); err != nil {
 		return false, err
 	}
-	names, err := ListAppUnits(unitDir, app)
+	names, err := listAppUnits(unitDir, app)
 	if err != nil {
 		return false, err
 	}
