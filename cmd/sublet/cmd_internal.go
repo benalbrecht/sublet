@@ -24,6 +24,8 @@ import (
 	"github.com/benalbrecht/sublet/internal/prune"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/validate"
+
+	"golang.org/x/sys/unix"
 )
 
 type internalServerCmd struct {
@@ -120,6 +122,12 @@ func (cmd *internalRejoinNetCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := lockRejoinApp(rejoinStateDir(c), cmd.App)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	if cmd.Phase == "pre" {
 		return cmd.executePre(ctx, c, b)
 	}
@@ -127,23 +135,33 @@ func (cmd *internalRejoinNetCmd) Execute(ctx context.Context, c *cli) error {
 }
 
 func (cmd *internalRejoinNetCmd) executePre(ctx context.Context, c *cli, b backend.Backend) error {
-	hasLive, _ := b.NetNSRejoinStatus()
-	if hasLive {
+	st := b.NetNSRejoinStatus()
+	if st.Live {
 		return nil
 	}
 	units, err := b.DisplacedAppUnits(ctx, cmd.App)
 	if err != nil || len(units) == 0 {
 		return err
 	}
-	if exclude := strings.TrimSpace(cmd.Exclude); exclude != "" {
-		units = slices.DeleteFunc(units, func(u string) bool { return u == exclude })
-	}
+	exclude := strings.TrimSpace(cmd.Exclude)
+	units = slices.DeleteFunc(units, func(u string) bool {
+		return shouldSkipRejoinUnit(cmd.App, exclude, u)
+	})
 	if len(units) == 0 {
 		return nil
 	}
 	if err := recordEvacuatedUnits(rejoinStateDir(c), cmd.App, units); err != nil {
 		return err
 	}
+	rejoinLogger(c).Info("rejoin-net evacuate",
+		"app", cmd.App,
+		"phase", "pre",
+		"exclude", exclude,
+		"netns_live", st.Live,
+		"netns_ino", st.Inode,
+		"ref_count", st.RefCount,
+		"units", units,
+	)
 	args := append([]string{"stop"}, units...)
 	_, err = c.runner.Run(ctx, b.Systemd().SystemctlCmd(args...))
 	return err
@@ -151,24 +169,12 @@ func (cmd *internalRejoinNetCmd) executePre(ctx context.Context, c *cli, b backe
 
 func (cmd *internalRejoinNetCmd) executePost(ctx context.Context, c *cli, b backend.Backend) error {
 	exclude := strings.TrimSpace(cmd.Exclude)
-	started := map[string]bool{}
-	if evacuated, err := takeEvacuatedUnits(rejoinStateDir(c), cmd.App); err == nil && len(evacuated) > 0 {
-		if exclude != "" {
-			evacuated = slices.DeleteFunc(evacuated, func(u string) bool { return u == exclude })
-		}
-		if len(evacuated) > 0 {
-			for _, u := range evacuated {
-				started[u] = true
-			}
-			args := append([]string{"start", "--no-block"}, evacuated...)
-			if _, sErr := c.runner.Run(ctx, b.Systemd().SystemctlCmd(args...)); sErr != nil {
-				return sErr
-			}
-		}
+	st := b.NetNSRejoinStatus()
+	started, err := cmd.startEvacuatedUnits(ctx, c, b, st, exclude)
+	if err != nil {
+		return err
 	}
-
-	hasLive, refCount := b.NetNSRejoinStatus()
-	if !hasLive {
+	if !st.Live {
 		return nil
 	}
 	displaced, err := b.DisplacedAppUnits(ctx, cmd.App)
@@ -176,14 +182,120 @@ func (cmd *internalRejoinNetCmd) executePost(ctx context.Context, c *cli, b back
 		return err
 	}
 	displaced = slices.DeleteFunc(displaced, func(u string) bool {
-		return u == exclude || started[u]
+		return started[u] || shouldSkipRejoinUnit(cmd.App, exclude, u)
 	})
-	if len(displaced) == 0 || refCount <= len(displaced) {
+	if len(displaced) == 0 {
 		return nil
 	}
+	if st.RefCount <= len(displaced) {
+		rejoinLogger(c).Info("rejoin-net skip restart (low ref-count)",
+			"app", cmd.App,
+			"phase", "post",
+			"exclude", exclude,
+			"netns_live", st.Live,
+			"netns_ino", st.Inode,
+			"ref_count", st.RefCount,
+			"units", displaced,
+		)
+		return nil
+	}
+	rejoinLogger(c).Info("rejoin-net restart displaced",
+		"app", cmd.App,
+		"phase", "post",
+		"exclude", exclude,
+		"netns_live", st.Live,
+		"netns_ino", st.Inode,
+		"ref_count", st.RefCount,
+		"units", displaced,
+	)
 	args := append([]string{"restart", "--no-block"}, displaced...)
 	_, err = c.runner.Run(ctx, b.Systemd().SystemctlCmd(args...))
 	return err
+}
+
+func (cmd *internalRejoinNetCmd) startEvacuatedUnits(ctx context.Context, c *cli, b backend.Backend, st backend.NetNSStatus, exclude string) (map[string]bool, error) {
+	started := map[string]bool{}
+	evacuated, err := takeEvacuatedUnits(rejoinStateDir(c), cmd.App)
+	if err != nil {
+		return started, err
+	}
+	if len(evacuated) == 0 {
+		return started, nil
+	}
+	if exclude != "" {
+		evacuated = slices.DeleteFunc(evacuated, func(u string) bool { return u == exclude })
+	}
+	if len(evacuated) == 0 {
+		return started, nil
+	}
+	for _, u := range evacuated {
+		started[u] = true
+	}
+	rejoinLogger(c).Info("rejoin-net start evacuated",
+		"app", cmd.App,
+		"phase", "post",
+		"exclude", exclude,
+		"netns_live", st.Live,
+		"netns_ino", st.Inode,
+		"ref_count", st.RefCount,
+		"units", evacuated,
+	)
+	args := append([]string{"start", "--no-block"}, evacuated...)
+	if _, sErr := c.runner.Run(ctx, b.Systemd().SystemctlCmd(args...)); sErr != nil {
+		return started, sErr
+	}
+	return started, nil
+}
+
+func rejoinLogger(c *cli) *slog.Logger {
+	return slog.New(slog.NewTextHandler(c.stderr, nil))
+}
+
+func lockRejoinApp(dir, app string) (func(), error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create rejoin lock dir %q: %w", dir, err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("open rejoin lock dir %q: %w", dir, err)
+	}
+	f, err := root.OpenFile(app+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("open rejoin lock for %q: %w", app, err)
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		_ = f.Close()
+		_ = root.Close()
+		return nil, fmt.Errorf("lock rejoin state for %q: %w", app, err)
+	}
+	return func() {
+		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		_ = f.Close()
+		_ = root.Close()
+	}, nil
+}
+
+// shouldSkipRejoinUnit reports whether unit u must be left untouched when
+// exclude is the invoking systemd unit (%n) for app. It always skips self,
+// skips the opposite web slot when a web slot starts (protecting live traffic
+// during blue-green cutover/drain), and skips web slots when a cron or worker
+// unit starts (workers and crons have no NetworkAlias, so web cannot address
+// them over the bridge network).
+func shouldSkipRejoinUnit(app, exclude, u string) bool {
+	if exclude == "" {
+		return false
+	}
+	if u == exclude {
+		return true
+	}
+	webPrefix := "app_" + app + "_web-"
+	cronPrefix := "app_" + app + "_cron-"
+	workerPrefix := "app_" + app + "_worker-"
+	return strings.HasPrefix(u, webPrefix) &&
+		(strings.HasPrefix(exclude, webPrefix) ||
+			strings.HasPrefix(exclude, cronPrefix) ||
+			strings.HasPrefix(exclude, workerPrefix))
 }
 
 func rejoinStateDir(c *cli) string {

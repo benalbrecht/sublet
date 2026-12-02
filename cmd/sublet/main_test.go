@@ -13,7 +13,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/backend/backendtest"
@@ -855,14 +857,15 @@ type rejoinTestBackend struct {
 	displaced []string
 	hasLive   bool
 	refCount  int
+	inode     uint64
 }
 
 func (b *rejoinTestBackend) DisplacedAppUnits(_ context.Context, _ string) ([]string, error) {
 	return slices.Clone(b.displaced), nil
 }
 
-func (b *rejoinTestBackend) NetNSRejoinStatus() (bool, int) {
-	return b.hasLive, b.refCount
+func (b *rejoinTestBackend) NetNSRejoinStatus() backend.NetNSStatus {
+	return backend.NetNSStatus{Live: b.hasLive, RefCount: b.refCount, Inode: b.inode}
 }
 
 func TestInternalRejoinNetPhasesAndRefCountGuard(t *testing.T) {
@@ -945,5 +948,221 @@ func TestInternalRejoinNetPhasesAndRefCountGuard(t *testing.T) {
 	wantStart := []string{"--user", "start", "--no-block", "app_demo_worker-bg.service"}
 	if len(cmds) != 3 || !slices.Equal(cmds[2].Args, wantStart) {
 		t.Fatalf("expected post phase systemctl %v, got %+v", wantStart, cmds)
+	}
+}
+
+func TestInternalRejoinNetRoleExclusionsAndLogging(t *testing.T) {
+	t.Parallel()
+	newCLI := func(hasLive bool, refCount int, inode uint64, displaced []string) (*cli, *backendtest.Runner, *bytes.Buffer) {
+		runtimeDir := t.TempDir()
+		runner := backendtest.NewRunner()
+		var stderr bytes.Buffer
+		base := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir(), Runner: runner})
+		rb := &rejoinTestBackend{Backend: base, hasLive: hasLive, refCount: refCount, inode: inode, displaced: displaced}
+		return &cli{
+			stdin:  strings.NewReader(""),
+			stdout: io.Discard,
+			stderr: &stderr,
+			getenv: func(k string) string {
+				if k == "XDG_RUNTIME_DIR" {
+					return runtimeDir
+				}
+				return ""
+			},
+			backendFactory: func() (backend.Backend, error) { return rb, nil },
+			runner:         runner,
+		}, runner, &stderr
+	}
+
+	// 0. Healthy fast path emits zero log output.
+	c, runner, stderr := newCLI(true, 3, 4026532999, nil)
+	if err := c.run(t.Context(), []string{"_rejoin-net", "--phase", "post", "--app", "demo", "--exclude", "app_demo_web-blue.service"}); err != nil {
+		t.Fatalf("healthy fast path failed: %v", err)
+	}
+	if len(runner.SnapshotCmds()) != 0 || stderr.Len() != 0 {
+		t.Fatalf("healthy fast path must be silent and run 0 cmds; cmds=%+v stderr=%q", runner.SnapshotCmds(), stderr.String())
+	}
+
+	// 1. Post phase: staging web-green must NOT restart live sibling web-blue.
+	c, runner, stderr = newCLI(true, 4, 4026532999, []string{"app_demo_web-blue.service", "app_demo_web-green.service"})
+	if err := c.run(t.Context(), []string{"_rejoin-net", "--phase", "post", "--app", "demo", "--exclude", "app_demo_web-green.service"}); err != nil {
+		t.Fatalf("post web-green sibling-web failed: %v", err)
+	}
+	if cmds := runner.SnapshotCmds(); len(cmds) != 0 || stderr.Len() != 0 {
+		t.Fatalf("expected 0 cmds/logs when only opposite web slot is displaced, got cmds=%+v stderr=%q", cmds, stderr.String())
+	}
+
+	// 2. Pre phase: staging web-green with !hasLive must NOT stop live web-blue, but still evacuates addon-cache and logs.
+	c, runner, stderr = newCLI(false, 0, 0, []string{"app_demo_addon-cache.service", "app_demo_web-blue.service"})
+	if err := c.run(t.Context(), []string{"_rejoin-net", "--phase", "pre", "--app", "demo", "--exclude", "app_demo_web-green.service"}); err != nil {
+		t.Fatalf("pre web-green failed: %v", err)
+	}
+	wantStop := []string{"--user", "stop", "app_demo_addon-cache.service"}
+	if cmds := runner.SnapshotCmds(); len(cmds) != 1 || !slices.Equal(cmds[0].Args, wantStop) {
+		t.Fatalf("expected pre phase systemctl %v, got %+v", wantStop, cmds)
+	}
+	if !strings.Contains(stderr.String(), "rejoin-net evacuate") || !strings.Contains(stderr.String(), "app_demo_addon-cache.service") {
+		t.Fatalf("expected structured evacuate log, got %q", stderr.String())
+	}
+
+	// 3. Post phase: cron-tick and worker-bg must NOT restart live web-blue, but still heal addon-cache.
+	for _, caller := range []string{"app_demo_cron-tick.service", "app_demo_worker-bg.service"} {
+		c, runner, stderr = newCLI(true, 4, 4026533111, []string{"app_demo_addon-cache.service", "app_demo_web-blue.service"})
+		if err := c.run(t.Context(), []string{"_rejoin-net", "--phase", "post", "--app", "demo", "--exclude", caller}); err != nil {
+			t.Fatalf("post %s failed: %v", caller, err)
+		}
+		wantRestartAddon := []string{"--user", "restart", "--no-block", "app_demo_addon-cache.service"}
+		if cmds := runner.SnapshotCmds(); len(cmds) != 1 || !slices.Equal(cmds[0].Args, wantRestartAddon) {
+			t.Fatalf("%s: expected systemctl %v, got %+v", caller, wantRestartAddon, cmds)
+		}
+		if !strings.Contains(stderr.String(), "netns_ino=4026533111") || !strings.Contains(stderr.String(), "ref_count=4") {
+			t.Fatalf("%s: expected netns_ino and ref_count in log, got %q", caller, stderr.String())
+		}
+	}
+
+	// 4. Post phase: addon-cache and o11y STILL heal displaced web-blue (real bridge dependencies).
+	for _, caller := range []string{"app_demo_addon-cache.service", "app_demo_o11y.service"} {
+		c, runner, _ = newCLI(true, 4, 4026533222, []string{"app_demo_web-blue.service"})
+		if err := c.run(t.Context(), []string{"_rejoin-net", "--phase", "post", "--app", "demo", "--exclude", caller}); err != nil {
+			t.Fatalf("post %s failed: %v", caller, err)
+		}
+		wantRestartWeb := []string{"--user", "restart", "--no-block", "app_demo_web-blue.service"}
+		if cmds := runner.SnapshotCmds(); len(cmds) != 1 || !slices.Equal(cmds[0].Args, wantRestartWeb) {
+			t.Fatalf("%s: expected systemctl %v, got %+v", caller, wantRestartWeb, cmds)
+		}
+	}
+}
+
+type blockingRejoinRunner struct {
+	entered chan struct{}
+	release chan struct{}
+	onRun   func(cmd backend.Cmd)
+}
+
+func (r *blockingRejoinRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, error) {
+	if r.onRun != nil {
+		r.onRun(cmd)
+	}
+	if r.entered != nil {
+		close(r.entered)
+		<-r.release
+	}
+	return backend.Result{}, nil
+}
+
+func TestInternalRejoinNetConcurrentSerialization(t *testing.T) {
+	t.Parallel()
+	runtimeDir := t.TempDir()
+	homeDir := t.TempDir()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var events []string
+	record := func(ev string) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+
+	r1 := &blockingRejoinRunner{
+		entered: entered,
+		release: release,
+		onRun:   func(_ backend.Cmd) { record("first-start") },
+	}
+	r2 := &blockingRejoinRunner{
+		onRun: func(_ backend.Cmd) { record("second-start") },
+	}
+
+	mkCLI := func(r backend.Runner) *cli {
+		base := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: homeDir, Runner: r})
+		rb := &rejoinTestBackend{Backend: base, hasLive: true, refCount: 4, inode: 4026533333, displaced: []string{"app_demo_addon-cache.service"}}
+		return &cli{
+			stdin:          strings.NewReader(""),
+			stdout:         io.Discard,
+			stderr:         io.Discard,
+			getenv:         func(k string) string { return map[string]string{"XDG_RUNTIME_DIR": runtimeDir}[k] },
+			backendFactory: func() (backend.Backend, error) { return rb, nil },
+			runner:         r,
+		}
+	}
+
+	done1 := make(chan error, 1)
+	go func() {
+		done1 <- mkCLI(r1).run(t.Context(), []string{"_rejoin-net", "--phase", "post", "--app", "demo", "--exclude", "app_demo_web-blue.service"})
+	}()
+	<-entered
+
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- mkCLI(r2).run(t.Context(), []string{"_rejoin-net", "--phase", "post", "--app", "demo", "--exclude", "app_demo_worker-bg.service"})
+	}()
+
+	// While the first invocation holds the per-app flock, the second must stay blocked.
+	time.Sleep(40 * time.Millisecond)
+	mu.Lock()
+	snapshot := slices.Clone(events)
+	mu.Unlock()
+	if !slices.Equal(snapshot, []string{"first-start"}) {
+		t.Fatalf("second _rejoin-net ran concurrently while first held flock: events=%v", snapshot)
+	}
+
+	record("first-release")
+	close(release)
+	if err := <-done1; err != nil {
+		t.Fatalf("first _rejoin-net failed: %v", err)
+	}
+	if err := <-done2; err != nil {
+		t.Fatalf("second _rejoin-net failed: %v", err)
+	}
+	mu.Lock()
+	finalEvents := slices.Clone(events)
+	mu.Unlock()
+	want := []string{"first-start", "first-release", "second-start"}
+	if !slices.Equal(finalEvents, want) {
+		t.Fatalf("unexpected serialization order: got %v, want %v", finalEvents, want)
+	}
+}
+
+func TestInternalRejoinNetSIGKILLMidPreRecovery(t *testing.T) {
+	t.Parallel()
+	runtimeDir := t.TempDir()
+	runner := backendtest.NewRunner()
+	base := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir(), Runner: runner})
+	rb := &rejoinTestBackend{Backend: base, hasLive: false, refCount: 0}
+	c := &cli{
+		stdin:          strings.NewReader(""),
+		stdout:         io.Discard,
+		stderr:         io.Discard,
+		getenv:         func(k string) string { return map[string]string{"XDG_RUNTIME_DIR": runtimeDir}[k] },
+		backendFactory: func() (backend.Backend, error) { return rb, nil },
+		runner:         runner,
+	}
+
+	// Simulate SIGKILL mid-pre leaving an orphaned demo.units file behind.
+	if err := recordEvacuatedUnits(filepath.Join(runtimeDir, "sublet-rejoin"), "demo", []string{"app_demo_addon-cache.service"}); err != nil {
+		t.Fatalf("seed orphaned evacuated units: %v", err)
+	}
+
+	// A subsequent pre phase merges cleanly without duplicating already-recorded units.
+	rb.displaced = []string{"app_demo_addon-cache.service", "app_demo_worker-bg.service"}
+	if err := c.run(t.Context(), []string{"_rejoin-net", "--phase", "pre", "--app", "demo", "--exclude", "app_demo_web-blue.service"}); err != nil {
+		t.Fatalf("pre after orphaned units failed: %v", err)
+	}
+
+	// Post phase recovers both evacuated units once and does not double-restart them.
+	rb.hasLive, rb.refCount, rb.inode = true, 4, 4026533444
+	rb.displaced = []string{"app_demo_addon-cache.service", "app_demo_worker-bg.service"}
+	if err := c.run(t.Context(), []string{"_rejoin-net", "--phase", "post", "--app", "demo", "--exclude", "app_demo_web-blue.service"}); err != nil {
+		t.Fatalf("post recovery failed: %v", err)
+	}
+
+	cmds := runner.SnapshotCmds()
+	wantStart := []string{"--user", "start", "--no-block", "app_demo_addon-cache.service", "app_demo_worker-bg.service"}
+	if len(cmds) != 2 || !slices.Equal(cmds[1].Args, wantStart) {
+		t.Fatalf("expected single start without duplicate restart; got cmds=%+v", cmds)
+	}
+	if _, err := os.Stat(filepath.Join(runtimeDir, "sublet-rejoin", "demo.units")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected demo.units to be removed after post recovery, stat err=%v", err)
 	}
 }
