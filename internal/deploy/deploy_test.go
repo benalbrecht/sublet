@@ -1414,3 +1414,111 @@ func TestReconcilePrestartAbsentAppSerializedWithDeploy(t *testing.T) {
 		t.Fatalf("web unit missing after concurrent ReconcilePrestart: %v", err)
 	}
 }
+
+func TestUnsortedDomainsAndSupersededDeployOnDomainsChanged(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	eng.Store.RouteDomains = eng.Traefik.ReadDomains
+
+	var hookCalls [][]string
+	eng.OnDomainsChanged = func(_ context.Context, _ string, domains []string) {
+		hookCalls = append(hookCalls, slices.Clone(domains))
+	}
+
+	// Unsorted domains in TOML: both initial deploy and unchanged redeploy must invoke OnDomainsChanged.
+	unsorted := []byte("app = \"domord\"\ndomains = [\"z.example.com\", \"a.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: unsorted, Image: "localhost/sublet-domord:v1", LocalImage: true}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: unsorted, Image: "localhost/sublet-domord:v2", LocalImage: true}); err != nil {
+		t.Fatalf("deploy v2 (same unsorted domains): %v", err)
+	}
+	if len(hookCalls) != 2 {
+		t.Fatalf("expected 2 OnDomainsChanged calls for unsorted unchanged redeploy, got %d: %v", len(hookCalls), hookCalls)
+	}
+	if !slices.Equal(hookCalls[1], []string{"a.example.com", "z.example.com"}) {
+		t.Fatalf("unexpected normalized hook domains: %v", hookCalls[1])
+	}
+
+	// Superseded deploy: simulate Deploy A having committed d1, then Deploy B superseding with d2,
+	// before Deploy A's SyncAppDomains runs. Deploy A must see changed=false and authDomains=[d2] != [d1].
+	mD2 := []byte("app = \"domord\"\ndomains = [\"d2.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	staleClaim, err := eng.Store.ClaimDomains("domord", []string{"stale.example.com"})
+	if err != nil {
+		t.Fatalf("ClaimDomains(stale): %v", err)
+	}
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mD2, Image: "localhost/sublet-domord:v3", LocalImage: true}); err != nil {
+		t.Fatalf("deploy v3 (d2): %v", err)
+	}
+	authDoms, domChanged, err := eng.Store.SyncAppDomains("domord", staleClaim)
+	if err != nil {
+		t.Fatalf("delayed SyncAppDomains(stale): %v", err)
+	}
+	if domChanged || sameDomainSet(authDoms, []string{"stale.example.com"}) {
+		t.Fatalf("superseded deploy should suppress OnDomainsChanged: domChanged=%v authDoms=%v", domChanged, authDoms)
+	}
+}
+
+func TestConcurrentRollbackAndDeploySameDomainsFenced(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	rawManifest := []byte("app = \"rbdep\"\ndomains = [\"rbdep.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: rawManifest, Image: "localhost/sublet-rbdep:v1", LocalImage: true}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: rawManifest, Image: "localhost/sublet-rbdep:v2", LocalImage: true}); err != nil {
+		t.Fatalf("deploy v2: %v", err)
+	}
+
+	// Hold app.lock while Rollback completes pre-lock PreviousRelease() + ClaimDomains(),
+	// then advance active release to v3 inside the lock before releasing it.
+	holdReady := make(chan struct{})
+	advanceNow := make(chan struct{})
+	lockDone := make(chan struct{})
+	var deployV3Err error
+	go func() {
+		defer close(lockDone)
+		_ = eng.Store.WithExistingApp("rbdep", func(tx *state.AppTx) error {
+			close(holdReady)
+			<-advanceNow
+			snap, err := tx.StageRelease(state.ReleaseSnapshot{Image: "localhost/sublet-rbdep:v3"}, rawManifest)
+			if err != nil {
+				deployV3Err = err
+				return err
+			}
+			meta := tx.Meta()
+			meta.ActiveImage = "localhost/sublet-rbdep:v3"
+			meta.RecordRelease(snap.ID, state.DefaultReleaseRetention)
+			deployV3Err = tx.SaveMeta(meta)
+			return deployV3Err
+		})
+	}()
+	<-holdReady
+
+	rbDone := make(chan error, 1)
+	go func() {
+		_, err := eng.Rollback(t.Context(), "rbdep", "", RollbackOptions{})
+		rbDone <- err
+	}()
+	time.Sleep(60 * time.Millisecond)
+	close(advanceNow)
+	<-lockDone
+
+	if deployV3Err != nil {
+		t.Fatalf("simulated v3 deploy: %v", deployV3Err)
+	}
+	if rbErr := <-rbDone; rbErr == nil || !strings.Contains(rbErr.Error(), "changed concurrently") {
+		t.Fatalf("expected rollback to be fenced by concurrent v3 deploy, got: %v", rbErr)
+	}
+	meta, err := eng.Store.LoadMeta("rbdep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.ActiveImage != "localhost/sublet-rbdep:v3" {
+		t.Fatalf("expected v3 preserved after fenced rollback, got %q", meta.ActiveImage)
+	}
+}

@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
 )
@@ -143,10 +145,28 @@ func assertReconciledParity(t *testing.T, eng *Engine, cr *crashMatrixRunner, ap
 		if rErr != nil {
 			t.Fatalf("ReadRaw(%q): %v", app, rErr)
 		}
-		wantPort := strings.TrimSpace(strings.TrimPrefix(strings.Split(string(rawRoute), ":")[0], ""))
-		_ = wantPort
-		if !strings.Contains(string(rawRoute), "127.0.0.1:") {
-			t.Fatalf("route missing loopback target:\n%s", rawRoute)
+		activePort := meta.PortA
+		if meta.ActiveSlot == state.SlotGreen {
+			activePort = meta.PortB
+		}
+		wantAddr := fmt.Sprintf("127.0.0.1:%d", activePort)
+		if !strings.Contains(string(rawRoute), wantAddr) {
+			t.Fatalf("route missing active loopback target %s:\n%s", wantAddr, rawRoute)
+		}
+		if _, relRaw, relErr := eng.Store.LoadRelease(app, meta.ActiveReleaseID); relErr != nil {
+			t.Fatalf("LoadRelease(%q, %q): %v", app, meta.ActiveReleaseID, relErr)
+		} else if relManifest, mErr := manifest.Parse(relRaw); mErr != nil {
+			t.Fatalf("manifest.Parse(%q): %v", meta.ActiveReleaseID, mErr)
+		} else {
+			if !sameDomainSet(routeDoms, relManifest.Domains) {
+				t.Fatalf("route domains %v != committed release %q domains %v", routeDoms, meta.ActiveReleaseID, relManifest.Domains)
+			}
+			// SyncAppDomains after boot reconcile must align .alloc.state with the committed release.
+			if authDoms, _, sErr := eng.Store.SyncAppDomains(app, ""); sErr != nil {
+				t.Fatalf("SyncAppDomains(%q): %v", app, sErr)
+			} else if !sameDomainSet(authDoms, relManifest.Domains) {
+				t.Fatalf("SyncAppDomains(%q) = %v, want %v", app, authDoms, relManifest.Domains)
+			}
 		}
 		activeWeb := quadlet.WebUnitFile(app, meta.ActiveSlot)
 		inactiveSlot, _ := meta.InactiveSlot()
@@ -296,6 +316,69 @@ metrics_path = "/metrics"
 			}
 			cr.simulateReboot()
 			h = true // allow v1 healthcheck to succeed if pre-failure crash kept v1 committed
+			if err := eng.ReconcilePrestart(t.Context(), "mx"); err != nil {
+				t.Fatalf("step %d/%d ReconcilePrestart: %v", k, totalSteps, err)
+			}
+			if err := eng.ReconcileConverge(t.Context()); err != nil {
+				t.Fatalf("step %d/%d ReconcileConverge: %v", k, totalSteps, err)
+			}
+			assertReconciledParity(t, eng, cr, "mx")
+		}
+	})
+
+	t.Run("recreate_auto_rollback_true_crash_at_every_step", func(t *testing.T) {
+		recreateAutoRBManifest := []byte(`
+app = "mx"
+domains = ["mx-v2.example.com"]
+[deploy]
+strategy = "recreate"
+auto_rollback = true
+deploy_timeout = "100ms"
+[web]
+port = 3000
+healthcheck = "/healthz"
+[telemetry]
+metrics_path = "/metrics"
+`)
+		setupFailGreen := func(t *testing.T) (*Engine, *crashMatrixRunner, *bool) {
+			t.Helper()
+			failGreen := false
+			cr := newCrashMatrixRunner()
+			eng, _, _ := newTestEngine(t, cr.base, func(req *http.Request) (*http.Response, error) {
+				if failGreen && strings.Contains(req.URL.Host, ":18003") {
+					return httpResp(http.StatusInternalServerError), nil
+				}
+				return httpResp(http.StatusOK), nil
+			})
+			eng.Runner = cr
+			b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir(), Runner: cr})
+			cr.base.ensureInner().BindSystemd(b.Systemd())
+			eng.Backend = b
+			eng.Store.RouteDomains = eng.Traefik.ReadDomains
+			if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v1Multi, Image: "localhost/sublet-mx:v1", LocalImage: true}); err != nil {
+				t.Fatalf("setup v1 deploy: %v", err)
+			}
+			return eng, cr, &failGreen
+		}
+
+		eng0, cr0, failGreen0 := setupFailGreen(t)
+		*failGreen0 = true
+		cr0.step = 0
+		_, _ = eng0.Deploy(t.Context(), Request{ManifestRaw: recreateAutoRBManifest, Image: "localhost/sublet-mx:v2", LocalImage: true})
+		totalSteps := cr0.step
+
+		for k := 1; k <= totalSteps; k++ {
+			eng, cr, failGreen := setupFailGreen(t)
+			*failGreen = true
+			cr.step = 0
+			cr.crashAt = k
+			crashed := runWithCrashCatch(func() {
+				_, _ = eng.Deploy(t.Context(), Request{ManifestRaw: recreateAutoRBManifest, Image: "localhost/sublet-mx:v2", LocalImage: true})
+			})
+			if !crashed {
+				continue
+			}
+			cr.simulateReboot()
 			if err := eng.ReconcilePrestart(t.Context(), "mx"); err != nil {
 				t.Fatalf("step %d/%d ReconcilePrestart: %v", k, totalSteps, err)
 			}

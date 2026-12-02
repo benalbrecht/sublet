@@ -811,6 +811,12 @@ func writeHardeningAndCommon(w *systemdWriter, env, secrets map[string]string, v
 		w.kv("Secret", fmt.Sprintf("%s,type=env,target=%s", secrets[k], k))
 	}
 	for _, v := range vols {
+		if err := validate.ContainerPath(v.Target); err != nil {
+			if w.err == nil {
+				w.err = err
+			}
+			continue
+		}
 		w.kv("Volume", fmt.Sprintf("%s:%s", filepath.Join(volumeDir, v.Name), v.Target))
 	}
 }
