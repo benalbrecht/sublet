@@ -119,6 +119,9 @@ command = "work --v2"
 		t.Fatalf("expected stop --no-block for obsolete web-blue.service, cmds=%v", fr.cmds)
 	}
 
+	// Simulate host reboot (no containers running) before running ReconcileConverge.
+	clear(fr.runningHashes)
+
 	// Converge must restart web-green and worker-jobs and confirm route.
 	fr.cmds = nil
 	if err := eng.ReconcileConverge(t.Context()); err != nil {
@@ -307,6 +310,9 @@ func TestReconcileConvergeIdempotentAfterStartFailure(t *testing.T) {
 		t.Fatalf("deploy: %v", err)
 	}
 
+	// Simulate host reboot (web-blue not running yet).
+	clear(fr.runningHashes)
+
 	failFirstStart := true
 	fr.failWhen = func(cmd backend.Cmd) error {
 		if failFirstStart && cmd.Name == "systemctl" && strings.Contains(strings.Join(cmd.Args, " "), "restart app_demo_web-blue.service") {
@@ -316,24 +322,24 @@ func TestReconcileConvergeIdempotentAfterStartFailure(t *testing.T) {
 		return nil
 	}
 
-	// First converge writes/checks files and fails restarting web-blue.
+	// First converge writes/checks files and fails starting web-blue.
 	if err := eng.ReconcileConverge(t.Context()); err == nil {
 		t.Fatal("expected first ReconcileConverge to return injected start failure")
 	}
 
-	// Second converge sees NO file changes and must STILL restart, health-check, and confirm route.
+	// Second converge sees NO file changes and must STILL start, health-check, and confirm route.
 	fr.cmds = nil
 	if err := eng.ReconcileConverge(t.Context()); err != nil {
 		t.Fatalf("second ReconcileConverge failed: %v", err)
 	}
-	sawRestart := false
+	sawStart := false
 	for _, c := range fr.cmds {
 		if strings.Contains(c, "restart app_demo_web-blue.service") {
-			sawRestart = true
+			sawStart = true
 		}
 	}
-	if !sawRestart {
-		t.Fatalf("expected second ReconcileConverge to still restart web-blue despite no file diffs, cmds=%v", fr.cmds)
+	if !sawStart {
+		t.Fatalf("expected second ReconcileConverge to still restart stopped web-blue despite no file diffs, cmds=%v", fr.cmds)
 	}
 }
 
@@ -481,38 +487,28 @@ func TestReconcileConvergeRetryReplacesActiveStaleWorker(t *testing.T) {
 		t.Fatalf("v2 deploy: %v", err)
 	}
 
-	// Simulate stale worker v1 on disk AND actively running v1 in systemd.
+	// Simulate stale worker v1 on disk AND actively running v1 in systemd/Podman.
 	if err := quadlet.WriteUnits(unitDir, "demo", map[string]string{
 		quadlet.WorkerUnitFile("demo", "jobs"): string(v1WorkerUnit),
 	}); err != nil {
 		t.Fatal(err)
 	}
+	v1Hash := quadlet.ExtractUnitHash(string(v1WorkerUnit))
+	fr.runningHashes["app_demo_worker-jobs"] = v1Hash
 	runningWorkerVersion := "v1"
-	workerActive := true
 	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
 		if cmd.Name != "systemctl" {
 			return backend.Result{}, false
 		}
 		joined := strings.Join(cmd.Args, " ")
-		switch {
-		case strings.Contains(joined, "restart app_demo_worker-jobs.service"):
+		if strings.Contains(joined, "restart app_demo_worker-jobs.service") {
 			raw, _ := quadlet.ReadUnit(unitDir, quadlet.WorkerUnitFile("demo", "jobs"))
 			if strings.Contains(string(raw), "--v2") {
 				runningWorkerVersion = "v2"
 			} else {
 				runningWorkerVersion = "v1"
 			}
-			workerActive = true
-			return backend.Result{}, true
-		case strings.Contains(joined, "start app_demo_worker-jobs.service"):
-			// Mirror systemd semantics: `start` on an already-active unit is a no-op.
-			if !workerActive {
-				raw, _ := quadlet.ReadUnit(unitDir, quadlet.WorkerUnitFile("demo", "jobs"))
-				if strings.Contains(string(raw), "--v2") {
-					runningWorkerVersion = "v2"
-				}
-				workerActive = true
-			}
+			fr.runningHashes["app_demo_worker-jobs"] = quadlet.ExtractUnitHash(string(raw))
 			return backend.Result{}, true
 		}
 		return backend.Result{}, false

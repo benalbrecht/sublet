@@ -38,12 +38,15 @@ func httpResp(status int) *http.Response {
 }
 
 type fakeRunner struct {
-	mu        sync.Mutex
-	inner     *backendtest.Runner
-	cmds      []string
-	secrets   map[string]struct{}
-	failWhen  func(cmd backend.Cmd) error
-	respondTo func(cmd backend.Cmd) (backend.Result, bool)
+	mu            sync.Mutex
+	inner         *backendtest.Runner
+	cmds          []string
+	secrets       map[string]struct{}
+	unitDir       string
+	loadedHashes  map[string]string // unit base (e.g. "app_demo_web-blue") -> unit_hash loaded by daemon-reload
+	runningHashes map[string]string // unit base -> unit_hash currently running
+	failWhen      func(cmd backend.Cmd) error
+	respondTo     func(cmd backend.Cmd) (backend.Result, bool)
 }
 
 func (f *fakeRunner) ensureInner() *backendtest.Runner {
@@ -54,6 +57,78 @@ func (f *fakeRunner) ensureInner() *backendtest.Runner {
 		}
 	}
 	return f.inner
+}
+
+func (f *fakeRunner) handleSystemdAndInspectLocked(cmd backend.Cmd) (backend.Result, bool) {
+	if f.unitDir == "" {
+		return backend.Result{}, false
+	}
+	if f.loadedHashes == nil {
+		f.loadedHashes = map[string]string{}
+	}
+	if f.runningHashes == nil {
+		f.runningHashes = map[string]string{}
+	}
+	if cmd.Name == "podman" && len(cmd.Args) >= 4 && cmd.Args[0] == "inspect" {
+		ctr := cmd.Args[len(cmd.Args)-1]
+		base, ok := strings.CutPrefix(ctr, "systemd-")
+		if !ok {
+			return backend.Result{}, false
+		}
+		if h, running := f.runningHashes[base]; running {
+			return backend.Result{Stdout: "true " + h + "\n"}, true
+		}
+		return backend.Result{Stdout: "false \n"}, true
+	}
+	if cmd.Name != "systemctl" || len(cmd.Args) == 0 {
+		return backend.Result{}, false
+	}
+	args := cmd.Args
+	if args[0] == "--user" {
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		return backend.Result{}, false
+	}
+	switch args[0] {
+	case "daemon-reload":
+		entries, err := os.ReadDir(f.unitDir)
+		if err == nil {
+			clear(f.loadedHashes)
+			for _, ent := range entries {
+				if base, ok := strings.CutSuffix(ent.Name(), ".container"); ok {
+					if raw, rErr := quadlet.ReadUnit(f.unitDir, ent.Name()); rErr == nil {
+						f.loadedHashes[base] = quadlet.ExtractUnitHash(string(raw))
+					}
+				}
+			}
+		}
+	case "restart":
+		if len(args) >= 2 {
+			if base, ok := strings.CutSuffix(args[len(args)-1], ".service"); ok {
+				if h, loaded := f.loadedHashes[base]; loaded {
+					f.runningHashes[base] = h
+				}
+			}
+		}
+	case "start":
+		if len(args) >= 2 {
+			if base, ok := strings.CutSuffix(args[len(args)-1], ".service"); ok {
+				if _, alreadyRunning := f.runningHashes[base]; !alreadyRunning {
+					if h, loaded := f.loadedHashes[base]; loaded {
+						f.runningHashes[base] = h
+					}
+				}
+			}
+		}
+	case "stop":
+		if len(args) >= 2 {
+			if base, ok := strings.CutSuffix(args[len(args)-1], ".service"); ok {
+				delete(f.runningHashes, base)
+			}
+		}
+	}
+	return backend.Result{}, false
 }
 
 func (f *fakeRunner) Run(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
@@ -74,6 +149,10 @@ func (f *fakeRunner) Run(ctx context.Context, cmd backend.Cmd) (backend.Result, 
 		}
 	}
 	f.mu.Lock()
+	if res, handled := f.handleSystemdAndInspectLocked(cmd); handled {
+		f.mu.Unlock()
+		return res, nil
+	}
 	inner := f.ensureInner()
 	for k := range f.secrets {
 		if !inner.HasSecret(k) {
@@ -123,6 +202,9 @@ func newTestEngine(t *testing.T, fr *fakeRunner, rt roundTripFunc) (*Engine, str
 	t.Cleanup(func() { _ = tel.Close() })
 
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: homeDir, Runner: fr})
+	if fr != nil {
+		fr.unitDir = b.Systemd().UnitDir
+	}
 	eng := &Engine{
 		Store:        store,
 		Traefik:      tw,

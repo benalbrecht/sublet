@@ -545,11 +545,11 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 	}
 
 	if p.egressSpec != nil {
-		// Only restart an already-existing egress sidecar when its rendered unit actually changed;
-		// unchanged sidecars use idempotent "start" so blue/green deploys never sever live egress connections.
-		egAction := "start"
-		if p.egressChanged && p.prevUnits[quadlet.EgressUnitFile(p.m.App)] != "" {
-			egAction = "restart"
+		egFile := quadlet.EgressUnitFile(p.m.App)
+		egAction, iErr := e.infraStartAction(ctx, egFile, p.prevUnits[egFile], p.candidateUnits[egFile], p.egressChanged)
+		if iErr != nil {
+			e.rollbackPreStart(ctx, p)
+			return "egress", fmt.Errorf("inspect egress sidecar: %w", iErr)
 		}
 		if err := e.resetAndStart(ctx, p.sd, egAction, quadlet.EgressServiceName(p.m.App)); err != nil {
 			e.rollbackPreStart(ctx, p)
@@ -559,9 +559,10 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 
 	for _, name := range slices.Sorted(maps.Keys(p.m.Addons)) {
 		addonFile := quadlet.AddonUnitFile(p.m.App, name)
-		action := "start"
-		if prev := p.prevUnits[addonFile]; prev != "" && prev != p.candidateUnits[addonFile] {
-			action = "restart"
+		action, iErr := e.infraStartAction(ctx, addonFile, p.prevUnits[addonFile], p.candidateUnits[addonFile], p.prevUnits[addonFile] != p.candidateUnits[addonFile])
+		if iErr != nil {
+			e.rollbackPreStart(ctx, p)
+			return "addons", fmt.Errorf("inspect addon %q: %w", name, iErr)
 		}
 		if err := e.resetAndStart(ctx, p.sd, action, quadlet.AddonServiceName(p.m.App, name)); err != nil {
 			e.rollbackPreStart(ctx, p)
@@ -577,6 +578,20 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 	default:
 		return "validate", fmt.Errorf("unsupported strategy %q", p.strat)
 	}
+}
+
+func (e *Engine) infraStartAction(ctx context.Context, unitFile, prev, cand string, changed bool) (string, error) {
+	if prev != "" && changed {
+		return "restart", nil
+	}
+	stale, err := e.isContainerRunningStaleHash(ctx, unitFile, cand)
+	if err != nil {
+		return "", err
+	}
+	if stale {
+		return "restart", nil
+	}
+	return "start", nil
 }
 
 // restoreUnitSnapshot transactionally restores the exact pre-deploy unit set on disk,
@@ -806,7 +821,7 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 				return fmt.Errorf("%w (auto-rollback previous slot healthcheck failed: %w)", cause, err)
 			}
 			prevWorkers, prevCrons := workerAndCronNamesFromUnits(p.prevUnits)
-			if _, err := e.startWorkersAndCron(ctx, p.sd, p.m.App, prevWorkers, prevCrons, "restart"); err != nil {
+			if err := e.startWorkersAndCron(ctx, p.sd, p.m.App, prevWorkers, prevCrons, "restart"); err != nil {
 				return fmt.Errorf("%w (auto-rollback restore workers/cron failed: %w)", cause, err)
 			}
 			if len(p.prevRoute) > 0 {
@@ -1012,15 +1027,15 @@ func (e *Engine) convergePostCommit(ctx context.Context, p *deployPlan, ev *tele
 	e.syncPostCommitUnits(ctx, p, keepFiles)
 
 	// 3. Converge workers and cron timers best-effort even if old-slot drain warned.
-	if wStage, wErr := e.startWorkersAndCron(
-		ctx,
-		p.sd,
-		p.m.App,
-		slices.Sorted(maps.Keys(p.m.Workers)),
-		slices.Sorted(maps.Keys(p.m.Cron)),
-		"restart",
-	); wErr != nil {
-		p.addWarning(wStage, wErr)
+	for _, name := range slices.Sorted(maps.Keys(p.m.Workers)) {
+		if err := e.resetAndStart(ctx, p.sd, "restart", quadlet.WorkerServiceName(p.m.App, name)); err != nil {
+			p.addWarning("workers", fmt.Errorf("restart worker %q: %w", name, err))
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(p.m.Cron)) {
+		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(p.m.App, name))); err != nil {
+			p.addWarning("cron", fmt.Errorf("enable cron timer %q: %w", name, err))
+		}
 	}
 
 	// 4. Prune only secrets unreferenced by meta.ActiveSecrets AND any surviving on-disk units.

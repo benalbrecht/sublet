@@ -423,6 +423,16 @@ func (r *Rootless) ForceRemoveContainerCmd(ctrName string) Cmd {
 	}
 }
 
+// InspectContainerLabelCmd builds a `podman inspect` command returning "<running> <labelValue>"
+// for ctrName so level-triggered convergence can compare running containers against desired units.
+func (r *Rootless) InspectContainerLabelCmd(ctrName, labelKey string) Cmd {
+	return Cmd{
+		Name: "podman",
+		Args: []string{"inspect", "--format", fmt.Sprintf("{{.State.Running}} {{index .Config.Labels %q}}", labelKey), ctrName},
+		Env:  r.Systemd().Env,
+	}
+}
+
 // BuildScopeArgs returns the systemd-run --user --scope prefix and podman build
 // flags for the dedicated rootless sublet-builder user (native kernel overlayfs,
 // zero FUSE, and intentionally no custom --uidmap so kernel overlayfs does not

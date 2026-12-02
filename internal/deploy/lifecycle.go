@@ -264,7 +264,7 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 			return err
 		}
 
-		if _, err := e.startWorkersAndCron(ctx, sd, m.App, slices.Sorted(maps.Keys(m.Workers)), slices.Sorted(maps.Keys(m.Cron)), "restart"); err != nil {
+		if err := e.startWorkersAndCron(ctx, sd, m.App, slices.Sorted(maps.Keys(m.Workers)), slices.Sorted(maps.Keys(m.Cron)), "restart"); err != nil {
 			return err
 		}
 		return nil

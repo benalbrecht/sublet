@@ -2,6 +2,8 @@ package quadlet
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -20,7 +22,13 @@ import (
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
-const DefaultLogMaxSize = "10mb"
+const (
+	DefaultLogMaxSize = "10mb"
+	// UnitHashLabel is the Podman container label stamping a deterministic content hash
+	// of the rendered Quadlet unit (excluding [Install]) so convergence can compare
+	// running containers directly against desired definitions without a sidecar ledger.
+	UnitHashLabel = "sublet.unit_hash"
+)
 
 // UnitMeta represents a parsed Sublet Quadlet/systemd unit filename.
 // Because AppName forbids '_', the grammar "app_<app>_<role>..." is strictly injective:
@@ -231,7 +239,7 @@ func RenderCandidate(opts RenderOptions) (map[string]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		units[EgressUnitFile(m.App)] = egUnit
+		units[EgressUnitFile(m.App)] = stampUnitHash(egUnit)
 	}
 
 	for _, name := range addonNames {
@@ -240,14 +248,14 @@ func RenderCandidate(opts RenderOptions) (map[string]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		units[AddonUnitFile(m.App, name)] = u
+		units[AddonUnitFile(m.App, name)] = stampUnitHash(u)
 	}
 
 	webUnit, err := renderWeb(opts, uidMap, netLines, addonNames)
 	if err != nil {
 		return nil, err
 	}
-	units[WebUnitFile(m.App, opts.Slot)] = webUnit
+	units[WebUnitFile(m.App, opts.Slot)] = stampUnitHash(webUnit)
 	return units, nil
 }
 
@@ -271,7 +279,7 @@ func RenderSupporting(opts RenderOptions) (map[string]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		units[WorkerUnitFile(m.App, name)] = u
+		units[WorkerUnitFile(m.App, name)] = stampUnitHash(u)
 	}
 	for _, name := range cronNames {
 		cron := m.Cron[name]
@@ -279,7 +287,7 @@ func RenderSupporting(opts RenderOptions) (map[string]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		units[CronUnitFile(m.App, name)] = u
+		units[CronUnitFile(m.App, name)] = stampUnitHash(u)
 		tUnit, err := renderCronTimer(m.App, name, cron)
 		if err != nil {
 			return nil, err
@@ -287,6 +295,48 @@ func RenderSupporting(opts RenderOptions) (map[string]string, error) {
 		units[CronTimerName(m.App, name)] = tUnit
 	}
 	return units, nil
+}
+
+// UnitHash computes a deterministic 16-hex-char SHA-256 digest of a rendered .container
+// Quadlet unit, ignoring any existing UnitHashLabel line and the [Install] section so
+// OmitWebAutostart=true and OmitWebAutostart=false produce the exact same container hash.
+func UnitHash(content string) string {
+	var b strings.Builder
+	inInstall := false
+	labelPrefix := "Label=" + UnitHashLabel + "="
+	for line := range strings.SplitSeq(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inInstall = trimmed == "[Install]"
+		}
+		if inInstall || strings.HasPrefix(trimmed, labelPrefix) {
+			continue
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:8])
+}
+
+// ExtractUnitHash returns the stamped UnitHashLabel value from a rendered .container unit,
+// or falls back to computing UnitHash(content) when the label line is absent.
+func ExtractUnitHash(content string) string {
+	labelPrefix := "Label=" + UnitHashLabel + "="
+	for line := range strings.SplitSeq(content, "\n") {
+		if val, ok := strings.CutPrefix(strings.TrimSpace(line), labelPrefix); ok && val != "" {
+			return val
+		}
+	}
+	return UnitHash(content)
+}
+
+func stampUnitHash(content string) string {
+	hashLine := "Label=" + UnitHashLabel + "=" + UnitHash(content) + "\n"
+	if before, after, ok := strings.Cut(content, "\n[Service]\n"); ok {
+		return before + "\n" + hashLine + "\n[Service]\n" + after
+	}
+	return content + hashLine
 }
 
 // RenderApp generates all Quadlet unit files (filename -> content) for the target deployment.
