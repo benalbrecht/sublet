@@ -177,36 +177,8 @@ func (d *Doctor) checkEgress(ctx context.Context) CheckResult {
 		}
 	}
 
-	perm := fi.Mode().Perm()
-	if perm&0o027 != 0 {
-		return CheckResult{
-			Name:    "egress-allowlist",
-			Status:  StatusFail,
-			Message: fmt.Sprintf("%s has mode %04o (must be 0640 or 0600; no group write or world access)", cfgPath, perm),
-			Hint:    fmt.Sprintf("run `sudo chown root:%s %s && sudo chmod 0640 %s`", egGroup, cfgPath, cfgPath),
-		}
-	}
-
-	if uid, gid, ok := d.FileOwner(fi); ok {
-		if uid != 0 {
-			return CheckResult{
-				Name:    "egress-allowlist",
-				Status:  StatusFail,
-				Message: fmt.Sprintf("%s is owned by uid %d (must be owned by root)", cfgPath, uid),
-				Hint:    fmt.Sprintf("run `sudo chown root:%s %s && sudo chmod 0640 %s`", egGroup, cfgPath, cfgPath),
-			}
-		}
-		if perm&0o040 != 0 && gid != 0 {
-			wantGID, gErr := d.LookupGroupGID(egGroup)
-			if gErr == nil && gid != wantGID {
-				return CheckResult{
-					Name:    "egress-allowlist",
-					Status:  StatusFail,
-					Message: fmt.Sprintf("%s group gid %d does not match %s (%d) or root (0)", cfgPath, gid, egGroup, wantGID),
-					Hint:    fmt.Sprintf("run `sudo chown root:%s %s && sudo chmod 0640 %s`", egGroup, cfgPath, cfgPath),
-				}
-			}
-		}
+	if res, failed := d.checkEgressFileMode(cfgPath, egGroup, fi); failed {
+		return res
 	}
 
 	raw, err := d.ReadFile(cfgPath)
@@ -215,7 +187,7 @@ func (d *Doctor) checkEgress(ctx context.Context) CheckResult {
 			return CheckResult{
 				Name:    "egress-allowlist",
 				Status:  StatusWarn,
-				Message: fmt.Sprintf("cannot inspect %s (mode %04o; run as root)", cfgPath, perm),
+				Message: fmt.Sprintf("cannot inspect %s (mode %04o; run as root)", cfgPath, fi.Mode().Perm()),
 				Hint:    "run `sudo sublet doctor` to validate " + cfgPath,
 			}
 		}
@@ -253,12 +225,61 @@ func (d *Doctor) checkEgress(ctx context.Context) CheckResult {
 		}
 	}
 
-	// Strictly local Traefik checks:
-	// 1. If any service targets the default internal egress port (17443) locally, verify
-	//    sublet-internal is actually declared in /etc/sublet/traefik.yml (catches upgraded
-	//    hosts where traefik.yml is config|noreplace).
-	// 2. Warn if any service targets local Traefik's general websecure entrypoint (:443)
-	//    instead of sublet-internal (127.0.0.1:17443).
+	if checkRes, failed := d.checkEgressTraefikTargets(cfg); failed {
+		return checkRes
+	}
+
+	return CheckResult{
+		Name:    "egress-allowlist",
+		Status:  StatusOK,
+		Message: fmt.Sprintf("sublet-egress.service active (%d service(s) configured)", len(cfg.Services)),
+	}
+}
+
+func (d *Doctor) checkEgressFileMode(cfgPath, egGroup string, fi os.FileInfo) (CheckResult, bool) {
+	perm := fi.Mode().Perm()
+	hint := fmt.Sprintf("run `sudo chown root:%s %s && sudo chmod 0640 %s`", egGroup, cfgPath, cfgPath)
+	if perm&0o027 != 0 {
+		return CheckResult{
+			Name:    "egress-allowlist",
+			Status:  StatusFail,
+			Message: fmt.Sprintf("%s has mode %04o (must be 0640 or 0600; no group write or world access)", cfgPath, perm),
+			Hint:    hint,
+		}, true
+	}
+
+	uid, gid, ok := d.FileOwner(fi)
+	if !ok {
+		return CheckResult{}, false
+	}
+	if uid != 0 {
+		return CheckResult{
+			Name:    "egress-allowlist",
+			Status:  StatusFail,
+			Message: fmt.Sprintf("%s is owned by uid %d (must be owned by root)", cfgPath, uid),
+			Hint:    hint,
+		}, true
+	}
+	if perm&0o040 != 0 && gid != 0 {
+		if wantGID, gErr := d.LookupGroupGID(egGroup); gErr == nil && gid != wantGID {
+			return CheckResult{
+				Name:    "egress-allowlist",
+				Status:  StatusFail,
+				Message: fmt.Sprintf("%s group gid %d does not match %s (%d) or root (0)", cfgPath, gid, egGroup, wantGID),
+				Hint:    hint,
+			}, true
+		}
+	}
+	return CheckResult{}, false
+}
+
+// checkEgressTraefikTargets performs strictly local Traefik checks:
+//  1. If any service targets the default internal egress port (17443) locally, verify
+//     sublet-internal is actually declared in /etc/sublet/traefik.yml (catches upgraded
+//     hosts where traefik.yml is config|noreplace).
+//  2. Warn if any service targets local Traefik's general websecure entrypoint (:443)
+//     instead of sublet-internal (127.0.0.1:17443).
+func (d *Doctor) checkEgressTraefikTargets(cfg *egress.Config) (CheckResult, bool) {
 	epSummary := d.loadTraefikEntryPoints()
 	defaultInternalPort, _ := parseEntryPointPort(egress.DefaultInternalEntryPointAddr)
 	localIPs, _ := d.LocalAddrs()
@@ -270,10 +291,7 @@ func (d *Doctor) checkEgress(ctx context.Context) CheckResult {
 			continue
 		}
 		port, convErr := strconv.Atoi(portStr)
-		if convErr != nil {
-			continue
-		}
-		if !d.isLocalHost(host, localIPs) {
+		if convErr != nil || !d.isLocalHost(host, localIPs) {
 			continue
 		}
 		if port == epSummary.websecurePort {
@@ -290,7 +308,7 @@ func (d *Doctor) checkEgress(ctx context.Context) CheckResult {
 			Status:  StatusFail,
 			Message: fmt.Sprintf("service(s) %s target %s, but %s is missing entryPoints.%s", strings.Join(missingInternalTargets, ", "), egress.DefaultInternalEntryPointAddr, traefikPath, egress.DefaultInternalEntryPointName),
 			Hint:    fmt.Sprintf("add `%s: { address: %q }` under `entryPoints:` in %s and restart sublet-traefik.service", egress.DefaultInternalEntryPointName, egress.DefaultInternalEntryPointAddr, traefikPath),
-		}
+		}, true
 	}
 	if len(frontingWarnings) > 0 {
 		return CheckResult{
@@ -298,12 +316,7 @@ func (d *Doctor) checkEgress(ctx context.Context) CheckResult {
 			Status:  StatusWarn,
 			Message: fmt.Sprintf("service(s) %s target local Traefik general :%d entrypoint (domain-fronting risk)", strings.Join(frontingWarnings, ", "), epSummary.websecurePort),
 			Hint:    fmt.Sprintf("set `[ingress] internal_egress = true` on the target app and point target at %s (%s)", egress.DefaultInternalEntryPointAddr, egress.DefaultInternalEntryPointName),
-		}
+		}, true
 	}
-
-	return CheckResult{
-		Name:    "egress-allowlist",
-		Status:  StatusOK,
-		Message: fmt.Sprintf("sublet-egress.service active (%d service(s) configured)", len(cfg.Services)),
-	}
+	return CheckResult{}, false
 }

@@ -174,46 +174,9 @@ func (r *Runner) handlePodmanSecret(cmd backend.Cmd) (backend.Result, error) {
 		}
 		return backend.Result{}, errors.New("secret not found")
 	case "inspect":
-		if len(cmd.Args) < 3 {
-			return backend.Result{}, errors.New("missing secret name")
-		}
-		entry, ok := r.Secrets[cmd.Args[2]]
-		if !ok {
-			return backend.Result{}, errors.New("secret not found")
-		}
-		payload, err := json.Marshal([]secretInspectEntry{{
-			Spec: struct {
-				Labels map[string]string `json:"Labels"`
-			}{Labels: entry.Labels},
-		}})
-		if err != nil {
-			return backend.Result{}, err
-		}
-		return backend.Result{Stdout: string(payload)}, nil
+		return r.handleSecretInspectLocked(cmd.Args)
 	case "create":
-		var raw []byte
-		if cmd.Stdin != nil {
-			raw, _ = io.ReadAll(cmd.Stdin)
-		}
-		if r.SecretCreateErr != nil {
-			return backend.Result{}, fmt.Errorf("%w: %s", r.SecretCreateErr, string(raw))
-		}
-		labels := map[string]string{}
-		var name string
-		for i := 2; i < len(cmd.Args); i++ {
-			if cmd.Args[i] == "--label" && i+1 < len(cmd.Args) {
-				i++
-				if k, v, ok := strings.Cut(cmd.Args[i], "="); ok {
-					labels[k] = v
-				}
-				continue
-			}
-			if cmd.Args[i] != "-" && name == "" {
-				name = cmd.Args[i]
-			}
-		}
-		r.Secrets[name] = Secret{Value: string(raw), Labels: labels}
-		return backend.Result{}, nil
+		return r.handleSecretCreateLocked(cmd)
 	case "ls":
 		names := slices.Sorted(maps.Keys(r.Secrets))
 		return backend.Result{Stdout: strings.Join(names, "\n") + "\n"}, nil
@@ -226,4 +189,49 @@ func (r *Runner) handlePodmanSecret(cmd backend.Cmd) (backend.Result, error) {
 	default:
 		return backend.Result{}, fmt.Errorf("unknown podman secret subcommand %q", cmd.Args[1])
 	}
+}
+
+func (r *Runner) handleSecretInspectLocked(args []string) (backend.Result, error) {
+	if len(args) < 3 {
+		return backend.Result{}, errors.New("missing secret name")
+	}
+	entry, ok := r.Secrets[args[2]]
+	if !ok {
+		return backend.Result{}, errors.New("secret not found")
+	}
+	payload, err := json.Marshal([]secretInspectEntry{{
+		Spec: struct {
+			Labels map[string]string `json:"Labels"`
+		}{Labels: entry.Labels},
+	}})
+	if err != nil {
+		return backend.Result{}, err
+	}
+	return backend.Result{Stdout: string(payload)}, nil
+}
+
+func (r *Runner) handleSecretCreateLocked(cmd backend.Cmd) (backend.Result, error) {
+	var raw []byte
+	if cmd.Stdin != nil {
+		raw, _ = io.ReadAll(cmd.Stdin)
+	}
+	if r.SecretCreateErr != nil {
+		return backend.Result{}, fmt.Errorf("%w: %s", r.SecretCreateErr, string(raw))
+	}
+	labels := map[string]string{}
+	var name string
+	for i := 2; i < len(cmd.Args); i++ {
+		if cmd.Args[i] == "--label" && i+1 < len(cmd.Args) {
+			i++
+			if k, v, ok := strings.Cut(cmd.Args[i], "="); ok {
+				labels[k] = v
+			}
+			continue
+		}
+		if cmd.Args[i] != "-" && name == "" {
+			name = cmd.Args[i]
+		}
+	}
+	r.Secrets[name] = Secret{Value: string(raw), Labels: labels}
+	return backend.Result{}, nil
 }

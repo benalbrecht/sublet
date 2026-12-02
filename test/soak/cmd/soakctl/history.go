@@ -190,6 +190,90 @@ type shaAggregate struct {
 	dur  float64
 }
 
+type historySummary struct {
+	dur                                                         float64
+	passed                                                      int
+	ops, deploys, rollbacks, nemesis, iso                       int64
+	pauseSameApp, pauseDomainClaim, pauseEgress, asyncOverlaps  int64
+	httpReqs, http5xx, httpBodyErrs, wsDrops, peakStatsRSSBytes int64
+	byHost                                                      map[string]*hostAggregate
+	bySHA                                                       map[string]*shaAggregate
+	shaOrder                                                    []string
+}
+
+func summarizeHistory(rows []historyRecord) historySummary {
+	s := historySummary{
+		byHost: make(map[string]*hostAggregate),
+		bySHA:  make(map[string]*shaAggregate),
+	}
+	for _, r := range rows {
+		s.dur += r.DurationS
+		isPass := r.Result == "pass"
+		if isPass {
+			s.passed++
+		}
+		s.ops += r.OpsTotal
+		s.deploys += r.Deploys
+		s.rollbacks += r.Rollbacks
+		s.nemesis += r.NemesisTotal
+		s.pauseSameApp += r.PauseSameApp
+		s.pauseDomainClaim += r.PauseDomainClaim
+		s.pauseEgress += r.PauseEgress
+		s.asyncOverlaps += r.AsyncOverlaps
+		s.iso += r.IsolationChecks
+		s.httpReqs += r.HTTPReqs
+		s.http5xx += r.HTTP5xx
+		s.httpBodyErrs += r.HTTPBodyErrs
+		s.wsDrops += r.WSDrops
+		s.peakStatsRSSBytes = max(s.peakStatsRSSBytes, r.PeakStatsRSSKB)
+		s.recordHost(r, isPass)
+		s.recordSHA(r, isPass)
+	}
+	return s
+}
+
+func (s *historySummary) recordHost(r historyRecord, isPass bool) {
+	h := cmp.Or(r.Host, "(legacy)")
+	ha, ok := s.byHost[h]
+	if !ok {
+		ha = &hostAggregate{osSet: make(map[string]struct{}), profiles: make(map[string]struct{})}
+		s.byHost[h] = ha
+	}
+	ha.runs++
+	ha.dur += r.DurationS
+	if isPass {
+		ha.pass++
+	} else {
+		ha.fail++
+	}
+	if r.OS != "" {
+		ha.osSet[r.OS] = struct{}{}
+	}
+	if r.Profile != "" {
+		ha.profiles[r.Profile] = struct{}{}
+	}
+}
+
+func (s *historySummary) recordSHA(r historyRecord, isPass bool) {
+	sha := cmp.Or(r.GitSHA, "unknown")
+	sa, ok := s.bySHA[sha]
+	if !ok {
+		sa = &shaAggregate{}
+		s.bySHA[sha] = sa
+	}
+	sa.runs++
+	sa.dur += r.DurationS
+	if isPass {
+		sa.pass++
+	} else {
+		sa.fail++
+	}
+	if idx := slices.Index(s.shaOrder, sha); idx >= 0 {
+		s.shaOrder = slices.Delete(s.shaOrder, idx, idx+1)
+	}
+	s.shaOrder = append(s.shaOrder, sha)
+}
+
 func printStats(w io.Writer, path string) error {
 	rows, err := readHistoryRecords(path)
 	if err != nil {
@@ -203,92 +287,22 @@ func printStats(w io.Writer, path string) error {
 		return err
 	}
 
-	var (
-		dur                                                         float64
-		passed                                                      int
-		ops, deploys, rollbacks, nemesis, iso                       int64
-		pauseSameApp, pauseDomainClaim, pauseEgress, asyncOverlaps  int64
-		httpReqs, http5xx, httpBodyErrs, wsDrops, peakStatsRSSBytes int64
-	)
-	byHost := make(map[string]*hostAggregate)
-	bySHA := make(map[string]*shaAggregate)
-	var shaOrder []string
-
-	for _, r := range rows {
-		dur += r.DurationS
-		isPass := r.Result == "pass"
-		if isPass {
-			passed++
-		}
-		ops += r.OpsTotal
-		deploys += r.Deploys
-		rollbacks += r.Rollbacks
-		nemesis += r.NemesisTotal
-		pauseSameApp += r.PauseSameApp
-		pauseDomainClaim += r.PauseDomainClaim
-		pauseEgress += r.PauseEgress
-		asyncOverlaps += r.AsyncOverlaps
-		iso += r.IsolationChecks
-		httpReqs += r.HTTPReqs
-		http5xx += r.HTTP5xx
-		httpBodyErrs += r.HTTPBodyErrs
-		wsDrops += r.WSDrops
-		peakStatsRSSBytes = max(peakStatsRSSBytes, r.PeakStatsRSSKB)
-
-		h := cmp.Or(r.Host, "(legacy)")
-		ha, ok := byHost[h]
-		if !ok {
-			ha = &hostAggregate{osSet: make(map[string]struct{}), profiles: make(map[string]struct{})}
-			byHost[h] = ha
-		}
-		ha.runs++
-		ha.dur += r.DurationS
-		if isPass {
-			ha.pass++
-		} else {
-			ha.fail++
-		}
-		if r.OS != "" {
-			ha.osSet[r.OS] = struct{}{}
-		}
-		if r.Profile != "" {
-			ha.profiles[r.Profile] = struct{}{}
-		}
-
-		sha := cmp.Or(r.GitSHA, "unknown")
-		sa, ok := bySHA[sha]
-		if !ok {
-			sa = &shaAggregate{}
-			bySHA[sha] = sa
-		}
-		sa.runs++
-		sa.dur += r.DurationS
-		if isPass {
-			sa.pass++
-		} else {
-			sa.fail++
-		}
-		if idx := slices.Index(shaOrder, sha); idx >= 0 {
-			shaOrder = slices.Delete(shaOrder, idx, idx+1)
-		}
-		shaOrder = append(shaOrder, sha)
-	}
-
-	failed := len(rows) - passed
-	_, _ = fmt.Fprintf(w, "Soak runs:        %d (%d pass, %d fail)\n", len(rows), passed, failed)
-	_, _ = fmt.Fprintf(w, "Cumulative time:  %.2f h (%.1f s)\n", dur/3600.0, dur)
-	_, _ = fmt.Fprintf(w, "Operations:       %d (deploys=%d, rollbacks=%d, nemesis=%d, isolation=%d)\n", ops, deploys, rollbacks, nemesis, iso)
-	if pauseSameApp > 0 || pauseDomainClaim > 0 || pauseEgress > 0 || asyncOverlaps > 0 {
+	s := summarizeHistory(rows)
+	failed := len(rows) - s.passed
+	_, _ = fmt.Fprintf(w, "Soak runs:        %d (%d pass, %d fail)\n", len(rows), s.passed, failed)
+	_, _ = fmt.Fprintf(w, "Cumulative time:  %.2f h (%.1f s)\n", s.dur/3600.0, s.dur)
+	_, _ = fmt.Fprintf(w, "Operations:       %d (deploys=%d, rollbacks=%d, nemesis=%d, isolation=%d)\n", s.ops, s.deploys, s.rollbacks, s.nemesis, s.iso)
+	if s.pauseSameApp > 0 || s.pauseDomainClaim > 0 || s.pauseEgress > 0 || s.asyncOverlaps > 0 {
 		_, _ = fmt.Fprintf(w, "Jepsen nemeses:   pause_same_app=%d, pause_domain_claim=%d, pause_egress=%d, async_overlaps=%d\n",
-			pauseSameApp, pauseDomainClaim, pauseEgress, asyncOverlaps)
+			s.pauseSameApp, s.pauseDomainClaim, s.pauseEgress, s.asyncOverlaps)
 	}
 	_, _ = fmt.Fprintf(w, "Live prober:      http_reqs=%d, http_5xx=%d, body_errs=%d, ws_drops=%d, peak_stats_rss=%d KB\n",
-		httpReqs, http5xx, httpBodyErrs, wsDrops, peakStatsRSSBytes)
+		s.httpReqs, s.http5xx, s.httpBodyErrs, s.wsDrops, s.peakStatsRSSBytes)
 
-	if _, hasLegacy := byHost["(legacy)"]; len(byHost) > 1 || !hasLegacy {
+	if _, hasLegacy := s.byHost["(legacy)"]; len(s.byHost) > 1 || !hasLegacy {
 		_, _ = fmt.Fprintln(w, "\nBy host:")
-		for _, h := range slices.Sorted(maps.Keys(byHost)) {
-			ha := byHost[h]
+		for _, h := range slices.Sorted(maps.Keys(s.byHost)) {
+			ha := s.byHost[h]
 			osStr := joinSortedSet(ha.osSet, "-")
 			profStr := joinSortedSet(ha.profiles, "-")
 			_, _ = fmt.Fprintf(w, "  %-16s  os=%-13s  profile=%-8s  %6.2fh  runs=%3d (%d pass, %d fail)\n",
@@ -297,11 +311,11 @@ func printStats(w io.Writer, path string) error {
 	}
 
 	_, _ = fmt.Fprintln(w, "\nBy git SHA (most recent 8):")
-	startSHA := max(len(shaOrder)-8, 0)
-	for _, s := range shaOrder[startSHA:] {
-		sa := bySHA[s]
+	startSHA := max(len(s.shaOrder)-8, 0)
+	for _, sha := range s.shaOrder[startSHA:] {
+		sa := s.bySHA[sha]
 		_, _ = fmt.Fprintf(w, "  %-10s  %6.2fh  runs=%3d (%d pass, %d fail)\n",
-			s, sa.dur/3600.0, sa.runs, sa.pass, sa.fail)
+			sha, sa.dur/3600.0, sa.runs, sa.pass, sa.fail)
 	}
 
 	_, _ = fmt.Fprintln(w, "\nRecent runs:")

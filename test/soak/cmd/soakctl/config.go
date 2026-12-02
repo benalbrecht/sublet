@@ -109,43 +109,23 @@ func parseEnvInt(raw string, def int) int {
 func (c *soakConfig) applyProfileDefaults() error {
 	switch c.Profile {
 	case "chaos":
-		if !c.hasRun || c.Run == "" {
-			c.Run = "TestSoakChaosDuration"
-		}
-		if !c.hasDuration || c.Duration == "" {
-			c.Duration = "2h"
-		}
-		if !c.hasHegelDuration {
-			c.HegelDuration = ""
-		}
+		defaultNonEmpty(&c.Run, c.hasRun, "TestSoakChaosDuration")
+		defaultNonEmpty(&c.Duration, c.hasDuration, "2h")
+		defaultIfUnset(&c.HegelDuration, c.hasHegelDuration, "")
 	case "hegel":
-		if !c.hasRun || c.Run == "" {
-			c.Run = "TestSoakHegelLifecycle"
-		}
-		if !c.hasDuration || c.Duration == "" {
-			c.Duration = "2m"
-		}
-		if !c.hasHegelDuration || c.HegelDuration == "" {
-			c.HegelDuration = "2h"
-		}
+		defaultNonEmpty(&c.Run, c.hasRun, "TestSoakHegelLifecycle")
+		defaultNonEmpty(&c.Duration, c.hasDuration, "2m")
+		defaultNonEmpty(&c.HegelDuration, c.hasHegelDuration, "2h")
 	case "scale":
-		if !c.hasRun {
-			c.Run = ""
-		}
-		if !c.hasDuration || c.Duration == "" {
-			c.Duration = "1h"
-		}
-		if !c.hasHegelDuration || c.HegelDuration == "" {
-			c.HegelDuration = "30m"
-		}
+		defaultIfUnset(&c.Run, c.hasRun, "")
+		defaultNonEmpty(&c.Duration, c.hasDuration, "1h")
+		defaultNonEmpty(&c.HegelDuration, c.hasHegelDuration, "30m")
 		if !c.hasScaleApps {
 			c.ScaleApps = 25
 		}
 	case "default", "":
 		c.Profile = "default"
-		if !c.hasDuration || c.Duration == "" {
-			c.Duration = "2m"
-		}
+		defaultNonEmpty(&c.Duration, c.hasDuration, "2m")
 	default:
 		return fmt.Errorf("unknown SOAK_PROFILE=%q (expected: default|chaos|hegel|scale)", c.Profile)
 	}
@@ -153,6 +133,18 @@ func (c *soakConfig) applyProfileDefaults() error {
 		return fmt.Errorf("unknown SOAK_ON_FAIL=%q (expected: continue|stop)", c.OnFail)
 	}
 	return nil
+}
+
+func defaultNonEmpty(dst *string, has bool, val string) {
+	if !has || *dst == "" {
+		*dst = val
+	}
+}
+
+func defaultIfUnset(dst *string, has bool, val string) {
+	if !has {
+		*dst = val
+	}
 }
 
 // computeTimeouts returns the go test timeout and the hard per-slice ceiling.
