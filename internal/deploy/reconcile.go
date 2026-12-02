@@ -66,7 +66,7 @@ func (e *Engine) ReconcilePrestart(ctx context.Context, app string) error {
 			return metaErr
 		}
 		if tx.Meta().EffectiveStatus() == state.StatusPurging {
-			return e.quiescePrestartUnits(ctx, sd, app, false)
+			return e.quiescePrestartUnits(ctx, sd, app, false, "")
 		}
 		return e.reconcilePrestartLocked(ctx, sd, tx)
 	})
@@ -101,7 +101,7 @@ func (e *Engine) cleanupAbsentAppPrestart(ctx context.Context, sd backend.System
 	return nil
 }
 
-func (e *Engine) quiescePrestartUnits(ctx context.Context, sd backend.SystemdTarget, app string, deleteUnits bool) error {
+func (e *Engine) quiescePrestartUnits(ctx context.Context, sd backend.SystemdTarget, app string, deleteUnits bool, pruneWebUnit string) error {
 	if e.Traefik != nil {
 		if err := e.Traefik.RemoveApp(app); err != nil {
 			return fmt.Errorf("remove route for %q: %w", app, err)
@@ -120,11 +120,17 @@ func (e *Engine) quiescePrestartUnits(ctx context.Context, sd backend.SystemdTar
 		}
 		changed = len(removed) > 0
 	} else {
+		if pruneWebUnit != "" && slices.Contains(names, pruneWebUnit) {
+			if rErr := quadlet.RemoveTargetUnit(sd, pruneWebUnit); rErr != nil {
+				return fmt.Errorf("remove uncommitted web slot %q for %q: %w", pruneWebUnit, app, rErr)
+			}
+			changed = true
+		}
 		disabled, dErr := quadlet.DisableAppAutostart(sd.UnitDir, app)
 		if dErr != nil {
 			return fmt.Errorf("disable autostart for %q: %w", app, dErr)
 		}
-		changed = disabled
+		changed = changed || disabled
 	}
 	if changed {
 		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
@@ -135,13 +141,20 @@ func (e *Engine) quiescePrestartUnits(ctx context.Context, sd backend.SystemdTar
 	return nil
 }
 
+func inactiveWebSlotUnit(meta *state.Meta) string {
+	if meta.ActiveSlot != state.SlotBlue && meta.ActiveSlot != state.SlotGreen {
+		return ""
+	}
+	return quadlet.WebUnitFile(meta.App, meta.ActiveSlot.Other())
+}
+
 func (e *Engine) reconcilePrestartLocked(ctx context.Context, sd backend.SystemdTarget, tx *state.AppTx) error {
 	meta := tx.Meta()
 	switch meta.EffectiveStatus() {
 	case state.StatusUndeployed:
-		return e.quiescePrestartUnits(ctx, sd, meta.App, true)
+		return e.quiescePrestartUnits(ctx, sd, meta.App, true, "")
 	case state.StatusStopped, state.StatusFailed:
-		return e.quiescePrestartUnits(ctx, sd, meta.App, false)
+		return e.quiescePrestartUnits(ctx, sd, meta.App, false, inactiveWebSlotUnit(meta))
 	case state.StatusRunning, state.StatusMaintenance:
 		plan, err := e.loadCommittedRenderPlan(tx)
 		if err != nil {
@@ -178,17 +191,23 @@ func (e *Engine) reconcilePrestartLocked(ctx context.Context, sd backend.Systemd
 // and verifies each running container's sublet.unit_hash label against the desired unit
 // so only stale or inactive workloads are restarted while healthy siblings stay untouched.
 func (e *Engine) ReconcileConverge(ctx context.Context) error {
+	var errs []error
+	// Heal any meta.toml <-> uidmap.json drift from a SIGKILL mid-allocation (REL-015).
+	// Runs outside any per-app lock to preserve strict .alloc.lock -> app.lock ordering.
+	if err := e.Store.SyncEgressUIDMap(); err != nil {
+		errs = append(errs, fmt.Errorf("sync egress uidmap: %w", err))
+	}
+
 	names, err := e.Store.ListAppNames()
 	if err != nil {
-		return fmt.Errorf("list app names: %w", err)
+		return errors.Join(append(errs, fmt.Errorf("list app names: %w", err))...)
 	}
 	if len(names) == 0 {
 		e.sweepOrphanAppNetworks(ctx)
-		return nil
+		return errors.Join(errs...)
 	}
 
 	sd := e.Backend.Systemd()
-	var errs []error
 	ready := make([]string, 0, len(names))
 
 	// Pass 1: verify each app's prestart gate and write any drifted/missing unit files.
@@ -305,7 +324,22 @@ func (e *Engine) stageConvergeUnits(sd backend.SystemdTarget, app string) error 
 	err := e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
 		entered = true
 		meta := tx.Meta()
-		if meta.EffectiveStatus() != state.StatusRunning && meta.EffectiveStatus() != state.StatusMaintenance {
+		st := meta.EffectiveStatus()
+		if st == state.StatusStopped || st == state.StatusFailed {
+			if pruneWeb := inactiveWebSlotUnit(meta); pruneWeb != "" {
+				names, lErr := quadlet.ListTargetUnits(sd, app)
+				if lErr != nil {
+					return lErr
+				}
+				if slices.Contains(names, pruneWeb) {
+					if rErr := quadlet.RemoveTargetUnit(sd, pruneWeb); rErr != nil {
+						return fmt.Errorf("remove uncommitted web slot %q for %q: %w", pruneWeb, app, rErr)
+					}
+				}
+			}
+			return nil
+		}
+		if st != state.StatusRunning && st != state.StatusMaintenance {
 			return nil
 		}
 		plan, pErr := e.loadCommittedRenderPlan(tx)

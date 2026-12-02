@@ -365,19 +365,9 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 
 	// Verify live systemd active state for all declared workers and cron timers in one batched call.
 	if len(liveUnits) > 0 {
-		quoted := make([]string, len(liveUnits))
+		states := e.waitLiveUnitsSettle(ctx, liveUnits, 5*time.Second)
 		for i, u := range liveUnits {
-			quoted[i] = fmt.Sprintf("%q", u)
-		}
-		stateOut, _, _ := e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
-			fmt.Sprintf(`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user is-active %s || true`,
-				strings.Join(quoted, " ")))
-		lines := strings.Split(strings.TrimSpace(stateOut), "\n")
-		for i, u := range liveUnits {
-			got := ""
-			if i < len(lines) {
-				got = strings.TrimSpace(lines[i])
-			}
+			got := states[i]
 			if got != "active" {
 				cat := "worker_unit_inactive"
 				if liveRoles[i] == "cron" {
@@ -1024,6 +1014,41 @@ func (e *soakEnv) checkStatsHealth(ctx context.Context, batch int) {
 // describeInactiveUnit captures systemd SubState/Result/ExecMainStatus and the last few
 // journal lines for an inactive/activating worker or timer unit so soak failures distinguish
 // `activating (start-pre)` from `activating (auto-restart)` crash loops.
+// waitLiveUnitsSettle queries `systemctl --user is-active` for units and, if any
+// unit is in the normal transitional "activating" state (e.g. async _rejoin-net
+// restart after a web crash), polls up to settleTimeout for it to finish starting.
+// Non-activating failures ("failed", "inactive", "deactivating") return immediately.
+func (e *soakEnv) waitLiveUnitsSettle(ctx context.Context, units []string, settleTimeout time.Duration) []string {
+	quoted := make([]string, len(units))
+	for i, u := range units {
+		quoted[i] = fmt.Sprintf("%q", u)
+	}
+	cmd := fmt.Sprintf(`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user is-active %s || true`,
+		strings.Join(quoted, " "))
+
+	deadline := time.Now().Add(settleTimeout)
+	states := make([]string, len(units))
+	for {
+		stateOut, _, _ := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", cmd)
+		lines := strings.Split(strings.TrimSpace(stateOut), "\n")
+		anyActivating := false
+		for i := range units {
+			if i < len(lines) {
+				states[i] = strings.TrimSpace(lines[i])
+			} else {
+				states[i] = ""
+			}
+			if states[i] == "activating" {
+				anyActivating = true
+			}
+		}
+		if !anyActivating || !time.Now().Before(deadline) || ctx.Err() != nil {
+			return states
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
 func (e *soakEnv) describeInactiveUnit(ctx context.Context, unit string) string {
 	dCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
