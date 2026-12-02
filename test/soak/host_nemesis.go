@@ -220,7 +220,8 @@ func waitBootConvergeSucceeded(ctx context.Context, env *soakEnv, timeout time.D
 			return nil
 		}
 		if active == "failed" || (active == "inactive" && res != "" && res != "success") {
-			return fmt.Errorf("sublet-boot-converge.service failed (%s)", lastState)
+			diag := env.describeInactiveUnit(ctx, "sublet-boot-converge.service")
+			return fmt.Errorf("sublet-boot-converge.service failed (%s)%s", lastState, diag)
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
