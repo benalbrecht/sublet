@@ -76,6 +76,57 @@ func nemesisReloadEgress(ctx context.Context, env *soakEnv, batch int) {
 	span.End("ok", "")
 }
 
+// nemesisRestartStats restarts sublet-stats.service (when active) and verifies
+// DuckDB reopens cleanly, /api/stats responds 200 OK, and /run/sublet-o11y/otlp.sock
+// is preserved/re-bound inside the preserved runtime directory.
+func nemesisRestartStats(ctx context.Context, env *soakEnv, batch int) {
+	out, _, err := env.runAs(ctx, "root", "", "systemctl", "is-active", "sublet-stats.service")
+	if err != nil || strings.TrimSpace(out) != "active" {
+		return
+	}
+	hadSockOut, _, _ := env.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-o11y/otlp.sock && echo yes || true`)
+	hadSock := strings.TrimSpace(hadSockOut) == "yes"
+
+	span := env.events.Begin(soakEvent{Actor: "nemesis", Op: "stats_restart", Batch: batch, Impact: "none"})
+	env.metrics.NemesisRestartStats.Add(1)
+	env.logAction("nemesis: systemctl restart sublet-stats.service")
+	if _, stderr, rErr := env.runAs(ctx, "root", "", "systemctl", "restart", "sublet-stats.service"); rErr != nil {
+		span.End("error", rErr.Error())
+		env.recordFailure(batch, "nemesis_stats_restart", "systemctl restart sublet-stats.service failed: %v (%s)", rErr, stderr)
+		return
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	client := &http.Client{Timeout: 2 * time.Second}
+	ready := false
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:9090/api/stats", nil)
+		resp, gErr := client.Do(req)
+		if gErr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if !ready {
+		span.End("error", "sublet-stats API did not recover")
+		env.recordFailure(batch, "nemesis_stats_recover", "sublet-stats.service /api/stats did not return 200 within 10s after restart")
+		return
+	}
+	if hadSock {
+		sockOut, _, _ := env.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-o11y/otlp.sock && echo yes || true`)
+		if strings.TrimSpace(sockOut) != "yes" {
+			span.End("error", "o11y socket missing after restart")
+			env.recordFailure(batch, "nemesis_stats_o11y_sock", "/run/sublet-o11y/otlp.sock missing after sublet-stats.service restart")
+			return
+		}
+	}
+	span.End("ok", "")
+}
+
 // nemesisKillEgress sends SIGKILL to sublet-egress.service and verifies systemd
 // auto-restarts it cleanly and preserves the expected sni.sock state per egress.toml.
 func nemesisKillEgress(ctx context.Context, env *soakEnv, batch int) {

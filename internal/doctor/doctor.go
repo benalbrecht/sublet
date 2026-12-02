@@ -64,6 +64,7 @@ type Doctor struct {
 	RuntimeUser       string
 	BuilderUser       string
 	EgressConfigPath  string
+	O11ySocketPath    string
 	TraefikConfigPath string
 	TraefikAPIURL     string
 	EgressGroup       string
@@ -215,6 +216,7 @@ func (d *Doctor) Run(ctx context.Context) Report {
 		d.checkFirewallConflicts(ctx),
 		d.checkTraefik(ctx),
 		d.checkEgress(ctx),
+		d.checkO11y(ctx),
 		d.checkUpgradeDrift(),
 	}
 	if d.Probe {

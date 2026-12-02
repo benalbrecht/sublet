@@ -124,7 +124,7 @@ func collectOnDiskAuxiliaryUnits(sd backend.SystemdTarget, app string) []string 
 			continue
 		}
 		switch u.Role {
-		case "addon", "worker", "egress":
+		case "addon", "worker", "egress", "o11y":
 			if unitName, _, ok := quadlet.SystemdUnitFromFile(f); ok {
 				out = append(out, unitName)
 			}

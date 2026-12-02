@@ -233,6 +233,12 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 				return fmt.Errorf("start egress sidecar: %w", err)
 			}
 		}
+		if o11yUnit, o11yErr := quadlet.ReadTargetUnit(sd, quadlet.O11yUnitFile(m.App)); o11yErr == nil && len(o11yUnit) > 0 {
+			o11ySvc := quadlet.O11yServiceName(m.App)
+			if err := e.resetAndStart(ctx, sd, startOrRestart(o11ySvc), o11ySvc); err != nil {
+				return fmt.Errorf("start o11y sidecar: %w", err)
+			}
+		}
 		for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
 			addonSvc := quadlet.AddonServiceName(m.App, name)
 			if err := e.resetAndStart(ctx, sd, startOrRestart(addonSvc), addonSvc); err != nil {

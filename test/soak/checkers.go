@@ -712,6 +712,21 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 		e.recordFailure(batch, "isolation_egress_inactive",
 			"sublet-egress.service is installed but not active (state=%q err=%v)", strings.TrimSpace(egState), egErr)
 	}
+
+	// 6. O11y UDS SO_PEERCRED check: when sublet-stats.service is active and /run/sublet-o11y/otlp.sock
+	// exists, an unauthorized UID slice must be denied by kernel SO_PEERCRED.
+	if stOut, _, stErr := e.runAs(ctx, "root", "", "systemctl", "is-active", "sublet-stats.service"); stErr == nil && strings.TrimSpace(stOut) == "active" {
+		if sockOut, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-o11y/otlp.sock && echo yes || true`); strings.TrimSpace(sockOut) == "yes" {
+			udsOut, udsErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+				`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /run/sublet-o11y:/o11y:rw %s uds-dial /o11y/otlp.sock`,
+				otherOffset, otherOffset, img,
+			))
+			if err == nil || !strings.Contains(udsOut+udsErr, "UDS_DENIED:") {
+				e.recordFailure(batch, "isolation_o11y_sopeercred",
+					"unauthorized UID slice was not denied on /run/sublet-o11y/otlp.sock (err=%v): %s %s", err, udsOut, udsErr)
+			}
+		}
+	}
 }
 
 // checkVolumeDurability verifies appA's /data/marker.txt still contains the original

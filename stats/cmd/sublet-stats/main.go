@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/benalbrecht/sublet/stats/internal/ingest"
+	"github.com/benalbrecht/sublet/stats/internal/o11y"
 	"github.com/benalbrecht/sublet/stats/internal/store"
 	"github.com/benalbrecht/sublet/stats/internal/ui"
 )
@@ -57,6 +58,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		hotRetention     = fs.Duration("hot-retention", 48*time.Hour, "duration to keep rows in hot DuckDB before archiving to Parquet")
 		archiveRetention = fs.Duration("archive-retention", 90*24*time.Hour, "duration to retain archived Parquet day files (0 disables pruning)")
 		archiveEvery     = fs.Duration("archive-interval", 6*time.Hour, "how often to roll closed UTC days to Parquet")
+		o11ySock         = fs.String("o11y-sock", "", "optional O11y UDS collector socket path (e.g. /run/sublet-o11y/otlp.sock)")
+		uidMapPath       = fs.String("uidmap", o11y.DefaultUIDMapPath, "Sublet app UID slice map for SO_PEERCRED verification")
 		showVersion      = fs.Bool("version", false, "print version and exit")
 	)
 	if err := fs.Parse(args); err != nil {
@@ -213,6 +216,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 				case <-ticker.C:
 					runArchivePass(loopCtx)
 				}
+			}
+		})
+	}
+
+	// 3b. Optional UDS O11y collector (SO_PEERCRED -> uidmap.json -> DuckDB).
+	if *o11ySock != "" {
+		o11ySrv := o11y.NewServer(o11y.ServerConfig{
+			SocketPath: *o11ySock,
+			UIDMapPath: *uidMapPath,
+			Store:      st,
+		})
+		wg.Go(func() {
+			if err := o11ySrv.Run(loopCtx); err != nil {
+				slog.Warn("o11y UDS collector exited with error", "sock", *o11ySock, "err", err)
 			}
 		})
 	}

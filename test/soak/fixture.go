@@ -362,6 +362,43 @@ func main() {
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
 		handleWS(w, r, ver)
 	})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		fmt.Fprintf(w, "# TYPE soak_app_info gauge\nsoak_app_info{ver=%q} 1\n", ver)
+	})
+	mux.HandleFunc("/otlp-emit", func(w http.ResponseWriter, r *http.Request) {
+		ep := strings.TrimRight(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"), "/")
+		if ep == "" {
+			http.Error(w, "OTEL_EXPORTER_OTLP_ENDPOINT not set", http.StatusServiceUnavailable)
+			return
+		}
+		svcName := strings.TrimSpace(r.URL.Query().Get("service"))
+		if svcName == "" {
+			svcName = os.Getenv("OTEL_SERVICE_NAME")
+		}
+		nowNS := time.Now().UnixNano()
+		payload := fmt.Sprintf("{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":%q}}]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0102030405060708\",\"spanId\":\"01020304\",\"name\":\"soak.emit\",\"startTimeUnixNano\":\"%d\",\"endTimeUnixNano\":\"%d\"}]}]}]}",
+			svcName, nowNS, nowNS+1_000_000)
+		client := &http.Client{Timeout: 3 * time.Second}
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, ep+"/v1/traces", strings.NewReader(payload))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			http.Error(w, fmt.Sprintf("otlp status=%d", resp.StatusCode), http.StatusBadGateway)
+			return
+		}
+		_, _ = io.WriteString(w, "OTLP_OK\n")
+	})
 
 	srv := &http.Server{Addr: ":3000", Handler: mux}
 	shutdownDone := make(chan struct{})

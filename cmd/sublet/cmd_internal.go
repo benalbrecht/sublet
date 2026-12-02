@@ -17,6 +17,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/hostsync"
+	"github.com/benalbrecht/sublet/internal/o11y"
 	"github.com/benalbrecht/sublet/internal/prune"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/validate"
@@ -128,6 +129,28 @@ func (cmd *internalRejoinNetCmd) Execute(ctx context.Context, c *cli) error {
 	args := append([]string{"restart", "--no-block"}, displaced...)
 	_, err = c.runner.Run(ctx, b.Systemd().SystemctlCmd(args...))
 	return err
+}
+
+type internalO11ySidecarCmd struct {
+	Listen         string `name:"listen" default:":4318" help:"OTLP/HTTP listen address."`
+	UDS            string `name:"uds" default:"/run/sublet-o11y/otlp.sock" help:"Host collector UDS path."`
+	ScrapeURL      string `name:"scrape-url" help:"Optional private Prometheus /metrics URL to scrape."`
+	ScrapeInterval string `name:"scrape-interval" default:"30s" help:"Metrics scrape interval."`
+}
+
+func (cmd *internalO11ySidecarCmd) Execute(ctx context.Context, _ *cli) error {
+	interval, err := time.ParseDuration(cmd.ScrapeInterval)
+	if err != nil || interval <= 0 {
+		return fmt.Errorf("invalid scrape-interval %q", cmd.ScrapeInterval)
+	}
+	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	return o11y.RunSidecar(sigCtx, o11y.SidecarConfig{
+		ListenAddr:     cmd.Listen,
+		UDSPath:        cmd.UDS,
+		ScrapeURL:      cmd.ScrapeURL,
+		ScrapeInterval: interval,
+	})
 }
 
 type internalReconcileCmd struct {

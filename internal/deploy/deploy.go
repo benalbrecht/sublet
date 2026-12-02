@@ -21,6 +21,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/build"
 	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/manifest"
+	"github.com/benalbrecht/sublet/internal/o11y"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
@@ -80,6 +81,8 @@ type Engine struct {
 	EgressSocketDir       string                                       // optional override for host UDS directory
 	EgressRootfsDir       string                                       // optional override for sidecar empty rootfs
 	EgressSubletBin       string                                       // optional override for static sublet binary
+	O11ySocketDir         string                                       // host O11y UDS directory (empty disables preflight stat; CLI sets o11y.DefaultSocketDir)
+	CheckO11ySocket       func(sockPath string) error                  // optional override for O11y socket preflight check
 }
 
 const (
@@ -115,6 +118,7 @@ type deployPlan struct {
 	routeCfg         traefik.RouteConfig
 	egressSpec       *egress.AppSidecarSpec
 	egressChanged    bool
+	o11yChanged      bool
 	candidateUnits   map[string]string
 	stagedUnits      map[string]string // subset of candidateUnits actually written to disk so far
 	fullUnits        map[string]string
@@ -424,6 +428,12 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		return nil, "manifest", err
 	}
 
+	if m.HasTelemetry() {
+		if err := e.checkO11yReady(); err != nil {
+			return nil, "o11y", err
+		}
+	}
+
 	volDir := filepath.Join(e.Store.BaseDir(), "apps", m.App, "volumes")
 	renderOpts := quadlet.RenderOptions{
 		Manifest:        m,
@@ -439,6 +449,7 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		EgressSocketDir: e.EgressSocketDir,
 		EgressRootfsDir: e.EgressRootfsDir,
 		EgressSubletBin: e.EgressSubletBin,
+		O11ySocketDir:   e.O11ySocketDir,
 	}
 	candOpts := renderOpts
 	candOpts.OmitWebAutostart = true
@@ -456,19 +467,12 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 	if err != nil {
 		return nil, "quadlet", fmt.Errorf("snapshot existing units: %w", err)
 	}
-	var prior priorState
-	if !firstDeploy {
-		if prevWeb := prevUnits[quadlet.WebUnitFile(m.App, oldSlot)]; prevWeb != "" {
-			if meta.EffectiveStatus() == state.StatusStopped {
-				prior = priorStopped
-			} else {
-				prior = priorRunning
-			}
-		}
-	}
+	prior := classifyPriorState(firstDeploy, m.App, oldSlot, meta, prevUnits)
 
 	egFile := quadlet.EgressUnitFile(m.App)
 	egChanged := egressSpec != nil && prevUnits[egFile] != candUnits[egFile]
+	o11yFile := quadlet.O11yUnitFile(m.App)
+	o11yChanged := m.HasTelemetry() && prevUnits[o11yFile] != candUnits[o11yFile]
 
 	return &deployPlan{
 		req:            req,
@@ -485,6 +489,7 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		routeCfg:       routeCfg,
 		egressSpec:     egressSpec,
 		egressChanged:  egChanged,
+		o11yChanged:    o11yChanged,
 		candidateUnits: candUnits,
 		fullUnits:      fullUnits,
 		prevUnits:      prevUnits,
@@ -556,6 +561,20 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 		if err := e.resetAndStart(ctx, p.sd, egAction, egSvc); err != nil {
 			e.rollbackPreStart(ctx, p)
 			return "egress", fmt.Errorf("start egress sidecar: %w", err)
+		}
+	}
+
+	if p.m.HasTelemetry() {
+		o11yFile := quadlet.O11yUnitFile(p.m.App)
+		o11ySvc := quadlet.O11yServiceName(p.m.App)
+		o11yAction, iErr := e.infraStartAction(ctx, o11yFile, p.prevUnits[o11yFile], p.candidateUnits[o11yFile], p.o11yChanged || displaced[o11ySvc])
+		if iErr != nil {
+			e.rollbackPreStart(ctx, p)
+			return "o11y", fmt.Errorf("inspect o11y sidecar: %w", iErr)
+		}
+		if err := e.resetAndStart(ctx, p.sd, o11yAction, o11ySvc); err != nil {
+			e.rollbackPreStart(ctx, p)
+			return "o11y", fmt.Errorf("start o11y sidecar: %w", err)
 		}
 	}
 
@@ -646,24 +665,44 @@ func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
 
 	var restartErrs []error
 	if p.prior == priorRunning {
-		for _, name := range slices.Sorted(maps.Keys(modified)) {
-			u, ok := quadlet.ParseUnitFile(name)
-			if !ok {
-				continue
-			}
-			switch u.Role {
-			case "egress":
-				if err := e.resetAndStart(ctx, p.sd, "restart", quadlet.EgressServiceName(p.m.App)); err != nil {
-					restartErrs = append(restartErrs, err)
-				}
-			case "addon":
-				if err := e.resetAndStart(ctx, p.sd, "restart", quadlet.AddonServiceName(p.m.App, u.Name)); err != nil {
-					restartErrs = append(restartErrs, err)
-				}
-			}
-		}
+		restartErrs = e.restartModifiedInfraUnits(ctx, p, modified)
 	}
 	return errors.Join(append([]error{detachErr, stopErr, syncErr, reloadErr, netErr}, restartErrs...)...)
+}
+
+func classifyPriorState(firstDeploy bool, app string, oldSlot state.Slot, meta *state.Meta, prevUnits map[string]string) priorState {
+	if firstDeploy || prevUnits[quadlet.WebUnitFile(app, oldSlot)] == "" {
+		return priorNone
+	}
+	if meta.EffectiveStatus() == state.StatusStopped {
+		return priorStopped
+	}
+	return priorRunning
+}
+
+func (e *Engine) restartModifiedInfraUnits(ctx context.Context, p *deployPlan, modified map[string]string) []error {
+	var restartErrs []error
+	for _, name := range slices.Sorted(maps.Keys(modified)) {
+		u, ok := quadlet.ParseUnitFile(name)
+		if !ok {
+			continue
+		}
+		var svc string
+		switch u.Role {
+		case "egress":
+			svc = quadlet.EgressServiceName(p.m.App)
+		case "o11y":
+			svc = quadlet.O11yServiceName(p.m.App)
+		case "addon":
+			svc = quadlet.AddonServiceName(p.m.App, u.Name)
+		default:
+			continue
+		}
+		if err := e.resetAndStart(ctx, p.sd, "restart", svc); err != nil {
+			restartErrs = append(restartErrs, err)
+		}
+	}
+	return restartErrs
 }
 
 func unitsToStopOnRestore(p *deployPlan, added []string) []string {
@@ -675,12 +714,27 @@ func unitsToStopOnRestore(p *deployPlan, added []string) []string {
 		if _, existed := p.prevUnits[name]; !existed {
 			continue
 		}
-		if u, ok := quadlet.ParseUnitFile(name); ok && (u.Role == "egress" || u.Role == "addon") {
+		if u, ok := quadlet.ParseUnitFile(name); ok && (u.Role == "egress" || u.Role == "o11y" || u.Role == "addon") {
 			toStop = append(toStop, name)
 		}
 	}
 	slices.Sort(toStop)
 	return toStop
+}
+
+func (e *Engine) checkO11yReady() error {
+	sockDir := e.O11ySocketDir
+	if e.CheckO11ySocket == nil && sockDir == "" {
+		return nil
+	}
+	sockPath := filepath.Join(cmp.Or(sockDir, o11y.DefaultSocketDir), o11y.DefaultSocketName)
+	if e.CheckO11ySocket != nil {
+		return e.CheckO11ySocket(sockPath)
+	}
+	if _, err := os.Stat(sockPath); err != nil {
+		return fmt.Errorf("[telemetry] requires sublet-stats.service (%s unavailable: %w); install/start sublet-stats or disable [telemetry]", sockPath, err)
+	}
+	return nil
 }
 
 func (e *Engine) rollbackPreStart(ctx context.Context, p *deployPlan) {

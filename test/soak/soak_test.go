@@ -62,6 +62,7 @@ type manifestOpts struct {
 	WithVolume      bool
 	WithWorker      bool
 	WithCron        bool
+	WithO11y        bool
 	WithAddonImg    string // non-empty adds [addons.cache] running `/app addon`
 	FailHealth      bool
 	ReleaseHook     string // "", "/app release-ok", "/app release-fail"
@@ -138,6 +139,9 @@ func renderManifest(o manifestOpts) string {
 	}
 	if o.WithAddonImg != "" {
 		fmt.Fprintf(&b, "\n[addons.cache]\nimage = %q\ncommand = \"addon\"\n", o.WithAddonImg)
+	}
+	if o.WithO11y {
+		fmt.Fprintf(&b, "\n[telemetry]\notlp = true\nmetrics_path = \"/metrics\"\nmetrics_interval = \"10s\"\n")
 	}
 	return b.String()
 }
@@ -1868,7 +1872,7 @@ func runCrossAppContentionBurst(ctx context.Context, env *soakEnv, prober *liveP
 // SIGKILL mid-prune, daemon-reload, Traefik restart, SIGKILL mid-build, external drift)
 // and verifies recovery & convergence.
 func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *appTracker, states map[string]*appTracker) {
-	switch rng.IntN(16) {
+	switch rng.IntN(17) {
 	case 0:
 		// SIGKILL `sublet _server deploy` mid-flight, then verify .lock recovers and next deploy converges.
 		env.metrics.NemesisKillSrv.Add(1)
@@ -2093,5 +2097,8 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 
 	case 15:
 		nemesisPauseEgress(ctx, env, batch)
+
+	case 16:
+		nemesisRestartStats(ctx, env, batch)
 	}
 }

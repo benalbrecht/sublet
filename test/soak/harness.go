@@ -124,6 +124,7 @@ type soakMetrics struct {
 	NemesisDriftCheck       atomic.Int64
 	NemesisNFTables         atomic.Int64
 	NemesisEgress           atomic.Int64
+	NemesisRestartStats     atomic.Int64
 	NemesisUserMgr          atomic.Int64
 	NemesisPauseSameApp     atomic.Int64
 	NemesisPauseDomainClaim atomic.Int64
@@ -157,6 +158,7 @@ func (m *soakMetrics) nemesisTotal() int64 {
 		m.NemesisDriftCheck.Load() +
 		m.NemesisNFTables.Load() +
 		m.NemesisEgress.Load() +
+		m.NemesisRestartStats.Load() +
 		m.NemesisUserMgr.Load() +
 		m.NemesisPauseSameApp.Load() +
 		m.NemesisPauseDomainClaim.Load() +

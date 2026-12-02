@@ -45,6 +45,9 @@ func TestSoakScale(t *testing.T) {
 	env.fixtures = fix
 	env.cleanupApps(apps)
 
+	o11yOut, _, _ := env.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-o11y/otlp.sock && echo yes || true`)
+	hasO11y := strings.TrimSpace(o11yOut) == "yes"
+
 	start := time.Now()
 
 	// 1. Deploy wave 1: N apps in a bounded worker pool (assert 0 deploy errors under concurrent publishRoute).
@@ -60,6 +63,7 @@ func TestSoakScale(t *testing.T) {
 		}
 		if addonApps[app] {
 			opts.WithAddonImg = env.fixtures.imageV1
+			opts.WithO11y = hasO11y
 		}
 		raw := renderManifest(opts)
 		env.metrics.OpsTotal.Add(1)
@@ -92,6 +96,7 @@ func TestSoakScale(t *testing.T) {
 		}
 		if addonApps[app] {
 			opts.WithAddonImg = env.fixtures.imageV1
+			opts.WithO11y = hasO11y
 		}
 		raw := renderManifest(opts)
 		env.metrics.OpsTotal.Add(1)

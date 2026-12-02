@@ -358,6 +358,13 @@ func (e *Engine) convergeInfraUnits(ctx context.Context, sd backend.SystemdTarge
 			return fmt.Errorf("egress sidecar: %w", err)
 		}
 	}
+	if plan.manifest.HasTelemetry() {
+		o11yFile := quadlet.O11yUnitFile(app)
+		o11ySvc := quadlet.O11yServiceName(app)
+		if err := e.convergeOneUnit(ctx, sd, o11yFile, plan.fullUnits[o11yFile], o11ySvc, displaced[o11ySvc]); err != nil {
+			return fmt.Errorf("o11y sidecar: %w", err)
+		}
+	}
 	for _, name := range slices.Sorted(maps.Keys(plan.manifest.Addons)) {
 		addonFile := quadlet.AddonUnitFile(app, name)
 		addonSvc := quadlet.AddonServiceName(app, name)
@@ -533,6 +540,7 @@ func (e *Engine) loadCommittedRenderPlan(tx *state.AppTx) (*committedRenderPlan,
 		EgressSocketDir: e.EgressSocketDir,
 		EgressRootfsDir: e.EgressRootfsDir,
 		EgressSubletBin: e.EgressSubletBin,
+		O11ySocketDir:   e.O11ySocketDir,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("render committed units: %w", err)
