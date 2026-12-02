@@ -175,7 +175,11 @@ func (d *Doctor) probeLingeredSystemdFor(ctx context.Context, checkName string, 
 		}
 		state := strings.TrimSpace(uRes.Stdout)
 		if state != "running" && state != "degraded" {
-			fails = append(fails, fmt.Sprintf("%s: user systemd state=%q (%v)", u, state, uErr))
+			detail := fmt.Sprintf("%s: user systemd state=%q (%v)", u, state, uErr)
+			if state == "starting" {
+				detail += d.formatStartingJobs(ctx, u)
+			}
+			fails = append(fails, detail)
 		}
 	}
 
@@ -200,6 +204,18 @@ func (d *Doctor) probeLingeredSystemdFor(ctx context.Context, checkName string, 
 		Status:  StatusOK,
 		Message: "lingered user@<uid>.service and D-Bus sessions responsive for " + strings.Join(users, " and "),
 	}
+}
+
+func (d *Doctor) formatStartingJobs(ctx context.Context, user string) string {
+	jRes, jErr := d.runAsUser(ctx, user, "systemctl", "--user", "list-jobs", "--no-pager", "--no-legend")
+	if jErr != nil {
+		return ""
+	}
+	jobs := strings.TrimSpace(jRes.Stdout)
+	if jobs == "" {
+		return ""
+	}
+	return fmt.Sprintf(" [jobs: %s]", strings.ReplaceAll(jobs, "\n", "; "))
 }
 
 type podmanInfoSummary struct {

@@ -145,6 +145,9 @@ func TestSoakScale(t *testing.T) {
 			env.recordFailure(3, "scale_usermgr_restart", "systemctl restart %s failed: %v (%s)", userSvc, rErr, stderr)
 		} else {
 			convergeTimeout := max(45*time.Second, time.Duration(nApps)*2*time.Second)
+			if cErr := waitBootConvergeSucceeded(ctx, env, convergeTimeout); cErr != nil {
+				env.recordFailure(3, "scale_boot_converge", "sublet-boot-converge.service did not succeed after %s restart at scale: %v", userSvc, cErr)
+			}
 			verifyAllScaleBodies(ctx, env, 3, apps, expectedBody, convergeTimeout)
 			verifyScaleAddons(ctx, env, 3, addonApps, hasO11y)
 			t.Logf("Scale %s restart -> 100%% convergence (%d apps, %d addons) in %s",

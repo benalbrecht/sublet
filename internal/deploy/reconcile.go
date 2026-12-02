@@ -385,6 +385,21 @@ func (e *Engine) convergeOneUnit(ctx context.Context, sd backend.SystemdTarget, 
 		if inspected && running && want != "" && got == want {
 			return nil
 		}
+		if !running && want != "" {
+			// Container is not running yet (e.g. still activating during user@<uid> boot).
+			// Use `start` rather than `restart` so an in-flight boot start job is joined
+			// instead of stopped and bounced; then verify positive running + hash match.
+			if err := e.resetAndStart(ctx, sd, "start", svc); err != nil {
+				return fmt.Errorf("start %s: %w", svc, err)
+			}
+			runningAfter, gotAfter, inspectedAfter, err := e.inspectContainerUnitHash(ctx, unitFile)
+			if err != nil {
+				return fmt.Errorf("verify %s after start: %w", svc, err)
+			}
+			if inspectedAfter && runningAfter && gotAfter == want {
+				return nil
+			}
+		}
 	}
 	if err := e.resetAndStart(ctx, sd, "restart", svc); err != nil {
 		return fmt.Errorf("restart %s: %w", svc, err)

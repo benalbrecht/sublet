@@ -2074,7 +2074,7 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		nemesisReloadEgress(ctx, env, batch)
 
 	case 9:
-		nemesisRestartRuntimeUserManager(ctx, env, prober, batch)
+		nemesisRestartRuntimeUserManager(ctx, env, prober, batch, states)
 
 	case 10:
 		if !nemesisKillRollback(ctx, env, prober, rng, batch, seq, states) {
