@@ -43,6 +43,8 @@ type Runner struct {
 	// SecretCreateErr, if set, causes `podman secret create` to fail with an error
 	// echoing stdin (useful for testing secret redaction).
 	SecretCreateErr error
+
+	systemd *systemdModel
 }
 
 // NewRunner creates an initialized Runner ready for concurrent use.
@@ -154,6 +156,9 @@ func (r *Runner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, error)
 	}
 	if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "secret" {
 		return r.handlePodmanSecret(cmd)
+	}
+	if res, handled, err := r.handleSystemdOrPodman(cmd); handled {
+		return res, err
 	}
 	return backend.Result{}, nil
 }

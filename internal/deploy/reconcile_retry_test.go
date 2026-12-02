@@ -43,8 +43,8 @@ func TestReviewReloadRetry(t *testing.T) {
 	}
 	// Model running & loaded worker at v1 hash.
 	oldHash := quadlet.UnitHash(old)
-	fr.loadedHashes["app_demo_worker-jobs"] = oldHash
-	fr.runningHashes["app_demo_worker-jobs"] = oldHash
+	fr.SetLoadedLabels("app_demo_worker-jobs", map[string]string{quadlet.UnitHashLabel: oldHash})
+	fr.SetContainer("systemd-app_demo_worker-jobs", true, map[string]string{quadlet.UnitHashLabel: oldHash})
 
 	loaded := "v1"
 	running := "v1"
@@ -220,8 +220,8 @@ func TestReviewDeployPreservesPendingAddon(t *testing.T) {
 		t.Fatal(err)
 	}
 	staleHash := quadlet.UnitHash(stale)
-	fr.loadedHashes["app_demo_addon-redis"] = staleHash
-	fr.runningHashes["app_demo_addon-redis"] = staleHash
+	fr.SetLoadedLabels("app_demo_addon-redis", map[string]string{quadlet.UnitHashLabel: staleHash})
+	fr.SetContainer("systemd-app_demo_addon-redis", true, map[string]string{quadlet.UnitHashLabel: staleHash})
 
 	version := 6
 	refused := false
@@ -265,7 +265,7 @@ func TestHashReviewPrestartReloadRetry(t *testing.T) {
 	if err := quadlet.WriteTargetUnits(e.Backend.Systemd(), "demo", map[string]string{file: old}); err != nil {
 		t.Fatal(err)
 	}
-	fr.loadedHashes[base] = "0000000000000001"
+	fr.SetLoadedLabels(base, map[string]string{quadlet.UnitHashLabel: "0000000000000001"})
 	fail := true
 	fr.failWhen = func(c backend.Cmd) error {
 		if c.Name == "systemctl" && slices.Contains(c.Args, "daemon-reload") && fail {
@@ -280,12 +280,12 @@ func TestHashReviewPrestartReloadRetry(t *testing.T) {
 	if err := e.ReconcilePrestart(t.Context(), "demo"); err != nil {
 		t.Fatal(err)
 	}
-	delete(fr.runningHashes, base)
+	fr.DropContainer("systemd-" + base)
 	if _, err := fr.Run(t.Context(), e.Backend.Systemd().SystemctlCmd("start", base+".service")); err != nil {
 		t.Fatal(err)
 	}
-	if fr.runningHashes[base] != want {
-		t.Fatalf("retried gate succeeded, worker started with %s, wanted %s", fr.runningHashes[base], want)
+	if cs, ok := fr.Container("systemd-" + base); !ok || cs.Labels[quadlet.UnitHashLabel] != want {
+		t.Fatalf("retried gate succeeded, worker started with %+v (ok=%v), wanted %s", cs, ok, want)
 	}
 }
 
@@ -339,8 +339,8 @@ func TestHashReviewOverlappingDeploy(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := quadlet.ExtractUnitHash(string(raw))
-	if got := fr.runningHashes[base]; got != want {
-		t.Fatalf("expected running=%s (v3) after retry, got %s", want, got)
+	if cs, ok := fr.Container("systemd-" + base); !ok || cs.Labels[quadlet.UnitHashLabel] != want {
+		t.Fatalf("expected running=%s (v3) after retry, got %+v (ok=%v)", want, cs, ok)
 	}
 }
 
@@ -358,7 +358,7 @@ func TestHashReviewInspectErrorPropagated(t *testing.T) {
 	}
 	file := quadlet.AddonUnitFile("demo", "redis")
 	base := strings.TrimSuffix(file, ".container")
-	fr.runningHashes[base] = "0000000000000006"
+	fr.SetContainer("systemd-"+base, true, map[string]string{quadlet.UnitHashLabel: "0000000000000006"})
 	fr.failWhen = func(c backend.Cmd) error {
 		if c.Name == "podman" && slices.Contains(c.Args, "inspect") && slices.Contains(c.Args, "systemd-"+base) {
 			return errors.New("runtime storage temporarily unavailable")
@@ -404,7 +404,7 @@ func TestHashReviewBatchedCleanupReload(t *testing.T) {
 func TestReviewWorkerDisappearsAfterRestart(t *testing.T) {
 	e, fr, _ := reviewEngine(t, "demo")
 	const base = "app_demo_worker-jobs"
-	fr.runningHashes[base] = "old"
+	fr.SetContainer("systemd-"+base, true, map[string]string{quadlet.UnitHashLabel: "old"})
 	inspections := 0
 	restarted := false
 	fr.failWhen = func(c backend.Cmd) error {
@@ -414,7 +414,7 @@ func TestReviewWorkerDisappearsAfterRestart(t *testing.T) {
 		if c.Name == "podman" && slices.Contains(c.Args, "inspect") && slices.Contains(c.Args, "systemd-"+base) {
 			inspections++
 			if restarted {
-				delete(fr.runningHashes, base)
+				fr.DropContainer("systemd-" + base)
 				return errors.New("no such container: systemd-" + base)
 			}
 		}
@@ -448,5 +448,20 @@ func TestReviewReloadsForAlreadyStoppedApps(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("already-stopped apps, no obsolete units: got %d explicit daemon-reloads, want 1", n)
+	}
+}
+
+func TestInspectEmptyStdoutFailsClosed(t *testing.T) {
+	e, fr, _ := reviewEngine(t, "demo")
+	const base = "app_demo_worker-jobs"
+	fr.respondTo = func(c backend.Cmd) (backend.Result, bool) {
+		if c.Name == "podman" && slices.Contains(c.Args, "inspect") && slices.Contains(c.Args, "systemd-"+base) {
+			return backend.Result{Stdout: ""}, true
+		}
+		return backend.Result{}, false
+	}
+	err := e.ReconcileConverge(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "unexpected podman inspect output") {
+		t.Fatalf("expected ReconcileConverge to fail closed on empty podman inspect stdout, got: %v", err)
 	}
 }
