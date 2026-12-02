@@ -630,3 +630,88 @@ fd000000000000000000000000000001 02 40 00 80  podman1
 		t.Fatal("expected parseLiveNetNSProbe to fail on inode mismatch")
 	}
 }
+
+type displacedFakeRunner struct {
+	cmds    []Cmd
+	psOut   string
+	inspOut string
+}
+
+func (f *displacedFakeRunner) Run(_ context.Context, cmd Cmd) (Result, error) {
+	f.cmds = append(f.cmds, cmd)
+	if len(cmd.Args) > 0 && cmd.Args[0] == "ps" {
+		return Result{Stdout: f.psOut}, nil
+	}
+	if len(cmd.Args) > 0 && cmd.Args[0] == "inspect" {
+		return Result{Stdout: f.inspOut}, nil
+	}
+	return Result{}, nil
+}
+
+func TestDisplacedAppUnits(t *testing.T) {
+	t.Parallel()
+	liveAt := time.Date(2026, 12, 1, 23, 9, 39, 962000000, time.UTC)
+	live := netnsID{dev: 4, ino: 4026532001, ctime: liveAt}
+	stale := netnsID{dev: 4, ino: 4026531999}
+
+	t.Run("healthy fast path skips subprocesses", func(t *testing.T) {
+		t.Parallel()
+		b, _, _, _ := setupFakeDNSRuntime(t, 1002, &live, "5001", []string{"app_demo_net"}, []fakeProcSpec{
+			{pid: 5001, uid: 1002, comm: "aardvark-dns", ns: live, netDev: sampleNetDevWithVeth},
+		})
+		runner := &displacedFakeRunner{}
+		b.runner = runner
+		units, err := b.DisplacedAppUnits(t.Context(), "demo")
+		if err != nil {
+			t.Fatalf("DisplacedAppUnits unexpected error: %v", err)
+		}
+		if len(units) != 0 || len(runner.cmds) != 0 {
+			t.Fatalf("expected fast-path nil with 0 cmds, got units=%v cmds=%v", units, runner.cmds)
+		}
+	})
+
+	t.Run("returns only containers started before liveNS ctime", func(t *testing.T) {
+		t.Parallel()
+		b, _, _, _ := setupFakeDNSRuntime(t, 1002, &live, "6101", []string{"app_demo_net"}, []fakeProcSpec{
+			{pid: 6101, uid: 1002, comm: "aardvark-dns", ns: stale, netDev: sampleNetDevWithVeth},
+		})
+		runner := &displacedFakeRunner{
+			psOut: "cid1\ncid2\ncid3\n",
+			inspOut: strings.Join([]string{
+				"systemd-app_demo_addon-cache\t2026-12-01T23:09:16.881460561Z",
+				"systemd-app_demo_web-blue\t2026-12-01T23:09:40.004529125Z",
+				"systemd-app_demo_worker-bg\t2026-12-01T23:09:17.000000000Z",
+				"systemd-app_other_web-blue\t2026-12-01T23:09:10.000000000Z",
+			}, "\n") + "\n",
+		}
+		b.runner = runner
+		units, err := b.DisplacedAppUnits(t.Context(), "demo")
+		if err != nil {
+			t.Fatalf("DisplacedAppUnits failed: %v", err)
+		}
+		want := []string{"app_demo_addon-cache.service", "app_demo_worker-bg.service"}
+		if !slices.Equal(units, want) {
+			t.Fatalf("DisplacedAppUnits = %v, want %v", units, want)
+		}
+	})
+
+	t.Run("without liveNS treats all running bridge containers of app as displaced", func(t *testing.T) {
+		t.Parallel()
+		b, _, _, _ := setupFakeDNSRuntime(t, 1002, nil, "6201", []string{"app_demo_net"}, []fakeProcSpec{
+			{pid: 6201, uid: 1002, comm: "aardvark-dns", ns: stale, netDev: sampleNetDevWithVeth},
+		})
+		runner := &displacedFakeRunner{
+			psOut:   "cid1\n",
+			inspOut: "systemd-app_demo_addon-cache\t2026-12-01T23:09:16.881460561Z\n",
+		}
+		b.runner = runner
+		units, err := b.DisplacedAppUnits(t.Context(), "demo")
+		if err != nil {
+			t.Fatalf("DisplacedAppUnits failed: %v", err)
+		}
+		want := []string{"app_demo_addon-cache.service"}
+		if !slices.Equal(units, want) {
+			t.Fatalf("DisplacedAppUnits = %v, want %v", units, want)
+		}
+	})
+}

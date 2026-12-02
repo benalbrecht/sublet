@@ -217,22 +217,31 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 			return fmt.Errorf("app %q has no active web unit (%s) on disk; redeploy a fix or run `sublet rollback %s`", app, quadlet.WebUnitFile(m.App, meta.ActiveSlot), app)
 		}
 		netUnit, netErr := quadlet.ReadTargetUnit(sd, quadlet.NetworkUnitFile(m.App))
-		if err := e.ensureAppNetwork(ctx, sd, m.App, netErr == nil && len(netUnit) > 0); err != nil {
+		displaced, err := e.ensureAppNetwork(ctx, sd, m.App, netErr == nil && len(netUnit) > 0)
+		if err != nil {
 			return err
 		}
+		startOrRestart := func(svc string) string {
+			if displaced[svc] {
+				return "restart"
+			}
+			return "start"
+		}
 		if egUnit, egErr := quadlet.ReadTargetUnit(sd, quadlet.EgressUnitFile(m.App)); egErr == nil && len(egUnit) > 0 {
-			if err := e.resetAndStart(ctx, sd, "start", quadlet.EgressServiceName(m.App)); err != nil {
+			egSvc := quadlet.EgressServiceName(m.App)
+			if err := e.resetAndStart(ctx, sd, startOrRestart(egSvc), egSvc); err != nil {
 				return fmt.Errorf("start egress sidecar: %w", err)
 			}
 		}
 		for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
-			if err := e.resetAndStart(ctx, sd, "start", quadlet.AddonServiceName(m.App, name)); err != nil {
+			addonSvc := quadlet.AddonServiceName(m.App, name)
+			if err := e.resetAndStart(ctx, sd, startOrRestart(addonSvc), addonSvc); err != nil {
 				return fmt.Errorf("start addon %q: %w", name, err)
 			}
 		}
 
 		webSvc := quadlet.WebServiceName(m.App, meta.ActiveSlot)
-		if err := e.resetAndStart(ctx, sd, "start", webSvc); err != nil {
+		if err := e.resetAndStart(ctx, sd, startOrRestart(webSvc), webSvc); err != nil {
 			return fmt.Errorf("start %s: %w", webSvc, err)
 		}
 		if _, err := e.waitCandidateReady(ctx, sd, webSvc, meta.ActivePort(), m.Web.Healthcheck, m.DeployTimeoutDuration()); err != nil {

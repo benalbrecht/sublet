@@ -380,6 +380,75 @@ command = "work"
 	}
 }
 
+type displacedUnitsBackend struct {
+	backend.Backend
+	displaced []string
+}
+
+func (b *displacedUnitsBackend) DisplacedAppUnits(_ context.Context, _ string) ([]string, error) {
+	return slices.Clone(b.displaced), nil
+}
+
+func TestDeployAndStartRestartDisplacedUnitsOnSplitBrain(t *testing.T) {
+	t.Parallel()
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	db := &displacedUnitsBackend{Backend: eng.Backend}
+	eng.Backend = db
+
+	manifestRaw := []byte(`
+app = "splitapp"
+domains = ["splitapp.example.com"]
+[web]
+port = 3000
+[addons.cache]
+image = "redis:7-alpine"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-splitapp:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+
+	// Redeploy v2 with unchanged addon-cache, but mark addon-cache as displaced.
+	fr.cmds = nil
+	db.displaced = []string{"app_splitapp_addon-cache.service"}
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-splitapp:v2",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy v2: %v", err)
+	}
+	if !slices.ContainsFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "restart app_splitapp_addon-cache.service")
+	}) {
+		t.Fatalf("expected deploy to restart displaced unchanged addon-cache; cmds=%v", fr.cmds)
+	}
+
+	// Verify Start also restarts displaced addon and active web slot.
+	db.displaced = nil
+	if err := eng.Stop(t.Context(), "splitapp"); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	fr.cmds = nil
+	db.displaced = []string{"app_splitapp_addon-cache.service", "app_splitapp_web-green.service"}
+	if err := eng.Start(t.Context(), "splitapp"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	for _, want := range []string{"restart app_splitapp_addon-cache.service", "restart app_splitapp_web-green.service"} {
+		if !slices.ContainsFunc(fr.cmds, func(c string) bool {
+			return strings.Contains(c, want)
+		}) {
+			t.Fatalf("expected Start to run %q for displaced unit; cmds=%v", want, fr.cmds)
+		}
+	}
+}
+
 func TestPhase2RecreateExclusiveWindowAndAutoRollbackRestoresAll(t *testing.T) {
 	var unitDir string
 	fr := &fakeRunner{}

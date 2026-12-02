@@ -539,19 +539,21 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 	}
 
 	hasNetwork := p.candidateUnits[quadlet.NetworkUnitFile(p.m.App)] != ""
-	if err := e.ensureAppNetwork(ctx, p.sd, p.m.App, hasNetwork); err != nil {
+	displaced, err := e.ensureAppNetwork(ctx, p.sd, p.m.App, hasNetwork)
+	if err != nil {
 		e.rollbackPreStart(ctx, p)
 		return "network", err
 	}
 
 	if p.egressSpec != nil {
 		egFile := quadlet.EgressUnitFile(p.m.App)
-		egAction, iErr := e.infraStartAction(ctx, egFile, p.prevUnits[egFile], p.candidateUnits[egFile], p.egressChanged)
+		egSvc := quadlet.EgressServiceName(p.m.App)
+		egAction, iErr := e.infraStartAction(ctx, egFile, p.prevUnits[egFile], p.candidateUnits[egFile], p.egressChanged || displaced[egSvc])
 		if iErr != nil {
 			e.rollbackPreStart(ctx, p)
 			return "egress", fmt.Errorf("inspect egress sidecar: %w", iErr)
 		}
-		if err := e.resetAndStart(ctx, p.sd, egAction, quadlet.EgressServiceName(p.m.App)); err != nil {
+		if err := e.resetAndStart(ctx, p.sd, egAction, egSvc); err != nil {
 			e.rollbackPreStart(ctx, p)
 			return "egress", fmt.Errorf("start egress sidecar: %w", err)
 		}
@@ -559,12 +561,14 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 
 	for _, name := range slices.Sorted(maps.Keys(p.m.Addons)) {
 		addonFile := quadlet.AddonUnitFile(p.m.App, name)
-		action, iErr := e.infraStartAction(ctx, addonFile, p.prevUnits[addonFile], p.candidateUnits[addonFile], p.prevUnits[addonFile] != p.candidateUnits[addonFile])
+		addonSvc := quadlet.AddonServiceName(p.m.App, name)
+		addonChanged := p.prevUnits[addonFile] != p.candidateUnits[addonFile] || displaced[addonSvc]
+		action, iErr := e.infraStartAction(ctx, addonFile, p.prevUnits[addonFile], p.candidateUnits[addonFile], addonChanged)
 		if iErr != nil {
 			e.rollbackPreStart(ctx, p)
 			return "addons", fmt.Errorf("inspect addon %q: %w", name, iErr)
 		}
-		if err := e.resetAndStart(ctx, p.sd, action, quadlet.AddonServiceName(p.m.App, name)); err != nil {
+		if err := e.resetAndStart(ctx, p.sd, action, addonSvc); err != nil {
 			e.rollbackPreStart(ctx, p)
 			return "addons", fmt.Errorf("%s addon %q: %w", action, name, err)
 		}

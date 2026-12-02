@@ -18,6 +18,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/hostsync"
 	"github.com/benalbrecht/sublet/internal/prune"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/validate"
 )
 
 type internalServerCmd struct {
@@ -98,6 +99,27 @@ func (cmd *internalHealDNSCmd) Execute(ctx context.Context, c *cli) error {
 		return err
 	}
 	return b.HealNetworkDNS(ctx)
+}
+
+type internalRejoinNetCmd struct {
+	App string `name:"app" required:"" help:"Target app name for intra-app split-brain check."`
+}
+
+func (cmd *internalRejoinNetCmd) Execute(ctx context.Context, c *cli) error {
+	if err := validate.AppName(cmd.App); err != nil {
+		return err
+	}
+	b, err := c.backendFactory()
+	if err != nil {
+		return err
+	}
+	displaced, err := b.DisplacedAppUnits(ctx, cmd.App)
+	if err != nil || len(displaced) == 0 {
+		return err
+	}
+	args := append([]string{"restart", "--no-block"}, displaced...)
+	_, err = c.runner.Run(ctx, b.Systemd().SystemctlCmd(args...))
+	return err
 }
 
 type internalReconcileCmd struct {

@@ -170,6 +170,7 @@ type Backend interface {
 	NetworkExists(ctx context.Context, app string) (bool, error)
 	RemoveNetwork(ctx context.Context, app string) error
 	HealNetworkDNS(ctx context.Context) error
+	DisplacedAppUnits(ctx context.Context, app string) ([]string, error)
 	NetworkDirectives(app string, multiContainer bool) []string
 	OneOffRunCmd(spec OneOffRunSpec) Cmd
 	ExecContainerCmd(unitBase string, interactive bool, cmdArgs []string) Cmd
