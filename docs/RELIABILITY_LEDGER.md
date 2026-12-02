@@ -1,0 +1,260 @@
+# Sublet Reliability Ledger
+
+A human-readable reference of bugs, failure modes, and regressions uncovered by the multi-VM soak fleet (`chaos`, `hegel`, `scale`, `jepsen-smoke`), mapped to their root causes, fix commits, and regression guards.
+
+> **Scope & hygiene:** `.soak/` is gitignored, so every entry here records durable identifiers (`run_id`, `host`/`os`, `sha`, `seed`, and a verbatim error snippet) inline. Intentional negative-control harness self-tests (`soak-neg`, `soak-neg3`) are excluded. IDs (`REL-NNN`) are assigned strictly in chronological discovery order (`First Seen`) and never renumbered once published; the index table below displays newest-first so active items stay at the top.
+>
+> **Status lifecycle:**
+> - `open` — observed in soak; not yet fixed.
+> - `verifying` — fix committed and rolled to the soak fleet; awaiting clean multi-hour verification across profiles.
+> - `verified` — fix confirmed by unit/VM tests and clean subsequent soak runs with zero recurrences.
+> - `regressed` — previously `verified` or `verifying`, reappeared on a later SHA (linked inline).
+
+---
+
+## 1. Incident Index (Newest First)
+
+| ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| [`REL-012`](#rel-012--o11y-uds-otlp-503--so_peercred-subuid-resolution-mismatch) | `verifying` | `o11y/stats/soak` | O11y UDS OTLP 503 & `SO_PEERCRED` subuid resolution mismatch | `98ce24c` | `98ce24c`, `9bd0f2f` |
+| [`REL-011`](#rel-011--rapid-sublet-nftablesservice-restarts-hit-systemd-start-limit) | `verifying` | `packaging/soak` | Rapid `sublet-nftables.service` restarts hit systemd start-limit | `cc9e400` | `73703b9` |
+| [`REL-010`](#rel-010--crash-mid-rm---purge-data-leaves-unrecoverable-missing-metatoml) | `verifying` | `state/deploy` | Crash mid-`rm --purge-data` leaves unrecoverable missing `meta.toml` | `cc9e400` | `73703b9` |
+| [`REL-009`](#rel-009--bootcrash-reconciliation-gaps-secrets-timers-stale-workers--empty-inspect) | `verified` | `deploy/prune/quadlet` | Boot/crash reconciliation gaps: active secrets, timer dir, stale workers & empty inspect | `a1f52d0` | `68f792b`, `ceaa3c0`, `12dfef1`, `6641c6d`, `73703b9` |
+| [`REL-008`](#rel-008--dangling-metatomltmp-files-after-sigkill-during-secret-set) | `verified` | `state/traefik` | Dangling `.meta.toml.tmp.*` files after `SIGKILL` during `secret set` | `c9527e6` | `52ec25b` |
+| [`REL-007`](#rel-007--rootless-netns-split-brain-aardvark-dns-orphans--_rejoin-net-ref-count0-teardown) | `verifying` | `backend/quadlet/cmd` | Rootless-netns split-brain, `aardvark-dns` orphans & `_rejoin-net` ref-count=0 teardown | `ea6f912` | `b26f557`, `199c6fc`, `a1f52d0`, `ee682b8`, `6a9327c`, `accba56`, `60db606` |
+| [`REL-006`](#rel-006--egress-snisock-missing-while-sublet-egressservice-is-active) | `verified` | `egress/packaging` | Egress `sni.sock` missing while `sublet-egress.service` is active | `ea6f912` | `b26f557` / fleet `.deb` roll |
+| [`REL-005`](#rel-005--soak-harness-calibration-sigstop-wrapper-pid--zero-hit-rollback-coverage) | `verified` | `test/soak` | Soak harness calibration: `SIGSTOP` wrapper PID & zero-hit rollback coverage | `ce1e44f` | `c9527e6`, `dc7d6d0` |
+| [`REL-004`](#rel-004--leaked-oci-stage-dirs--orphaned-containers-after-sigkill) | `verified` | `backend/prune/deploy` | Leaked `oci-stage` directories & orphaned containers after `SIGKILL` | `ce1e44f` | `7366f94`, `6af3899` |
+| [`REL-003`](#rel-003--oom-kill-diagnostics-missed-on-ubuntu--cgroup-v2--stale-container-logs) | `verified` | `deploy/backend` | OOM-kill diagnostics missed on Ubuntu / cgroup v2 & stale container logs | `ce1e44f` | `7366f94`, `b26f557`, `6af3899` |
+| [`REL-002`](#rel-002--stopped-app-failed-deploy-leaves-addon-active--recreate-rollback-healthcheck-gap) | `verified` | `deploy` | Stopped-app failed deploy leaves addon active & recreate rollback healthcheck gap | `ad93d54` | `7366f94`, `b26f557` |
+| [`REL-001`](#rel-001--traefik-route-activation-races--unconfirmed-cutover--maintenance-swaps) | `verified` | `traefik/deploy/state` | Traefik route activation races & unconfirmed cutover / maintenance swaps | `ad93d54` | `d0742c7`, `4767a83`, `68f792b`, `6879b57`, `73703b9` |
+
+---
+
+## 2. Symptom-to-Incident Lookup (Triage Index)
+
+Use this reverse index when a new soak failure bundle arrives to check whether the symptom matches a known root cause.
+
+| Bundle Category | Related Incident(s) | Notes |
+| :--- | :--- | :--- |
+| `addon_dns_err` | `REL-007` | Private-network DNS (`lookup cache: i/o timeout`) from orphaned `aardvark-dns` / `rootless-netns` split-brain. |
+| `scale_doctor` | `REL-007` | `sublet doctor --probe` failing `runtime-dns` after `user@<uid>.service` restart at scale. |
+| `worker_unit_inactive` | `REL-007`, `REL-009` | Worker caught in `deactivating` / `activating (start-pre)` after `_rejoin-net` cascade or stale reconcile. |
+| `fault_crash_diagnose_err` | `REL-007` | Post-`GET /crash` `sublet diagnose` failing because web/addon entered `failed` during `_rejoin-net`. |
+| `http_5xx`, `http_slow_status`, `http_probe_err` | `REL-001`, `REL-007` | Early runs: unconfirmed Traefik swaps (`REL-001`). Later `98ce24c` runs: downstream cascade of `REL-007`. |
+| `availability_window_violation` | `REL-001`, `REL-007` | Offline wide-event prober check flagging unexcused `502` or timeout outside disruptive nemesis windows. |
+| `scale_route_body`, `deploy_body_settle`, `missing_route`, `http_status_mismatch` | `REL-001` | Route propagation / stale backend / `purging` status race before `publishRoute` confirmation & fencing. |
+| `scale_o11y_emit`, `isolation_o11y_sopeercred` | `REL-012` | OTLP UDS `503` or unauthorized UID slice not denied due to subuid base mismatch. |
+| `nemesis_rm_recover` | `REL-010` | Idempotent `rm --purge-data` after `SIGKILL` failing with `statat apps/<app>/meta.toml: no such file`. |
+| `async_nftables_restart` | `REL-011` | `sublet-nftables.service` hitting systemd `StartLimitBurst` under async nemesis churn. |
+| `nemesis_secret_dangling_tmp` | `REL-008` | Orphaned `.meta.toml.tmp.*` left after `SIGKILL` during `secret set`. |
+| `fault_oom_diag` | `REL-003` | OOM-killed candidate not reporting `Result=oom-kill` (Ubuntu journal wording / cgroup v2 `memory.events`). |
+| `leak_oci_stage`, `leak_container` | `REL-004` | Uncleaned `/var/lib/sublet/oci-stage/*` or `systemd-app_*` container after `SIGKILL`. |
+| `status_live_drift` | `REL-002`, `REL-007`, `REL-009` | `sublet status` reporting `!` live drift (`addon=active` on stopped app, or `failed`/`deactivating` after crash). |
+| `maint_err`, `volume_durability_state` | `REL-002` | App left in `failed` state with no active web unit after recreate rollback gap. |
+| `isolation_egress_missing_sock` | `REL-006` | `sublet-egress.service` active while `/run/sublet-egress/sni/sni.sock` is missing. |
+| `deploy_err` | `REL-009` | Release hook or addon unit start failure during concurrent/post-crash recovery. |
+| `nemesis_pause_body`, `cross_app_direct_err`, `volume_durability_err`, `vol_log_read_err`, `isolation_pos_ctrl` | `REL-007` | Downstream symptoms when a sibling web container is left `failed` / connection-refused after `REL-007`. |
+| `coverage_zero_hit` | `REL-005` | Soak coverage gate firing when `rollbacks` recorded 0 executions in short Hegel runs. |
+
+---
+
+## 3. Detailed Incidents
+
+### Rootless Podman Networking, NetNS & `aardvark-dns`
+
+#### `REL-007` — Rootless-netns split-brain, `aardvark-dns` orphans & `_rejoin-net` ref-count=0 teardown
+- **Status:** `verifying` (rolled on `60db606`) · **Subsystem:** `backend/quadlet/cmd/doctor`
+- **Symptoms:** `addon_dns_err` (74x / 6 runs), `worker_unit_inactive` (19x / 1 run), `fault_crash_diagnose_err` (6x / 3 runs), `scale_doctor` (3x / 3 runs), plus cascading `http_5xx`, `http_slow_status`, `status_live_drift`, `nemesis_pause_body`, `cross_app_direct_err`, `volume_durability_err`, and `isolation_pos_ctrl`.
+  - `GET http://127.0.0.1:18759/addon for soak-a-v2 returned status=502 body="dial tcp: lookup cache: i/o timeout", want 200 ADDON_OK`
+  - `app soak-h declared worker unit app_soak-h_worker-bg.service is "deactivating", want active`
+  - `post-crash diagnose failed for soak-a: sublet diagnose --json soak-a failed: exit status 1`
+- **Representative Evidence:**
+  - `20261201-165157-sublet-soak-3-chaos` (`ubuntu-26.04`, `ea6f912`, seed `1796143917290060674`) — initial `aardvark-dns` timeout storm.
+  - `20261202-004908-sublet-soak-3-scale` (`ubuntu-26.04`, `cc9e400`, seed `1796172547956853083`) — `doctor --probe` failing after `user@1002.service` restart at scale.
+  - `20261202-093127-sublet-soak-3-hegel` (`ubuntu-26.04`, `98ce24c`, seed `1796203886705292549`) — `worker-bg` stuck in `deactivating` / `activating (start-pre)` right after `podman kill` on `web`.
+  - `20261202-092516-sublet-soak-1-chaos` (`debian-13`, `98ce24c`, seed `1796203515064875162`) — `GET /crash` on `soak-a` leaving `app_soak-a_web-green.service` in `failed` state (batch 138 cascade).
+- **Root Cause:** Rootless Podman shares a single `rootless-netns` (and `aardvark-dns` instance) across bridge-networked containers for `sublet-runtime`. After `user@<uid>.service` restarts, dead pause processes, or container crashes, Podman can create a fresh `rootless-netns` while sibling containers remain pinned to an orphaned netns (split-brain DNS/routing). In addition, issuing `systemctl --user restart` on displaced siblings from `ExecStartPost` could temporarily drive Podman's global `rootless-netns/ref-count` to `0`, causing Podman to tear down the live netns mid-recovery and cascade unit failures.
+- **Evolution & Fixes:**
+  - `b26f557` — initial `_heal-dns` for orphaned `aardvark-dns` netns drift.
+  - `199c6fc` — ignore unmounted tmpfs stub when resolving live `rootless-netns`.
+  - `a1f52d0` — auto-heal dead rootless Podman pause process after `user@` restart.
+  - `ee682b8` — preserve pinned `aardvark-dns` veths and prune stale net files safely.
+  - `6a9327c` — detect and rejoin intra-app `rootless-netns` split-brain via `_rejoin-net`.
+  - `accba56` — harden netns `ctime` fallback, exclude self (`--exclude %n`) in `_rejoin-net`, close prune retry gap.
+  - `60db606` — add `ExecStartPre` evacuation (`--phase pre`) when `!hasLiveNetNS` and guard `ExecStartPost` restarts with `hasLiveNetNS && refCount > len(displaced)` so `ref-count` can never hit `0`.
+- **Regression Guards:** `TestHealNetworkDNS_PinnedOldVethsPreservedAndStaleNetPruned`, `TestResolveLiveRootlessNetNS_IgnoresUnmountedTmpfsStub`, `TestHealPodmanPause`, `TestDisplacedAppUnits`, `TestInternalRejoinNetExcludesSelf`, `TestNetNSRejoinStatus`, `TestInternalRejoinNetPhasesAndRefCountGuard`.
+- **Invariant:** Never `systemctl --user restart` displaced siblings unless `hasLiveNetNS && refCount > len(displaced)`; when `!hasLiveNetNS`, synchronously evacuate displaced siblings in `ExecStartPre` and `start --no-block` them in `ExecStartPost`.
+
+---
+
+### Egress Firewall, Isolation & O11y Sidecar
+
+#### `REL-012` — O11y UDS OTLP 503 & `SO_PEERCRED` subuid resolution mismatch
+- **Status:** `verifying` (rolled on `60db606`) · **Subsystem:** `o11y/stats/packaging/soak`
+- **Symptoms:** `scale_o11y_emit` (20x / 2 runs), `isolation_o11y_sopeercred` (1x / 1 run).
+  - `o11y /otlp-emit failed for soak-sc-05: status=502 body="otlp status=503"`
+  - `unauthorized UID slice was not denied on /run/sublet-o11y/otlp.sock (err=<nil>): UDS_OK: HTTP/1.0 405 Method Not Allowed`
+- **Representative Evidence:**
+  - `20261202-081642-sublet-soak-3-scale` (`ubuntu-26.04`, `98ce24c`, seed `1796199401731030831`) — 10/10 OTLP emits returned `503`.
+  - `20261202-081436-sublet-soak-1-chaos` (`debian-13`, `98ce24c`, seed `1796199274822748805`) — unauthorized UID slice probe reached HTTP `405` instead of `SO_PEERCRED` rejection.
+- **Root Cause:** `sublet-stats.service` ran under `ProtectSystem=strict` without bind-mounting `/var/lib/sublet/egress` and `/etc/subuid`, and `o11y.UIDResolver` did not translate host `SO_PEERCRED` UIDs using `sublet-runtime`'s `/etc/subuid` base offset (causing valid app containers to fail UID resolution with `503`). Separately, the soak negative probe picked a hardcoded UID slice that collided with an allocated soak app slice.
+- **Fix:** `98ce24c` (tmpfiles/unit hardening + `force-confnew` on VM installs) → `9bd0f2f` (resolve subuid base in `o11y.UIDResolver`, bind-mount egress dir and `/etc/subuid` in `sublet-stats.service`, and select an unallocated UID slice in the soak `SO_PEERCRED` probe).
+- **Regression Guards:** `TestUIDResolverSubUIDOffsetOverlapAndBounds`, packaging unit assertions in `test/packaging/packaging_test.go`.
+- **Invariant:** Host `SO_PEERCRED` UID resolution for rootless containers must resolve against `sublet-runtime`'s live `/etc/subuid` base range and have read access to both `/etc/subuid` and `/var/lib/sublet/egress/uidmap.json`.
+
+#### `REL-011` — Rapid `sublet-nftables.service` restarts hit systemd start-limit
+- **Status:** `verifying` (rolled on `60db606`) · **Subsystem:** `packaging/soak`
+- **Symptoms:** `async_nftables_restart` (3x / 3 runs).
+  - `async systemctl restart sublet-nftables.service failed: exit status 1 (Job for sublet-nftables.service failed because start of the service was attempted too often.)`
+- **Representative Evidence:**
+  - `20261202-004811-sublet-soak-3-jepsen-smoke` (`ubuntu-26.04`, `cc9e400`, seed `424242`) and `20261202-035750-sublet-soak-3-jepsen-smoke`.
+- **Root Cause:** Default systemd `StartLimitIntervalSec=10s` / `StartLimitBurst=5` on `sublet-nftables.service` tripped when rapid back-to-back reloads/restarts fired during `TestSoakJepsenSmoke`.
+- **Fix:** `73703b9` (set `StartLimitIntervalSec=0` in `packaging/systemd/sublet-nftables.service` and pace host nemesis restarts).
+- **Invariant:** Oneshot firewall sync units that can be triggered repeatedly during churn must disable systemd start-rate throttling (`StartLimitIntervalSec=0`).
+
+#### `REL-006` — Egress `sni.sock` missing while `sublet-egress.service` is active
+- **Status:** `verified` · **Subsystem:** `egress/packaging`
+- **Symptoms:** `isolation_egress_missing_sock` (49x / 4 runs).
+  - `sublet-egress.service is active but /run/sublet-egress/sni/sni.sock is missing`
+- **Representative Evidence:**
+  - `20261201-160218-sublet-soak-1-chaos` (`debian-13`, `ea6f912`, seed `1796140927580919041`) and `20261201-160645-sublet-soak-3-hegel` (`ubuntu-26.04`, `ea6f912`, seed `1796141189650747679`).
+- **Root Cause:** Fleet VMs ran an earlier `.deb`/unit configuration where `sublet-egress.service` started without an active `/run/sublet-egress/sni/sni.sock` directory/listener match expected by the soak isolation checker. Resolved on fleet `.deb` roll; zero recurrences across 28+ soak hours since `2986805`.
+- **Invariant:** `fleet-roll` must always verify `sublet doctor --probe` (including `egress-allowlist` and `nftables-egress`) before starting soak loops.
+
+---
+
+### Deploy Lifecycle, Purge, State Locking & Reconciliation
+
+#### `REL-010` — Crash mid-`rm --purge-data` leaves unrecoverable missing `meta.toml`
+- **Status:** `verifying` (rolled on `60db606`) · **Subsystem:** `state/deploy`
+- **Symptoms:** `nemesis_rm_recover` (2x / 2 runs).
+  - `idempotent rm --purge-data soak-a-v2 after SIGKILL failed: exit status 1 (sublet: statat apps/soak-a-v2/meta.toml: no such file or directory)`
+- **Representative Evidence:**
+  - `20261202-004708-sublet-soak-1-chaos` (`debian-13`, `cc9e400`, seed `1796172426811650871`).
+  - `20261202-024741-sublet-soak-1-chaos` (`debian-13`, `cc9e400`, seed `1796179660631492353`).
+- **Root Cause:** If `sublet rm --purge-data` was `SIGKILL`ed mid-`RemoveAll` after deleting `apps/<app>/meta.toml` but before removing the app directory / releasing allocator state, a subsequent idempotent `rm --purge-data` failed with `os.ErrNotExist` on `meta.toml` instead of completing cleanup.
+- **Fix:** `73703b9` (crash-safe purge recovery in `internal/state` and `internal/deploy/remove.go`, preserving live domain claims while cleaning partially-purged app directories).
+- **Regression Guards:** `TestRemovePurgeRecoveryHandlesMissingMetaAndErrors`, `TestRecoverPurgeMidRemoveAllAndLiveClaimPreservation`.
+- **Invariant:** `rm --purge-data` must be idempotent even when `apps/<app>/meta.toml` was already unlinked mid-purge, without clobbering a live sibling's domain claim.
+
+#### `REL-009` — Boot/crash reconciliation gaps: active secrets, timer dir, stale workers & empty inspect
+- **Status:** `verified` · **Subsystem:** `deploy/prune/quadlet/backend`
+- **Symptoms:** `deploy_err` (3x / 2 runs), transient `status_live_drift`.
+  - `healthy deploy soak-b (recreate) failed: exit status 1 (sublet: deploy.release failed: systemd-run ...)`
+  - `healthy deploy soak-c (blue-green) failed: exit status 1 (sublet: start addon "cache": systemctl [--user start app_soak-c_addon-cache.service] failed)`
+- **Representative Evidence:**
+  - `20261201-224737-sublet-soak-3-chaos` (`ubuntu-26.04`, `a1f52d0`, seed `1796165256555568463`).
+  - `20261202-004708-sublet-soak-1-chaos` (`debian-13`, `cc9e400`, seed `1796172426811650871`).
+- **Root Cause:** Interrupted deploys and concurrent `_prune` exposed edge cases in crash reconciliation: runtime prune could drop active-release secrets if snapshots weren't consulted fail-closed, timers needed writing to `TimerDir`, stale workers survived retry without level-triggered `unit_hash` checks, empty `podman inspect` stdout wasn't failing closed, and `converge` needed start-before-restart handling for exited containers.
+- **Evolution & Fixes:** `68f792b` (boot reconciliation + fail-closed prune) → `ceaa3c0` (protect active release secrets, write timers to `TimerDir`, restart stale workers) → `12dfef1` (level-triggered `unit_hash` verification + batched `daemon-reload`) → `6641c6d` (fail closed on empty inspect) → `73703b9` (start-before-restart converge on exited containers).
+- **Regression Guards:** `TestReconcilePreservesDeployedSecrets`, `TestReconcileConvergeWritesMissingTimerToTimerDir`, `TestReviewReloadRetry`, `TestInspectEmptyStdoutFailsClosed`, `TestConvergeOneUnitFallsThroughToRestartOnExitedContainer`.
+- **Invariant:** Reconciliation must be level-triggered (`unit_hash`), fail closed on empty/corrupt inspect or release snapshots, and never prune secrets referenced by the active release.
+
+#### `REL-008` — Dangling `.meta.toml.tmp.*` files after `SIGKILL` during `secret set`
+- **Status:** `verified` · **Subsystem:** `state/traefik`
+- **Symptoms:** `nemesis_secret_dangling_tmp` (1x / 1 run).
+  - `dangling temp files remain in /var/lib/sublet/apps/soak-b after recovery secret set: /var/lib/sublet/apps/soak-b/.meta.toml.tmp.2384176.1`
+- **Representative Evidence:**
+  - `20261201-191714-sublet-soak-1-chaos` (`debian-13`, `c9527e6`, seed `1796152633476316749`).
+- **Root Cause:** `SIGKILL` between `atomicfile.Write` creating a `.tmp.<pid>.*` file and renaming it into place left orphaned temp files in `apps/<app>/` or `traefik/apps.d/` that subsequent locked writes did not sweep.
+- **Fix:** `52ec25b` (sweep orphaned `atomicfile` temp files under the app/route lock after successful writes).
+- **Regression Guard:** `TestSaveMetaSweepsOrphanedTempFiles`.
+- **Invariant:** Locked `atomicfile` writers must sweep stale `.*.tmp.*` leftovers on subsequent successful commits.
+
+#### `REL-004` — Leaked `oci-stage` directories & orphaned containers after `SIGKILL`
+- **Status:** `verified` · **Subsystem:** `backend/prune/deploy`
+- **Symptoms:** `leak_oci_stage` (5x / 1 run), `leak_container` (1x / 1 run).
+  - `leaked oci-stage dir(s): /var/lib/sublet/oci-stage/soak-b-kb161-f5d986ad`
+  - `leaked container(s) for soak-b: systemd-app_soak-b_web-green`
+- **Representative Evidence:**
+  - `20261201-150957-chaos` (`ce1e44f`, seed `1796137797088305028`) — leaked `systemd-app_soak-b_web-green`.
+  - `20261201-180553-sublet-soak-1-chaos` (`debian-13`, seed `1796148352428653717`) — leaked `oci-stage` dir after aborted build.
+- **Root Cause:** `SIGKILL`ing `sublet` mid-build or mid-deploy could leave child `podman` subprocesses running (re-creating or holding files in `/var/lib/sublet/oci-stage/`) or leave stopped/killed candidate containers unremoved.
+- **Fixes:** `7366f94` (force-remove `SIGKILL`ed containers) → `6af3899` (`Pdeathsig` on Linux subprocesses, process-group cancellation, and surfacing stage sweep errors).
+- **Regression Guards:** `TestExecRunnerPdeathsigKillsChildOnParentSIGKILL`, `TestExecRunnerCancelsProcessGroup`, `TestSweepStaleStagesSurfacesRemoveError`.
+- **Invariant:** Child `podman`/`systemd` subprocesses must die with their parent (`Pdeathsig` + process-group cancel), and ephemeral `oci-stage` dirs must be swept to 0 bytes at rest.
+
+#### `REL-002` — Stopped-app failed deploy leaves addon active & recreate rollback healthcheck gap
+- **Status:** `verified` · **Subsystem:** `deploy`
+- **Symptoms:** `status_live_drift` (1x on `ea6f912`), `maint_err` (1x), `volume_durability_state` (1x).
+  - `sublet status reported live drift/unknown for soak-h-v2: "soak-h-v2 169 stopped inactive (dead) [addon-cache=active] ! blue 18338"`
+  - `maintenance soak-a on failed: exit status 1 (sublet: app "soak-a" is in failed state with no active web unit on disk)`
+- **Representative Evidence:**
+  - `20261201-102002-chaos` (`ad93d54`, seed `1796120401847548826`).
+  - `20261201-162020-sublet-soak-3-hegel` (`ubuntu-26.04`, `ea6f912`, seed `1796142019738654101`).
+- **Root Cause:** (1) On `recreate` auto-rollback, deploy did not wait for the restored release's healthcheck before returning. (2) Deploying a failing release onto a `stopped` app started addons during staging and failed to stop them on rollback, leaving `stopped` metadata with an `active` addon unit.
+- **Fixes:** `7366f94` (wait healthcheck on recreate auto-rollback) → `b26f557` (stop restarted addons on failed deploy of a stopped app).
+- **Regression Guard:** `TestPhase2StoppedAppFailedDeployStopsRestartedAddon`.
+- **Invariant:** Rolling back a failed deploy on a `stopped` app must restore all units—including addons—back to `inactive`.
+
+---
+
+### Traefik Routing & Zero-Downtime Cutover
+
+#### `REL-001` — Traefik route activation races & unconfirmed cutover / maintenance swaps
+- **Status:** `verified` · **Subsystem:** `traefik/deploy/state`
+- **Symptoms:** `scale_route_body` (40x / 2 runs), `http_5xx` (early runs), `http_slow_status` (early runs), `availability_window_violation` (15x / 2 runs), `deploy_body_settle` (1x), `missing_route` (1x), `http_status_mismatch` (1x).
+  - `deploy soak-b did not settle to body "v122:e3b0c44298fc1c14": timed out waiting for https://soak-b.sublet.test/`
+  - `app soak-h is active (slot=blue status="purging") but Traefik route is missing`
+  - `offline check: unexcused http_slow_status on app="soak-a" ... status=502`
+- **Representative Evidence:**
+  - `20261201-125547-chaos` (`f45877b`, seed `1796129746831275257`) — route did not settle after deploy.
+  - `20261201-194954-debian-scale` (`debian-13`, `ee9ddeb`, seed `1796154594347502527`) — 25-app scale body checks timed out.
+  - `20261202-025709-sublet-soak-3-chaos` (`ubuntu-26.04`, `cc9e400`, seed `1796180228618083542`) — unexcused `502` on slow probe.
+- **Root Cause:** Early deploys returned as soon as Traefik YAML was written on disk without confirming via the Traefik loopback API (`127.0.0.1:18000`) that the new upstream/service was loaded, allowing old slots to drain before Traefik switched traffic or leaving maintenance/domain transitions raced under concurrent lock contention.
+- **Evolution & Fixes:** `d0742c7` (`publishRoute` API confirmation on all deploys & `start`) → `4767a83` (`ServiceName` + confirmed `SetMaintenance`) → `68f792b` (fenced domain claims) → `6879b57` (retry fenced domain commit on `ErrAppLockBusy` + slow-prober error backoff) → `73703b9` (start-before-restart converge).
+- **Regression Guards:** `TestPublishRouteConfirmsInitialDeployAndStartAndRollsBackOnRejection`, `TestSetMaintenanceConfirmsServiceSwapAndRollsBackOnRejection`, `TestConcurrentFirstRollbackRaceFree`.
+- **Invariant:** Never stop or drain an old blue/green slot until `publishRoute` confirms Traefik's live loopback API is serving the new upstream.
+
+---
+
+### Diagnostics, OOM Detection & Harness Calibration
+
+#### `REL-003` — OOM-kill diagnostics missed on Ubuntu / cgroup v2 & stale container logs
+- **Status:** `verified` · **Subsystem:** `deploy/backend`
+- **Symptoms:** `fault_oom_diag` (17x / 5 runs).
+  - `OOM deploy on soak-c did not report Result=oom-kill: sublet: healthcheck failed for app_soak-c_web-blue.service`
+- **Representative Evidence:**
+  - `20261201-150957-chaos` (`ce1e44f`, seed `1796137797088305028`).
+  - `20261201-165157-sublet-soak-3-chaos` (`ubuntu-26.04`, `ea6f912`, seed `1796143917290060674`).
+- **Root Cause:** Relying solely on systemd's `Result=oom-kill` property or Debian-specific journal strings missed OOM kills on Ubuntu 26.04 (where cgroup v2 `memory.events` `oom_kill > 0` fires before or without systemd setting `Result=oom-kill`) and could inspect stale logs from a prior container incarnation.
+- **Evolution & Fixes:** `7366f94` (journal OOM fallback) → `b26f557` (Ubuntu OOM log patterns) → `6af3899` (fail-fast via cgroup v2 `memory.events` `oom_kill` counter + timestamp-filtered container logs).
+- **Regression Guards:** `TestLogsIndicateOOMPatterns`, `TestParseMemoryEventsOOMKills`, `TestCandidateOOMFailsFastViaCgroupMemoryEvents`, `TestCandidateStaleContainerLogsFilteredAndJournalOOMDetected`.
+- **Invariant:** Candidate healthcheck loops must poll cgroup v2 `memory.events` (`oom_kill`) directly rather than relying solely on systemd `Result=oom-kill`.
+
+#### `REL-005` — Soak harness calibration: `SIGSTOP` wrapper PID & zero-hit rollback coverage
+- **Status:** `verified` · **Subsystem:** `test/soak`
+- **Symptoms:** `coverage_zero_hit` (2x / 2 runs), stalled `SIGSTOP` pause nemesis.
+  - `enabled soak feature(s) recorded 0 executions: rollbacks`
+- **Representative Evidence:**
+  - `20261201-152047-hegel` (`ce1e44f`, seed `1796138446966600745`).
+  - `20261201-182408-debian-hegel` (`debian-13`, `2986805`, seed `1796149446638622430`).
+- **Root Cause:** Short Hegel runs with low step counts occasionally drew 0 rollbacks; and `SIGSTOP` pause nemesis initially resumed only the child `sublet` PID while leaving its `sudo` wrapper stopped.
+- **Fixes:** `c9527e6` (raise default `SOAK_HEGEL_STEPS` to 10 + log Phase 5A nemesis counts) → `dc7d6d0` (resume both `sudo` wrapper and lock-holder PID on `SIGCONT`).
+
+---
+
+## 4. Fleet Verification Milestones
+
+Summary of cumulative soak history from `.soak/history.jsonl` (**66 runs · 35.07 h · 66,966 ops · 2,603,122 live HTTP probes · 0 body errors · 0 WS drops** as of `2026-12-02`):
+
+| SHA | Window (UTC) | Hours | Runs (P/F) | Key Reliability Changes / Findings |
+| :--- | :--- | ---: | :--- | :--- |
+| `ad93d54`..`ce1e44f` | `2026-12-01 09:45–15:31` | 2.78 h | 23 (16p / 7f) | Early Chaos/Hegel baselines; uncovered `REL-001`–`REL-005`. |
+| `ea6f912` | `2026-12-01 16:04–17:52` | 1.80 h | 6 (0p / 6f) | First multi-VM fleet bring-up; exposed `REL-006` (`sni.sock`) and `REL-007` (`addon_dns_err`). |
+| `c9527e6` | `2026-12-01 19:50–21:19` | 5.56 h | 4 (3p / 1f) | First multi-hour green runs after `b26f557`/`6af3899`; exposed `REL-008` (dangling `.meta.toml.tmp`). |
+| `a1f52d0` | `2026-12-01 22:14–00:21` | 6.12 h | 7 (6p / 1f) | `TestHealPodmanPause` + temp-file sweep; 6/7 green, 1 Chaos run hit `REL-009`/`REL-007`. |
+| `cc9e400` | `2026-12-02 00:50–06:51` | 16.69 h | 15 (7p / 8f) | Overnight Jepsen + scale soak; exposed `REL-010` (`rm --purge-data`), `REL-011` (`nftables` start-limit), and `REL-007` (`scale_doctor`). |
+| `98ce24c` | `2026-12-02 08:20–10:01` | 1.13 h | 4 (1p / 3f) | O11y sidecar rollout; exposed `REL-012` (subuid OTLP `503` / `SO_PEERCRED`) and `REL-007` (`_rejoin-net` ref-count=0 cascade). `sublet-soak-2` Hegel 100% green. |
+| `60db606` | `2026-12-02 10:28–` | *(active)* | *(in progress)* | Rolled to all 3 fleet VMs (`chaos`, `hegel`, `scale`) to verify `REL-007`, `REL-010`, `REL-011`, `REL-012`. |
+
+---
+
+## 5. Maintenance Workflow
+
+1. **On every soak-found fix:** Append a new chronological `REL-NNN` entry (or update an existing one) with status `verifying`, commit SHA, regression test name, and `Soak-Found:` / `Soak-Repro:` trailers in the commit message.
+2. **After `make fleet-collect` / `make fleet-roll`:**
+   - Promote `verifying` → `verified` once the fix SHA logs clean multi-hour runs across affected profiles with zero recurrences.
+   - If a `verified` or `verifying` bug reappears, set status to `regressed`, append the new `(run_id, host/os, sha, seed)` under **Evidence**, and extend **Evolution & Fixes** when patched.
+   - Append a row to **Section 4 (Fleet Verification Milestones)** for major SHA checkpoints.
