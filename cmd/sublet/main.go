@@ -41,6 +41,7 @@ const defaultDomainHook = "/etc/sublet/hooks/on_domains_changed"
 
 type sshRunner interface {
 	SyncSource(ctx context.Context, target, localDir, remoteDir string) (int64, error)
+	SyncSourceWithLinkDest(ctx context.Context, target, localDir, remoteDir, linkDest string) (int64, error)
 	Run(ctx context.Context, target string, stdin io.Reader, remoteArgs ...string) (backend.Result, error)
 }
 

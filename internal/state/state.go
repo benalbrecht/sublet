@@ -236,6 +236,27 @@ func appLockRelPath(app string) string {
 	return filepath.Join("apps", ".locks", app+".lock")
 }
 
+// WithAppLock acquires the per-app exclusive flock (apps/.locks/<app>.lock) before
+// inspecting meta.toml, then invokes fn with either a live *AppTx (including StatusPurging)
+// or a nil tx and the LoadMeta error (e.g. os.ErrNotExist or TOML decode error).
+// Callers MUST NOT acquire .alloc.lock inside fn.
+func (s *Store) WithAppLock(app string, fn func(tx *AppTx, metaErr error) error) error {
+	if err := validate.AppName(app); err != nil {
+		return err
+	}
+	lock, err := s.acquireLock(appLockRelPath(app))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.unlock() }()
+
+	meta, err := s.LoadMeta(app)
+	if err != nil {
+		return fn(nil, err)
+	}
+	return fn(&AppTx{store: s, app: app, meta: meta}, nil)
+}
+
 // WithExistingApp acquires the per-app exclusive flock for an already allocated app
 // (never creating apps/<app> for typos or nonexistent apps), rejects apps in StatusPurging
 // with ErrAppPurging, and runs fn with *AppTx.

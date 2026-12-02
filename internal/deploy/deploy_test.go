@@ -1314,3 +1314,87 @@ func TestConcurrentFirstRollbackRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestConcurrentRollbackPreventsInversion(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	rawManifest := []byte("app = \"rb\"\ndomains = [\"rb.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: rawManifest, Image: "localhost/sublet-rb:v1", LocalImage: true}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: rawManifest, Image: "localhost/sublet-rb:v2", LocalImage: true}); err != nil {
+		t.Fatalf("deploy v2: %v", err)
+	}
+
+	// Barrier inside fakeRunner so both rollbacks complete pre-lock PreviousRelease() before
+	// the first rollback finishes and releases app.lock.
+	var (
+		wg        sync.WaitGroup
+		succeeded atomic.Int32
+		failed    atomic.Int32
+	)
+	start := make(chan struct{})
+	for range 2 {
+		wg.Go(func() {
+			<-start
+			_, err := eng.Rollback(t.Context(), "rb", "", RollbackOptions{})
+			if err == nil {
+				succeeded.Add(1)
+			} else {
+				failed.Add(1)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	if succeeded.Load() != 1 || failed.Load() != 1 {
+		t.Fatalf("concurrent rollbacks: succeeded=%d failed=%d, want 1 and 1", succeeded.Load(), failed.Load())
+	}
+	meta, err := eng.Store.LoadMeta("rb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.ActiveImage != "localhost/sublet-rb:v1" {
+		t.Fatalf("rollback inversion: ActiveImage=%q, want localhost/sublet-rb:v1", meta.ActiveImage)
+	}
+}
+
+func TestReconcilePrestartAbsentAppSerializedWithDeploy(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, unitDir, traefikDir := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	rawManifest := []byte("app = \"raceapp\"\ndomains = [\"race.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+
+	var (
+		wg        sync.WaitGroup
+		deployErr error
+	)
+	start := make(chan struct{})
+	wg.Go(func() {
+		<-start
+		deployErr = func() error {
+			_, err := eng.Deploy(t.Context(), Request{ManifestRaw: rawManifest, Image: "localhost/sublet-raceapp:v1", LocalImage: true})
+			return err
+		}()
+	})
+	wg.Go(func() {
+		<-start
+		_ = eng.ReconcilePrestart(t.Context(), "raceapp")
+	})
+	close(start)
+	wg.Wait()
+
+	if deployErr != nil {
+		t.Fatalf("deploy failed under concurrent ReconcilePrestart: %v", deployErr)
+	}
+	if _, err := os.Stat(filepath.Join(traefikDir, "raceapp.yml")); err != nil {
+		t.Fatalf("traefik route missing after concurrent ReconcilePrestart: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(unitDir, quadlet.WebUnitFile("raceapp", state.SlotBlue))); err != nil {
+		t.Fatalf("web unit missing after concurrent ReconcilePrestart: %v", err)
+	}
+}

@@ -88,7 +88,10 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 		return nil
 	}
 
-	var err error
+	var (
+		err         error
+		authDomains []string
+	)
 	if purgeData {
 		err = e.Store.WithAppForPurge(app, teardown)
 		if err == nil {
@@ -106,7 +109,7 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 	} else {
 		err = e.Store.WithExistingApp(app, teardown)
 		if err == nil {
-			err = e.Store.ClearAppDomains(app)
+			authDomains, err = syncAppDomainsWithRetry(ctx, e.Store, app, "")
 		}
 	}
 	if err != nil {
@@ -117,7 +120,7 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 	}
 
 	if e.OnDomainsChanged != nil {
-		e.OnDomainsChanged(ctx, app, nil)
+		e.OnDomainsChanged(ctx, app, authDomains)
 	}
 	return nil
 }

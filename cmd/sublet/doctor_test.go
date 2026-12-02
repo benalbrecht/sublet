@@ -17,6 +17,9 @@ type doctorFakeSSH struct {
 }
 
 func (f *doctorFakeSSH) SyncSource(_ context.Context, _, _, _ string) (int64, error) { return 0, nil }
+func (f *doctorFakeSSH) SyncSourceWithLinkDest(_ context.Context, _, _, _, _ string) (int64, error) {
+	return 0, nil
+}
 func (f *doctorFakeSSH) Run(_ context.Context, target string, _ io.Reader, args ...string) (backend.Result, error) {
 	key := target + " " + strings.Join(args, " ")
 	return f.responses[key], f.errs[key]

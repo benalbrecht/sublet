@@ -42,7 +42,11 @@ type fakeSSH struct {
 	onRun  func(target, stdin string, remoteArgs []string) (backend.Result, error)
 }
 
-func (f *fakeSSH) SyncSource(_ context.Context, target, localDir, remoteDir string) (int64, error) {
+func (f *fakeSSH) SyncSource(ctx context.Context, target, localDir, remoteDir string) (int64, error) {
+	return f.SyncSourceWithLinkDest(ctx, target, localDir, remoteDir, "")
+}
+
+func (f *fakeSSH) SyncSourceWithLinkDest(_ context.Context, target, localDir, remoteDir, _ string) (int64, error) {
 	f.calls = append(f.calls, fakeSSHCall{kind: "sync", target: target, localDir: localDir, remoteDir: remoteDir})
 	if f.onSync != nil {
 		return f.onSync(target, localDir, remoteDir)
@@ -453,8 +457,8 @@ func TestRemoteDeployAndBadServerJSON(t *testing.T) {
 	if !strings.Contains(stdout.String(), "Deployed web") {
 		t.Fatalf("unexpected remote deploy output: %q", stdout.String())
 	}
-	if len(ssh.calls) < 4 || ssh.calls[0].remoteDir != "src/web" {
-		t.Fatalf("expected POSIX remoteDir src/web and cleanup call, got %+v", ssh.calls)
+	if len(ssh.calls) < 5 || !strings.HasPrefix(ssh.calls[0].remoteDir, "src/.stage-web-") {
+		t.Fatalf("expected isolated POSIX remoteDir src/.stage-web-* and cleanup calls, got %+v", ssh.calls)
 	}
 
 	// Non-JSON response from remote _server deploy must fail loudly instead of returning nil.

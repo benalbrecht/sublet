@@ -170,3 +170,41 @@ func TestStageValidationRejectsTraversal(t *testing.T) {
 		}
 	}
 }
+
+func TestPromoteAndCleanupSourceStagePreservesPinnedTarget(t *testing.T) {
+	srcRoot := t.TempDir()
+	stage1 := ".stage-web-v1-aaaa1111"
+	stage2 := ".stage-web-v2-bbbb2222"
+	if err := os.MkdirAll(filepath.Join(srcRoot, stage1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcRoot, stage2), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := PromoteSourceStage(srcRoot, "web", stage1); err != nil {
+		t.Fatalf("PromoteSourceStage(stage1): %v", err)
+	}
+	// CleanupSourceStage must NOT delete the directory currently pinned by src/web.
+	if err := CleanupSourceStage(srcRoot, stage1); err != nil {
+		t.Fatalf("CleanupSourceStage(pinned stage1): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(srcRoot, stage1)); err != nil {
+		t.Fatalf("pinned stage1 was unexpectedly deleted: %v", err)
+	}
+
+	// Promote stage2 -> stage1 is now unpinned and must be removed by CleanupSourceStage.
+	if err := PromoteSourceStage(srcRoot, "web", stage2); err != nil {
+		t.Fatalf("PromoteSourceStage(stage2): %v", err)
+	}
+	if err := CleanupSourceStage(srcRoot, stage1); err != nil {
+		t.Fatalf("CleanupSourceStage(unpinned stage1): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(srcRoot, stage1)); !os.IsNotExist(err) {
+		t.Fatalf("unpinned stage1 should have been deleted, stat err=%v", err)
+	}
+	target, err := os.Readlink(filepath.Join(srcRoot, "web"))
+	if err != nil || target != stage2 {
+		t.Fatalf("src/web symlink = (%q, %v), want %q", target, err, stage2)
+	}
+}
