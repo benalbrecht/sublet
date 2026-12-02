@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/egress"
@@ -48,8 +49,9 @@ func (e *Engine) ensureBootReconciled(ctx context.Context, app string) error {
 
 // ReconcilePrestart repairs an app's on-disk Quadlet units and Traefik route to match its
 // committed release strictly before any workload unit of app starts (invoked by
-// sublet-reconcile@<app>.service). It never runs deploy.release hooks and fails closed
-// (canceling queued jobs for app) if committed state or recorded secret references cannot be loaded.
+// sublet-reconcile@<app>.service). It always runs daemon-reload before opening the gate
+// so systemd is guaranteed to have loaded the on-disk definitions, never runs deploy.release
+// hooks, and fails closed (canceling queued jobs for app) if committed state cannot be loaded.
 func (e *Engine) ReconcilePrestart(ctx context.Context, app string) error {
 	if err := validate.AppName(app); err != nil {
 		return err
@@ -66,8 +68,6 @@ func (e *Engine) ReconcilePrestart(ctx context.Context, app string) error {
 	}
 	if !entered {
 		if errors.Is(err, os.ErrNotExist) {
-			// Brand-new app (or fully purged): remove any orphaned artifacts and succeed so
-			// RemainAfterExit=yes establishes the gate cleanly before first deploy acquires app.lock.
 			return e.cleanupAbsentAppPrestart(ctx, sd, app)
 		}
 		if errors.Is(err, state.ErrAppPurging) {
@@ -151,9 +151,14 @@ func (e *Engine) reconcilePrestartLocked(ctx context.Context, sd backend.Systemd
 			return fmt.Errorf("read existing units for %q: %w", meta.App, err)
 		}
 		obsolete := obsoleteUnitFiles(onDiskBefore, plan.fullUnits)
-		if _, err := quadlet.SyncTargetUnits(sd, meta.App, plan.fullUnits, nil); err != nil {
-			return fmt.Errorf("sync committed units for %q: %w", meta.App, err)
+		changed := changedOrMissingUnits(onDiskBefore, plan.fullUnits)
+		if len(changed) > 0 || len(obsolete) > 0 {
+			if _, err := quadlet.SyncTargetUnits(sd, meta.App, plan.fullUnits, nil); err != nil {
+				return fmt.Errorf("sync committed units for %q: %w", meta.App, err)
+			}
 		}
+		// Always confirm systemd has loaded the on-disk definitions before opening the gate;
+		// if a prior prestart wrote files and failed during daemon-reload, retry must reload.
 		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
 			return fmt.Errorf("daemon-reload for %q: %w", meta.App, err)
 		}
@@ -165,32 +170,88 @@ func (e *Engine) reconcilePrestartLocked(ctx context.Context, sd backend.Systemd
 }
 
 // ReconcileConverge converges every app's runtime state after boot (invoked by
-// sublet-boot-converge.service). It enumerates app names independently via ListAppNames
-// so a corrupt meta.toml or release.json in one app never blocks healthy siblings from converging.
+// sublet-boot-converge.service). It enumerates app names independently via ListAppNames,
+// repairs any drifted unit files on disk, runs one shared daemon-reload before runtime
+// convergence (plus one batched daemon-reload if obsolete units are removed during cleanup),
+// and verifies each running container's sublet.unit_hash label against the desired unit
+// so only stale or inactive workloads are restarted while healthy siblings stay untouched.
 func (e *Engine) ReconcileConverge(ctx context.Context) error {
 	names, err := e.Store.ListAppNames()
 	if err != nil {
 		return fmt.Errorf("list app names: %w", err)
 	}
+	if len(names) == 0 {
+		return nil
+	}
+
+	sd := e.Backend.Systemd()
 	var errs []error
+	ready := make([]string, 0, len(names))
+
+	// Pass 1: verify each app's prestart gate and write any drifted/missing unit files.
 	for _, app := range names {
 		if gateErr := e.ensureBootReconciled(ctx, app); gateErr != nil {
 			errs = append(errs, fmt.Errorf("app %q: %w", app, gateErr))
 			continue
 		}
-		if cErr := e.convergeOneApp(ctx, app); cErr != nil {
+		if sErr := e.stageConvergeUnits(sd, app); sErr != nil {
+			errs = append(errs, fmt.Errorf("app %q: %w", app, sErr))
+			continue
+		}
+		ready = append(ready, app)
+	}
+	if len(ready) == 0 {
+		return errors.Join(errs...)
+	}
+
+	// Single shared daemon-reload before runtime convergence so systemd always loads the
+	// latest on-disk Quadlets before any container inspection or restart.
+	if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+		return errors.Join(append(errs, fmt.Errorf("daemon-reload: %w", err))...)
+	}
+
+	// Pass 2: converge runtime state for each ready app, batching any post-cleanup reload.
+	needsCleanupReload := false
+	for _, app := range ready {
+		cleaned, cErr := e.convergeOneApp(ctx, app)
+		if cleaned {
+			needsCleanupReload = true
+		}
+		if cErr != nil {
 			errs = append(errs, fmt.Errorf("app %q: %w", app, cErr))
+		}
+	}
+	if needsCleanupReload {
+		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+			errs = append(errs, fmt.Errorf("post-cleanup daemon-reload: %w", err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (e *Engine) convergeOneApp(ctx context.Context, app string) error {
-	sd := e.Backend.Systemd()
+func (e *Engine) stageConvergeUnits(sd backend.SystemdTarget, app string) error {
 	entered := false
 	err := e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
 		entered = true
-		return e.convergeAppLocked(ctx, sd, tx)
+		meta := tx.Meta()
+		if meta.EffectiveStatus() != state.StatusRunning && meta.EffectiveStatus() != state.StatusMaintenance {
+			return nil
+		}
+		plan, pErr := e.loadCommittedRenderPlan(tx)
+		if pErr != nil {
+			return pErr
+		}
+		beforeUnits, rErr := quadlet.ReadAllTargetUnits(sd, app)
+		if rErr != nil {
+			return fmt.Errorf("read existing units: %w", rErr)
+		}
+		if len(changedOrMissingUnits(beforeUnits, plan.fullUnits)) == 0 {
+			return nil
+		}
+		if wErr := quadlet.WriteTargetUnits(sd, app, plan.fullUnits); wErr != nil {
+			return fmt.Errorf("write committed units: %w", wErr)
+		}
+		return nil
 	})
 	if err != nil && !entered && (errors.Is(err, os.ErrNotExist) || errors.Is(err, state.ErrAppPurging)) {
 		return nil
@@ -198,86 +259,191 @@ func (e *Engine) convergeOneApp(ctx context.Context, app string) error {
 	return err
 }
 
-func (e *Engine) convergeAppLocked(ctx context.Context, sd backend.SystemdTarget, tx *state.AppTx) error {
+func (e *Engine) convergeOneApp(ctx context.Context, app string) (cleaned bool, err error) {
+	sd := e.Backend.Systemd()
+	entered := false
+	err = e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
+		entered = true
+		var cErr error
+		cleaned, cErr = e.convergeAppLocked(ctx, sd, tx)
+		return cErr
+	})
+	if err != nil && !entered && (errors.Is(err, os.ErrNotExist) || errors.Is(err, state.ErrAppPurging)) {
+		return false, nil
+	}
+	return cleaned, err
+}
+
+func (e *Engine) convergeAppLocked(ctx context.Context, sd backend.SystemdTarget, tx *state.AppTx) (bool, error) {
 	meta := tx.Meta()
 	switch meta.EffectiveStatus() {
 	case state.StatusUndeployed:
-		return e.teardownRuntime(ctx, sd, meta.App, true)
+		return false, e.teardownRuntime(ctx, sd, meta.App, true)
 	case state.StatusStopped, state.StatusFailed:
-		return e.teardownRuntime(ctx, sd, meta.App, false)
+		return e.convergeStoppedAppLocked(ctx, sd, meta.App)
 	case state.StatusRunning, state.StatusMaintenance:
 		return e.convergeRunningAppLocked(ctx, sd, tx)
 	default:
-		return fmt.Errorf("unexpected status %q", meta.EffectiveStatus())
+		return false, fmt.Errorf("unexpected status %q", meta.EffectiveStatus())
 	}
 }
 
-func (e *Engine) convergeRunningAppLocked(ctx context.Context, sd backend.SystemdTarget, tx *state.AppTx) error {
+func (e *Engine) convergeStoppedAppLocked(ctx context.Context, sd backend.SystemdTarget, app string) (bool, error) {
+	if e.Traefik != nil {
+		if err := e.Traefik.RemoveApp(app); err != nil {
+			return false, fmt.Errorf("remove traefik route: %w", err)
+		}
+	}
+	disabled, err := quadlet.DisableAppAutostart(sd.UnitDir, app)
+	if err != nil {
+		return false, fmt.Errorf("disable app autostart: %w", err)
+	}
+	names, err := quadlet.ListTargetUnits(sd, app)
+	if err != nil {
+		return disabled, err
+	}
+	if _, err := e.stopUnitFilesOrdered(ctx, sd, names, defaultCmdTimeout); err != nil {
+		return disabled, err
+	}
+	return disabled, nil
+}
+
+func (e *Engine) convergeRunningAppLocked(ctx context.Context, sd backend.SystemdTarget, tx *state.AppTx) (bool, error) {
 	plan, err := e.loadCommittedRenderPlan(tx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	app := plan.meta.App
 	beforeUnits, err := quadlet.ReadAllTargetUnits(sd, app)
 	if err != nil {
-		return fmt.Errorf("read existing units: %w", err)
+		return false, fmt.Errorf("read existing units: %w", err)
 	}
 
-	changedFiles := changedOrMissingUnits(beforeUnits, plan.fullUnits)
-	if len(changedFiles) > 0 {
-		if err := quadlet.WriteTargetUnits(sd, app, plan.fullUnits); err != nil {
-			return fmt.Errorf("write committed units: %w", err)
-		}
-		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
-			return fmt.Errorf("daemon-reload: %w", err)
-		}
-	}
-
-	// Always verify runtime state independently of whether files changed on disk.
 	hasNetwork := plan.fullUnits[quadlet.NetworkUnitFile(app)] != ""
 	if err := e.ensureAppNetwork(ctx, sd, app, hasNetwork); err != nil {
-		return err
+		return false, err
 	}
-	if plan.egressSpec != nil {
-		action := unitStartAction(changedFiles, quadlet.EgressUnitFile(app))
-		if err := e.resetAndStart(ctx, sd, action, quadlet.EgressServiceName(app)); err != nil {
-			return fmt.Errorf("%s egress sidecar: %w", action, err)
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(plan.manifest.Addons)) {
-		action := unitStartAction(changedFiles, quadlet.AddonUnitFile(app, name))
-		if err := e.resetAndStart(ctx, sd, action, quadlet.AddonServiceName(app, name)); err != nil {
-			return fmt.Errorf("%s addon %q: %w", action, name, err)
-		}
+	if err := e.convergeInfraUnits(ctx, sd, plan); err != nil {
+		return false, err
 	}
 
-	// Restart and health-check the committed active web slot, then confirm its route
-	// BEFORE stopping any surviving inactive slot or obsolete units. Always using "restart"
-	// guarantees a retry replaces any stale running container even when a prior attempt or
-	// prestart already updated the unit file on disk.
+	webFile := quadlet.WebUnitFile(app, plan.meta.ActiveSlot)
 	webSvc := quadlet.WebServiceName(app, plan.meta.ActiveSlot)
-	if err := e.resetAndStart(ctx, sd, "restart", webSvc); err != nil {
-		return fmt.Errorf("restart %s: %w", webSvc, err)
+	if err := e.convergeOneUnit(ctx, sd, webFile, plan.fullUnits[webFile], webSvc); err != nil {
+		return false, err
 	}
 	if _, err := e.waitCandidateReady(ctx, sd, webSvc, plan.meta.ActivePort(), plan.manifest.Web.Healthcheck, plan.manifest.DeployTimeoutDuration()); err != nil {
-		return fmt.Errorf("healthcheck %s: %w", webSvc, err)
+		return false, fmt.Errorf("healthcheck %s: %w", webSvc, err)
 	}
 	if e.Traefik != nil {
 		if err := e.publishRoute(ctx, plan.routeCfg, false); err != nil {
-			return fmt.Errorf("confirm traefik route: %w", err)
+			return false, fmt.Errorf("confirm traefik route: %w", err)
 		}
 	}
 
-	if err := e.cleanupObsoleteAfterConverge(ctx, sd, app, beforeUnits, plan.fullUnits); err != nil {
-		return err
+	cleaned, err := e.cleanupObsoleteAfterConverge(ctx, sd, app, beforeUnits, plan.fullUnits)
+	if err != nil {
+		return cleaned, err
 	}
-	return e.convergeWorkersAndCron(ctx, sd, app, plan.manifest)
+	return cleaned, e.convergeWorkersAndCron(ctx, sd, app, plan)
 }
 
-func (e *Engine) cleanupObsoleteAfterConverge(ctx context.Context, sd backend.SystemdTarget, app string, beforeUnits, fullUnits map[string]string) error {
+func (e *Engine) convergeInfraUnits(ctx context.Context, sd backend.SystemdTarget, plan *committedRenderPlan) error {
+	app := plan.meta.App
+	if plan.egressSpec != nil {
+		egFile := quadlet.EgressUnitFile(app)
+		if err := e.convergeOneUnit(ctx, sd, egFile, plan.fullUnits[egFile], quadlet.EgressServiceName(app)); err != nil {
+			return fmt.Errorf("egress sidecar: %w", err)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(plan.manifest.Addons)) {
+		addonFile := quadlet.AddonUnitFile(app, name)
+		if err := e.convergeOneUnit(ctx, sd, addonFile, plan.fullUnits[addonFile], quadlet.AddonServiceName(app, name)); err != nil {
+			return fmt.Errorf("addon %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func (e *Engine) convergeOneUnit(ctx context.Context, sd backend.SystemdTarget, unitFile, desiredContent, svc string) error {
+	want := quadlet.ExtractUnitHash(desiredContent)
+	running, got, inspected, err := e.inspectContainerUnitHash(ctx, unitFile)
+	if err != nil {
+		return fmt.Errorf("inspect %s: %w", svc, err)
+	}
+	if inspected && running && want != "" && got == want {
+		return nil
+	}
+	if err := e.resetAndStart(ctx, sd, "restart", svc); err != nil {
+		return fmt.Errorf("restart %s: %w", svc, err)
+	}
+	// Re-verify positive evidence that the restarted container is running with the desired hash.
+	runningAfter, gotAfter, inspectedAfter, err := e.inspectContainerUnitHash(ctx, unitFile)
+	if err != nil {
+		return fmt.Errorf("verify %s after restart: %w", svc, err)
+	}
+	if want != "" && (!inspectedAfter || !runningAfter || gotAfter != want) {
+		return fmt.Errorf("%s not running desired unit hash %q after restart (present=%v running=%v got=%q); retry convergence", svc, want, inspectedAfter, runningAfter, gotAfter)
+	}
+	return nil
+}
+
+// inspectContainerUnitHash queries the running container's sublet.unit_hash label via Backend.
+// It returns inspected=false, err=nil only when the container is confirmed absent (or when the
+// test runner does not model podman inspect); all other inspect failures are returned as errors.
+func (e *Engine) inspectContainerUnitHash(ctx context.Context, unitFile string) (running bool, hash string, inspected bool, err error) {
+	if e.Backend == nil || e.Runner == nil {
+		return false, "", false, nil
+	}
+	base, isCtr := strings.CutSuffix(unitFile, ".container")
+	if !isCtr {
+		return false, "", false, nil
+	}
+	ctrName := "systemd-" + base
+	res, err := e.Runner.Run(ctx, e.Backend.InspectContainerLabelCmd(ctrName, quadlet.UnitHashLabel))
+	if err != nil {
+		if isContainerNotFoundError(err) {
+			return false, "", false, nil
+		}
+		return false, "", false, err
+	}
+	fields := strings.Fields(strings.TrimSpace(res.Stdout))
+	if len(fields) == 0 {
+		return false, "", false, nil
+	}
+	running = fields[0] == "true"
+	if len(fields) >= 2 && fields[1] != "<no" {
+		hash = fields[1]
+	}
+	return running, hash, true, nil
+}
+
+func isContainerNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such container") ||
+		strings.Contains(msg, "no such object") ||
+		strings.Contains(msg, "no container with name")
+}
+
+func (e *Engine) isContainerRunningStaleHash(ctx context.Context, unitFile, desiredContent string) (bool, error) {
+	want := quadlet.ExtractUnitHash(desiredContent)
+	if want == "" {
+		return false, nil
+	}
+	running, got, inspected, err := e.inspectContainerUnitHash(ctx, unitFile)
+	if err != nil {
+		return false, err
+	}
+	return inspected && running && got != want, nil
+}
+
+func (e *Engine) cleanupObsoleteAfterConverge(ctx context.Context, sd backend.SystemdTarget, app string, beforeUnits, fullUnits map[string]string) (bool, error) {
 	obsolete := obsoleteUnitFiles(beforeUnits, fullUnits)
 	if len(obsolete) == 0 {
-		return nil
+		return false, nil
 	}
 	failed, stopErr := e.stopUnitFilesOrdered(ctx, sd, obsolete, defaultCmdTimeout)
 	syncDesired := maps.Clone(fullUnits)
@@ -287,23 +453,21 @@ func (e *Engine) cleanupObsoleteAfterConverge(ctx context.Context, sd backend.Sy
 		}
 	}
 	removed, syncErr := quadlet.SyncTargetUnits(sd, app, syncDesired, nil)
-	reloadErr := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload"))
 	var netErr error
 	if slices.Contains(removed, quadlet.NetworkUnitFile(app)) {
 		netErr = e.Backend.RemoveNetwork(ctx, app)
 	}
-	return errors.Join(stopErr, syncErr, reloadErr, netErr)
+	return len(removed) > 0, errors.Join(stopErr, syncErr, netErr)
 }
 
-func (e *Engine) convergeWorkersAndCron(ctx context.Context, sd backend.SystemdTarget, app string, m *manifest.Manifest) error {
-	for _, name := range slices.Sorted(maps.Keys(m.Workers)) {
-		// Always restart workers during boot/recovery convergence so a retry after an earlier
-		// partial failure replaces any already-active stale worker even when unit files match on disk.
-		if err := e.resetAndStart(ctx, sd, "restart", quadlet.WorkerServiceName(app, name)); err != nil {
-			return fmt.Errorf("restart worker %q: %w", name, err)
+func (e *Engine) convergeWorkersAndCron(ctx context.Context, sd backend.SystemdTarget, app string, plan *committedRenderPlan) error {
+	for _, name := range slices.Sorted(maps.Keys(plan.manifest.Workers)) {
+		wf := quadlet.WorkerUnitFile(app, name)
+		if err := e.convergeOneUnit(ctx, sd, wf, plan.fullUnits[wf], quadlet.WorkerServiceName(app, name)); err != nil {
+			return fmt.Errorf("worker %q: %w", name, err)
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(m.Cron)) {
+	for _, name := range slices.Sorted(maps.Keys(plan.manifest.Cron)) {
 		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(app, name))); err != nil {
 			return fmt.Errorf("enable cron timer %q: %w", name, err)
 		}
@@ -434,11 +598,4 @@ func changedOrMissingUnits(before, desired map[string]string) map[string]bool {
 		}
 	}
 	return changed
-}
-
-func unitStartAction(changed map[string]bool, unitFile string) string {
-	if changed[unitFile] {
-		return "restart"
-	}
-	return "start"
 }

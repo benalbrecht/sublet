@@ -95,23 +95,22 @@ func (e *Engine) ensureAppNetwork(ctx context.Context, sd backend.SystemdTarget,
 }
 
 // startWorkersAndCron starts or restarts the given workers and enables/starts cron timers.
-// Returns the failing stage ("workers" or "cron") and error on first failure.
-func (e *Engine) startWorkersAndCron(ctx context.Context, sd backend.SystemdTarget, app string, workers, crons []string, workerAction string) (string, error) {
+func (e *Engine) startWorkersAndCron(ctx context.Context, sd backend.SystemdTarget, app string, workers, crons []string, workerAction string) error {
 	sortedWorkers := slices.Clone(workers)
 	slices.Sort(sortedWorkers)
 	for _, name := range sortedWorkers {
 		if err := e.resetAndStart(ctx, sd, workerAction, quadlet.WorkerServiceName(app, name)); err != nil {
-			return "workers", fmt.Errorf("%s worker %q: %w", workerAction, name, err)
+			return fmt.Errorf("%s worker %q: %w", workerAction, name, err)
 		}
 	}
 	sortedCrons := slices.Clone(crons)
 	slices.Sort(sortedCrons)
 	for _, name := range sortedCrons {
 		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(app, name))); err != nil {
-			return "cron", fmt.Errorf("enable cron timer %q: %w", name, err)
+			return fmt.Errorf("enable cron timer %q: %w", name, err)
 		}
 	}
-	return "", nil
+	return nil
 }
 
 // stopUnitFilesOrdered stops unit files in strict order: timers (`disable --now`),
