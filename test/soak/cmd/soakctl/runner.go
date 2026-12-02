@@ -121,6 +121,15 @@ func runLoop(ctx context.Context) error {
 	promDir := cmp.Or(strings.TrimSpace(os.Getenv("SOAK_PROM_DIR")), defaultPromTextfileDir)
 	hardTimeoutSecs := parseEnvInt(os.Getenv("SOAK_SLICE_HARD_TIMEOUT"), 3000)
 	hardTimeout := time.Duration(hardTimeoutSecs) * time.Second
+	drainTimeout := defaultDrainTimeout
+	if raw := strings.TrimSpace(os.Getenv("SOAK_DRAIN_TIMEOUT")); raw != "" {
+		if d, err := parseOptionalDuration(raw); err == nil && d > 0 {
+			drainTimeout = d
+		}
+	}
+	drainFile := filepath.Join(soakDir, ".soak", "drain")
+	_ = os.Remove(drainFile)                    // #nosec G703 -- clear any stale drain sentinel from prior run
+	defer func() { _ = os.Remove(drainFile) }() // #nosec G703 -- clean up drain sentinel on loop exit
 
 	now := time.Now().UTC()
 	meta := lastRunEnv{
@@ -133,6 +142,7 @@ func runLoop(ctx context.Context) error {
 		SliceStartedEpoch: now.Unix(),
 		SoakDuration:      cfg.Duration,
 		SoakHegelDuration: cfg.HegelDuration,
+		SoakScaleDuration: cfg.ScaleDuration,
 		SoakHegelCases:    cfg.HegelCases,
 		SoakHegelSteps:    cfg.HegelSteps,
 		SoakScaleApps:     cfg.ScaleApps,
@@ -191,8 +201,11 @@ func runLoop(ctx context.Context) error {
 			return err
 		}
 
-		rc, stopped := runSoakSlice(ctx, soakDir, logAbs, meta, hardTimeout)
+		rc, stopped, escalated := runSoakSlice(ctx, soakDir, logAbs, drainFile, meta, hardTimeout, drainTimeout)
 		if stopped {
+			if !escalated {
+				recordSliceCounters(&meta, &lastRes, rc)
+			}
 			meta.StopReason = "stopped"
 			_ = writeLastRunEnv(envPath, meta)
 			emitMetrics(0)
@@ -215,6 +228,18 @@ func runLoop(ctx context.Context) error {
 	}
 }
 
+func recordSliceCounters(meta *lastRunEnv, lastRes *int, rc int) {
+	if rc == 0 {
+		meta.PassTotal++
+		meta.ConsecutiveFails = 0
+		*lastRes = 1
+		return
+	}
+	meta.FailTotal++
+	meta.ConsecutiveFails++
+	*lastRes = 0
+}
+
 func handleSliceOutcome(
 	cfg soakConfig,
 	meta *lastRunEnv,
@@ -223,15 +248,7 @@ func handleSliceOutcome(
 	lastRes *int,
 	emitMetrics func(int),
 ) (done bool, err error) {
-	if rc == 0 {
-		meta.PassTotal++
-		meta.ConsecutiveFails = 0
-		*lastRes = 1
-	} else {
-		meta.FailTotal++
-		meta.ConsecutiveFails++
-		*lastRes = 0
-	}
+	recordSliceCounters(meta, lastRes, rc)
 
 	if !cfg.Loop {
 		if rc != 0 {
@@ -267,11 +284,16 @@ func handleSliceOutcome(
 	return false, nil
 }
 
-func runSoakSlice(ctx context.Context, soakDir, logAbs string, meta lastRunEnv, hardTimeout time.Duration) (rc int, stopped bool) {
+func runSoakSlice(
+	ctx context.Context,
+	soakDir, logAbs, drainFile string,
+	meta lastRunEnv,
+	hardTimeout, drainTimeout time.Duration,
+) (rc int, stopped, escalated bool) {
 	logFile, err := os.OpenFile(logAbs, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644) // #nosec G302,G304,G703 -- soak slice log path inside soakDir
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[soak-loop] open log %s: %v\n", logAbs, err)
-		return 1, false
+		return 1, false, false
 	}
 	defer func() { _ = logFile.Close() }()
 
@@ -279,13 +301,14 @@ func runSoakSlice(ctx context.Context, soakDir, logAbs string, meta lastRunEnv, 
 	_, _ = fmt.Fprintf(mw, "=== [soak slice #%d] host=%s profile=%s sha=%s started=%s ===\n",
 		meta.SliceNum, meta.Host, meta.Profile, meta.GitSHA, meta.SliceStartedAt)
 
-	sliceCtx, cancel := context.WithTimeout(ctx, hardTimeout)
+	sliceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hardTimeout)
 	defer cancel()
 
 	args := []string{
 		"test-soak",
 		"SOAK_DURATION=" + meta.SoakDuration,
 		"SOAK_HEGEL_DURATION=" + meta.SoakHegelDuration,
+		"SOAK_SCALE_DURATION=" + meta.SoakScaleDuration,
 		fmt.Sprintf("SOAK_HEGEL_CASES=%d", meta.SoakHegelCases),
 		fmt.Sprintf("SOAK_HEGEL_STEPS=%d", meta.SoakHegelSteps),
 		fmt.Sprintf("SOAK_SCALE_APPS=%d", meta.SoakScaleApps),
@@ -294,10 +317,25 @@ func runSoakSlice(ctx context.Context, soakDir, logAbs string, meta lastRunEnv, 
 	}
 	cmd := exec.CommandContext(sliceCtx, "make", args...) // #nosec G204,G702 -- invokes repo Makefile test-soak target with validated soak params
 	cmd.Dir = soakDir
+	cmd.Env = append(os.Environ(), "SOAK_DRAIN_FILE="+drainFile)
 	cmd.Stdout = mw
 	cmd.Stderr = mw
+	return runSliceCommand(ctx, cmd, mw, drainFile, drainTimeout)
+}
+
+// runSliceCommand starts cmd in its own process group and, when ctx is canceled
+// (SIGTERM from systemctl stop), writes drainFile so the running soak test can
+// finish its current step/round, flush logs, and append history.jsonl before exiting.
+// Only if cmd outlives drainTimeout does it escalate to SIGTERM on the process group.
+func runSliceCommand(
+	ctx context.Context,
+	cmd *exec.Cmd,
+	logOut io.Writer,
+	drainFile string,
+	drainTimeout time.Duration,
+) (rc int, stopped, escalated bool) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = 120 * time.Second
+	cmd.WaitDelay = 20 * time.Second
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
 			return nil
@@ -305,17 +343,61 @@ func runSoakSlice(ctx context.Context, soakDir, logAbs string, meta lastRunEnv, 
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 	}
 
-	err = cmd.Run()
-	if ctx.Err() != nil {
-		return 0, true
+	if err := cmd.Start(); err != nil {
+		return 1, ctx.Err() != nil, false
 	}
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	var err error
+	select {
+	case err = <-done:
+		return exitCodeFromErr(err), ctx.Err() != nil, false
+	case <-ctx.Done():
+		stopped = true
+		if drainFile != "" {
+			if wErr := atomicWriteFile(drainFile, []byte("drain\n")); wErr != nil {
+				_, _ = fmt.Fprintf(logOut, "[soak-loop] warning: write drain file %s: %v\n", drainFile, wErr)
+			}
+		}
+		_, _ = fmt.Fprintf(logOut, "[soak-loop] stop requested; draining active slice (timeout=%s)...\n", drainTimeout)
+		timer := time.NewTimer(drainTimeout)
+		defer timer.Stop()
+		select {
+		case err = <-done:
+			_, _ = fmt.Fprintf(logOut, "[soak-loop] active slice drained cleanly (rc=%d).\n", exitCodeFromErr(err))
+			return exitCodeFromErr(err), true, false
+		case <-timer.C:
+			escalated = true
+			_, _ = fmt.Fprintf(logOut, "[soak-loop] drain timeout (%s) exceeded; sending SIGTERM to slice process group...\n", drainTimeout)
+			if cmd.Process != nil {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+			}
+			killTimer := time.NewTimer(20 * time.Second)
+			defer killTimer.Stop()
+			select {
+			case err = <-done:
+				return exitCodeFromErr(err), true, true
+			case <-killTimer.C:
+				if cmd.Process != nil {
+					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				}
+				err = <-done
+				return exitCodeFromErr(err), true, true
+			}
+		}
+	}
+}
+
+func exitCodeFromErr(err error) int {
 	if err == nil {
-		return 0, false
+		return 0
 	}
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
-		return exitErr.ExitCode(), false
+		return exitErr.ExitCode()
 	}
-	return 1, false
+	return 1
 }
 
 func shortHostname() string {

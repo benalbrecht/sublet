@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -66,14 +68,15 @@ func TestProfileDefaultsAndOverrides(t *testing.T) {
 		if err := cfg.applyProfileDefaults(); err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Run != "" || cfg.Duration != "1h" || cfg.HegelDuration != "30m" || cfg.ScaleApps != 25 {
+		wantRun := "TestSoakScale|TestSoakHegelLifecycle|TestSoakChaosDuration"
+		if cfg.Run != wantRun || cfg.ScaleDuration != "45m" || cfg.HegelDuration != "10m" || cfg.Duration != "15m" || cfg.ScaleApps != 25 {
 			t.Fatalf("unexpected scale defaults: %+v", cfg)
 		}
 		goT, _, err := cfg.computeTimeouts()
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantGoT := 90*time.Minute + 25*10*time.Second + 30*time.Minute
+		wantGoT := 70*time.Minute + 25*10*time.Second + 30*time.Minute
 		if goT != wantGoT {
 			t.Fatalf("scale timeout = %v, want %v", goT, wantGoT)
 		}
@@ -139,7 +142,7 @@ func TestMergeHistoryAndDetectNewFailures(t *testing.T) {
 	r1 := `{"ts":"2026-12-01T10:00:00Z","run_id":"r1","host":"s1","os":"debian-13","profile":"chaos","git_sha":"aaa111","suite":"chaos","seed":1,"result":"pass","duration_s":120}`
 	r2 := `{"ts":"2026-12-01T11:00:00Z","run_id":"r2","host":"s2","os":"ubuntu-26.04","profile":"hegel","git_sha":"aaa111","suite":"hegel","seed":2,"result":"fail","duration_s":60,"failures":1}`
 	r2Updated := `{"ts":"2026-12-01T11:00:01Z","run_id":"r2","host":"s2","os":"ubuntu-26.04","profile":"hegel","git_sha":"aaa111","suite":"hegel","seed":2,"result":"fail","duration_s":61,"failures":2}`
-	r3 := `{"ts":"2026-12-01T12:00:00Z","run_id":"r3","host":"s3","os":"ubuntu-26.04","profile":"scale","git_sha":"bbb222","suite":"chaos","seed":3,"result":"pass","duration_s":180}`
+	r3 := `{"ts":"2026-12-01T12:00:00Z","run_id":"r3","host":"s3","os":"ubuntu-26.04","profile":"scale","git_sha":"bbb222","suite":"chaos","seed":3,"result":"pass","duration_s":180,"drained":true}`
 
 	if err := os.WriteFile(localHist, []byte(r1+"\n"+r2+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -184,7 +187,7 @@ func TestMergeHistoryAndDetectNewFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := buf.String()
-	for _, want := range []string{"Soak runs:        3 (2 pass, 1 fail)", "By host:", "s1", "s2", "s3", "By git SHA", "aaa111", "bbb222"} {
+	for _, want := range []string{"Soak runs:        3 (2 pass, 1 fail)", "By host:", "s1", "s2", "s3", "By git SHA", "aaa111", "bbb222", "[drained]"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("stats output missing %q:\n%s", want, out)
 		}
@@ -358,4 +361,110 @@ func TestWritePromMetrics(t *testing.T) {
 			t.Errorf("prom metrics missing %q:\n%s", want, text)
 		}
 	}
+}
+
+func TestBuildRemoteStartScriptMixedKillModeAndScaleDuration(t *testing.T) {
+	t.Parallel()
+
+	cfg := soakConfig{
+		VMSoakDir:     "~/sublet-soak",
+		Unit:          "sublet-soak",
+		Profile:       "scale",
+		Loop:          true,
+		OnFail:        "continue",
+		ScaleDuration: "45m",
+		HegelDuration: "10m",
+		Duration:      "15m",
+		ScaleApps:     25,
+		Run:           "TestSoakScale|TestSoakHegelLifecycle|TestSoakChaosDuration",
+	}
+	script := buildRemoteStartScript(cfg, "abc1234", 100*time.Minute, 105*time.Minute)
+	for _, want := range []string{
+		`--property="KillMode=mixed"`,
+		`--property="TimeoutStopSec=150s"`,
+		`--setenv="SOAK_SCALE_DURATION=${soak_scale_duration}"`,
+		`soak_scale_duration='45m'`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("remote start script missing %q", want)
+		}
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestRunSliceCommandGracefulDrainAndEscalation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("drains cleanly when child observes SOAK_DRAIN_FILE", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		drainFile := filepath.Join(dir, "drain")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		// Child polls until drainFile appears, then exits 0 cleanly.
+		cmd := exec.CommandContext(context.Background(), "sh", "-c",
+			`while [ ! -f "$SOAK_DRAIN_FILE" ]; do sleep 0.05; done; echo drained_ok; exit 0`) // #nosec G204 -- controlled test shell script
+		cmd.Env = append(os.Environ(), "SOAK_DRAIN_FILE="+drainFile)
+		var out syncBuffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			cancel()
+		}()
+
+		rc, stopped, escalated := runSliceCommand(ctx, cmd, &out, drainFile, 3*time.Second)
+		if !stopped || escalated || rc != 0 {
+			t.Fatalf("got (rc=%d, stopped=%v, escalated=%v), want (0, true, false); out:\n%s", rc, stopped, escalated, out.String())
+		}
+		if !strings.Contains(out.String(), "drained_ok") {
+			t.Fatalf("expected child to finish draining cleanly, got:\n%s", out.String())
+		}
+	})
+
+	t.Run("escalates to SIGTERM if child ignores SOAK_DRAIN_FILE past drainTimeout", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		drainFile := filepath.Join(dir, "drain")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		cmd := exec.CommandContext(context.Background(), "sh", "-c", `sleep 30`) // #nosec G204 -- controlled test shell script
+		var out syncBuffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			cancel()
+		}()
+
+		rc, stopped, escalated := runSliceCommand(ctx, cmd, &out, drainFile, 250*time.Millisecond)
+		if !stopped || !escalated || rc == 0 {
+			t.Fatalf("got (rc=%d, stopped=%v, escalated=%v), want (nonzero, true, true); out:\n%s", rc, stopped, escalated, out.String())
+		}
+		if !strings.Contains(out.String(), "drain timeout") {
+			t.Fatalf("expected drain timeout message, got:\n%s", out.String())
+		}
+	})
 }

@@ -45,6 +45,7 @@ type historyRecord struct {
 	FailureBundle         string  `json:"failure_bundle,omitempty"`
 	AppCount              int     `json:"app_count"`
 	InvariantChecksPassed int64   `json:"invariant_checks_passed"`
+	Drained               bool    `json:"drained,omitzero"`
 }
 
 // mergeHistoryFile merges remotePath into localPath, deduplicating by run_id
@@ -100,7 +101,7 @@ func mergeHistoryFile(localPath, remotePath string) error {
 		return err
 	}
 	out := strings.Join(records, "\n") + "\n"
-	return atomicWriteFile(localPath, []byte(out), 0o644)
+	return atomicWriteFile(localPath, []byte(out))
 }
 
 func readHistoryRecords(path string) ([]historyRecord, error) {
@@ -167,7 +168,7 @@ func detectNewFailures(histPath, seenPath string) ([]historyRecord, error) {
 		if err := os.MkdirAll(filepath.Dir(seenPath), 0o750); err != nil {
 			return nil, err
 		}
-		if err := atomicWriteFile(seenPath, []byte(strings.Join(ids, "\n")+"\n"), 0o644); err != nil {
+		if err := atomicWriteFile(seenPath, []byte(strings.Join(ids, "\n")+"\n")); err != nil {
 			return nil, err
 		}
 	}
@@ -323,9 +324,13 @@ func printStats(w io.Writer, path string) error {
 	for _, r := range rows[startRecent:] {
 		host := cmp.Or(r.Host, "-")
 		prof := cmp.Or(r.Profile, "-")
-		_, _ = fmt.Fprintf(w, "  %s  %-14s  %-7s  %-5s  %-4s  %6.1fs  sha=%s  seed=%d  ops=%d  fail=%d\n",
+		drainTag := ""
+		if r.Drained {
+			drainTag = "  [drained]"
+		}
+		_, _ = fmt.Fprintf(w, "  %s  %-14s  %-7s  %-5s  %-4s  %6.1fs  sha=%s  seed=%d  ops=%d  fail=%d%s\n",
 			cmp.Or(r.TS, "?"), host, prof, cmp.Or(r.Suite, "?"), cmp.Or(r.Result, "?"),
-			r.DurationS, cmp.Or(r.GitSHA, "?"), r.Seed, r.OpsTotal, r.Failures)
+			r.DurationS, cmp.Or(r.GitSHA, "?"), r.Seed, r.OpsTotal, r.Failures, drainTag)
 	}
 	return nil
 }

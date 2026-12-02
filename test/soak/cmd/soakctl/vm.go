@@ -123,6 +123,7 @@ func buildRemoteStartScript(cfg soakConfig, gitSHA string, goTimeout, hardTimeou
 	fmt.Fprintf(&b, "git_sha=%s\n", shellQuote(gitSHA))
 	fmt.Fprintf(&b, "soak_duration=%s\n", shellQuote(cfg.Duration))
 	fmt.Fprintf(&b, "soak_hegel_duration=%s\n", shellQuote(cfg.HegelDuration))
+	fmt.Fprintf(&b, "soak_scale_duration=%s\n", shellQuote(cfg.ScaleDuration))
 	fmt.Fprintf(&b, "soak_hegel_cases=%d\n", cfg.HegelCases)
 	fmt.Fprintf(&b, "soak_hegel_steps=%d\n", cfg.HegelSteps)
 	fmt.Fprintf(&b, "soak_scale_apps=%d\n", cfg.ScaleApps)
@@ -151,8 +152,8 @@ systemd_args=(
 	--description="Sublet soak (profile=${soak_profile} loop=${soak_loop} sha=${git_sha})"
 	--property="User=${soak_user}"
 	--property="WorkingDirectory=${soak_dir}"
-	--property="TimeoutStopSec=120s"
-	--property="KillMode=control-group"
+	--property="TimeoutStopSec=150s"
+	--property="KillMode=mixed"
 	--setenv="PATH=${PATH}"
 	--setenv="SOAK_UNIT=${soak_unit}"
 	--setenv="SOAK_DIR_ABS=${soak_dir}"
@@ -166,6 +167,7 @@ systemd_args=(
 	--setenv="SOAK_SEED=${soak_seed}"
 	--setenv="SOAK_DURATION=${soak_duration}"
 	--setenv="SOAK_HEGEL_DURATION=${soak_hegel_duration}"
+	--setenv="SOAK_SCALE_DURATION=${soak_scale_duration}"
 	--setenv="SOAK_HEGEL_CASES=${soak_hegel_cases}"
 	--setenv="SOAK_HEGEL_STEPS=${soak_hegel_steps}"
 	--setenv="SOAK_SCALE_APPS=${soak_scale_apps}"
@@ -184,7 +186,7 @@ sudo systemd-run "${systemd_args[@]}" "$soakctl_bin" run-loop
 echo "Started ${soak_unit}.service on ${host_short}:"
 echo "  WorkingDirectory: ${soak_dir}"
 echo "  Profile / Loop:   ${soak_profile} (loop=${soak_loop}, on_fail=${soak_on_fail}, max_disk=${soak_max_disk_pct}%)"
-echo "  SOAK_DURATION:    ${soak_duration} (hegel=${soak_hegel_duration:-cases:${soak_hegel_cases}x${soak_hegel_steps}}, run=${soak_run:-all})"
+echo "  SOAK_DURATION:    ${soak_duration} (hegel=${soak_hegel_duration:-cases:${soak_hegel_cases}x${soak_hegel_steps}}, scale=${soak_scale_duration:-once}x${soak_scale_apps}, run=${soak_run:-all})"
 echo "  Slice timeout:    go test=${go_timeout}, hard=${slice_hard_timeout}s"
 echo "Next steps: make vm-soak-status | make vm-soak-logs | make vm-soak-stop | make vm-soak-collect"
 `)
@@ -273,6 +275,8 @@ printf 'dir=%%d\nhist=%%d\nenv=%%d\n' "$(test -d "$d/.soak" && echo 1 || echo 0)
 		"--exclude", "history.jsonl",
 		"--exclude", "last-run.env",
 		"--exclude", "last-run.env.tmp*",
+		"--exclude", "drain",
+		"--exclude", "drain.tmp*",
 		"--exclude", "run-loop.sh",
 		"--exclude", "soakctl",
 		"--exclude", "soakctl.tmp",

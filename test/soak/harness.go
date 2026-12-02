@@ -80,6 +80,18 @@ type soakHistoryRecord struct {
 	PeakStatsRSSKB        int64   `json:"peak_stats_rss_kb"`
 	Failures              int     `json:"failures"`
 	Result                string  `json:"result"`
+	Drained               bool    `json:"drained,omitzero"`
+}
+
+// soakDrainRequested reports whether soakctl has signaled a graceful drain
+// (e.g. during fleet-roll / vm-soak-stop) via the SOAK_DRAIN_FILE sentinel.
+func soakDrainRequested() bool {
+	p := strings.TrimSpace(os.Getenv("SOAK_DRAIN_FILE"))
+	if p == "" {
+		return false
+	}
+	_, err := os.Stat(p)
+	return err == nil
 }
 
 type soakMetrics struct {
@@ -547,6 +559,7 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 		PeakStatsRSSKB:        e.metrics.PeakStatsRSSKB.Load(),
 		Failures:              totalFailures,
 		Result:                result,
+		Drained:               soakDrainRequested(),
 	}
 	if err := os.MkdirAll(e.soakDir, 0o755); err != nil {
 		e.t.Logf("warning: mkdir soak ledger dir %s: %v", e.soakDir, err)

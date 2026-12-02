@@ -16,6 +16,8 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| [`REL-015`](#rel-015--sigkill-mid-allocation-leaves-uidmapjson-missing-app-across-boot-reconcile) | `open` | `state/deploy` | `SIGKILL` mid-allocation leaves `uidmap.json` missing app across boot reconcile | `b117a66` | — |
+| [`REL-014`](#rel-014--boot-reconcile-leaves-uncommitted-candidate-web-slot-quadlet-for-stoppedfailed-apps) | `open` | `deploy` | Boot reconcile leaves uncommitted candidate web slot Quadlet for `stopped`/`failed` apps | `b117a66` | — |
 | [`REL-013`](#rel-013--_rejoin-net-restarts-live-sibling-web-slot-during-blue-green-deploy) | `verifying` | `cmd` | `_rejoin-net` restarts live sibling web slot during blue-green deploy | `8106bae` | `aade7a9` |
 | [`REL-012`](#rel-012--o11y-uds-otlp-503--so_peercred-subuid-resolution-mismatch) | `verifying` | `o11y/stats/soak` | O11y UDS OTLP 503 & `SO_PEERCRED` subuid resolution mismatch | `0c98219` | `0c98219`, `e79280a` |
 | [`REL-011`](#rel-011--rapid-sublet-nftablesservice-restarts-hit-systemd-start-limit) | `verifying` | `packaging/soak` | Rapid `sublet-nftables.service` restarts hit systemd start-limit | `5c73e5e` | `3a9088d` |
@@ -47,6 +49,8 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 | `scale_route_body`, `deploy_body_settle`, `missing_route`, `http_status_mismatch` | `REL-001` | Route propagation / stale backend / `purging` status race before `publishRoute` confirmation & fencing. |
 | `scale_o11y_emit`, `isolation_o11y_sopeercred` | `REL-012` | OTLP UDS `503` or unauthorized UID slice not denied due to subuid base mismatch. |
 | `nemesis_rm_recover` | `REL-010` | Idempotent `rm --purge-data` after `SIGKILL` failing with `statat apps/<app>/meta.toml: no such file`. |
+| `reboot_safety_multi_slot` | `REL-014` | Two web Quadlet units (`blue` + `green`) left on disk after `SIGKILL` mid-deploy on a `stopped` app and `user@` restart. |
+| `cross_app_uidmap_mismatch` | `REL-015` | `uidmap.json` missing an allocated app after `SIGKILL` between `meta.toml` and `uidmap.json` writes. |
 | `async_nftables_restart` | `REL-011` | `sublet-nftables.service` hitting systemd `StartLimitBurst` under async nemesis churn. |
 | `nemesis_secret_dangling_tmp` | `REL-008` | Orphaned `.meta.toml.tmp.*` left after `SIGKILL` during `secret set`. |
 | `fault_oom_diag` | `REL-003` | OOM-killed candidate not reporting `Result=oom-kill` (Ubuntu journal wording / cgroup v2 `memory.events`). |
@@ -139,6 +143,24 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ---
 
 ### Deploy Lifecycle, Purge, State Locking & Reconciliation
+
+#### `REL-015` — `SIGKILL` mid-allocation leaves `uidmap.json` missing app across boot reconcile
+- **Status:** `open` · **Subsystem:** `state/deploy`
+- **Symptoms:** `cross_app_uidmap_mismatch` (1x / 1 run, unrecorded killed slice).
+  - `uidmap.json for active app soak-a-v2 has present=false uid_offset=0, want 1`
+- **Representative Evidence:**
+  - `20261202-162045-sublet-soak-3-chaos` (`ubuntu-26.04`, `b117a66`, seed `1796228444326753714`, batch `26`, `16:38:30Z`, slice terminated by `fleet-roll` before `history.jsonl` write) — `nemesis: SIGKILL deploy soak-a-v2 after 86ms -> restart user@runtime.service` left `apps/soak-a-v2/meta.toml` (`id = 1`, `uid_offset = 1`, `status = "undeployed"`) on disk while `uidmap.json` lacked `soak-a-v2`.
+- **Root Cause:** `Store.ensureApp` (`internal/state/state.go`) writes `meta.toml`, then `.alloc.state`, and finally `uidmap.json`. A `SIGKILL` in the window between `saveMetaUnlocked` and `writeUIDMapLocked` leaves `meta.toml` present without a corresponding `uidmap.json` entry. `ensureApp` only self-repairs `uidmap.json` on a subsequent allocation of the same app, and `Engine.ReconcileConverge` (`internal/deploy/reconcile.go`) never syncs `uidmap.json` on boot/restart.
+- **Invariant:** Boot/restart reconciliation (`ReconcileConverge`) must heal `meta.toml` ↔ `uidmap.json` drift (via `Store.SyncUIDMap()` outside any per-app lock) so a crash during initial allocation never leaves `uidmap.json` out of sync.
+
+#### `REL-014` — Boot reconcile leaves uncommitted candidate web slot Quadlet for `stopped`/`failed` apps
+- **Status:** `open` · **Subsystem:** `deploy`
+- **Symptoms:** `reboot_safety_multi_slot` (2x / 1 run, unrecorded killed slice).
+  - `app soak-a has 2 web quadlet units on disk: [app_soak-a_web-blue.container app_soak-a_web-green.container]`
+- **Representative Evidence:**
+  - `20261202-162045-sublet-soak-3-chaos` (`ubuntu-26.04`, `b117a66`, seed `1796228444326753714`, batch `8`, `16:25:28Z` & `16:25:33Z`, slice terminated by `fleet-roll` before `history.jsonl` write) — `stop soak-a` (`status = "stopped"`, `active_slot = "blue"`) followed by `nemesis: SIGKILL deploy soak-a after 411ms -> restart user@runtime.service` left both `app_soak-a_web-blue.container` and uncommitted candidate `app_soak-a_web-green.container` on disk after boot reconcile.
+- **Root Cause:** `Engine.reconcilePrestartLocked` (`internal/deploy/reconcile.go`) handles `StatusStopped` and `StatusFailed` by calling `quiescePrestartUnits(..., deleteUnits=false)`, which only disables `[Install]` autostart on existing unit files without pruning uncommitted/inactive web slot units. `stageConvergeUnits` and `convergeOneApp` also return early for `StatusStopped`/`StatusFailed`.
+- **Invariant:** After boot/crash reconciliation, no app—including `stopped` or `failed` apps—may retain more than one web slot Quadlet on disk; uncommitted candidate slots must be pruned.
 
 #### `REL-010` — Crash mid-`rm --purge-data` leaves unrecoverable missing `meta.toml`
 - **Status:** `verifying` (rolled on `8106bae`) · **Subsystem:** `state/deploy`
@@ -251,7 +273,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ## 4. Fleet Verification Milestones
 
-Summary of cumulative soak history from `.soak/history.jsonl` (**66 runs · 35.07 h · 66,966 ops · 2,603,122 live HTTP probes · 0 body errors · 0 WS drops** as of `2026-12-02`):
+Summary of cumulative soak history from `.soak/history.jsonl` (**84 runs · 44.47 h · 83,701 ops · 3,227,147 live HTTP probes · 0 body errors · 0 WS drops** as of `2026-12-02`):
 
 | SHA | Window (UTC) | Hours | Runs (P/F) | Key Reliability Changes / Findings |
 | :--- | :--- | ---: | :--- | :--- |
@@ -261,7 +283,9 @@ Summary of cumulative soak history from `.soak/history.jsonl` (**66 runs · 35.0
 | `9c51bff` | `2026-12-01 22:14–00:21` | 6.12 h | 7 (6p / 1f) | `TestHealPodmanPause` + temp-file sweep; 6/7 green, 1 Chaos run hit `REL-009`/`REL-007`. |
 | `5c73e5e` | `2026-12-02 00:50–06:51` | 16.69 h | 15 (7p / 8f) | Overnight Jepsen + scale soak; exposed `REL-010` (`rm --purge-data`), `REL-011` (`nftables` start-limit), and `REL-007` (`scale_doctor`). |
 | `0c98219` | `2026-12-02 08:20–10:01` | 1.13 h | 4 (1p / 3f) | O11y sidecar rollout; exposed `REL-012` (subuid OTLP `503` / `SO_PEERCRED`) and `REL-007` (`_rejoin-net` ref-count=0 cascade). `sublet-soak-2` Hegel 100% green. |
-| `8106bae` | `2026-12-02 10:28–` | *(active)* | *(in progress)* | Rolled to all 3 fleet VMs (`chaos`, `hegel`, `scale`) to verify `REL-007`, `REL-010`, `REL-011`, `REL-012`. |
+| `8106bae` | `2026-12-02 10:31–12:37` | 6.10 h | 7 (5p / 2f) | Both 2h Debian runs (`chaos`, `hegel`) 100% green; Ubuntu `chaos` exposed `REL-013` (`_rejoin-net` restarting live sibling web slot). |
+| `aade7a9`..`b117a66` | `2026-12-02 13:03–16:20` | 1.72 h | 7 (5p / 2f) | Hardening Phases 1–4 + `REL-013` fix; killed `b117a66` chaos slice uncovered `REL-014` (`reboot_safety_multi_slot`) and `REL-015` (`cross_app_uidmap_mismatch`). |
+| `33d42f0` | `2026-12-02 17:09–` | 1.57 h | 4 (4p / 0f) | *(active)* Full Ubuntu `scale` + `hegel` + `chaos` cycle green; Debian `chaos`/`hegel` in progress. |
 
 ---
 
