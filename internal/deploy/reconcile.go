@@ -389,8 +389,8 @@ func (e *Engine) convergeOneUnit(ctx context.Context, sd backend.SystemdTarget, 
 }
 
 // inspectContainerUnitHash queries the running container's sublet.unit_hash label via Backend.
-// It returns inspected=false, err=nil only when the container is confirmed absent (or when the
-// test runner does not model podman inspect); all other inspect failures are returned as errors.
+// It returns inspected=false, err=nil only when the container is confirmed absent;
+// all other inspect errors or malformed/empty outputs are returned as errors.
 func (e *Engine) inspectContainerUnitHash(ctx context.Context, unitFile string) (running bool, hash string, inspected bool, err error) {
 	if e.Backend == nil || e.Runner == nil {
 		return false, "", false, nil
@@ -408,8 +408,8 @@ func (e *Engine) inspectContainerUnitHash(ctx context.Context, unitFile string) 
 		return false, "", false, err
 	}
 	fields := strings.Fields(strings.TrimSpace(res.Stdout))
-	if len(fields) == 0 {
-		return false, "", false, nil
+	if len(fields) == 0 || (fields[0] != "true" && fields[0] != "false") {
+		return false, "", false, fmt.Errorf("unexpected podman inspect output for %s: %q", ctrName, strings.TrimSpace(res.Stdout))
 	}
 	running = fields[0] == "true"
 	if len(fields) >= 2 && fields[1] != "<no" {

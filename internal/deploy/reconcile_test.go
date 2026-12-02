@@ -120,7 +120,7 @@ command = "work --v2"
 	}
 
 	// Simulate host reboot (no containers running) before running ReconcileConverge.
-	clear(fr.runningHashes)
+	fr.DropAllContainers()
 
 	// Converge must restart web-green and worker-jobs and confirm route.
 	fr.cmds = nil
@@ -309,7 +309,7 @@ func TestReconcileConvergeIdempotentAfterStartFailure(t *testing.T) {
 	}
 
 	// Simulate host reboot (web-blue not running yet).
-	clear(fr.runningHashes)
+	fr.DropAllContainers()
 
 	failFirstStart := true
 	fr.failWhen = func(cmd backend.Cmd) error {
@@ -491,7 +491,7 @@ func TestReconcileConvergeRetryReplacesActiveStaleWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	v1Hash := quadlet.ExtractUnitHash(string(v1WorkerUnit))
-	fr.runningHashes["app_demo_worker-jobs"] = v1Hash
+	fr.SetContainer("systemd-app_demo_worker-jobs", true, map[string]string{quadlet.UnitHashLabel: v1Hash})
 	runningWorkerVersion := "v1"
 	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
 		if cmd.Name != "systemctl" {
@@ -505,7 +505,7 @@ func TestReconcileConvergeRetryReplacesActiveStaleWorker(t *testing.T) {
 			} else {
 				runningWorkerVersion = "v1"
 			}
-			fr.runningHashes["app_demo_worker-jobs"] = quadlet.ExtractUnitHash(string(raw))
+			fr.SetContainer("systemd-app_demo_worker-jobs", true, map[string]string{quadlet.UnitHashLabel: quadlet.ExtractUnitHash(string(raw))})
 			return backend.Result{}, true
 		}
 		return backend.Result{}, false

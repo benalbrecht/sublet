@@ -77,7 +77,7 @@ func (r *statefulRunner) Run(ctx context.Context, cmd backend.Cmd) (backend.Resu
 			return backend.Result{}, errors.New("injected worker restart failure")
 		}
 	}
-	return backend.Result{}, nil
+	return r.Runner.Run(ctx, cmd)
 }
 
 type appExpected struct {
@@ -621,6 +621,7 @@ func TestHegelDeployStateMachine(t *testing.T) {
 		defer func() { _ = tel.Close() }()
 
 		b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: homeDir, Runner: runner})
+		runner.BindSystemd(b.Systemd())
 		sm.eng = &Engine{
 			Store:     store,
 			Traefik:   tw,

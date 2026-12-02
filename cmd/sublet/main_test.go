@@ -84,6 +84,7 @@ func newTestCLI(t *testing.T) (*cli, string, *backendtest.Runner, *bytes.Buffer,
 		HomeDir:    homeDir,
 		Runner:     runner,
 	})
+	runner.BindSystemd(b.Systemd())
 
 	c := &cli{
 		stdin:  strings.NewReader(""),
