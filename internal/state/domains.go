@@ -513,7 +513,7 @@ func (s *Store) committedReleaseDomains(app string, meta *Meta) ([]string, error
 	if meta == nil || meta.ActiveReleaseID == "" {
 		return nil, nil
 	}
-	if !releaseIDRe.MatchString(meta.ActiveReleaseID) {
+	if err := validate.ReleaseID(meta.ActiveReleaseID); err != nil {
 		return nil, fmt.Errorf("invalid active release id %q for %q", meta.ActiveReleaseID, app)
 	}
 	raw, err := s.root.ReadFile(filepath.Join("apps", app, "releases", meta.ActiveReleaseID, "sublet.toml"))

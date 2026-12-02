@@ -15,12 +15,21 @@ var (
 	volumeNameRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 	envKeyRe      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 	domainLabelRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	releaseIDRe   = regexp.MustCompile(`^[0-9]{1,12}$`)
 )
 
 // AppName validates an app identifier used in filenames, Quadlet unit names, and paths.
 func AppName(s string) error {
 	if !appNameRe.MatchString(s) {
 		return fmt.Errorf("invalid app name %q: must match %s", s, appNameRe.String())
+	}
+	return nil
+}
+
+// ReleaseID validates a numeric release snapshot directory name under apps/<app>/releases/.
+func ReleaseID(s string) error {
+	if !releaseIDRe.MatchString(s) {
+		return fmt.Errorf("invalid release id %q: must match %s", s, releaseIDRe.String())
 	}
 	return nil
 }

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"time"
@@ -18,8 +17,6 @@ import (
 // DefaultReleaseRetention is the number of release snapshots retained per app
 // (aligned with prune.DefaultKeepRollbackTags so every listed release has a local image).
 const DefaultReleaseRetention = 3
-
-var releaseIDRe = regexp.MustCompile(`^[0-9]{1,12}$`)
 
 // ReleaseSnapshot captures the immutable inputs of a successful deploy for rollback and boot reconciliation.
 type ReleaseSnapshot struct {
@@ -43,7 +40,7 @@ func (s *Store) LoadManifest(app string) ([]byte, error) {
 	if meta.ActiveReleaseID == "" {
 		return nil, fmt.Errorf("app %q has no active release manifest: %w", app, os.ErrNotExist)
 	}
-	if !releaseIDRe.MatchString(meta.ActiveReleaseID) {
+	if err := validate.ReleaseID(meta.ActiveReleaseID); err != nil {
 		return nil, fmt.Errorf("invalid active release id %q for %q", meta.ActiveReleaseID, app)
 	}
 	return s.root.ReadFile(filepath.Join("apps", app, "releases", meta.ActiveReleaseID, "sublet.toml"))
@@ -170,7 +167,7 @@ func (tx *AppTx) maxReleaseNumber() (int, error) {
 		return 0, err
 	}
 	for _, e := range entries {
-		if !e.IsDir() || !releaseIDRe.MatchString(e.Name()) {
+		if !e.IsDir() || validate.ReleaseID(e.Name()) != nil {
 			continue
 		}
 		if n, err := strconv.Atoi(e.Name()); err == nil && n > maxNum {
@@ -207,7 +204,7 @@ func (s *Store) ListReleases(app string) ([]ReleaseSnapshot, error) {
 	relRoot := filepath.Join("apps", app, "releases")
 	out := make([]ReleaseSnapshot, 0, len(meta.Releases))
 	for _, id := range meta.Releases {
-		if !releaseIDRe.MatchString(id) {
+		if err := validate.ReleaseID(id); err != nil {
 			return nil, fmt.Errorf("invalid release id %q in meta for %q", id, app)
 		}
 		raw, err := s.root.ReadFile(filepath.Join(relRoot, id, "release.json"))
@@ -228,8 +225,8 @@ func (s *Store) LoadRelease(app, id string) (*ReleaseSnapshot, []byte, error) {
 	if err := validate.AppName(app); err != nil {
 		return nil, nil, err
 	}
-	if !releaseIDRe.MatchString(id) {
-		return nil, nil, fmt.Errorf("invalid release id %q", id)
+	if err := validate.ReleaseID(id); err != nil {
+		return nil, nil, err
 	}
 	relDir := filepath.Join("apps", app, "releases", id)
 	rawMeta, err := s.root.ReadFile(filepath.Join(relDir, "release.json"))
