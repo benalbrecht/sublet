@@ -44,19 +44,24 @@ func TestO11yServerEndToEndPeerCredProtoJSONGzipAndProm(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
+	subuidPath := filepath.Join(tmpDir, "subuid")
+	if err := os.WriteFile(subuidPath, []byte("sublet-builder:165536:65536\nsublet-runtime:231072:65536000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	uidMapPath := filepath.Join(tmpDir, "uidmap.json")
-	if err := os.WriteFile(uidMapPath, []byte(`{"version":1,"generation":1,"apps":{"app-a":100000,"app-b":165536}}`), 0o644); err != nil {
+	if err := os.WriteFile(uidMapPath, []byte(`{"version":1,"generation":1,"apps":{"app-a":1,"app-b":65537}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	var curUID atomic.Uint32
-	curUID.Store(100000) // app-a
+	curUID.Store(231072) // app-a (subuidStart=231072 + offset 1 - 1)
 
 	sockPath := filepath.Join(tmpDir, "otlp.sock")
 	ready := make(chan struct{})
 	srv := NewServer(ServerConfig{
 		SocketPath:    sockPath,
 		UIDMapPath:    uidMapPath,
+		SubUIDPath:    subuidPath,
 		Store:         st,
 		MaxReqsPerSec: 100,
 		BurstReqs:     100,

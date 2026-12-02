@@ -596,12 +596,10 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 		}
 	}
 
-	// Pick a disjoint UID slice within [1, state.MaxAppID] so the probe never overflows
-	// sublet-runtime's 65,536,000-UID /etc/subuid range when appA occupies the max ID slot.
-	otherOffset := meta.UIDOffset + backend.UIDSliceSize
-	if otherOffset+backend.UIDSliceSize-1 > state.MaxAppID*backend.UIDSliceSize {
-		otherOffset = 1
-	}
+	// Pick a genuinely unallocated UID slice within [1, state.MaxAppID] (disjoint from
+	// appA and every app currently listed in /var/lib/sublet/egress/uidmap.json) so the
+	// unauthorized SO_PEERCRED probes never collide with a live sibling app's slice.
+	otherOffset := e.pickUnallocatedUIDOffset(ctx, meta.UIDOffset)
 	img := e.fixtures.imageV1
 
 	// 2. Cross-app volume EACCES (even as container root UID 0 in disjoint slice).
@@ -729,7 +727,26 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 	}
 }
 
-// checkVolumeDurability verifies appA's /data/marker.txt still contains the original
+func (e *soakEnv) pickUnallocatedUIDOffset(ctx context.Context, excludeOffset int) int {
+	used := map[int]struct{}{excludeOffset: {}}
+	if raw, _, err := e.runAs(ctx, "root", "", "cat", "/var/lib/sublet/egress/uidmap.json"); err == nil {
+		var doc state.UIDMapFile
+		if uErr := json.Unmarshal([]byte(raw), &doc); uErr == nil {
+			for _, off := range doc.Apps {
+				used[off] = struct{}{}
+			}
+		}
+	}
+	for id := state.MaxAppID; id >= 1; id-- {
+		cand := (id-1)*backend.UIDSliceSize + 1
+		if _, taken := used[cand]; !taken {
+			return cand
+		}
+	}
+	return 1
+}
+
+// checkVolumeDurability asserts that appA's /data/marker.txt still contains the original
 // batch-init marker after all deploy/rollback/recreate/nemesis churn in the batch.
 func (e *soakEnv) checkVolumeDurability(ctx context.Context, batch int, appA, wantMarker string) {
 	meta, ok, err := e.readMeta(ctx, appA)
