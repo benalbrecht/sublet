@@ -213,12 +213,12 @@ vm-sync:
 vm-install-deb: debs
 	$(_vm_check_no_soak)
 	scp $(DIST_DIR)/sublet_$(VERSION)_amd64.deb $(DIST_DIR)/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb $(SUBLET_VM):/tmp/
-	ssh $(SUBLET_VM) 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/sublet_$(VERSION)_amd64.deb /tmp/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb && rm -f /tmp/sublet_$(VERSION)_amd64.deb /tmp/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb'
+	ssh $(SUBLET_VM) 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confnew" /tmp/sublet_$(VERSION)_amd64.deb /tmp/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb && rm -f /tmp/sublet_$(VERSION)_amd64.deb /tmp/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb'
 
 ## Build and install all three .deb packages (sublet, sublet-traefik, sublet-stats) directly on the Linux VM (CGO + gcc available).
 vm-install-all-debs: vm-sync
 	$(_vm_check_no_soak)
-	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && command -v nfpm >/dev/null 2>&1 || go install github.com/goreleaser/nfpm/v2/cmd/nfpm@$(NFPM_VERSION) && cd $(VM_DIR) && make deb deb-traefik deb-stats && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --reinstall ./dist/sublet_$(VERSION)_amd64.deb ./dist/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb ./dist/sublet-stats_$(VERSION)_amd64.deb'
+	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && command -v nfpm >/dev/null 2>&1 || go install github.com/goreleaser/nfpm/v2/cmd/nfpm@$(NFPM_VERSION) && cd $(VM_DIR) && make deb deb-traefik deb-stats && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --reinstall -o Dpkg::Options::="--force-confnew" ./dist/sublet_$(VERSION)_amd64.deb ./dist/sublet-traefik_$(TRAEFIK_VERSION)_amd64.deb ./dist/sublet-stats_$(VERSION)_amd64.deb'
 
 ## Run build, vet, and Tier 1 unit/stats tests on the Debian 13 VM (safe while a background soak is active).
 vm-test-unit: vm-sync

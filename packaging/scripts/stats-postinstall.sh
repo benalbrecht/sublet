@@ -26,8 +26,9 @@ EOF
   chmod 0644 /etc/systemd/system/sublet-stats.service.d/runtime-uid.conf
 fi
 
-# 4. Reload systemd and enable/restart sublet-stats.
+# 4. Ensure /run/sublet-o11y exists immediately and reload/restart sublet-stats.
 if [ -d /run/systemd/system ]; then
+  systemd-tmpfiles --create /usr/lib/tmpfiles.d/sublet-stats.conf || true
   systemctl daemon-reload || true
   if [ -z "${2:-}" ]; then
     systemctl enable --now sublet-stats.service || true

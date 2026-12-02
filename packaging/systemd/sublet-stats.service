@@ -12,7 +12,7 @@ RuntimeDirectory=sublet-o11y
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
 EnvironmentFile=-/etc/default/sublet-stats
-ExecStart=/usr/bin/sublet-stats $SUBLET_STATS_ARGS
+ExecStart=/usr/bin/sublet-stats --o11y-sock /run/sublet-o11y/otlp.sock $SUBLET_STATS_ARGS
 Restart=always
 RestartSec=2
 
