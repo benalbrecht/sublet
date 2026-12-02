@@ -435,8 +435,8 @@ func TestRemoteDeployAndBadServerJSON(t *testing.T) {
 	}
 
 	ssh.onRun = func(_ string, _ string, remoteArgs []string) (backend.Result, error) {
-		if len(remoteArgs) >= 2 && remoteArgs[1] == "_build" && !slices.Contains(remoteArgs, "--cleanup") {
-			b, _ := json.Marshal(build.Result{Image: "localhost/sublet/web:abc1234", StageName: "web-abc1234-1234", BuildMS: 55})
+		if len(remoteArgs) >= 2 && remoteArgs[1] == "_build" && !slices.Contains(remoteArgs, "--cleanup") && !slices.Contains(remoteArgs, "--cleanup-src") {
+			b, _ := json.Marshal(build.Result{Image: "localhost/sublet-web:abc1234", StageName: "web-abc1234-1234", BuildMS: 55})
 			return backend.Result{Stdout: string(b) + "\n"}, nil
 		}
 		if len(remoteArgs) >= 3 && remoteArgs[1] == "_server" && remoteArgs[2] == "deploy" {
@@ -451,7 +451,7 @@ func TestRemoteDeployAndBadServerJSON(t *testing.T) {
 		return backend.Result{}, nil
 	}
 
-	if err := c.run(ctx, []string{"deploy", "web", "--host", "prod.example.com", "--file", manifestFile}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "web", "--host", "prod.example.com", "--file", manifestFile, "--tag", "abc1234"}); err != nil {
 		t.Fatalf("remote deploy: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "Deployed web") {
@@ -463,13 +463,13 @@ func TestRemoteDeployAndBadServerJSON(t *testing.T) {
 
 	// Non-JSON response from remote _server deploy must fail loudly instead of returning nil.
 	ssh.onRun = func(_ string, _ string, remoteArgs []string) (backend.Result, error) {
-		if len(remoteArgs) >= 2 && remoteArgs[1] == "_build" {
-			b, _ := json.Marshal(build.Result{Image: "localhost/sublet/web:abc1234", StageName: "web-abc1234-9999"})
+		if len(remoteArgs) >= 2 && remoteArgs[1] == "_build" && !slices.Contains(remoteArgs, "--cleanup") && !slices.Contains(remoteArgs, "--cleanup-src") {
+			b, _ := json.Marshal(build.Result{Image: "localhost/sublet-web:abc1234", StageName: "web-abc1234-9999"})
 			return backend.Result{Stdout: string(b) + "\n"}, nil
 		}
 		return backend.Result{Stdout: "corrupt output"}, nil
 	}
-	if err := c.run(ctx, []string{"deploy", "web", "--host", "prod.example.com", "--file", manifestFile}); err == nil {
+	if err := c.run(ctx, []string{"deploy", "web", "--host", "prod.example.com", "--file", manifestFile, "--tag", "abc1234"}); err == nil {
 		t.Fatal("expected error when remote _server deploy returns non-JSON")
 	}
 }
@@ -1168,5 +1168,81 @@ func TestInternalRejoinNetSIGKILLMidPreRecovery(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(runtimeDir, "sublet-rejoin", "demo.units")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected demo.units to be removed after post recovery, stat err=%v", err)
+	}
+}
+
+func TestPhase4BuilderScopingStdinBoundsAndBuildFlags(t *testing.T) {
+	manifestDir := t.TempDir()
+	manifestFile := filepath.Join(manifestDir, "sublet.toml")
+	manifestRaw := "app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 8080\n"
+	if err := os.WriteFile(manifestFile, []byte(manifestRaw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Spoofed sublet-builder JSON (victim image, empty stage_name, cross-app stage_name) must be rejected.
+	spoofCases := []struct {
+		name string
+		res  build.Result
+	}{
+		{"victim_image", build.Result{Image: "localhost/sublet-victim:abc1234", StageName: "web-abc1234-1234"}},
+		{"empty_stage", build.Result{Image: "localhost/sublet-web:abc1234", StageName: ""}},
+		{"victim_stage", build.Result{Image: "localhost/sublet-web:abc1234", StageName: "victim-abc1234-1234"}},
+	}
+	for _, tc := range spoofCases {
+		t.Run("spoof_"+tc.name, func(t *testing.T) {
+			c, _, _, _, _ := newTestCLI(t)
+			ssh := &fakeSSH{
+				onRun: func(_ string, _ string, remoteArgs []string) (backend.Result, error) {
+					if len(remoteArgs) >= 2 && remoteArgs[1] == "_build" && !slices.Contains(remoteArgs, "--cleanup-src") {
+						b, _ := json.Marshal(tc.res)
+						return backend.Result{Stdout: string(b) + "\n"}, nil
+					}
+					return backend.Result{}, nil
+				},
+			}
+			c.sshFactory = func(int) sshRunner { return ssh }
+			if err := c.run(t.Context(), []string{"deploy", "web", "--host", "prod.example.com", "--file", manifestFile, "--tag", "abc1234"}); err == nil {
+				t.Fatalf("expected error for spoofed builder response %+v", tc.res)
+			}
+		})
+	}
+
+	// 2. serverDeployCmd must reject cross-app staged image tags and cross-app stage names.
+	for _, args := range [][]string{
+		{"_server", "deploy", "--app", "web", "--image", "localhost/sublet-victim:v1", "--stage", "web-v1-1234"},
+		{"_server", "deploy", "--app", "web", "--image", "localhost/sublet-web:v1", "--stage", "victim-v1-1234"},
+	} {
+		c, baseDir, _, _, _ := newTestCLI(t)
+		c.stdin = strings.NewReader(manifestRaw)
+		if err := c.run(t.Context(), append(args, "--dir", baseDir)); err == nil {
+			t.Fatalf("expected serverDeployCmd to reject %v", args)
+		}
+	}
+
+	// 3. Oversized stdin must be rejected on _server deploy (> 1 MiB) and registry login (> 64 KiB).
+	{
+		c, baseDir, _, _, _ := newTestCLI(t)
+		c.stdin = strings.NewReader(strings.Repeat("a", maxManifestStdinBytes+10))
+		if err := c.run(t.Context(), []string{"_server", "deploy", "--dir", baseDir, "--app", "web"}); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("expected oversized manifest error, got: %v", err)
+		}
+	}
+	{
+		c, _, _, _, _ := newTestCLI(t)
+		c.stdin = strings.NewReader(strings.Repeat("x", maxRegistryPasswordBytes+10))
+		if err := c.run(t.Context(), []string{"registry", "login", "--username", "bot", "ghcr.io"}); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("expected oversized registry password error, got: %v", err)
+		}
+	}
+
+	// 4. Invalid --memory / --cpu on _build must be rejected.
+	for _, args := range [][]string{
+		{"_build", "--app", "web", "--tag", "v1", "--src", manifestDir, "--memory", "2G\nExecStart=/bin/sh"},
+		{"_build", "--app", "web", "--tag", "v1", "--src", manifestDir, "--cpu", "invalid"},
+	} {
+		c, _, _, _, _ := newTestCLI(t)
+		if err := c.run(t.Context(), args); err == nil {
+			t.Fatalf("expected _build to reject %v", args)
+		}
 	}
 }

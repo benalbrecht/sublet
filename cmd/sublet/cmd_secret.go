@@ -223,6 +223,8 @@ type registryLoginCmd struct {
 	Registry string `arg:"" name:"registry" help:"OCI registry hostname."`
 }
 
+const maxRegistryPasswordBytes = 64 << 10 // 64 KiB
+
 func (cmd *registryLoginCmd) Execute(ctx context.Context, c *cli) error {
 	reg, err := registry.ParseRegistry(cmd.Registry)
 	if err != nil {
@@ -235,9 +237,12 @@ func (cmd *registryLoginCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		return err
 	}
-	pwBytes, err := io.ReadAll(c.stdin)
+	pwBytes, err := io.ReadAll(io.LimitReader(c.stdin, maxRegistryPasswordBytes+1))
 	if err != nil {
 		return fmt.Errorf("read registry password from stdin: %w", err)
+	}
+	if len(pwBytes) > maxRegistryPasswordBytes {
+		return fmt.Errorf("registry password exceeds maximum size (%d bytes)", maxRegistryPasswordBytes)
 	}
 	password := secrets.NewSecretValue(strings.TrimRight(string(pwBytes), "\r\n"))
 	if password.IsEmpty() {

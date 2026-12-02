@@ -647,3 +647,51 @@ metrics_interval = "20s"
 		}
 	}
 }
+
+func TestRenderAppAdversarialContainerPathAddonAndCron(t *testing.T) {
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+	meta := &state.Meta{App: "adv", ID: 1, UIDOffset: 1, PortA: 18002, PortB: 18003}
+
+	// Trailing backslash in AddonConfig.Command or CronConfig.OnCalendar must be rejected
+	// by systemdWriter to prevent INI line-continuation injection.
+	badAddon := &manifest.Manifest{
+		App:     "adv",
+		Domains: []string{"adv.example.com"},
+		Web:     manifest.WebConfig{Port: 3000, Healthcheck: "/"},
+		Addons: map[string]manifest.AddonConfig{
+			"cache": {Image: "redis:7", Command: `redis-server \`},
+		},
+	}
+	if _, err := RenderApp(RenderOptions{Manifest: badAddon, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPort: 18002}); err == nil {
+		t.Fatal("expected trailing backslash in addon command to be rejected")
+	}
+
+	badCron := &manifest.Manifest{
+		App:     "adv",
+		Domains: []string{"adv.example.com"},
+		Web:     manifest.WebConfig{Port: 3000, Healthcheck: "/"},
+		Cron: map[string]manifest.CronConfig{
+			"job": {OnCalendar: "*-*-* 00:00:00\\", Command: manifest.Command{Shell: "echo ok"}},
+		},
+	}
+	if _, err := RenderApp(RenderOptions{Manifest: badCron, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPort: 18002}); err == nil {
+		t.Fatal("expected trailing backslash in cron OnCalendar to be rejected")
+	}
+
+	// Percent signs in AddonConfig.Command must be escaped as %% (preventing systemd specifier expansion).
+	pctAddon := &manifest.Manifest{
+		App:     "adv",
+		Domains: []string{"adv.example.com"},
+		Web:     manifest.WebConfig{Port: 3000, Healthcheck: "/"},
+		Addons: map[string]manifest.AddonConfig{
+			"cache": {Image: "redis:7", Command: "redis-server --appendfilename %H.aof"},
+		},
+	}
+	units, err := RenderApp(RenderOptions{Manifest: pctAddon, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPort: 18002})
+	if err != nil {
+		t.Fatalf("RenderApp with %% in addon command: %v", err)
+	}
+	if !strings.Contains(units[AddonUnitFile("adv", "cache")], "Exec=redis-server --appendfilename %%H.aof") {
+		t.Fatalf("expected %% escaped in addon Exec=:\n%s", units[AddonUnitFile("adv", "cache")])
+	}
+}
