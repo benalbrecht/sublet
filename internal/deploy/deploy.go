@@ -219,32 +219,32 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 	}
 
 	committed = true
-	if cErr := commitDomainsForReleaseWithRetry(ctx, e.Store, m.App, claimID, out.ReleaseID, m.Domains); cErr != nil {
+	authDomains, cErr := syncAppDomainsWithRetry(ctx, e.Store, m.App, claimID)
+	if cErr != nil {
 		depErr = attachDomainCommitWarning(out, depErr, cErr)
-	}
-	if e.OnDomainsChanged != nil {
-		e.OnDomainsChanged(ctx, m.App, m.Domains)
+	} else if e.OnDomainsChanged != nil {
+		e.OnDomainsChanged(ctx, m.App, authDomains)
 	}
 	return out, depErr
 }
 
-// commitDomainsForReleaseWithRetry retries CommitDomainsForRelease outside .alloc.lock when a
-// contending deploy/rollback immediately acquires app.lock after our WithEnsuredApp releases it.
-func commitDomainsForReleaseWithRetry(ctx context.Context, store *state.Store, app, claimID, releaseID string, finalDomains []string) error {
+// syncAppDomainsWithRetry retries Store.SyncAppDomains outside .alloc.lock when a
+// contending deploy/rollback/remove immediately acquires app.lock after our lock releases.
+func syncAppDomainsWithRetry(ctx context.Context, store *state.Store, app, claimID string) ([]string, error) {
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		err := store.CommitDomainsForRelease(app, claimID, releaseID, finalDomains)
+		doms, _, err := store.SyncAppDomains(app, claimID)
 		if err == nil || !errors.Is(err, state.ErrAppLockBusy) {
-			return err
+			return doms, err
 		}
 		if !time.Now().Before(deadline) {
-			return err
+			return nil, err
 		}
 		timer := time.NewTimer(50 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return err
+			return nil, err
 		case <-timer.C:
 		}
 	}
@@ -755,9 +755,11 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 	targetSvc := quadlet.WebServiceName(p.m.App, p.targetSlot)
 	// Always use "restart" so a stale container left running by a prior failed drain
 	// is replaced with the candidate image rather than silently certified as healthy.
+	targetWebFile := quadlet.WebUnitFile(p.m.App, p.targetSlot)
 	p.candidateStartAt = time.Now()
 	if err := e.resetAndStart(ctx, p.sd, "restart", targetSvc); err != nil {
 		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("start %s", targetSvc), err)
+		_, _ = e.stopUnitFilesOrdered(ctx, p.sd, []string{targetWebFile}, defaultCmdTimeout)
 		_ = e.restoreUnitSnapshot(ctx, p)
 		return "start", wrapped
 	}
@@ -768,6 +770,7 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 	ev.HealthcheckAttempts = attempts
 	if err != nil {
 		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("healthcheck failed for %s (previous slot untouched)", targetSvc), err)
+		_, _ = e.stopUnitFilesOrdered(ctx, p.sd, []string{targetWebFile}, defaultCmdTimeout)
 		_ = e.restoreUnitSnapshot(ctx, p)
 		return "healthcheck", wrapped
 	}

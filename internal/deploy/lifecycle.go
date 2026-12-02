@@ -35,13 +35,18 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 	// Pre-read the target release outside app.lock so ClaimDomains strictly preserves
 	// lock ordering (.alloc.lock before app.lock).
 	var (
-		preRaw []byte
-		preErr error
+		preSnap     *state.ReleaseSnapshot
+		preRaw      []byte
+		preErr      error
+		preActiveID string
 	)
 	if releaseID != "" {
-		_, preRaw, preErr = e.Store.LoadRelease(app, releaseID)
+		preSnap, preRaw, preErr = e.Store.LoadRelease(app, releaseID)
 	} else {
-		_, preRaw, preErr = e.Store.PreviousRelease(app)
+		if preMeta, mErr := e.Store.LoadMeta(app); mErr == nil {
+			preActiveID = preMeta.ActiveReleaseID
+		}
+		preSnap, preRaw, preErr = e.Store.PreviousRelease(app)
 	}
 	if preErr != nil {
 		return nil, preErr
@@ -64,7 +69,6 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 
 	var (
 		out       *Result
-		finalDoms []string
 		depErr    error
 		didCommit bool
 	)
@@ -77,7 +81,13 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 		if releaseID != "" {
 			snap, raw, err = tx.LoadRelease(releaseID)
 		} else {
+			if preActiveID != "" && tx.Meta().ActiveReleaseID != preActiveID {
+				return fmt.Errorf("rollback %q: active release changed concurrently (%s -> %s); retry rollback", app, preActiveID, tx.Meta().ActiveReleaseID)
+			}
 			snap, raw, err = tx.PreviousRelease()
+			if err == nil && preSnap != nil && snap.ID != preSnap.ID {
+				return fmt.Errorf("rollback %q: target release changed concurrently (%s -> %s); retry rollback", app, preSnap.ID, snap.ID)
+			}
 		}
 		if err != nil {
 			return err
@@ -89,7 +99,6 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 		if !slices.Equal(m.Domains, preManifest.Domains) {
 			return fmt.Errorf("rollback %q: target release domains changed concurrently; retry rollback", app)
 		}
-		finalDoms = m.Domains
 		out, depErr = e.deployLocked(ctx, tx, m, Request{
 			ManifestRaw:     raw,
 			Manifest:        m,
@@ -116,11 +125,11 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 	}
 
 	committed = true
-	if cErr := commitDomainsForReleaseWithRetry(ctx, e.Store, app, claimID, out.ReleaseID, finalDoms); cErr != nil {
+	authDomains, cErr := syncAppDomainsWithRetry(ctx, e.Store, app, claimID)
+	if cErr != nil {
 		depErr = attachDomainCommitWarning(out, depErr, cErr)
-	}
-	if e.OnDomainsChanged != nil {
-		e.OnDomainsChanged(ctx, app, finalDoms)
+	} else if e.OnDomainsChanged != nil {
+		e.OnDomainsChanged(ctx, app, authDomains)
 	}
 	return out, depErr
 }

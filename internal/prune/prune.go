@@ -106,6 +106,11 @@ func pruneBuilderWithClock(ctx context.Context, b backend.Backend, runner backen
 	if removedStages != nil {
 		rep.RemovedStages = removedStages
 	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if removedSrc, _ := SweepStaleSourceStages(filepath.Join(home, "src"), maxStageAge, nowFn()); len(removedSrc) > 0 {
+			rep.RemovedTempFiles = append(rep.RemovedTempFiles, removedSrc...)
+		}
+	}
 
 	env := b.Systemd().Env
 
@@ -490,6 +495,51 @@ const (
 	stageRemoveMaxAttempts = 5
 	stageRemoveRetryDelay  = 50 * time.Millisecond
 )
+
+// SweepStaleSourceStages removes unpinned `.stage-*` source staging directories under
+// srcRoot older than maxAge, preserving any directory currently referenced by a `<app>`
+// symlink so `--link-dest=../<app>` never encounters a dangling symlink.
+func SweepStaleSourceStages(srcRoot string, maxAge time.Duration, now time.Time) ([]string, error) {
+	root, err := os.OpenRoot(srcRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("open src root %q: %w", srcRoot, err)
+	}
+	defer root.Close()
+
+	pinned := build.ActiveSourceStageTargets(srcRoot)
+	f, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	entries, err := f.ReadDir(-1)
+	_ = f.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	var removed []string
+	for _, e := range entries {
+		name := e.Name()
+		if build.ValidateSourceStageName(name) != nil {
+			continue
+		}
+		if _, isPinned := pinned[name]; isPinned {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || now.Sub(info.ModTime()) < maxAge {
+			continue
+		}
+		if err := root.RemoveAll(name); err == nil {
+			removed = append(removed, name)
+		}
+	}
+	slices.Sort(removed)
+	return removed, nil
+}
 
 func sweepStaleStages(ctx context.Context, stageRoot string, maxAge time.Duration, now time.Time) ([]string, error) {
 	root, err := os.OpenRoot(stageRoot)

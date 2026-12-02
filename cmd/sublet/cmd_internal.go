@@ -47,6 +47,7 @@ type internalBuildCmd struct {
 	Target     string `name:"target" help:"Optional multi-stage build target."`
 	StageRoot  string `name:"stage-root" default:"${default_stage_root}" help:"Ephemeral oci-stage directory."`
 	Cleanup    string `name:"cleanup" help:"Delete a staged directory under stage-root and exit."`
+	CleanupSrc string `name:"cleanup-src" help:"Delete an unpinned .stage-* source directory under ~/src and exit."`
 	Memory     string `name:"memory" default:"2G" help:"Build scope MemoryMax."`
 	CPU        string `name:"cpu" default:"200%" help:"Build scope CPUQuota."`
 }
@@ -54,6 +55,13 @@ type internalBuildCmd struct {
 func (cmd *internalBuildCmd) Execute(ctx context.Context, c *cli) error {
 	if cmd.Cleanup != "" {
 		return build.CleanupStage(cmd.StageRoot, cmd.Cleanup)
+	}
+	if cmd.CleanupSrc != "" {
+		home, err := c.homeDir()
+		if err != nil {
+			return err
+		}
+		return build.CleanupSourceStage(filepath.Join(home, "src"), cmd.CleanupSrc)
 	}
 	if strings.TrimSpace(cmd.Src) == "" {
 		return fmt.Errorf("--src is required")
@@ -89,6 +97,9 @@ func (cmd *internalBuildCmd) Execute(ctx context.Context, c *cli) error {
 	})
 	if err != nil {
 		return err
+	}
+	if base := filepath.Base(absSrc); build.ValidateSourceStageName(base) == nil {
+		_ = build.PromoteSourceStage(filepath.Dir(absSrc), cmd.App, base)
 	}
 	out, err := json.Marshal(res)
 	if err != nil {

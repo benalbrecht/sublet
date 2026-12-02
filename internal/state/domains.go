@@ -29,7 +29,7 @@ type DomainClaim struct {
 // per-app flock. Collisions against another app's committed domains or live in-flight claims
 // are rejected immediately; stale claims from crashed processes (dead PID and unlocked app.lock)
 // are reconciled against the app's committed release and on-disk Traefik route before reclaiming.
-// Callers must pass the returned claimID to CommitDomainsForRelease on commit or ReleaseDomainClaim on abort.
+// Callers must pass the returned claimID to SyncAppDomains on commit or ReleaseDomainClaim on abort.
 // Lock ordering: callers must NOT hold any per-app flock (apps/.locks/<app>.lock).
 func (s *Store) ClaimDomains(app string, candidateDomains []string) (string, error) {
 	if err := validate.AppName(app); err != nil {
@@ -72,21 +72,9 @@ func (s *Store) ClaimDomains(app string, candidateDomains []string) (string, err
 }
 
 // CommitDomains releases claimID and replaces app's committed domains in .alloc.state
-// with finalDomains under .alloc.lock. Prefer CommitDomainsForRelease for deploys and rollbacks.
+// with finalDomains under .alloc.lock. Prefer SyncAppDomains for deploys, rollbacks, and removals.
 // Lock ordering: callers must NOT hold any per-app flock.
 func (s *Store) CommitDomains(app, claimID string, finalDomains []string) error {
-	return s.commitDomains(app, claimID, "", finalDomains, false)
-}
-
-// CommitDomainsForRelease fences domain finalization against concurrent deploys, rollbacks,
-// and removals by verifying app's live lifecycle status, on-disk route, and active release ID
-// under a non-blocking per-app flock (strict .alloc.lock -> app.lock order).
-// Lock ordering: callers must NOT hold any per-app flock.
-func (s *Store) CommitDomainsForRelease(app, claimID, releaseID string, finalDomains []string) error {
-	return s.commitDomains(app, claimID, releaseID, finalDomains, true)
-}
-
-func (s *Store) commitDomains(app, claimID, releaseID string, finalDomains []string, fenced bool) error {
 	if err := validate.AppName(app); err != nil {
 		return err
 	}
@@ -104,13 +92,6 @@ func (s *Store) commitDomains(app, claimID, releaseID string, finalDomains []str
 	st, err := s.loadAllocStateLocked()
 	if err != nil {
 		return err
-	}
-
-	if fenced {
-		handled, err := s.commitDomainsFencedLocked(&st, app, claimID, releaseID)
-		if err != nil || handled {
-			return err
-		}
 	}
 
 	repaired, conflictErr := s.checkAndReconcileConflictsLocked(&st, app, normalized, false)
@@ -137,67 +118,60 @@ func (s *Store) commitDomains(app, claimID, releaseID string, finalDomains []str
 // operation currently holds the per-app flock. Callers outside .alloc.lock may retry.
 var ErrAppLockBusy = errors.New("app lock is busy")
 
-func (s *Store) commitDomainsFencedLocked(st *allocState, app, claimID, releaseID string) (handled bool, err error) {
+// SyncAppDomains reconciles app's committed domains in .alloc.state directly from on-disk
+// authoritative state (meta.toml + active release manifest + Traefik route) under strict
+// .alloc.lock -> non-blocking app.lock ordering, and releases claimID when provided.
+// If app.lock is busy, it returns ErrAppLockBusy without mutating PendingClaims so retries
+// stay fenced. Returns app's authoritative domains and whether st.Domains changed.
+// Lock ordering: callers must NOT hold any per-app flock.
+func (s *Store) SyncAppDomains(app, claimID string) (domains []string, changed bool, err error) {
+	if err := validate.AppName(app); err != nil {
+		return nil, false, err
+	}
+	allocLock, err := s.acquireLock(filepath.Join("apps", ".alloc.lock"))
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = allocLock.unlock() }()
+
 	appLock, busy, lockErr := s.tryAcquireAppLock(app)
 	if lockErr != nil {
-		return false, fmt.Errorf("commit domains for %q: %w", app, lockErr)
+		return nil, false, fmt.Errorf("sync domains for %q: %w", app, lockErr)
 	}
 	if busy {
 		// Retain claimID while another operation holds app.lock so domains stay reserved
 		// until replacement ownership is persisted or this claim is proven obsolete.
-		return false, fmt.Errorf("commit domains for %q: %w; retaining pending claim", app, ErrAppLockBusy)
+		return nil, false, fmt.Errorf("sync domains for %q: %w; retaining pending claim", app, ErrAppLockBusy)
 	}
 	defer func() { _ = appLock.unlock() }()
 
-	meta, metaErr := s.LoadMeta(app)
-	if metaErr != nil && !errors.Is(metaErr, os.ErrNotExist) {
-		return false, fmt.Errorf("commit domains for %q: read meta: %w", app, metaErr)
-	}
-	routeDoms, routeExists, routeErr := s.readRouteDomains(app)
-	if routeErr != nil {
-		return false, fmt.Errorf("commit domains for %q: read route: %w", app, routeErr)
+	st, err := s.loadAllocStateLocked()
+	if err != nil {
+		return nil, false, err
 	}
 
-	// Lifecycle status and route absence take precedence over ActiveReleaseID equality
-	// (plain rm sets StatusUndeployed and removes the route while preserving ActiveReleaseID).
-	if metaErr != nil || meta.EffectiveStatus() == StatusUndeployed || meta.EffectiveStatus() == StatusPurging {
-		if routeExists {
-			return false, fmt.Errorf("commit domains for %q: app status is %q while route is still present; retaining pending claim", app, statusLabel(meta, metaErr))
-		}
-		if claimID != "" {
-			delete(st.PendingClaims, claimID)
-		}
-		return true, s.saveAllocStateLocked(*st)
+	domains, domChanged, held, syncErr := s.syncAppDomainsFromDiskLocked(&st, app, false, true)
+	if syncErr != nil {
+		return nil, false, fmt.Errorf("sync domains for %q: %w", app, syncErr)
+	}
+	if held {
+		return nil, false, fmt.Errorf("sync domains for %q: live route disagrees with committed state; retaining pending claim", app)
 	}
 
-	// If a newer deploy/rollback superseded releaseID, reconcile to the current committed
-	// release instead of overwriting st.Domains with stale finalDomains.
-	if releaseID != "" && meta.ActiveReleaseID != "" && meta.ActiveReleaseID != releaseID {
-		return true, s.commitSupersededReleaseLocked(st, app, claimID, meta, routeDoms, routeExists)
-	}
-	return false, nil
-}
-
-func (s *Store) commitSupersededReleaseLocked(st *allocState, app, claimID string, meta *Meta, routeDoms []string, routeExists bool) error {
-	committedDoms, cErr := s.committedReleaseDomains(app, meta)
-	if cErr != nil {
-		return fmt.Errorf("commit domains for %q: read current release %q: %w", app, meta.ActiveReleaseID, cErr)
-	}
-	if routeExists && !isDomainSubset(routeDoms, committedDoms) {
-		return fmt.Errorf("commit domains for %q: live route disagrees with committed release %q; retaining pending claim", app, meta.ActiveReleaseID)
-	}
-	repaired, conflictErr := s.checkAndReconcileConflictsLocked(st, app, committedDoms, false)
-	if conflictErr != nil {
-		if repaired {
-			_ = s.saveAllocStateLocked(*st)
-		}
-		return conflictErr
-	}
-	replaceAppDomains(st, app, committedDoms)
+	stateDirty := domChanged
 	if claimID != "" {
-		delete(st.PendingClaims, claimID)
+		if _, exists := st.PendingClaims[claimID]; exists {
+			delete(st.PendingClaims, claimID)
+			stateDirty = true
+		}
 	}
-	return s.saveAllocStateLocked(*st)
+	if !stateDirty {
+		return domains, false, nil
+	}
+	if err := s.saveAllocStateLocked(st); err != nil {
+		return nil, false, err
+	}
+	return domains, domChanged, nil
 }
 
 // ReleaseDomainClaim removes an uncommitted in-flight claim under .alloc.lock.
@@ -223,66 +197,12 @@ func (s *Store) ReleaseDomainClaim(claimID string) error {
 	return s.saveAllocStateLocked(st)
 }
 
-// ClearAppDomains removes committed domains (and dead-PID pending claims) owned by app
-// under .alloc.lock after verifying app is undeployed/purging/absent and has no live route.
-// Used by `sublet rm` (without --purge-data).
+// ClearAppDomains reconciles app's domains from disk (clearing them when undeployed/purging/absent
+// and no route exists) under strict .alloc.lock -> non-blocking app.lock ordering.
 // Lock ordering: callers must NOT hold any per-app flock.
 func (s *Store) ClearAppDomains(app string) error {
-	if err := validate.AppName(app); err != nil {
-		return err
-	}
-	allocLock, err := s.acquireLock(filepath.Join("apps", ".alloc.lock"))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = allocLock.unlock() }()
-
-	appLock, busy, lockErr := s.tryAcquireAppLock(app)
-	if lockErr != nil {
-		return fmt.Errorf("clear domains for %q: %w", app, lockErr)
-	}
-	if busy {
-		return fmt.Errorf("clear domains for %q: app lock is busy", app)
-	}
-	defer func() { _ = appLock.unlock() }()
-
-	meta, metaErr := s.LoadMeta(app)
-	if metaErr != nil && !errors.Is(metaErr, os.ErrNotExist) {
-		return fmt.Errorf("clear domains for %q: read meta: %w", app, metaErr)
-	}
-	_, routeExists, routeErr := s.readRouteDomains(app)
-	if routeErr != nil {
-		return fmt.Errorf("clear domains for %q: read route: %w", app, routeErr)
-	}
-	if routeExists {
-		return fmt.Errorf("clear domains for %q: traefik route is still present", app)
-	}
-	// If a redeploy committed before this delayed ClearAppDomains ran, leave its
-	// committed domains and pending claims untouched.
-	if metaErr == nil && meta.EffectiveStatus() != StatusUndeployed && meta.EffectiveStatus() != StatusPurging {
-		return nil
-	}
-
-	st, err := s.loadAllocStateLocked()
-	if err != nil {
-		return err
-	}
-	changed := clearAppDomainsFromState(&st, app, false)
-	// Prune only dead-PID pending claims for app; preserve any live-PID claim from a new redeploy.
-	for id, claim := range st.PendingClaims {
-		if claim.App != app {
-			continue
-		}
-		if s.isPIDAlive(claim.PID) {
-			continue
-		}
-		delete(st.PendingClaims, id)
-		changed = true
-	}
-	if !changed {
-		return nil
-	}
-	return s.saveAllocStateLocked(st)
+	_, _, err := s.SyncAppDomains(app, "")
+	return err
 }
 
 // CommittedDomains returns a copy of the current committed domain -> app map from .alloc.state.
@@ -336,7 +256,11 @@ func (s *Store) checkAndReconcileConflictsLocked(st *allocState, selfApp string,
 func (s *Store) reconcileCommittedOwnersLocked(st *allocState, selfApp string, normalized []string) (repaired bool, err error) {
 	ownersToCheck := map[string]struct{}{}
 	for _, d := range normalized {
-		if owner, exists := st.Domains[d]; exists && owner != selfApp && hasPendingClaimsForApp(st, owner) {
+		owner, exists := st.Domains[d]
+		if !exists || owner == selfApp {
+			continue
+		}
+		if hasPendingClaimsForApp(st, owner) || s.isOwnerUndeployedOrPurging(owner) {
 			ownersToCheck[owner] = struct{}{}
 		}
 	}
@@ -350,6 +274,28 @@ func (s *Store) reconcileCommittedOwnersLocked(st *allocState, selfApp string, n
 		}
 	}
 	return repaired, nil
+}
+
+func hasPendingClaimsForApp(st *allocState, app string) bool {
+	for _, claim := range st.PendingClaims {
+		if claim.App == app {
+			return true
+		}
+	}
+	return false
+}
+
+// isOwnerUndeployedOrPurging performs a fast unlocked peek at meta.toml to detect
+// committed owners left in StatusPurging or post-rm StatusUndeployed (ActiveReleaseID != "")
+// with zero PendingClaims (e.g. after plain rm hit a busy app.lock).
+// Actual reconciliation still acquires app.lock.
+func (s *Store) isOwnerUndeployedOrPurging(owner string) bool {
+	meta, err := s.LoadMeta(owner)
+	if err != nil || meta.ActiveReleaseID == "" {
+		return false
+	}
+	st := meta.EffectiveStatus()
+	return st == StatusPurging || st == StatusUndeployed
 }
 
 func (s *Store) reconcileConflictingClaimsLocked(st *allocState, selfApp string, wantSet map[string]struct{}, inFlightMsg bool) (repaired bool, err error) {
@@ -442,55 +388,73 @@ func (s *Store) reconcileAppDomainsLocked(st *allocState, targetApp string) (cha
 	}
 	defer func() { _ = appLock.unlock() }()
 
+	_, changed, held, err = s.syncAppDomainsFromDiskLocked(st, targetApp, true, false)
+	return changed, held, err
+}
+
+// syncAppDomainsFromDiskLocked derives targetApp's authoritative committed domains from disk
+// (meta.toml + active release manifest + Traefik route) and aligns st.Domains in place.
+// Callers must hold both .alloc.lock and app.lock for targetApp.
+// When clearAllPending is true (dead-PID reconciliation), all PendingClaims for targetApp are
+// cleared; otherwise only dead-PID claims are pruned when the app is undeployed/purging/absent.
+// When checkConflicts is true (SyncAppDomains), conflicting owners/claims for committedDoms are
+// reconciled before updating st.Domains.
+func (s *Store) syncAppDomainsFromDiskLocked(st *allocState, targetApp string, clearAllPending, checkConflicts bool) (domains []string, changed, held bool, err error) {
 	meta, metaErr := s.LoadMeta(targetApp)
 	if metaErr != nil && !errors.Is(metaErr, os.ErrNotExist) {
-		return false, true, metaErr
+		return nil, false, true, metaErr
 	}
 	routeDoms, routeExists, routeErr := s.readRouteDomains(targetApp)
 	if routeErr != nil {
-		return false, true, routeErr
+		return nil, false, true, routeErr
 	}
 
 	// Undeployed, missing, or purging app: fail closed while a route file still exists.
 	if metaErr != nil || meta.EffectiveStatus() == StatusUndeployed || meta.EffectiveStatus() == StatusPurging {
 		if routeExists {
-			return false, true, nil
+			return nil, false, true, nil
 		}
-		changed = clearAppDomainsFromState(st, targetApp, true)
-		return changed, false, nil
+		if clearAllPending {
+			changed = clearAppDomainsFromState(st, targetApp, true)
+		} else {
+			changed = s.pruneAppDomainsAndDeadClaimsLocked(st, targetApp)
+		}
+		return nil, changed, false, nil
 	}
 
 	// Committed app (running, maintenance, stopped, or failed): read committed release domains.
 	committedDoms, cErr := s.committedReleaseDomains(targetApp, meta)
 	if cErr != nil {
-		return false, true, cErr
+		return nil, false, true, cErr
 	}
 	// If the on-disk route serves any domain not in the committed release (crash after
 	// publishRoute, before SaveMeta), fail closed until the route is restored or removed.
 	if routeExists && !isDomainSubset(routeDoms, committedDoms) {
-		return false, true, nil
+		return nil, false, true, nil
 	}
 
-	// Safe to reconcile: remove dead-PID pending claims and align st.Domains with committedDoms.
-	for id, claim := range st.PendingClaims {
-		if claim.App == targetApp {
-			delete(st.PendingClaims, id)
-			changed = true
+	if checkConflicts {
+		repaired, conflictErr := s.checkAndReconcileConflictsLocked(st, targetApp, committedDoms, false)
+		if conflictErr != nil {
+			if repaired {
+				_ = s.saveAllocStateLocked(*st)
+			}
+			return nil, false, false, conflictErr
+		}
+	}
+
+	if clearAllPending {
+		for id, claim := range st.PendingClaims {
+			if claim.App == targetApp {
+				delete(st.PendingClaims, id)
+				changed = true
+			}
 		}
 	}
 	if replaceAppDomains(st, targetApp, committedDoms) {
 		changed = true
 	}
-	return changed, false, nil
-}
-
-func hasPendingClaimsForApp(st *allocState, app string) bool {
-	for _, claim := range st.PendingClaims {
-		if claim.App == app {
-			return true
-		}
-	}
-	return false
+	return committedDoms, changed, false, nil
 }
 
 func replaceAppDomains(st *allocState, app string, domains []string) bool {
@@ -569,13 +533,6 @@ func isDomainSubset(sub, super []string) bool {
 		}
 	}
 	return true
-}
-
-func statusLabel(meta *Meta, metaErr error) string {
-	if metaErr != nil || meta == nil {
-		return "missing"
-	}
-	return string(meta.EffectiveStatus())
 }
 
 func (s *Store) committedReleaseDomains(app string, meta *Meta) ([]string, error) {

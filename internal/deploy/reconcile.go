@@ -58,21 +58,20 @@ func (e *Engine) ReconcilePrestart(ctx context.Context, app string) error {
 	}
 	sd := e.Backend.Systemd()
 
-	entered := false
-	err := e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
-		entered = true
+	err := e.Store.WithAppLock(app, func(tx *state.AppTx, metaErr error) error {
+		if metaErr != nil {
+			if errors.Is(metaErr, os.ErrNotExist) {
+				return e.cleanupAbsentAppPrestart(ctx, sd, app)
+			}
+			return metaErr
+		}
+		if tx.Meta().EffectiveStatus() == state.StatusPurging {
+			return e.quiescePrestartUnits(ctx, sd, app, false)
+		}
 		return e.reconcilePrestartLocked(ctx, sd, tx)
 	})
 	if err == nil {
 		return nil
-	}
-	if !entered {
-		if errors.Is(err, os.ErrNotExist) {
-			return e.cleanupAbsentAppPrestart(ctx, sd, app)
-		}
-		if errors.Is(err, state.ErrAppPurging) {
-			return e.quiescePrestartUnits(ctx, sd, app, false)
-		}
 	}
 	e.cancelQueuedAppUnits(ctx, sd, app)
 	return err

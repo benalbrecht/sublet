@@ -26,9 +26,98 @@ const (
 )
 
 var (
-	tagRe       = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	stageNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
+	tagRe             = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	stageNameRe       = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
+	sourceStageNameRe = regexp.MustCompile(`^\.stage-[a-z0-9][a-z0-9._-]{0,160}$`)
 )
+
+// ValidateSourceStageName checks that name is a safe single-segment `.stage-*` source directory name.
+func ValidateSourceStageName(name string) error {
+	if !sourceStageNameRe.MatchString(name) || strings.Contains(name, "..") {
+		return fmt.Errorf("invalid source stage name %q", name)
+	}
+	return nil
+}
+
+// PromoteSourceStage atomically updates `<srcRoot>/<app>` to symlink to `stageBase`
+// so subsequent deploys can use `--link-dest=../<app>` without racing concurrent builds.
+func PromoteSourceStage(srcRoot, app, stageBase string) error {
+	if err := validate.AppName(app); err != nil {
+		return err
+	}
+	if err := ValidateSourceStageName(stageBase); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(srcRoot)
+	if err != nil {
+		return fmt.Errorf("open src root %q: %w", srcRoot, err)
+	}
+	defer root.Close()
+
+	if info, err := root.Lstat(app); err == nil && info.Mode()&os.ModeSymlink == 0 {
+		if err := root.RemoveAll(app); err != nil {
+			return fmt.Errorf("replace legacy src dir %q: %w", app, err)
+		}
+	}
+	tmpLink := ".link-" + app + "-" + strings.ToLower(rand.Text()[:8])
+	tmpPath := filepath.Join(srcRoot, tmpLink)
+	dstPath := filepath.Join(srcRoot, app)
+	if err := os.Symlink(stageBase, tmpPath); err != nil {
+		return fmt.Errorf("create src symlink %q: %w", tmpLink, err)
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("promote src symlink %q -> %q: %w", app, stageBase, err)
+	}
+	return nil
+}
+
+// ActiveSourceStageTargets returns the set of `.stage-*` basenames currently referenced
+// by any `<app>` symlink in srcRoot, so cleanup and prune never create dangling symlinks.
+func ActiveSourceStageTargets(srcRoot string) map[string]struct{} {
+	active := map[string]struct{}{}
+	entries, err := os.ReadDir(srcRoot)
+	if err != nil {
+		return active
+	}
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		target, err := os.Readlink(filepath.Join(srcRoot, e.Name()))
+		if err != nil {
+			continue
+		}
+		base := filepath.Base(target)
+		if sourceStageNameRe.MatchString(base) {
+			active[base] = struct{}{}
+		}
+	}
+	return active
+}
+
+// CleanupSourceStage deletes a `.stage-*` directory under srcRoot unless an active
+// `<app>` symlink still points to it (preventing dangling `--link-dest` symlinks).
+func CleanupSourceStage(srcRoot, stageBase string) error {
+	if err := ValidateSourceStageName(stageBase); err != nil {
+		return err
+	}
+	if _, pinned := ActiveSourceStageTargets(srcRoot)[stageBase]; pinned {
+		return nil
+	}
+	root, err := os.OpenRoot(srcRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("open src root %q: %w", srcRoot, err)
+	}
+	defer root.Close()
+	if err := root.RemoveAll(stageBase); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove source stage %q: %w", stageBase, err)
+	}
+	return nil
+}
 
 // ValidateTag validates a lowercase OCI tag / release identifier.
 func ValidateTag(tag string) error {

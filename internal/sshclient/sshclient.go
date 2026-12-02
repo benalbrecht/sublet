@@ -20,6 +20,7 @@ var (
 	hostOnlyRe  = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
 	userRe      = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 	remoteDirRe = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+	linkDestRe  = regexp.MustCompile(`^\.\./[A-Za-z0-9._-]+$`)
 )
 
 // Client manages multiplexed SSH ControlMaster sessions and rsync uploads.
@@ -168,6 +169,13 @@ func (c *Client) Run(ctx context.Context, target string, stdin io.Reader, remote
 // SyncSource uploads localDir to remoteDir on target using rsync over the multiplexed SSH
 // connection, excluding .git/ and respecting .gitignore (via rsync's native :- filter) and .dockerignore.
 func (c *Client) SyncSource(ctx context.Context, target, localDir, remoteDir string) (int64, error) {
+	return c.SyncSourceWithLinkDest(ctx, target, localDir, remoteDir, "")
+}
+
+// SyncSourceWithLinkDest uploads localDir to remoteDir on target using rsync, optionally
+// hard-linking unchanged files from linkDest (e.g. "../<app>") so concurrent deploys build
+// from immutable staging directories while keeping incremental rsync fast.
+func (c *Client) SyncSourceWithLinkDest(ctx context.Context, target, localDir, remoteDir, linkDest string) (int64, error) {
 	if err := ValidateTarget(target); err != nil {
 		return 0, err
 	}
@@ -176,6 +184,9 @@ func (c *Client) SyncSource(ctx context.Context, target, localDir, remoteDir str
 	}
 	if !remoteDirRe.MatchString(remoteDir) || strings.HasPrefix(remoteDir, "-") || strings.Contains(remoteDir, "..") {
 		return 0, fmt.Errorf("invalid remoteDir %q", remoteDir)
+	}
+	if linkDest != "" && !linkDestRe.MatchString(linkDest) {
+		return 0, fmt.Errorf("invalid linkDest %q", linkDest)
 	}
 
 	// Ensure remote directory exists before rsync transfers into it.
@@ -193,6 +204,9 @@ func (c *Client) SyncSource(ctx context.Context, target, localDir, remoteDir str
 	args := []string{
 		"-az", "--delete",
 		"--exclude", ".git/",
+	}
+	if linkDest != "" {
+		args = append(args, "--link-dest="+linkDest)
 	}
 	if info, err := os.Stat(filepath.Join(localDir, ".gitignore")); err == nil && !info.IsDir() {
 		args = append(args, "--filter=:- .gitignore")

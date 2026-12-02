@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -151,11 +152,17 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 		if err != nil {
 			return err
 		}
-		remoteSrc := path.Join("src", opts.Manifest.App)
-		rsyncMS, err = client.SyncSource(ctx, builderTarget, opts.SrcDir, remoteSrc)
+		stageSrcBase := ".stage-" + opts.Manifest.App + "-" + releaseTag + "-" + strings.ToLower(rand.Text()[:8])
+		remoteSrc := path.Join("src", stageSrcBase)
+		rsyncMS, err = client.SyncSourceWithLinkDest(ctx, builderTarget, opts.SrcDir, remoteSrc, "../"+opts.Manifest.App)
 		if err != nil {
 			return err
 		}
+		defer func() {
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			_, _ = client.Run(cleanCtx, builderTarget, nil, "sublet", "_build", "--cleanup-src", stageSrcBase)
+		}()
 
 		buildArgs := []string{
 			"sublet", "_build",
