@@ -376,12 +376,14 @@ allow_apps = ["sso-app"]
 		!strings.Contains(webUnit, "After=network-online.target sublet-dns-heal.service sublet-reconcile@sso-app.service app_sso-app_egress.service") ||
 		!strings.Contains(webUnit, "Wants=app_sso-app_egress.service") ||
 		!strings.Contains(webUnit, "Network=app_sso-app_net.network") ||
+		!strings.Contains(webUnit, "ExecStartPre=-/usr/bin/sublet _rejoin-net --phase pre --app sso-app --exclude %n\n") ||
 		!strings.Contains(webUnit, "ExecStartPre=-/usr/bin/sublet _heal-dns\n") ||
-		!strings.Contains(webUnit, "ExecStartPost=-/usr/bin/sublet _rejoin-net --app sso-app --exclude %n\n") {
+		!strings.Contains(webUnit, "ExecStartPost=-/usr/bin/sublet _rejoin-net --phase post --app sso-app --exclude %n\n") {
 		t.Errorf("web unit did not wire egress dependency/network/dns startup hooks:\n%s", webUnit)
 	}
-	if !strings.Contains(egUnit, "ExecStartPre=-/usr/bin/sublet _heal-dns\n") ||
-		!strings.Contains(egUnit, "ExecStartPost=-/usr/bin/sublet _rejoin-net --app sso-app --exclude %n\n") {
+	if !strings.Contains(egUnit, "ExecStartPre=-/usr/bin/sublet _rejoin-net --phase pre --app sso-app --exclude %n\n") ||
+		!strings.Contains(egUnit, "ExecStartPre=-/usr/bin/sublet _heal-dns\n") ||
+		!strings.Contains(egUnit, "ExecStartPost=-/usr/bin/sublet _rejoin-net --phase post --app sso-app --exclude %n\n") {
 		t.Errorf("egress unit missing bridge dns startup hooks:\n%s", egUnit)
 	}
 	if !BelongsToApp(EgressUnitFile("sso-app"), "sso-app") {

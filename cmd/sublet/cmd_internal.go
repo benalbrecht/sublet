@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -13,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/benalbrecht/sublet/internal/atomicfile"
+	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/build"
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/egress"
@@ -106,6 +109,7 @@ func (cmd *internalHealDNSCmd) Execute(ctx context.Context, c *cli) error {
 type internalRejoinNetCmd struct {
 	App     string `name:"app" required:"" help:"Target app name for intra-app split-brain check."`
 	Exclude string `name:"exclude" help:"Optional systemd unit name to exclude from restart (e.g. %n)."`
+	Phase   string `name:"phase" default:"post" enum:"pre,post" help:"Startup hook phase: pre evacuates stranded siblings before rootless-netns creation; post starts evacuated siblings and guards restart by ref-count."`
 }
 
 func (cmd *internalRejoinNetCmd) Execute(ctx context.Context, c *cli) error {
@@ -116,19 +120,131 @@ func (cmd *internalRejoinNetCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		return err
 	}
+	if cmd.Phase == "pre" {
+		return cmd.executePre(ctx, c, b)
+	}
+	return cmd.executePost(ctx, c, b)
+}
+
+func (cmd *internalRejoinNetCmd) executePre(ctx context.Context, c *cli, b backend.Backend) error {
+	hasLive, _ := b.NetNSRejoinStatus()
+	if hasLive {
+		return nil
+	}
+	units, err := b.DisplacedAppUnits(ctx, cmd.App)
+	if err != nil || len(units) == 0 {
+		return err
+	}
+	if exclude := strings.TrimSpace(cmd.Exclude); exclude != "" {
+		units = slices.DeleteFunc(units, func(u string) bool { return u == exclude })
+	}
+	if len(units) == 0 {
+		return nil
+	}
+	if err := recordEvacuatedUnits(rejoinStateDir(c), cmd.App, units); err != nil {
+		return err
+	}
+	args := append([]string{"stop"}, units...)
+	_, err = c.runner.Run(ctx, b.Systemd().SystemctlCmd(args...))
+	return err
+}
+
+func (cmd *internalRejoinNetCmd) executePost(ctx context.Context, c *cli, b backend.Backend) error {
+	exclude := strings.TrimSpace(cmd.Exclude)
+	started := map[string]bool{}
+	if evacuated, err := takeEvacuatedUnits(rejoinStateDir(c), cmd.App); err == nil && len(evacuated) > 0 {
+		if exclude != "" {
+			evacuated = slices.DeleteFunc(evacuated, func(u string) bool { return u == exclude })
+		}
+		if len(evacuated) > 0 {
+			for _, u := range evacuated {
+				started[u] = true
+			}
+			args := append([]string{"start", "--no-block"}, evacuated...)
+			if _, sErr := c.runner.Run(ctx, b.Systemd().SystemctlCmd(args...)); sErr != nil {
+				return sErr
+			}
+		}
+	}
+
+	hasLive, refCount := b.NetNSRejoinStatus()
+	if !hasLive {
+		return nil
+	}
 	displaced, err := b.DisplacedAppUnits(ctx, cmd.App)
 	if err != nil || len(displaced) == 0 {
 		return err
 	}
-	if exclude := strings.TrimSpace(cmd.Exclude); exclude != "" {
-		displaced = slices.DeleteFunc(displaced, func(u string) bool { return u == exclude })
-	}
-	if len(displaced) == 0 {
+	displaced = slices.DeleteFunc(displaced, func(u string) bool {
+		return u == exclude || started[u]
+	})
+	if len(displaced) == 0 || refCount <= len(displaced) {
 		return nil
 	}
 	args := append([]string{"restart", "--no-block"}, displaced...)
 	_, err = c.runner.Run(ctx, b.Systemd().SystemctlCmd(args...))
 	return err
+}
+
+func rejoinStateDir(c *cli) string {
+	if dir := strings.TrimSpace(c.getenv("XDG_RUNTIME_DIR")); dir != "" {
+		return filepath.Join(dir, "sublet-rejoin")
+	}
+	return filepath.Join(fmt.Sprintf("/run/user/%d", os.Getuid()), "sublet-rejoin")
+}
+
+func recordEvacuatedUnits(dir, app string, units []string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
+	name := app + ".units"
+	merged := slices.Clone(units)
+	if existing, rErr := root.ReadFile(name); rErr == nil {
+		for line := range strings.SplitSeq(string(existing), "\n") {
+			if u := strings.TrimSpace(line); u != "" {
+				merged = append(merged, u)
+			}
+		}
+	}
+	slices.Sort(merged)
+	merged = slices.Compact(merged)
+	body := strings.Join(merged, "\n") + "\n"
+	return atomicfile.Write(root, name, []byte(body), 0o600)
+}
+
+func takeEvacuatedUnits(dir, app string) ([]string, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	name := app + ".units"
+	raw, err := root.ReadFile(name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	_ = root.Remove(name)
+	var units []string
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if u := strings.TrimSpace(line); u != "" {
+			units = append(units, u)
+		}
+	}
+	slices.Sort(units)
+	return slices.Compact(units), nil
 }
 
 type internalO11ySidecarCmd struct {

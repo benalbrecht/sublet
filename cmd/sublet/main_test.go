@@ -853,27 +853,39 @@ func TestKongSchemaAndEdgeCases(t *testing.T) {
 type rejoinTestBackend struct {
 	backend.Backend
 	displaced []string
+	hasLive   bool
+	refCount  int
 }
 
 func (b *rejoinTestBackend) DisplacedAppUnits(_ context.Context, _ string) ([]string, error) {
 	return slices.Clone(b.displaced), nil
 }
 
-func TestInternalRejoinNetExcludesSelf(t *testing.T) {
+func (b *rejoinTestBackend) NetNSRejoinStatus() (bool, int) {
+	return b.hasLive, b.refCount
+}
+
+func TestInternalRejoinNetPhasesAndRefCountGuard(t *testing.T) {
 	t.Parallel()
+	runtimeDir := t.TempDir()
 	runner := backendtest.NewRunner()
 	base := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir(), Runner: runner})
-	rb := &rejoinTestBackend{Backend: base}
+	rb := &rejoinTestBackend{Backend: base, hasLive: true, refCount: 3}
 	c := &cli{
-		stdin:          strings.NewReader(""),
-		stdout:         io.Discard,
-		stderr:         io.Discard,
-		getenv:         func(string) string { return "" },
+		stdin:  strings.NewReader(""),
+		stdout: io.Discard,
+		stderr: io.Discard,
+		getenv: func(k string) string {
+			if k == "XDG_RUNTIME_DIR" {
+				return runtimeDir
+			}
+			return ""
+		},
 		backendFactory: func() (backend.Backend, error) { return rb, nil },
 		runner:         runner,
 	}
 
-	// When only the invoking unit is returned, systemctl must not be invoked.
+	// 1. Post phase: when only the invoking unit is returned, systemctl must not be invoked.
 	rb.displaced = []string{"app_demo_web-blue.service"}
 	if err := c.run(t.Context(), []string{"_rejoin-net", "--app", "demo", "--exclude", "app_demo_web-blue.service"}); err != nil {
 		t.Fatalf("_rejoin-net self-only failed: %v", err)
@@ -882,14 +894,56 @@ func TestInternalRejoinNetExcludesSelf(t *testing.T) {
 		t.Fatalf("expected 0 systemctl calls when only self is displaced, got %+v", cmds)
 	}
 
-	// When sibling + self are returned, only the sibling is restarted with --no-block.
+	// 2. Post phase: when refCount <= len(displaced), must NOT restart (prevents ping-pong).
+	rb.hasLive, rb.refCount = true, 1
 	rb.displaced = []string{"app_demo_addon-cache.service", "app_demo_web-blue.service"}
-	if err := c.run(t.Context(), []string{"_rejoin-net", "--app", "demo", "--exclude", "app_demo_web-blue.service"}); err != nil {
+	if err := c.run(t.Context(), []string{"_rejoin-net", "--phase", "post", "--app", "demo", "--exclude", "app_demo_web-blue.service"}); err != nil {
+		t.Fatalf("_rejoin-net low-refcount failed: %v", err)
+	}
+	if cmds := runner.SnapshotCmds(); len(cmds) != 0 {
+		t.Fatalf("expected 0 systemctl calls when refCount <= len(displaced), got %+v", cmds)
+	}
+
+	// 3. Post phase: when hasLive && refCount > len(displaced), only the sibling is restarted with --no-block.
+	rb.hasLive, rb.refCount = true, 2
+	if err := c.run(t.Context(), []string{"_rejoin-net", "--phase", "post", "--app", "demo", "--exclude", "app_demo_web-blue.service"}); err != nil {
 		t.Fatalf("_rejoin-net sibling failed: %v", err)
 	}
 	cmds := runner.SnapshotCmds()
-	wantArgs := []string{"--user", "restart", "--no-block", "app_demo_addon-cache.service"}
-	if len(cmds) != 1 || cmds[0].Name != "systemctl" || !slices.Equal(cmds[0].Args, wantArgs) {
-		t.Fatalf("expected systemctl %v, got %+v", wantArgs, cmds)
+	wantRestart := []string{"--user", "restart", "--no-block", "app_demo_addon-cache.service"}
+	if len(cmds) != 1 || cmds[0].Name != "systemctl" || !slices.Equal(cmds[0].Args, wantRestart) {
+		t.Fatalf("expected systemctl %v, got %+v", wantRestart, cmds)
+	}
+
+	// 4. Pre phase with hasLive == true is a no-op.
+	if err := c.run(t.Context(), []string{"_rejoin-net", "--phase", "pre", "--app", "demo", "--exclude", "app_demo_web-blue.service"}); err != nil {
+		t.Fatalf("_rejoin-net pre with live netns failed: %v", err)
+	}
+	if len(runner.SnapshotCmds()) != 1 {
+		t.Fatalf("expected pre phase with hasLive=true to be a no-op, got %+v", runner.SnapshotCmds())
+	}
+
+	// 5. Pre phase with !hasLive stops stranded sibling and records it; post phase starts it cleanly (no restart).
+	rb.hasLive, rb.refCount = false, 0
+	rb.displaced = []string{"app_demo_worker-bg.service", "app_demo_web-blue.service"}
+	if err := c.run(t.Context(), []string{"_rejoin-net", "--phase", "pre", "--app", "demo", "--exclude", "app_demo_web-blue.service"}); err != nil {
+		t.Fatalf("_rejoin-net pre evacuate failed: %v", err)
+	}
+	cmds = runner.SnapshotCmds()
+	wantStop := []string{"--user", "stop", "app_demo_worker-bg.service"}
+	if len(cmds) != 2 || !slices.Equal(cmds[1].Args, wantStop) {
+		t.Fatalf("expected pre phase systemctl %v, got %+v", wantStop, cmds)
+	}
+
+	// Now web-blue starts (creating fresh netns with refCount=1), and post phase starts worker-bg.
+	rb.hasLive, rb.refCount = true, 1
+	rb.displaced = nil
+	if err := c.run(t.Context(), []string{"_rejoin-net", "--phase", "post", "--app", "demo", "--exclude", "app_demo_web-blue.service"}); err != nil {
+		t.Fatalf("_rejoin-net post start evacuated failed: %v", err)
+	}
+	cmds = runner.SnapshotCmds()
+	wantStart := []string{"--user", "start", "--no-block", "app_demo_worker-bg.service"}
+	if len(cmds) != 3 || !slices.Equal(cmds[2].Args, wantStart) {
+		t.Fatalf("expected post phase systemctl %v, got %+v", wantStart, cmds)
 	}
 }

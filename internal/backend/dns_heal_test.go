@@ -811,3 +811,25 @@ func TestHealNetworkDNS_RetriesStaleNetPruneAfterPriorProbeFailure(t *testing.T)
 		t.Fatal("expected leftover stale app_stale_net removed on retry when 0 live aardvark-dns PIDs exist")
 	}
 }
+
+func TestNetNSRejoinStatus(t *testing.T) {
+	t.Parallel()
+	live := netnsID{dev: 4, ino: 4026532001, ctime: time.Now()}
+
+	bNoLive, _, _, _ := setupFakeDNSRuntime(t, 1002, nil, "", nil, nil)
+	if hasLive, rc := bNoLive.NetNSRejoinStatus(); hasLive || rc != 0 {
+		t.Fatalf("without live netns: got (%v, %d), want (false, 0)", hasLive, rc)
+	}
+
+	bLive, _, _, _ := setupFakeDNSRuntime(t, 1002, &live, "5001", nil, nil)
+	refPath := filepath.Join(bLive.dnsOps.runtimeDir, "containers", "networks", "rootless-netns", "ref-count")
+	if err := os.MkdirAll(filepath.Dir(refPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(refPath, []byte("3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if hasLive, rc := bLive.NetNSRejoinStatus(); !hasLive || rc != 3 {
+		t.Fatalf("with live netns + ref-count=3: got (%v, %d), want (true, 3)", hasLive, rc)
+	}
+}
