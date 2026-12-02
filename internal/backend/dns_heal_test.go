@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,10 +16,11 @@ import (
 )
 
 type fakeProcSpec struct {
-	pid  int
-	uid  int
-	comm string
-	ns   netnsID
+	pid    int
+	uid    int
+	comm   string
+	ns     netnsID
+	netDev string
 }
 
 func setupFakeDNSRuntime(t *testing.T, runtimeUID int, liveNS *netnsID, pidFile string, netFiles []string, procs []fakeProcSpec) (*Rootless, string, *[]int, map[string]netnsID) {
@@ -70,6 +72,14 @@ func setupFakeDNSRuntime(t *testing.T, runtimeUID int, liveNS *netnsID, pidFile 
 		status := fmt.Sprintf("Name:\t%s\nUid:\t%d\t%d\t%d\t%d\n", p.comm, p.uid, p.uid, p.uid, p.uid)
 		if err := os.WriteFile(filepath.Join(pdir, "status"), []byte(status), 0o600); err != nil {
 			t.Fatal(err)
+		}
+		if p.netDev != "" {
+			if err := os.MkdirAll(filepath.Join(pdir, "net"), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(pdir, "net", "dev"), []byte(p.netDev), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 		nsMap[filepath.Join(pdir, "ns", "net")] = p.ns
 	}
@@ -408,4 +418,215 @@ func TestHealPodmanPause(t *testing.T) {
 			t.Fatalf("expected only [unshare true], got %+v", runner.cmds)
 		}
 	})
+}
+
+const sampleNetDevWithVeth = `Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+podman2:      0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+ veth5:    1024      10    0    0    0     0          0         0     1024      10    0    0    0     0       0          0
+`
+
+const sampleNetDevNoVeth = `Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+podman2:      0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+`
+
+func TestHealNetworkDNS_PinnedOldVethsPreservedAndStaleNetPruned(t *testing.T) {
+	t.Parallel()
+	live := netnsID{dev: 4, ino: 4026532001}
+	stale := netnsID{dev: 4, ino: 4026531999}
+	b, aardvarkDir, killed, _ := setupFakeDNSRuntime(t, 1002, &live, "6101", nil, []fakeProcSpec{
+		{pid: 6101, uid: 1002, comm: "aardvark-dns", ns: stale, netDev: sampleNetDevWithVeth},
+		{pid: 6102, uid: 1002, comm: "aardvark-dns", ns: stale, netDev: sampleNetDevNoVeth},
+	})
+	if err := os.WriteFile(filepath.Join(aardvarkDir, "app_soak-a-v2_net"), []byte("10.89.0.1\nabc 10.89.0.2  web\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aardvarkDir, "app_soak-a_net"), []byte("10.89.1.1\ndef 10.89.1.2  web\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var probedIno uint64
+	b.dnsOps.liveNetNSIPs = func(_ context.Context, wantIno uint64) (map[netip.Addr]struct{}, bool) {
+		probedIno = wantIno
+		return map[netip.Addr]struct{}{
+			netip.MustParseAddr("127.0.0.1"): {},
+			netip.MustParseAddr("10.89.0.1"): {},
+		}, true
+	}
+
+	if err := b.HealNetworkDNS(t.Context()); err != nil {
+		t.Fatalf("HealNetworkDNS failed: %v", err)
+	}
+	if probedIno != live.ino {
+		t.Fatalf("expected liveNetNSIPs probed with ino %d, got %d", live.ino, probedIno)
+	}
+	if !slices.Equal(*killed, []int{6102}) {
+		t.Fatalf("expected only empty orphan [6102] killed (preserving pinned 6101), got %v", *killed)
+	}
+	if _, err := os.Stat(filepath.Join(aardvarkDir, "aardvark.pid")); !os.IsNotExist(err) {
+		t.Fatal("expected stale aardvark.pid removed")
+	}
+	if _, err := os.Stat(filepath.Join(aardvarkDir, "app_soak-a_net")); !os.IsNotExist(err) {
+		t.Fatal("expected stale app_soak-a_net (10.89.1.1 absent from liveNS) removed")
+	}
+	if _, err := os.Stat(filepath.Join(aardvarkDir, "app_soak-a-v2_net")); err != nil {
+		t.Fatalf("expected live app_soak-a-v2_net (10.89.0.1 present in liveNS) preserved: %v", err)
+	}
+}
+
+func TestHealNetworkDNS_PinnedOldVethsWithoutLiveNetNS(t *testing.T) {
+	t.Parallel()
+	stale := netnsID{dev: 4, ino: 4026531999}
+	b, aardvarkDir, killed, _ := setupFakeDNSRuntime(t, 1002, nil, "6201", []string{"app_soak-a_net"}, []fakeProcSpec{
+		{pid: 6201, uid: 1002, comm: "aardvark-dns", ns: stale, netDev: sampleNetDevWithVeth},
+	})
+
+	err := b.CheckNetworkDNS(t.Context())
+	if !errors.Is(err, ErrNetworkDNSPinned) {
+		t.Fatalf("expected ErrNetworkDNSPinned, got %v", err)
+	}
+	if err := b.HealNetworkDNS(t.Context()); err != nil {
+		t.Fatalf("HealNetworkDNS failed: %v", err)
+	}
+	if len(*killed) != 0 {
+		t.Fatalf("expected pinned PID 6201 preserved, got killed=%v", *killed)
+	}
+	if _, err := os.Stat(filepath.Join(aardvarkDir, "aardvark.pid")); !os.IsNotExist(err) {
+		t.Fatal("expected aardvark.pid removed when rootless-netns is absent")
+	}
+	if _, err := os.Stat(filepath.Join(aardvarkDir, "app_soak-a_net")); !os.IsNotExist(err) {
+		t.Fatal("expected stale app_soak-a_net removed when rootless-netns is absent")
+	}
+}
+
+func TestHealNetworkDNS_PinnedOldWithHealthyLivePIDSkipsProbe(t *testing.T) {
+	t.Parallel()
+	live := netnsID{dev: 4, ino: 4026532001}
+	stale := netnsID{dev: 4, ino: 4026531999}
+	b, aardvarkDir, killed, _ := setupFakeDNSRuntime(t, 1002, &live, "6302", []string{"app_soak-b_net"}, []fakeProcSpec{
+		{pid: 6301, uid: 1002, comm: "aardvark-dns", ns: stale, netDev: sampleNetDevWithVeth},
+		{pid: 6302, uid: 1002, comm: "aardvark-dns", ns: live, netDev: sampleNetDevWithVeth},
+	})
+
+	probed := false
+	b.dnsOps.liveNetNSIPs = func(_ context.Context, _ uint64) (map[netip.Addr]struct{}, bool) {
+		probed = true
+		return nil, false
+	}
+
+	if err := b.HealNetworkDNS(t.Context()); err != nil {
+		t.Fatalf("HealNetworkDNS failed: %v", err)
+	}
+	if probed {
+		t.Fatal("expected zero-subprocess fast path when healthy aardvark-dns already matches aardvark.pid")
+	}
+	if len(*killed) != 0 {
+		t.Fatalf("expected 0 killed, got %v", *killed)
+	}
+	if _, err := os.Stat(filepath.Join(aardvarkDir, "aardvark.pid")); err != nil {
+		t.Fatalf("expected valid aardvark.pid preserved: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(aardvarkDir, "app_soak-b_net")); err != nil {
+		t.Fatalf("expected app_soak-b_net preserved: %v", err)
+	}
+}
+
+func TestHealNetworkDNS_InvertedOrderAndFailSafe(t *testing.T) {
+	t.Parallel()
+	live := netnsID{dev: 4, ino: 4026532001}
+	stale := netnsID{dev: 4, ino: 4026531999}
+
+	t.Run("concurrent file written during liveNS probe is never deleted", func(t *testing.T) {
+		t.Parallel()
+		b, aardvarkDir, _, _ := setupFakeDNSRuntime(t, 1002, &live, "6401", nil, []fakeProcSpec{
+			{pid: 6401, uid: 1002, comm: "aardvark-dns", ns: stale, netDev: sampleNetDevWithVeth},
+		})
+		if err := os.WriteFile(filepath.Join(aardvarkDir, "app_old_net"), []byte("10.89.1.1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		b.dnsOps.liveNetNSIPs = func(_ context.Context, _ uint64) (map[netip.Addr]struct{}, bool) {
+			// Simulate concurrent container start writing a brand-new network file after snapshot.
+			_ = os.WriteFile(filepath.Join(aardvarkDir, "app_new_net"), []byte("10.89.2.1\n"), 0o600)
+			return map[netip.Addr]struct{}{
+				netip.MustParseAddr("127.0.0.1"): {},
+			}, true
+		}
+
+		if err := b.HealNetworkDNS(t.Context()); err != nil {
+			t.Fatalf("HealNetworkDNS failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(aardvarkDir, "app_old_net")); !os.IsNotExist(err) {
+			t.Fatal("expected pre-existing stale app_old_net removed")
+		}
+		if _, err := os.Stat(filepath.Join(aardvarkDir, "app_new_net")); err != nil {
+			t.Fatalf("expected concurrently written app_new_net preserved: %v", err)
+		}
+	})
+
+	t.Run("probe failure fails safe and preserves network files", func(t *testing.T) {
+		t.Parallel()
+		b, aardvarkDir, _, _ := setupFakeDNSRuntime(t, 1002, &live, "6501", nil, []fakeProcSpec{
+			{pid: 6501, uid: 1002, comm: "aardvark-dns", ns: stale, netDev: sampleNetDevWithVeth},
+		})
+		if err := os.WriteFile(filepath.Join(aardvarkDir, "app_keep_net"), []byte("10.89.1.1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		b.dnsOps.liveNetNSIPs = func(_ context.Context, _ uint64) (map[netip.Addr]struct{}, bool) {
+			return nil, false
+		}
+
+		if err := b.HealNetworkDNS(t.Context()); err != nil {
+			t.Fatalf("HealNetworkDNS failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(aardvarkDir, "app_keep_net")); err != nil {
+			t.Fatalf("expected app_keep_net preserved on probe failure: %v", err)
+		}
+	})
+}
+
+func TestParseLiveNetNSProbe(t *testing.T) {
+	t.Parallel()
+	const sampleProbe = `net:[4026532001]
+---FIB---
+Main:
+  +-- 0.0.0.0/0 3 0 5
+     +-- 10.89.0.0/24 2 0 2
+        |-- 10.89.0.0
+           /24 link UNICAST
+Local:
+  +-- 10.89.0.0/24 2 0 2
+     |-- 10.89.0.0
+        /32 link BROADCAST
+     |-- 10.89.0.1
+        /32 host LOCAL
+     |-- 10.89.0.255
+        /32 link BROADCAST
+  |-- 127.0.0.1
+     /32 host LOCAL
+---INET6---
+00000000000000000000000000000001 01 80 10 80       lo
+fd000000000000000000000000000001 02 40 00 80  podman1
+`
+
+	addrs, ok := parseLiveNetNSProbe(sampleProbe, 4026532001)
+	if !ok {
+		t.Fatal("expected parseLiveNetNSProbe to succeed for matching inode")
+	}
+	for _, want := range []string{"10.89.0.1", "127.0.0.1", "::1", "fd00::1"} {
+		if _, exists := addrs[netip.MustParseAddr(want)]; !exists {
+			t.Fatalf("expected %s in parsed liveNS addrs, got %v", want, addrs)
+		}
+	}
+	for _, reject := range []string{"10.89.0.0", "10.89.0.255"} {
+		if _, exists := addrs[netip.MustParseAddr(reject)]; exists {
+			t.Fatalf("unexpected non-LOCAL addr %s in parsed liveNS addrs", reject)
+		}
+	}
+
+	if _, ok := parseLiveNetNSProbe(sampleProbe, 9999999999); ok {
+		t.Fatal("expected parseLiveNetNSProbe to fail on inode mismatch")
+	}
 }
