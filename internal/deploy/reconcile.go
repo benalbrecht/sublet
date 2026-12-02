@@ -34,7 +34,7 @@ type committedRenderPlan struct {
 // starting candidate or active workload units (which declare Requires=sublet-reconcile@<app>.service)
 // never deadlocks on app.lock during a first deploy, rollback, or start.
 func (e *Engine) ensureBootReconciled(ctx context.Context, app string) error {
-	if e.Backend == nil {
+	if e.Backend == nil || e.Runner == nil {
 		return nil
 	}
 	sd := e.Backend.Systemd()

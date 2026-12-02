@@ -402,7 +402,7 @@ func TestMCPRejectsHostileAppNamesAndReleaseIDs(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = tel.Close() })
 
-	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir(), Runner: noopRunner{}})
 	srv := &Server{
 		BaseDir: baseDir,
 		Engine: &deploy.Engine{
@@ -410,6 +410,7 @@ func TestMCPRejectsHostileAppNamesAndReleaseIDs(t *testing.T) {
 			Traefik:   tw,
 			Telemetry: tel,
 			Backend:   b,
+			Runner:    noopRunner{},
 		},
 	}
 
@@ -464,6 +465,9 @@ func TestMCPRejectsHostileAppNamesAndReleaseIDs(t *testing.T) {
 		})
 		if callErr == nil && (res == nil || !res.IsError) {
 			t.Fatalf("sublet_rollback(release=%q) unexpectedly succeeded: %+v", badRel, res)
+		}
+		if res != nil && !strings.Contains(firstText(t, res), "invalid release id") {
+			t.Fatalf("sublet_rollback(release=%q) failed with unexpected error: %s", badRel, firstText(t, res))
 		}
 	}
 }

@@ -69,6 +69,16 @@ func TestPathsAndKeys(t *testing.T) {
 	if err := ServiceName("../bad"); err == nil {
 		t.Fatal("ServiceName invalid should fail")
 	}
+	for _, good := range []string{"000001", "1", "123456789012"} {
+		if err := ReleaseID(good); err != nil {
+			t.Errorf("ReleaseID(%q) unexpected error: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"", "../000001", "000001\nfoo", "abc", "000001/../../etc", "1234567890123"} {
+		if err := ReleaseID(bad); err == nil {
+			t.Errorf("ReleaseID(%q) expected error", bad)
+		}
+	}
 	if got := TruncateUTF8("hello🚀world", 7); got != "hello" {
 		t.Fatalf("TruncateUTF8 split multi-byte rune: got %q, want %q", got, "hello")
 	}

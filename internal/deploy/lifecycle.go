@@ -25,6 +25,11 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 	if err := validate.AppName(app); err != nil {
 		return nil, err
 	}
+	if releaseID != "" {
+		if err := validate.ReleaseID(releaseID); err != nil {
+			return nil, err
+		}
+	}
 	if err := e.Backend.Preflight(ctx); err != nil {
 		return nil, err
 	}
