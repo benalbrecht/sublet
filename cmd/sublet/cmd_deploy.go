@@ -152,13 +152,23 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 		if err != nil {
 			return err
 		}
+		if err := build.ValidateTag(releaseTag); err != nil {
+			return err
+		}
 		stageSrcBase := ".stage-" + opts.Manifest.App + "-" + releaseTag + "-" + strings.ToLower(rand.Text()[:8])
 		remoteSrc := path.Join("src", stageSrcBase)
 		rsyncMS, err = client.SyncSourceWithLinkDest(ctx, builderTarget, opts.SrcDir, remoteSrc, "../"+opts.Manifest.App)
 		if err != nil {
 			return err
 		}
+		buildSucceeded := false
 		defer func() {
+			// Only remove unpromoted staging dirs from failed builds; promoted dirs are
+			// reaped by `prune.Builder` after maxStageAge so concurrent `--link-dest`
+			// rsyncs never have their link-dest deleted mid-transfer.
+			if buildSucceeded {
+				return
+			}
 			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer cancel()
 			_, _ = client.Run(cleanCtx, builderTarget, nil, "sublet", "_build", "--cleanup-src", stageSrcBase)
@@ -178,6 +188,7 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 		if err != nil {
 			return fmt.Errorf("remote _build failed: %w", err)
 		}
+		buildSucceeded = true
 		var bres build.Result
 		if err := json.Unmarshal([]byte(strings.TrimSpace(buildOut.Stdout)), &bres); err != nil {
 			return fmt.Errorf("decode remote _build response: %w (output: %s)", err, buildOut.Stdout)
@@ -189,7 +200,7 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 		if bres.Image != wantImage {
 			return fmt.Errorf("remote _build returned unexpected image %q (expected %q)", bres.Image, wantImage)
 		}
-		if bres.StageName == "" || !strings.HasPrefix(bres.StageName, opts.Manifest.App+"-") || build.ValidateStageName(bres.StageName) != nil {
+		if !build.StageBelongsToApp(bres.StageName, opts.Manifest.App) {
 			return fmt.Errorf("remote _build returned invalid stage_name %q for app %q", bres.StageName, opts.Manifest.App)
 		}
 		image = bres.Image
@@ -296,7 +307,7 @@ func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
 
 	img := cmp.Or(cmd.Image, m.Build.Image)
 	if cmd.Stage != "" {
-		if !strings.HasPrefix(cmd.Stage, cmd.App+"-") {
+		if !build.StageBelongsToApp(cmd.Stage, cmd.App) {
 			return fmt.Errorf("staged artifact %q is not scoped to app %q", cmd.Stage, cmd.App)
 		}
 		wantPrefix := "localhost/sublet-" + cmd.App + ":"

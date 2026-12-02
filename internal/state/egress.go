@@ -190,17 +190,25 @@ func (s *Store) pruneAppDomainsAndDeadClaimsLocked(st *allocState, app string) b
 	return changed
 }
 
-func (s *Store) clearDomainsAndWriteUIDMapLocked(app string) error {
+func (s *Store) clearDomainsLocked(app string) (uint64, error) {
 	st, err := s.loadAllocStateLocked()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	s.pruneAppDomainsAndDeadClaimsLocked(&st, app)
 	st.UIDGen++
 	if err := s.saveAllocStateLocked(st); err != nil {
+		return 0, err
+	}
+	return st.UIDGen, nil
+}
+
+func (s *Store) clearDomainsAndWriteUIDMapLocked(app string) error {
+	gen, err := s.clearDomainsLocked(app)
+	if err != nil {
 		return err
 	}
-	return s.writeUIDMapLocked(st.UIDGen)
+	return s.writeUIDMapLocked(gen)
 }
 
 func (s *Store) readCurrentUIDMap() map[string]int {
@@ -259,8 +267,10 @@ func (s *Store) writeUIDMapLocked(gen uint64) error {
 			// of healthy sibling apps or of the corrupt app itself.
 			if prev, ok := prevOffsets[name]; ok && prev >= 1 {
 				offsets[name] = prev
+				fmt.Fprintf(os.Stderr, "sublet: warning: corrupt meta.toml for %q; preserving existing uidmap entry\n", name)
+			} else {
+				fmt.Fprintf(os.Stderr, "sublet: warning: corrupt meta.toml for %q; omitting from uidmap (no prior entry)\n", name)
 			}
-			fmt.Fprintf(os.Stderr, "sublet: warning: corrupt meta.toml for %q; preserving existing uidmap entry\n", name)
 			continue
 		}
 		if meta.UIDOffset >= 1 {

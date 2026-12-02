@@ -1330,17 +1330,28 @@ func TestConcurrentRollbackPreventsInversion(t *testing.T) {
 		t.Fatalf("deploy v2: %v", err)
 	}
 
-	// Barrier inside fakeRunner so both rollbacks complete pre-lock PreviousRelease() before
-	// the first rollback finishes and releases app.lock.
+	// Hold app.lock while both rollbacks complete pre-lock PreviousRelease() + ClaimDomains()
+	// so both deterministically contend on app.lock with the same preActiveID.
+	holdReady := make(chan struct{})
+	releaseLock := make(chan struct{})
+	lockDone := make(chan struct{})
+	go func() {
+		defer close(lockDone)
+		_ = eng.Store.WithAppLock("rb", func(*state.AppTx, error) error {
+			close(holdReady)
+			<-releaseLock
+			return nil
+		})
+	}()
+	<-holdReady
+
 	var (
 		wg        sync.WaitGroup
 		succeeded atomic.Int32
 		failed    atomic.Int32
 	)
-	start := make(chan struct{})
 	for range 2 {
 		wg.Go(func() {
-			<-start
 			_, err := eng.Rollback(t.Context(), "rb", "", RollbackOptions{})
 			if err == nil {
 				succeeded.Add(1)
@@ -1349,7 +1360,10 @@ func TestConcurrentRollbackPreventsInversion(t *testing.T) {
 			}
 		})
 	}
-	close(start)
+	// Give both goroutines time to pass pre-lock PreviousRelease + ClaimDomains and block on app.lock.
+	time.Sleep(80 * time.Millisecond)
+	close(releaseLock)
+	<-lockDone
 	wg.Wait()
 
 	if succeeded.Load() != 1 || failed.Load() != 1 {

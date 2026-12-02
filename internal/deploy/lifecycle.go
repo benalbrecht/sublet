@@ -125,10 +125,10 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 	}
 
 	committed = true
-	authDomains, cErr := syncAppDomainsWithRetry(ctx, e.Store, app, claimID)
+	authDomains, domChanged, cErr := syncAppDomainsWithRetry(ctx, e.Store, app, claimID)
 	if cErr != nil {
 		depErr = attachDomainCommitWarning(out, depErr, cErr)
-	} else if e.OnDomainsChanged != nil {
+	} else if e.OnDomainsChanged != nil && (domChanged || slices.Equal(authDomains, preManifest.Domains)) {
 		e.OnDomainsChanged(ctx, app, authDomains)
 	}
 	return out, depErr

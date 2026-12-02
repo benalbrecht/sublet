@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -230,10 +231,10 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 	}
 
 	committed = true
-	authDomains, cErr := syncAppDomainsWithRetry(ctx, e.Store, m.App, claimID)
+	authDomains, domChanged, cErr := syncAppDomainsWithRetry(ctx, e.Store, m.App, claimID)
 	if cErr != nil {
 		depErr = attachDomainCommitWarning(out, depErr, cErr)
-	} else if e.OnDomainsChanged != nil {
+	} else if e.OnDomainsChanged != nil && (domChanged || slices.Equal(authDomains, m.Domains)) {
 		e.OnDomainsChanged(ctx, m.App, authDomains)
 	}
 	return out, depErr
@@ -241,21 +242,21 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 
 // syncAppDomainsWithRetry retries Store.SyncAppDomains outside .alloc.lock when a
 // contending deploy/rollback/remove immediately acquires app.lock after our lock releases.
-func syncAppDomainsWithRetry(ctx context.Context, store *state.Store, app, claimID string) ([]string, error) {
+func syncAppDomainsWithRetry(ctx context.Context, store *state.Store, app, claimID string) ([]string, bool, error) {
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		doms, _, err := store.SyncAppDomains(app, claimID)
+		doms, changed, err := store.SyncAppDomains(app, claimID)
 		if err == nil || !errors.Is(err, state.ErrAppLockBusy) {
-			return doms, err
+			return doms, changed, err
 		}
 		if !time.Now().Before(deadline) {
-			return nil, err
+			return nil, false, err
 		}
 		timer := time.NewTimer(50 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, err
+			return nil, false, err
 		case <-timer.C:
 		}
 	}
@@ -754,10 +755,16 @@ func (e *Engine) rollbackPreStart(ctx context.Context, p *deployPlan) {
 }
 
 func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
+	if err := e.applyDeferredChowns(ctx, p); err != nil {
+		e.restoreDeferredChowns(ctx, p)
+		e.rollbackPreStart(ctx, p)
+		return "volumes", err
+	}
 	if !p.req.SkipReleaseHook && !p.m.Deploy.Release.IsZero() {
 		relStart := time.Now()
 		if err := e.runReleaseHook(ctx, p.m, p.meta, p.req.Image, p.volDir, p.egressSpec != nil); err != nil {
 			ev.ReleaseHookMS = time.Since(relStart).Milliseconds()
+			e.restoreDeferredChowns(ctx, p)
 			e.rollbackPreStart(ctx, p)
 			return "release_hook", err
 		}
@@ -772,6 +779,7 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 	if err := e.resetAndStart(ctx, p.sd, "restart", targetSvc); err != nil {
 		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("start %s", targetSvc), err)
 		_, _ = e.stopUnitFilesOrdered(ctx, p.sd, []string{targetWebFile}, defaultCmdTimeout)
+		e.restoreDeferredChowns(ctx, p)
 		_ = e.restoreUnitSnapshot(ctx, p)
 		return "start", wrapped
 	}
@@ -783,6 +791,7 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 	if err != nil {
 		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("healthcheck failed for %s (previous slot untouched)", targetSvc), err)
 		_, _ = e.stopUnitFilesOrdered(ctx, p.sd, []string{targetWebFile}, defaultCmdTimeout)
+		e.restoreDeferredChowns(ctx, p)
 		_ = e.restoreUnitSnapshot(ctx, p)
 		return "healthcheck", wrapped
 	}
@@ -815,12 +824,12 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 			return "drain", fmt.Errorf("stop live units before recreate: %w", err)
 		}
 		ev.DrainMS = time.Since(drainStart).Milliseconds()
+	}
 
-		// Apply deferred existing-volume ownership changes now that live writers are stopped
-		// and before deploy.release runs, so migrations and the new web container see the same UID/GID.
-		if err := e.applyDeferredChowns(ctx, p); err != nil {
-			return "volumes", e.handleRecreateFailure(ctx, tx, p, err)
-		}
+	// Apply any deferred existing-volume ownership changes now that live writers are stopped
+	// (or for priorStopped apps, after ValidateQuadlets) and before deploy.release runs.
+	if err := e.applyDeferredChowns(ctx, p); err != nil {
+		return "volumes", e.handleRecreateFailure(ctx, tx, p, err)
 	}
 
 	// Run deploy.release inside the exclusive recreate window BEFORE mutating the
@@ -880,10 +889,15 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 		return e.autoRollbackRecreate(ctx, tx, p, cause)
 
 	default:
-		// auto_rollback = false: persist StatusFailed BEFORE teardownRuntime so a crash
-		// mid-teardown cannot cause boot reconciliation to resurrect the old release.
+		// auto_rollback = false: restore any deferred volume chowns so meta.VolumeOwners stays
+		// consistent for a future `sublet rollback`, and persist StatusFailed BEFORE teardownRuntime
+		// so a crash mid-teardown cannot cause boot reconciliation to resurrect the old release.
+		e.restoreDeferredChowns(ctx, p)
 		applyErr := p.meta.Apply(state.EventRecreateFailNoRollback)
-		saveErr := tx.SaveMeta(p.meta)
+		var saveErr error
+		if applyErr == nil {
+			saveErr = tx.SaveMeta(p.meta)
+		}
 		tdErr := e.teardownRuntime(ctx, p.sd, p.m.App, true)
 		if extra := errors.Join(applyErr, saveErr, tdErr); extra != nil {
 			return fmt.Errorf("%w (auto_rollback=false teardown/state failed: %w)", cause, extra)
@@ -1363,20 +1377,33 @@ func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest
 	if volOwners == nil {
 		volOwners = map[string]string{}
 	}
-	var pendingChowns []pendingVolChown
 
-	for _, vm := range m.AllUniqueVolumes() {
+	type volPlan struct {
+		name      string
+		hostPath  string
+		uid, gid  int
+		wantOwner string
+		recorded  string
+		hasRec    bool
+		created   bool
+	}
+	vols := m.AllUniqueVolumes()
+	plans := make([]volPlan, 0, len(vols))
+
+	// Pass 1: validate every volume BEFORE mutating any filesystem ownership so a late
+	// validation failure never partially mutates earlier volumes.
+	for _, vm := range vols {
 		hostPath, created, err := tx.EnsureVolumeDir(vm.Name)
 		if err != nil {
 			return nil, nil, err
 		}
 		uid, gid, known := e.resolveVolumeOwner(ctx, vm, req, addonVolImage, inspectedAddons)
 		wantOwner := fmt.Sprintf("%d:%d", uid, gid)
+		recorded, hasRec := meta.VolumeOwners[vm.Name]
 
-		recorded, hasRecorded := meta.VolumeOwners[vm.Name]
-		if !created && vm.UID == nil && vm.GID == nil {
-			if hasRecorded {
-				if known && recorded != wantOwner {
+		if !created && hasRec && recorded != wantOwner {
+			if vm.UID == nil && vm.GID == nil {
+				if known {
 					return nil, nil, fmt.Errorf(
 						"volume %q was provisioned for container uid:gid %s, but current image uses %s; add `%s:%s:uid=%d,gid=%d` in sublet.toml to re-chown",
 						vm.Name, recorded, wantOwner, vm.Name, vm.Target, uid, gid,
@@ -1384,38 +1411,44 @@ func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest
 				}
 				continue
 			}
-			// Volume dir exists on disk without a committed VolumeOwners entry (e.g. an
-			// earlier deploy #1 failed before SaveMeta): fall through to ChownVolume so
-			// ownership matches the current image before recording wantOwner.
-		}
-
-		// Explicit uid/gid change on an existing committed volume while a prior slot is live:
-		// never mutate permissions underneath a running blue-green container; defer to recreate's
-		// exclusive window (after stopUnitFilesOrdered, before deploy.release).
-		if !created && hasRecorded && recorded != wantOwner && prior == priorRunning {
-			if strat == manifest.StrategyBlueGreen {
+			if prior == priorRunning && strat == manifest.StrategyBlueGreen {
 				return nil, nil, fmt.Errorf(
 					"volume %q ownership change (%s -> %s) cannot run during blue-green deploy while previous slot is live; use strategy = \"recreate\" or run `sublet stop %s` first",
 					vm.Name, recorded, wantOwner, m.App,
 				)
 			}
-			oldUID, oldGID, hasOld := parseUIDGIDPair(recorded)
+		}
+		plans = append(plans, volPlan{
+			name: vm.Name, hostPath: hostPath, uid: uid, gid: gid,
+			wantOwner: wantOwner, recorded: recorded, hasRec: hasRec, created: created,
+		})
+	}
+
+	// Pass 2: skip unchanged committed volumes, defer existing-volume re-chowns until
+	// live writers are stopped (or ValidateQuadlets passes for priorStopped), and immediately
+	// chown newly created or previously uncommitted volumes.
+	var pendingChowns []pendingVolChown
+	for _, vp := range plans {
+		if !vp.created && vp.hasRec {
+			if vp.recorded == vp.wantOwner {
+				continue
+			}
+			oldUID, oldGID, hasOld := parseUIDGIDPair(vp.recorded)
 			pendingChowns = append(pendingChowns, pendingVolChown{
-				hostPath: hostPath,
-				newUID:   uid,
-				newGID:   gid,
+				hostPath: vp.hostPath,
+				newUID:   vp.uid,
+				newGID:   vp.gid,
 				oldUID:   oldUID,
 				oldGID:   oldGID,
 				hasOld:   hasOld,
 			})
-			volOwners[vm.Name] = wantOwner
+			volOwners[vp.name] = vp.wantOwner
 			continue
 		}
-
-		if err := e.Backend.ChownVolume(ctx, hostPath, uid, gid, meta.UIDOffset); err != nil {
+		if err := e.Backend.ChownVolume(ctx, vp.hostPath, vp.uid, vp.gid, meta.UIDOffset); err != nil {
 			return nil, nil, err
 		}
-		volOwners[vm.Name] = wantOwner
+		volOwners[vp.name] = vp.wantOwner
 	}
 	return volOwners, pendingChowns, nil
 }
@@ -1444,11 +1477,12 @@ func parseUIDGIDPair(raw string) (uid, gid int, ok bool) {
 	if !found {
 		return 0, 0, false
 	}
-	var u, g int
-	if _, err := fmt.Sscanf(uStr, "%d", &u); err != nil {
+	u, err := strconv.Atoi(uStr)
+	if err != nil {
 		return 0, 0, false
 	}
-	if _, err := fmt.Sscanf(gStr, "%d", &g); err != nil {
+	g, err := strconv.Atoi(gStr)
+	if err != nil {
 		return 0, 0, false
 	}
 	return u, g, true

@@ -116,6 +116,20 @@ func (s *Store) AppLogDir(app string) (string, error) {
 	return filepath.Join(s.dir, "apps", app), nil
 }
 
+// AppLogDirExists reports whether apps/<app> exists inside the telemetry *os.Root.
+func (s *Store) AppLogDirExists(app string) (bool, error) {
+	if err := validate.AppName(app); err != nil {
+		return false, err
+	}
+	if _, err := s.root.Stat(filepath.Join("apps", app)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // RemoveApp deletes an app's telemetry log directory (apps/<app>) strictly inside *os.Root.
 func (s *Store) RemoveApp(app string) error {
 	if err := validate.AppName(app); err != nil {

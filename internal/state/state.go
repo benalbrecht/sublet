@@ -700,9 +700,24 @@ func (s *Store) ListApps() ([]*Meta, error) {
 	return out, nil
 }
 
+// AppDirExists reports whether apps/<app> exists on disk, strictly inside *os.Root.
+func (s *Store) AppDirExists(app string) (bool, error) {
+	if err := validate.AppName(app); err != nil {
+		return false, err
+	}
+	if _, err := s.root.Stat(filepath.Join("apps", app)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // FinalizePurge completes a two-phase purge after slow unit/volume teardown has finished
 // outside .alloc.lock. It acquires .alloc.lock then app.lock (strict lock order), verifies
-// the app is in StatusPurging, deletes apps/<app>, clears app's domains and pending claims,
+// no Traefik route remains and the app is in StatusPurging, clears .alloc.state domains
+// BEFORE deleting apps/<app> (so a crash mid-RemoveAll can never leave wedged domains),
 // and bumps/writes uidmap.json.
 func (s *Store) FinalizePurge(app string) error {
 	if err := validate.AppName(app); err != nil {
@@ -731,11 +746,28 @@ func (s *Store) FinalizePurge(app string) error {
 	if meta.EffectiveStatus() != StatusPurging {
 		return fmt.Errorf("%w: cannot finalize purge for %q: status is %q", ErrNotPurging, app, meta.EffectiveStatus())
 	}
+	return s.finalizePurgingAppLocked(app)
+}
+
+func (s *Store) finalizePurgingAppLocked(app string) error {
+	_, routeExists, routeErr := s.readRouteDomains(app)
+	if routeErr != nil {
+		return fmt.Errorf("read route before finalizing purge for %q: %w", app, routeErr)
+	}
+	if routeExists {
+		return fmt.Errorf("cannot finalize purge for %q: traefik route is still present", app)
+	}
+	// Clear .alloc.state domains BEFORE RemoveAll("apps/<app>") so a SIGKILL mid-RemoveAll
+	// can never leave meta.toml deleted with domains still wedged in .alloc.state.
+	gen, err := s.clearDomainsLocked(app)
+	if err != nil {
+		return fmt.Errorf("clear domains before purging %q: %w", app, err)
+	}
 	if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
 		return fmt.Errorf("purge app %q: %w", app, err)
 	}
-	if err := s.clearDomainsAndWriteUIDMapLocked(app); err != nil {
-		return fmt.Errorf("update state after purging %q: %w", app, err)
+	if err := s.writeUIDMapLocked(gen); err != nil {
+		return fmt.Errorf("update uidmap after purging %q: %w", app, err)
 	}
 	return nil
 }
@@ -795,11 +827,8 @@ func (s *Store) FinalizeOrRecoverPurge(app string) (bool, error) {
 		if meta.EffectiveStatus() != StatusPurging {
 			return false, fmt.Errorf("%w: cannot finalize purge for %q: status is %q", ErrNotPurging, app, meta.EffectiveStatus())
 		}
-		if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
-			return false, fmt.Errorf("purge app %q: %w", app, err)
-		}
-		if err := s.clearDomainsAndWriteUIDMapLocked(app); err != nil {
-			return false, fmt.Errorf("update state after purging %q: %w", app, err)
+		if err := s.finalizePurgingAppLocked(app); err != nil {
+			return false, err
 		}
 		return true, nil
 	}

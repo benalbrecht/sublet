@@ -200,6 +200,29 @@ func (m *Manager) List(meta *state.Meta) []Metadata {
 	return out
 }
 
+// HasAppSecrets reports whether Podman currently holds any secret belonging to app (<app>_*).
+func (m *Manager) HasAppSecrets(ctx context.Context, app string) (bool, error) {
+	if err := validate.AppName(app); err != nil {
+		return false, err
+	}
+	env := m.backend.Systemd().Env
+	res, err := m.runner.Run(ctx, backend.Cmd{
+		Name: "podman",
+		Args: []string{"secret", "ls", "--format", "{{.Name}}"},
+		Env:  env,
+	})
+	if err != nil {
+		return false, err
+	}
+	prefix := app + "_"
+	for line := range strings.SplitSeq(res.Stdout, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // PruneUnused deletes any podman secret belonging to meta.App that is not referenced
 // in meta.ActiveSecrets or extraKeep (e.g. secret versions still referenced by on-disk
 // Quadlet units between `sublet secret set` and the next `sublet deploy`).

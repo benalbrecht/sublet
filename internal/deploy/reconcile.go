@@ -112,8 +112,8 @@ func (e *Engine) quiescePrestartUnits(ctx context.Context, sd backend.SystemdTar
 		return err
 	}
 	changed := false
+	e.disableTimerUnitFiles(ctx, sd, names)
 	if deleteUnits {
-		e.disableTimerUnitFiles(ctx, sd, names)
 		removed, sErr := quadlet.SyncTargetUnits(sd, app, map[string]string{}, nil)
 		if sErr != nil {
 			return fmt.Errorf("remove units for %q: %w", app, sErr)
@@ -204,6 +204,7 @@ func (e *Engine) ReconcileConverge(ctx context.Context) error {
 		ready = append(ready, app)
 	}
 	if len(ready) == 0 {
+		e.sweepOrphanAppNetworks(ctx)
 		return errors.Join(errs...)
 	}
 
@@ -282,8 +283,14 @@ func (e *Engine) appNeedsNetworkLocked(tx *state.AppTx, metaErr error) bool {
 		return !errors.Is(metaErr, os.ErrNotExist)
 	}
 	st := tx.Meta().EffectiveStatus()
-	if st == state.StatusUndeployed || st == state.StatusPurging || st == state.StatusFailed {
+	if st == state.StatusUndeployed || st == state.StatusPurging {
 		return false
+	}
+	if st == state.StatusFailed {
+		// Preserve network while StatusFailed still retains its .network unit on disk;
+		// sweep if teardownRuntime already deleted the units.
+		_, err := quadlet.ReadTargetUnit(e.Backend.Systemd(), quadlet.NetworkUnitFile(tx.Meta().App))
+		return err == nil
 	}
 	plan, err := e.loadCommittedRenderPlan(tx)
 	if err != nil {

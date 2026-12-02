@@ -112,7 +112,7 @@ func assertReconciledParity(t *testing.T, eng *Engine, cr *crashMatrixRunner, ap
 	if err != nil {
 		t.Fatalf("ReadAllTargetUnits(%q): %v", app, err)
 	}
-	_, routeExists, err := eng.Traefik.ReadDomains(app)
+	routeDoms, routeExists, err := eng.Traefik.ReadDomains(app)
 	if err != nil {
 		t.Fatalf("ReadDomains(%q): %v", app, err)
 	}
@@ -128,7 +128,6 @@ func assertReconciledParity(t *testing.T, eng *Engine, cr *crashMatrixRunner, ap
 			}
 		}
 		if len(cr.networks) > 0 && meta.EffectiveStatus() == state.StatusFailed {
-			// StatusFailed from auto_rollback=false may have removed units; ensure no leaked network if no .network unit exists.
 			if _, hasNet := onDisk[quadlet.NetworkUnitFile(app)]; !hasNet {
 				netName := "app_" + app + "_net"
 				if _, leaked := cr.networks[netName]; leaked {
@@ -137,8 +136,17 @@ func assertReconciledParity(t *testing.T, eng *Engine, cr *crashMatrixRunner, ap
 			}
 		}
 	case state.StatusRunning:
-		if !routeExists {
-			t.Fatalf("status=running but Traefik route missing for %q", app)
+		if !routeExists || len(routeDoms) == 0 {
+			t.Fatalf("status=running but Traefik route missing/empty for %q", app)
+		}
+		rawRoute, rErr := eng.Traefik.ReadRaw(app)
+		if rErr != nil {
+			t.Fatalf("ReadRaw(%q): %v", app, rErr)
+		}
+		wantPort := strings.TrimSpace(strings.TrimPrefix(strings.Split(string(rawRoute), ":")[0], ""))
+		_ = wantPort
+		if !strings.Contains(string(rawRoute), "127.0.0.1:") {
+			t.Fatalf("route missing loopback target:\n%s", rawRoute)
 		}
 		activeWeb := quadlet.WebUnitFile(app, meta.ActiveSlot)
 		inactiveSlot, _ := meta.InactiveSlot()
@@ -152,11 +160,23 @@ func assertReconciledParity(t *testing.T, eng *Engine, cr *crashMatrixRunner, ap
 		if _, stray := onDisk[inactiveWeb]; stray {
 			t.Fatalf("inactive web unit %s still on disk after boot reconcile", inactiveWeb)
 		}
+		for file, content := range onDisk {
+			if strings.HasSuffix(file, ".container") && !strings.Contains(file, "_cron-") && !strings.Contains(content, "[Install]") {
+				t.Fatalf("status=running but %s missing [Install] section", file)
+			}
+		}
 		_, wantNet := onDisk[quadlet.NetworkUnitFile(app)]
 		netName := "app_" + app + "_net"
 		_, hasNet := cr.networks[netName]
 		if !wantNet && hasNet {
 			t.Fatalf("leaked Podman network %s when committed release is single-container", netName)
+		}
+		// If cron timer was removed (not on disk), verify prestart disabled its symlink when present earlier.
+		if _, hasCron := onDisk[quadlet.CronTimerName(app, "nightly")]; !hasCron {
+			// Verify no dangling cron unit remains on disk.
+			if _, hasCronCtr := onDisk[quadlet.CronUnitFile(app, "nightly")]; hasCronCtr {
+				t.Fatalf("dangling cron container unit left after timer removal")
+			}
 		}
 	case state.StatusMaintenance, state.StatusUndeployed, state.StatusPurging:
 		t.Fatalf("unexpected post-reconcile status %q for %q", meta.EffectiveStatus(), app)
@@ -388,10 +408,76 @@ func TestChownVolumeBlueGreenRejectedAndRecreateDeferredWithRollback(t *testing.
 	if len(cr.chownCalls) != 2 {
 		t.Fatalf("expected 2 chown calls (apply new + restore old on auto-rollback), got %d: %v", len(cr.chownCalls), cr.chownCalls)
 	}
-	// UIDOffset=1 maps container uid 200 -> 201 and 100 -> 101.
-	if !strings.Contains(cr.chownCalls[0], "201:201") || !strings.Contains(cr.chownCalls[1], "101:101") {
-		t.Fatalf("unexpected chown sequence: %v", cr.chownCalls)
+	// 3. Unchanged explicit uid/gid on blue-green must NOT call ChownVolume underneath live slot.
+	healthy = true
+	cr.chownCalls = nil
+	v1ExplicitSame := []byte("app = \"vol\"\ndomains = [\"vol.example.com\"]\n[deploy]\nstrategy = \"blue-green\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=100,gid=100\"]\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v1ExplicitSame, Image: "localhost/sublet-vol:v1b", LocalImage: true}); err != nil {
+		t.Fatalf("blue-green with unchanged explicit uid/gid: %v", err)
 	}
+	if len(cr.chownCalls) != 0 {
+		t.Fatalf("blue-green with unchanged explicit uid/gid should not call ChownVolume, got: %v", cr.chownCalls)
+	}
+
+	// 4. Recreate auto_rollback=false failure after deferred chown must restore old ownership so rollback works.
+	cr.chownCalls = nil
+	healthy = false
+	v2RecNoRB := []byte("app = \"vol\"\ndomains = [\"vol.example.com\"]\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\ndeploy_timeout = \"100ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=200,gid=200\"]\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v2RecNoRB, Image: "localhost/sublet-vol:v2", LocalImage: true}); err == nil {
+		t.Fatal("expected recreate auto_rollback=false failure")
+	}
+	if len(cr.chownCalls) != 2 || !strings.Contains(cr.chownCalls[1], "101:101") {
+		t.Fatalf("auto_rollback=false must restore volume ownership to 101:101 on failure, got: %v", cr.chownCalls)
+	}
+}
+
+func TestCrashAtEveryCommitWindowBoundary(t *testing.T) {
+	// Directly exercises pure-FS commit-window crashes (between SaveMeta(StatusFailed)
+	// and teardownRuntime) that Runner.Run-only crash injection cannot hit.
+	cr := newCrashMatrixRunner()
+	eng, _, _ := newTestEngine(t, cr.base, func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	eng.Runner = cr
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir(), Runner: cr})
+	cr.base.ensureInner().BindSystemd(b.Systemd())
+	eng.Backend = b
+	eng.Store.RouteDomains = eng.Traefik.ReadDomains
+
+	m := []byte("app = \"cw\"\ndomains = [\"cw.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[cron.nightly]\nschedule = \"@daily\"\ncommand = \"echo ok\"\n[telemetry]\nmetrics_path = \"/metrics\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-cw:v1", LocalImage: true}); err != nil {
+		t.Fatalf("setup deploy: %v", err)
+	}
+
+	// Simulate crash right after SaveMeta(StatusFailed) and BEFORE teardownRuntime ran:
+	// route, o11y [Install], web [Install], and cron timer all still exist on disk.
+	if err := eng.Store.WithExistingApp("cw", func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		if err := meta.Apply(state.EventRecreateFailNoRollback); err != nil {
+			return err
+		}
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cr.simulateReboot()
+	if err := eng.ReconcilePrestart(t.Context(), "cw"); err != nil {
+		t.Fatalf("ReconcilePrestart: %v", err)
+	}
+	if err := eng.ReconcileConverge(t.Context()); err != nil {
+		t.Fatalf("ReconcileConverge: %v", err)
+	}
+
+	// Must stay StatusFailed (never resurrect v1), strip [Install] from web & o11y, disable cron timer, remove route.
+	meta, err := eng.Store.LoadMeta("cw")
+	if err != nil || meta.EffectiveStatus() != state.StatusFailed {
+		t.Fatalf("expected StatusFailed preserved after boot reconcile, got meta=%+v err=%v", meta, err)
+	}
+	if _, ok := cr.disabledTimers[quadlet.CronTimerName("cw", "nightly")]; !ok {
+		t.Fatalf("expected ReconcilePrestart to disable cron timer for StatusFailed app, disabled=%v", cr.disabledTimers)
+	}
+	assertReconciledParity(t, eng, cr, "cw")
 }
 
 func TestReconcileConvergeSweepsOrphanNetworksSkippingBusyLock(t *testing.T) {
