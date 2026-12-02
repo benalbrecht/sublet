@@ -171,6 +171,7 @@ type Backend interface {
 	RemoveNetwork(ctx context.Context, app string) error
 	HealNetworkDNS(ctx context.Context) error
 	DisplacedAppUnits(ctx context.Context, app string) ([]string, error)
+	NetNSRejoinStatus() (hasLiveNetNS bool, refCount int)
 	NetworkDirectives(app string, multiContainer bool) []string
 	OneOffRunCmd(spec OneOffRunSpec) Cmd
 	ExecContainerCmd(unitBase string, interactive bool, cmdArgs []string) Cmd
