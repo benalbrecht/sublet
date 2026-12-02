@@ -383,7 +383,8 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 				if liveRoles[i] == "cron" {
 					cat = "cron_timer_inactive"
 				}
-				e.recordFailure(batch, cat, "app %s declared %s unit %s is %q, want active", app, liveRoles[i], u, got)
+				diag := e.describeInactiveUnit(ctx, u)
+				e.recordFailure(batch, cat, "app %s declared %s unit %s is %q, want active%s", app, liveRoles[i], u, got, diag)
 			}
 		}
 	}
@@ -1018,4 +1019,27 @@ func (e *soakEnv) checkStatsHealth(ctx context.Context, batch int) {
 			}
 		}
 	}
+}
+
+// describeInactiveUnit captures systemd SubState/Result/ExecMainStatus and the last few
+// journal lines for an inactive/activating worker or timer unit so soak failures distinguish
+// `activating (start-pre)` from `activating (auto-restart)` crash loops.
+func (e *soakEnv) describeInactiveUnit(ctx context.Context, unit string) string {
+	dCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	script := fmt.Sprintf(
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; `+
+			`systemctl --user show -p ActiveState,SubState,Result,ExecMainCode,ExecMainStatus %q 2>/dev/null | tr '\n' ' '; `+
+			`echo ""; journalctl --user -u %q -n 8 --no-pager -o cat 2>/dev/null || true`,
+		unit, unit,
+	)
+	out, _, _ := e.runAs(dCtx, "sublet-runtime", "", "bash", "-c", script)
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) > 600 {
+		trimmed = trimmed[:600] + "..."
+	}
+	return " (" + strings.ReplaceAll(trimmed, "\n", " | ") + ")"
 }
