@@ -16,7 +16,7 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| [`REL-013`](#rel-013--_rejoin-net-restarts-live-sibling-web-slot-during-blue-green-deploy) | `verifying` | `cmd` | `_rejoin-net` restarts live sibling web slot during blue-green deploy | `8106bae` | pending |
+| [`REL-013`](#rel-013--_rejoin-net-restarts-live-sibling-web-slot-during-blue-green-deploy) | `verifying` | `cmd` | `_rejoin-net` restarts live sibling web slot during blue-green deploy | `8106bae` | `aade7a9` |
 | [`REL-012`](#rel-012--o11y-uds-otlp-503--so_peercred-subuid-resolution-mismatch) | `verifying` | `o11y/stats/soak` | O11y UDS OTLP 503 & `SO_PEERCRED` subuid resolution mismatch | `0c98219` | `0c98219`, `e79280a` |
 | [`REL-011`](#rel-011--rapid-sublet-nftablesservice-restarts-hit-systemd-start-limit) | `verifying` | `packaging/soak` | Rapid `sublet-nftables.service` restarts hit systemd start-limit | `5c73e5e` | `3a9088d` |
 | [`REL-010`](#rel-010--crash-mid-rm---purge-data-leaves-unrecoverable-missing-metatoml) | `verifying` | `state/deploy` | Crash mid-`rm --purge-data` leaves unrecoverable missing `meta.toml` | `5c73e5e` | `3a9088d` |
@@ -65,7 +65,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ### Rootless Podman Networking, NetNS & `aardvark-dns`
 
 #### `REL-013` — `_rejoin-net` restarts live sibling web slot during blue-green deploy
-- **Status:** `verifying` (fix staged locally) · **Subsystem:** `cmd`
+- **Status:** `verifying` (rolled on `aade7a9`) · **Subsystem:** `cmd`
 - **Symptoms:** `http_5xx` (1x), `http_slow_status` (1x), `availability_window_violation` (3x covering `http_5xx`, `http_slow_status`, and `swap_ws_err`) during a healthy blue-green deploy on a live app.
   - `unexpected HTTP 502 on live blue-green app soak-a`
   - `in-flight slow GET /slow?ms=1500 on live app soak-a returned status=502 body="Bad Gateway"`

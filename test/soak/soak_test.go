@@ -1353,8 +1353,9 @@ func TestSoakChaosDuration(t *testing.T) {
 			env.metrics.Removes.Add(1)
 			env.logAction("teardown: rm --purge-data %s", app)
 			if _, stderr, err := env.runAs(t.Context(), "sublet-runtime", "", env.subletBin, "rm", "--purge-data", app); err != nil {
-				// Non-existent app is fine if never deployed in this batch.
-				if !strings.Contains(strings.ToLower(stderr), "no such file") && !strings.Contains(strings.ToLower(stderr), "not exist") {
+				// Non-existent app is fine if never deployed in this batch or already purged by a nemesis.
+				lowErr := strings.ToLower(stderr)
+				if !strings.Contains(lowErr, "no such file") && !strings.Contains(lowErr, "not exist") && !strings.Contains(lowErr, "not found") {
 					env.recordFailure(batch, "rm_err", "rm --purge-data %s failed: %v (%s)", app, err, stderr)
 				}
 			}
