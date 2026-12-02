@@ -553,3 +553,93 @@ command = "./nightly"
 		t.Fatal("expected web removed from UnitDir")
 	}
 }
+
+func TestRenderO11ySidecarAndUnitParsing(t *testing.T) {
+	u, ok := ParseUnitFile("app_obs_o11y.container")
+	if !ok || u.App != "obs" || u.Role != "o11y" || u.Ext != ".container" {
+		t.Fatalf("ParseUnitFile(o11y.container) = (%+v, %v)", u, ok)
+	}
+	if unitName, isTimer, ok := SystemdUnitFromFile("app_obs_o11y.container"); !ok || isTimer || unitName != "app_obs_o11y.service" {
+		t.Fatalf("SystemdUnitFromFile(o11y) = (%q, %v, %v)", unitName, isTimer, ok)
+	}
+
+	m, err := manifest.Parse([]byte(`
+app = "obs"
+domains = ["obs.example.com"]
+[env]
+OTEL_SERVICE_NAME = "custom-name"
+[web]
+port = 8080
+[telemetry]
+otlp = true
+metrics_path = "/metrics"
+metrics_interval = "20s"
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+	meta := &state.Meta{App: "obs", ID: 1, UIDOffset: 100000, PortA: 18002, PortB: 18003, ActiveSlot: state.SlotBlue}
+	units, err := RenderApp(RenderOptions{
+		Manifest:      m,
+		Meta:          meta,
+		Backend:       b,
+		Image:         "localhost/sublet-obs:v1",
+		LocalImage:    true,
+		Slot:          state.SlotBlue,
+		HostPort:      18002,
+		O11ySocketDir: "/run/sublet-o11y",
+	})
+	if err != nil {
+		t.Fatalf("RenderApp: %v", err)
+	}
+
+	o11yUnit := units[O11yUnitFile("obs")]
+	if o11yUnit == "" {
+		t.Fatalf("missing %s in rendered units", O11yUnitFile("obs"))
+	}
+	for _, want := range []string{
+		"ReadOnly=true",
+		"DropCapability=ALL",
+		"NetworkAlias=otel",
+		"Volume=/run/sublet-o11y:/run/sublet-o11y:rw",
+		`"_o11y-sidecar"`,
+		`"--scrape-url","http://web:8080/metrics"`,
+		`"--scrape-interval","20s"`,
+		"MemoryMax=64M",
+		"CPUQuota=25%",
+	} {
+		if !strings.Contains(o11yUnit, want) {
+			t.Errorf("o11y unit missing %q:\n%s", want, o11yUnit)
+		}
+	}
+	if strings.Contains(o11yUnit, "AddCapability=") {
+		t.Errorf("o11y unit should not add any Linux capabilities:\n%s", o11yUnit)
+	}
+
+	webUnit := units[WebUnitFile("obs", state.SlotBlue)]
+	for _, want := range []string{
+		"Wants=app_obs_o11y.service",
+		"NetworkAlias=web",
+		"Environment=OTEL_EXPORTER_OTLP_ENDPOINT=http://otel:4318",
+		"Environment=OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
+		"Environment=OTEL_SERVICE_NAME=custom-name",
+	} {
+		if !strings.Contains(webUnit, want) {
+			t.Errorf("web unit missing %q:\n%s", want, webUnit)
+		}
+	}
+
+	// Verify egress alias "otel" conflict is rejected when telemetry is enabled.
+	if _, err := RenderApp(RenderOptions{
+		Manifest:   m,
+		Meta:       meta,
+		Backend:    b,
+		Image:      "localhost/sublet-obs:v1",
+		Slot:       state.SlotBlue,
+		HostPort:   18002,
+		EgressSpec: &egress.AppSidecarSpec{Aliases: []string{"otel"}, Routes: []egress.SidecarRoute{{Port: 443, SocketRelPath: "sni/sni.sock"}}},
+	}); err == nil {
+		t.Fatal("expected egress alias 'otel' conflict with telemetry sidecar")
+	}
+}

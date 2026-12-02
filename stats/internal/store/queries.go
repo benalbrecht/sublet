@@ -40,6 +40,8 @@ type Summary struct {
 	P95MS          float64 `json:"p95_ms"`
 	P99MS          float64 `json:"p99_ms"`
 	DeployCount    int64   `json:"deploy_count"`
+	OTLPSpans      int64   `json:"otlp_spans,omitzero"`
+	AppMetrics     int64   `json:"app_metrics,omitzero"`
 }
 
 // TimeBucket represents one time slice for SVG charts.
@@ -173,6 +175,12 @@ func (s *Store) QueryDashboard(ctx context.Context, f Filter, now time.Time) (*D
 		return nil, err
 	}
 	summary.DeployCount = totalDeploys
+	if spansSrc, err := s.tableSource(ctx, "otlp_spans", since, now); err == nil {
+		_ = s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT count(*) FROM %s WHERE %s`, spansSrc, unfilteredWhere), unfilteredArgs...).Scan(&summary.OTLPSpans)
+	}
+	if metricsSrc, err := s.tableSource(ctx, "app_metrics", since, now); err == nil {
+		_ = s.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT count(*) FROM %s WHERE %s`, metricsSrc, unfilteredWhere), unfilteredArgs...).Scan(&summary.AppMetrics)
+	}
 
 	appStats, err := s.queryAppStats(ctx, knownApps, f.App, httpSrc, httpWhere, httpArgs, cgroupSrc, since, now)
 	if err != nil {

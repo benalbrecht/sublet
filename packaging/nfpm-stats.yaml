@@ -24,6 +24,10 @@ contents:
     dst: /usr/lib/systemd/system/sublet-stats.service
     file_info:
       mode: 0644
+  - src: ./packaging/tmpfiles.d/sublet-stats.conf
+    dst: /usr/lib/tmpfiles.d/sublet-stats.conf
+    file_info:
+      mode: 0644
   - src: ./packaging/stats/default.env
     dst: /etc/default/sublet-stats
     type: config|noreplace

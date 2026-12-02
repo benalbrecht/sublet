@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -65,6 +64,8 @@ func ParseUnitFile(filename string) (UnitMeta, bool) {
 		return UnitMeta{App: app, Role: "net", Ext: ext}, true
 	case tail == "egress" && (ext == ".container" || ext == ".service"):
 		return UnitMeta{App: app, Role: "egress", Ext: ext}, true
+	case tail == "o11y" && (ext == ".container" || ext == ".service"):
+		return UnitMeta{App: app, Role: "o11y", Ext: ext}, true
 	default:
 		return parseNamedUnitRole(app, tail, ext)
 	}
@@ -143,6 +144,7 @@ type RenderOptions struct {
 	EgressSocketDir  string                 // optional override for host UDS directory (defaults to egress.DefaultSocketDir)
 	EgressRootfsDir  string                 // optional override for sidecar empty rootfs (defaults to egress.DefaultRootfsDir)
 	EgressSubletBin  string                 // optional override for static sublet binary (defaults to egress.DefaultSubletBin)
+	O11ySocketDir    string                 // optional override for host O11y UDS directory (defaults to o11y.DefaultSocketDir)
 	OmitWebAutostart bool                   // omits [Install] WantedBy=default.target on the rendered web unit (for blue/green candidate staging)
 }
 
@@ -151,8 +153,17 @@ func (o RenderOptions) HasEgress() bool {
 	return o.EgressSpec != nil && len(o.EgressSpec.Routes) > 0
 }
 
-// EgressLogFile is the deterministic k8s-file log filename for an app's egress sidecar.
-const EgressLogFile = "egress.log"
+// HasO11y reports whether RenderOptions includes the managed O11y sidecar.
+func (o RenderOptions) HasO11y() bool {
+	return o.Manifest != nil && o.Manifest.HasTelemetry()
+}
+
+const (
+	// EgressLogFile is the deterministic k8s-file log filename for an app's egress sidecar.
+	EgressLogFile = "egress.log"
+	// O11yLogFile is the deterministic k8s-file log filename for an app's O11y sidecar.
+	O11yLogFile = "o11y.log"
+)
 
 // LogFiles returns all deterministic k8s-file log filenames rendered for m and slot.
 func LogFiles(m *manifest.Manifest, slot state.Slot) []string {
@@ -178,6 +189,12 @@ func EgressUnitFile(app string) string { return fmt.Sprintf("app_%s_egress.conta
 
 // EgressServiceName returns the generated systemd service name for an app's egress sidecar.
 func EgressServiceName(app string) string { return fmt.Sprintf("app_%s_egress.service", app) }
+
+// O11yUnitFile returns the Quadlet filename for an app's O11y sidecar container.
+func O11yUnitFile(app string) string { return fmt.Sprintf("app_%s_o11y.container", app) }
+
+// O11yServiceName returns the generated systemd service name for an app's O11y sidecar.
+func O11yServiceName(app string) string { return fmt.Sprintf("app_%s_o11y.service", app) }
 
 // WebUnitFile returns the Quadlet filename for a web slot.
 func WebUnitFile(app string, slot state.Slot) string {
@@ -243,6 +260,14 @@ func RenderCandidate(opts RenderOptions) (map[string]string, error) {
 			return nil, err
 		}
 		units[EgressUnitFile(m.App)] = stampUnitHash(egUnit)
+	}
+
+	if opts.HasO11y() {
+		o11yUnit, err := renderO11y(opts, uidMap, netLines)
+		if err != nil {
+			return nil, err
+		}
+		units[O11yUnitFile(m.App)] = stampUnitHash(o11yUnit)
 	}
 
 	for _, name := range addonNames {
@@ -373,6 +398,9 @@ func validateRenderOptions(opts RenderOptions) error {
 		for _, alias := range opts.EgressSpec.Aliases {
 			if _, conflict := opts.Manifest.Addons[alias]; conflict {
 				return fmt.Errorf("egress alias %q conflicts with addon %q in app %q", alias, alias, opts.Manifest.App)
+			}
+			if opts.HasO11y() && alias == manifest.O11yNetworkAlias {
+				return fmt.Errorf("egress alias %q conflicts with reserved telemetry sidecar alias in app %q", alias, opts.Manifest.App)
 			}
 		}
 	}
@@ -516,64 +544,25 @@ func renderNetwork(app string) string {
 	return out
 }
 
-func renderEgress(opts RenderOptions, uidMap string, netLines []string) (string, error) {
+func appEnvWithTelemetry(opts RenderOptions) map[string]string {
 	m := opts.Manifest
-	spec := opts.EgressSpec
-	sockDir := cmp.Or(opts.EgressSocketDir, egress.DefaultSocketDir)
-	rootfsDir := cmp.Or(opts.EgressRootfsDir, egress.DefaultRootfsDir)
-	subletBin := cmp.Or(opts.EgressSubletBin, egress.DefaultSubletBin)
-
-	argv := make([]string, 0, 2+len(spec.Routes)*2)
-	argv = append(argv, "/sublet", "_egress-sidecar")
-	for _, r := range spec.Routes {
-		argv = append(argv, "--route", fmt.Sprintf("%d=%s", r.Port, path.Join(egress.ContainerSocketDir, r.SocketRelPath)))
+	if !opts.HasO11y() {
+		return m.Env
 	}
-	epRaw, err := json.Marshal(argv)
-	if err != nil {
-		return "", fmt.Errorf("encode egress entrypoint: %w", err)
+	env := maps.Clone(m.Env)
+	if env == nil {
+		env = make(map[string]string, 3)
 	}
-
-	var w systemdWriter
-	w.section("Unit")
-	w.kv("Description", fmt.Sprintf("Sublet egress sidecar (%s)", m.App))
-	w.kv("Requires", appBootDeps(m.App))
-	w.kv("After", "network-online.target "+appBootDeps(m.App))
-
-	w.section("Container")
-	w.kv("Rootfs", rootfsDir)
-	w.kv("ReadOnly", "true")
-	w.kv("NoNewPrivileges", "true")
-	w.kv("DropCapability", "ALL")
-	w.kv("AddCapability", "NET_BIND_SERVICE")
-	w.kv("UIDMap", uidMap)
-	w.kv("GIDMap", uidMap)
-	for _, nl := range netLines {
-		w.raw(nl)
+	if _, ok := env["OTEL_EXPORTER_OTLP_ENDPOINT"]; !ok {
+		env["OTEL_EXPORTER_OTLP_ENDPOINT"] = fmt.Sprintf("http://%s:4318", manifest.O11yNetworkAlias)
 	}
-	for _, alias := range spec.Aliases {
-		w.kv("NetworkAlias", alias)
+	if _, ok := env["OTEL_EXPORTER_OTLP_PROTOCOL"]; !ok {
+		env["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf"
 	}
-	w.kv("Volume", subletBin+":/sublet:ro")
-	for _, dir := range spec.SocketDirs {
-		w.kv("Volume", fmt.Sprintf("%s:%s:rw", filepath.Join(sockDir, dir), path.Join(egress.ContainerSocketDir, dir)))
+	if _, ok := env["OTEL_SERVICE_NAME"]; !ok {
+		env["OTEL_SERVICE_NAME"] = m.App
 	}
-	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, EgressLogFile)
-	w.kv("Entrypoint", string(epRaw))
-
-	w.section("Service")
-	writeBridgeDNSStartupHooks(&w, m.App, true)
-	w.kv("Restart", "always")
-	w.kv("RestartSec", "1s")
-	w.kv("SuccessExitStatus", "143")
-	if opts.LogDir != "" {
-		w.kv("UMask", "0027")
-	}
-	w.kvNoSpecifier("MemoryMax", "128M")
-	w.kvNoSpecifier("CPUQuota", "50%")
-
-	w.section("Install")
-	w.kv("WantedBy", "default.target")
-	return w.result()
+	return env
 }
 
 func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string) (string, error) {
@@ -587,6 +576,11 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 		egSvc := EgressServiceName(m.App)
 		after = append(after, egSvc)
 		wants = append(wants, egSvc)
+	}
+	if opts.HasO11y() {
+		o11ySvc := O11yServiceName(m.App)
+		after = append(after, o11ySvc)
+		wants = append(wants, o11ySvc)
 	}
 	for _, a := range addonNames {
 		svc := AddonServiceName(m.App, a)
@@ -609,9 +603,12 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 	for _, nl := range netLines {
 		w.raw(nl)
 	}
+	if opts.HasO11y() && m.Telemetry.MetricsPath != "" {
+		w.kv("NetworkAlias", "web")
+	}
 	w.kv("PublishPort", fmt.Sprintf("127.0.0.1:%d:%d", opts.HostPort, m.Web.Port))
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("web-%s.log", opts.Slot))
-	writeHardeningAndCommon(&w, m.Env, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, opts.VolumeDir)
+	writeHardeningAndCommon(&w, appEnvWithTelemetry(opts), opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, opts.VolumeDir)
 	writeCommand(&w, m.Web.Command)
 
 	w.section("Service")
@@ -680,6 +677,11 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 		after = append(after, egSvc)
 		wants = append(wants, egSvc)
 	}
+	if opts.HasO11y() {
+		o11ySvc := O11yServiceName(m.App)
+		after = append(after, o11ySvc)
+		wants = append(wants, o11ySvc)
+	}
 	for _, a := range addonNames {
 		svc := AddonServiceName(m.App, a)
 		after = append(after, svc)
@@ -702,7 +704,7 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 		w.raw(nl)
 	}
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("worker-%s.log", name))
-	writeHardeningAndCommon(&w, m.Env, opts.Meta.ActiveSecrets, wk.ParsedVolumes, opts.VolumeDir)
+	writeHardeningAndCommon(&w, appEnvWithTelemetry(opts), opts.Meta.ActiveSecrets, wk.ParsedVolumes, opts.VolumeDir)
 	writeCommand(&w, wk.Command)
 
 	w.section("Service")
@@ -732,6 +734,11 @@ func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig,
 		after = append(after, egSvc)
 		wants = append(wants, egSvc)
 	}
+	if opts.HasO11y() {
+		o11ySvc := O11yServiceName(m.App)
+		after = append(after, o11ySvc)
+		wants = append(wants, o11ySvc)
+	}
 	for _, a := range addonNames {
 		svc := AddonServiceName(m.App, a)
 		after = append(after, svc)
@@ -754,7 +761,7 @@ func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig,
 		w.raw(nl)
 	}
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("cron-%s.log", name))
-	writeHardeningAndCommon(&w, m.Env, opts.Meta.ActiveSecrets, c.ParsedVolumes, opts.VolumeDir)
+	writeHardeningAndCommon(&w, appEnvWithTelemetry(opts), opts.Meta.ActiveSecrets, c.ParsedVolumes, opts.VolumeDir)
 	writeCommand(&w, c.Command)
 
 	w.section("Service")

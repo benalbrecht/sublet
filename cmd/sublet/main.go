@@ -25,6 +25,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/hostsync"
+	"github.com/benalbrecht/sublet/internal/o11y"
 	"github.com/benalbrecht/sublet/internal/prune"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/sshclient"
@@ -76,6 +77,7 @@ type rootCLI struct {
 	InternalServer        internalServerCmd        `cmd:"" name:"_server" hidden:""`
 	InternalEgressDaemon  internalEgressDaemonCmd  `cmd:"" name:"_egress-daemon" hidden:""`
 	InternalEgressSidecar internalEgressSidecarCmd `cmd:"" name:"_egress-sidecar" hidden:""`
+	InternalO11ySidecar   internalO11ySidecarCmd   `cmd:"" name:"_o11y-sidecar" hidden:""`
 	InternalNFTablesSync  internalNFTablesSyncCmd  `cmd:"" name:"_nftables-sync" hidden:""`
 	InternalEgressProbe   internalEgressProbeCmd   `cmd:"" name:"_egress-probe" hidden:""`
 	InternalHealDNS       internalHealDNSCmd       `cmd:"" name:"_heal-dns" hidden:""`
@@ -101,6 +103,7 @@ type cli struct {
 	healthURLFunc    func(port int, healthPath string) string
 	cutoverDelay     time.Duration
 	egressConfigPath string
+	o11ySocketDir    string
 }
 
 func defaultCLI() *cli {
@@ -128,6 +131,7 @@ func defaultCLI() *cli {
 		homeDir:        os.UserHomeDir,
 	}
 	c.egressConfigPath = cmp.Or(c.getenv("SUBLET_EGRESS_CONFIG"), egress.DefaultConfigPath)
+	c.o11ySocketDir = cmp.Or(c.getenv("SUBLET_O11Y_SOCKET_DIR"), o11y.DefaultSocketDir)
 	c.passthrough = c.runPassthrough
 	c.onDomainsChanged = c.runDomainHookIfPresent
 	return c
@@ -290,6 +294,7 @@ func (c *cli) openEngine(baseDir string) (*deploy.Engine, func(), error) {
 		CutoverDelay:     c.cutoverDelay,
 		OnDomainsChanged: c.onDomainsChanged,
 		EgressConfigPath: c.egressConfigPath,
+		O11ySocketDir:    c.o11ySocketDir,
 	}
 	cleanup := func() {
 		_ = tel.Close()

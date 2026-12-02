@@ -43,6 +43,7 @@ type Manifest struct {
 	Cron      map[string]CronConfig   `toml:"cron"`
 	Addons    map[string]AddonConfig  `toml:"addons"`
 	Ingress   IngressConfig           `toml:"ingress"`
+	Telemetry TelemetryConfig         `toml:"telemetry"`
 }
 
 type BuildConfig struct {
@@ -99,6 +100,20 @@ type IngressConfig struct {
 	MaxBodySize    string `toml:"max_body_size"`
 	InternalEgress bool   `toml:"internal_egress"`
 }
+
+// TelemetryConfig enables the managed UDS-bridged O11y sidecar on app_<app>_net.
+type TelemetryConfig struct {
+	OTLP            bool   `toml:"otlp"`
+	MetricsPath     string `toml:"metrics_path"`
+	MetricsInterval string `toml:"metrics_interval"`
+}
+
+const (
+	DefaultMetricsInterval = 30 * time.Second
+	MinMetricsInterval     = 10 * time.Second
+	MaxMetricsInterval     = 5 * time.Minute
+	O11yNetworkAlias       = "otel"
+)
 
 // VolumeMount is a parsed "<name>:<container_path>[:uid=U,gid=G]" specification.
 type VolumeMount struct {
@@ -159,6 +174,9 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 		return err
 	}
 	if err := m.validateAddons(); err != nil {
+		return err
+	}
+	if err := m.validateTelemetry(); err != nil {
 		return err
 	}
 	if m.Ingress.MaxBodySize != "" {
@@ -361,6 +379,34 @@ func (m *Manifest) validateAddons() error {
 	return nil
 }
 
+func (m *Manifest) validateTelemetry() error {
+	if !m.HasTelemetry() {
+		if m.Telemetry.MetricsInterval != "" {
+			return fmt.Errorf("telemetry.metrics_interval requires telemetry.metrics_path")
+		}
+		return nil
+	}
+	if _, conflict := m.Addons[O11yNetworkAlias]; conflict {
+		return fmt.Errorf("addons.%s conflicts with reserved telemetry sidecar network alias %q", O11yNetworkAlias, O11yNetworkAlias)
+	}
+	if m.Telemetry.MetricsPath != "" {
+		if err := validate.NoControlChars(m.Telemetry.MetricsPath); err != nil {
+			return fmt.Errorf("telemetry.metrics_path: %w", err)
+		}
+		if !strings.HasPrefix(m.Telemetry.MetricsPath, "/") || strings.ContainsAny(m.Telemetry.MetricsPath, " \t?#") {
+			return fmt.Errorf("telemetry.metrics_path %q: must start with '/' and contain no whitespace, '?', or '#'", m.Telemetry.MetricsPath)
+		}
+		m.Telemetry.MetricsInterval = cmp.Or(m.Telemetry.MetricsInterval, DefaultMetricsInterval.String())
+		d, err := time.ParseDuration(m.Telemetry.MetricsInterval)
+		if err != nil || d < MinMetricsInterval || d > MaxMetricsInterval {
+			return fmt.Errorf("telemetry.metrics_interval %q: must be between %s and %s", m.Telemetry.MetricsInterval, MinMetricsInterval, MaxMetricsInterval)
+		}
+	} else if m.Telemetry.MetricsInterval != "" {
+		return fmt.Errorf("telemetry.metrics_interval requires telemetry.metrics_path")
+	}
+	return nil
+}
+
 func validateEnvMap(prefix string, env map[string]string) error {
 	for _, k := range slices.Sorted(maps.Keys(env)) {
 		if err := validate.EnvKey(k); err != nil {
@@ -495,9 +541,23 @@ func validateImageRef(field, img string) error {
 	return nil
 }
 
+// HasTelemetry reports whether the app opted into the managed O11y sidecar.
+func (m *Manifest) HasTelemetry() bool {
+	return m.Telemetry.OTLP || m.Telemetry.MetricsPath != ""
+}
+
+// MetricsIntervalDuration returns the parsed metrics scrape interval (default 30s).
+func (m *Manifest) MetricsIntervalDuration() time.Duration {
+	d, err := time.ParseDuration(m.Telemetry.MetricsInterval)
+	if err != nil || d < MinMetricsInterval || d > MaxMetricsInterval {
+		return DefaultMetricsInterval
+	}
+	return d
+}
+
 // IsMultiContainer reports whether the app requires a dedicated Podman network.
 func (m *Manifest) IsMultiContainer() bool {
-	return len(m.Addons) > 0 || len(m.Workers) > 0 || len(m.Cron) > 0
+	return len(m.Addons) > 0 || len(m.Workers) > 0 || len(m.Cron) > 0 || m.HasTelemetry()
 }
 
 // EffectiveStrategy returns the resolved deploy strategy.

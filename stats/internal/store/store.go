@@ -67,6 +67,27 @@ type CgroupSampleRow struct {
 	OOMKills     int64
 }
 
+// OTLPSpanRow represents one OTLP span stamped with kernel-verified app identity.
+type OTLPSpanRow struct {
+	Timestamp  time.Time
+	App        string
+	TraceID    string
+	SpanID     string
+	Name       string
+	DurationMS float64
+	StatusCode int32
+}
+
+// AppMetricRow represents one OTLP or scraped Prometheus metric data point.
+type AppMetricRow struct {
+	Timestamp time.Time
+	App       string
+	Name      string
+	Labels    string
+	Value     float64
+	Source    string // "otlp" or "prom"
+}
+
 // TailOffset persists a file tailer's position across restarts and log rollovers.
 type TailOffset struct {
 	Path   string
@@ -87,6 +108,8 @@ type IngestBatch struct {
 	Deploys       []DeployRow
 	AppEvents     []AppEventRow
 	CgroupSamples []CgroupSampleRow
+	OTLPSpans     []OTLPSpanRow
+	AppMetrics    []AppMetricRow
 	Offsets       []TailOffset
 	DailySalts    []DailySalt
 	SaltKeepDays  int // when > 0, prune daily_salts older than the newest SaltKeepDays days
@@ -275,6 +298,23 @@ func (s *Store) initSchema(ctx context.Context) error {
 			cpu_usage_usec BIGINT NOT NULL,
 			oom_kills BIGINT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS otlp_spans (
+			ts TIMESTAMP NOT NULL,
+			app VARCHAR NOT NULL,
+			trace_id VARCHAR NOT NULL,
+			span_id VARCHAR NOT NULL,
+			name VARCHAR NOT NULL,
+			duration_ms DOUBLE NOT NULL,
+			status_code INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS app_metrics (
+			ts TIMESTAMP NOT NULL,
+			app VARCHAR NOT NULL,
+			name VARCHAR NOT NULL,
+			labels VARCHAR NOT NULL,
+			value DOUBLE NOT NULL,
+			source VARCHAR NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS tail_offsets (
 			path VARCHAR PRIMARY KEY,
 			inode UBIGINT NOT NULL,
@@ -304,7 +344,8 @@ func (s *Store) initSchema(ctx context.Context) error {
 // rows or advance offsets past uncommitted data.
 func (s *Store) IngestBatch(ctx context.Context, batch IngestBatch) error {
 	if len(batch.HTTPRequests) == 0 && len(batch.Deploys) == 0 && len(batch.AppEvents) == 0 &&
-		len(batch.CgroupSamples) == 0 && len(batch.Offsets) == 0 && len(batch.DailySalts) == 0 {
+		len(batch.CgroupSamples) == 0 && len(batch.OTLPSpans) == 0 && len(batch.AppMetrics) == 0 &&
+		len(batch.Offsets) == 0 && len(batch.DailySalts) == 0 {
 		return nil
 	}
 	s.mu.Lock()
@@ -340,6 +381,12 @@ func (s *Store) IngestBatch(ctx context.Context, batch IngestBatch) error {
 		return err
 	}
 	if err := s.appendCgroupSamplesLocked(batch.CgroupSamples); err != nil {
+		return err
+	}
+	if err := s.appendOTLPSpansLocked(batch.OTLPSpans); err != nil {
+		return err
+	}
+	if err := s.appendAppMetricsLocked(batch.AppMetrics); err != nil {
 		return err
 	}
 	if err := upsertDailySaltsOnConn(ctx, execer, batch.DailySalts, batch.SaltKeepDays); err != nil {
@@ -449,6 +496,50 @@ func (s *Store) appendCgroupSamplesLocked(rows []CgroupSampleRow) error {
 	}
 	if err := app.Close(); err != nil {
 		return fmt.Errorf("close cgroup_samples appender: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) appendOTLPSpansLocked(rows []OTLPSpanRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	app, err := duckdb.NewAppenderFromConn(s.writeConn, "", "otlp_spans")
+	if err != nil {
+		return fmt.Errorf("new otlp_spans appender: %w", err)
+	}
+	for _, r := range rows {
+		if err := app.AppendRow(
+			r.Timestamp.UTC(), r.App, r.TraceID, r.SpanID, r.Name, r.DurationMS, r.StatusCode,
+		); err != nil {
+			_ = app.Close()
+			return fmt.Errorf("append otlp_span: %w", err)
+		}
+	}
+	if err := app.Close(); err != nil {
+		return fmt.Errorf("close otlp_spans appender: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) appendAppMetricsLocked(rows []AppMetricRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	app, err := duckdb.NewAppenderFromConn(s.writeConn, "", "app_metrics")
+	if err != nil {
+		return fmt.Errorf("new app_metrics appender: %w", err)
+	}
+	for _, r := range rows {
+		if err := app.AppendRow(
+			r.Timestamp.UTC(), r.App, r.Name, r.Labels, r.Value, r.Source,
+		); err != nil {
+			_ = app.Close()
+			return fmt.Errorf("append app_metric: %w", err)
+		}
+	}
+	if err := app.Close(); err != nil {
+		return fmt.Errorf("close app_metrics appender: %w", err)
 	}
 	return nil
 }
@@ -580,7 +671,7 @@ func (s *Store) SaveTailOffset(ctx context.Context, path string, inode uint64, o
 	return err
 }
 
-var archivableTables = []string{"http_requests", "deploys", "app_events", "cgroup_samples"}
+var archivableTables = []string{"http_requests", "deploys", "app_events", "cgroup_samples", "otlp_spans", "app_metrics"}
 
 func (s *Store) closedDaysBefore(ctx context.Context, tbl string, cutoffDay time.Time) ([]string, error) {
 	dayRows, err := s.db.QueryContext(

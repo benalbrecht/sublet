@@ -188,6 +188,7 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	withAddon := hegel.Draw(tc, hegel.Booleans())
 	withWorker := hegel.Draw(tc, hegel.Booleans())
 	withCron := hegel.Draw(tc, hegel.Booleans())
+	withO11y := hegel.Draw(tc, hegel.Booleans())
 	withRelease := hegel.Draw(tc, hegel.Booleans())
 	withVolume := hegel.Draw(tc, hegel.Booleans())
 	fault := hegel.Draw(tc, hegel.SampledFrom([]faultMode{
@@ -208,7 +209,7 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	if fault == faultDrain && (strat != manifest.StrategyBlueGreen || !st.hasDeployed || st.webUnitAbsent) {
 		fault = faultNone
 	}
-	if fault == faultNetworkDrift && (!withAddon && !withWorker && !withCron) {
+	if fault == faultNetworkDrift && (!withAddon && !withWorker && !withCron && !withO11y) {
 		fault = faultNone
 	}
 
@@ -236,6 +237,9 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	}
 	if withCron {
 		b.WriteString("[cron.nightly]\non_calendar = \"daily\"\ncommand = \"npm run cleanup\"\n")
+	}
+	if withO11y {
+		b.WriteString("[telemetry]\notlp = true\nmetrics_path = \"/metrics\"\n")
 	}
 
 	if fault == faultHealthcheck {

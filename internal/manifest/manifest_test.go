@@ -277,3 +277,62 @@ command = "echo tick"
 		}
 	}
 }
+
+func TestParseTelemetryConfig(t *testing.T) {
+	m, err := Parse([]byte(`
+app = "obs"
+domains = ["obs.example.com"]
+
+[web]
+port = 8080
+
+[telemetry]
+otlp = true
+metrics_path = "/metrics"
+`))
+	if err != nil {
+		t.Fatalf("Parse valid telemetry: %v", err)
+	}
+	if !m.HasTelemetry() || !m.IsMultiContainer() {
+		t.Fatalf("expected HasTelemetry && IsMultiContainer, got %v/%v", m.HasTelemetry(), m.IsMultiContainer())
+	}
+	if m.MetricsIntervalDuration() != DefaultMetricsInterval {
+		t.Fatalf("MetricsIntervalDuration = %v, want %v", m.MetricsIntervalDuration(), DefaultMetricsInterval)
+	}
+
+	mCustom, err := Parse([]byte(`
+app = "obs2"
+domains = ["obs2.example.com"]
+[web]
+port = 8080
+[telemetry]
+metrics_path = "/internal/metrics"
+metrics_interval = "15s"
+`))
+	if err != nil {
+		t.Fatalf("Parse metrics-only telemetry: %v", err)
+	}
+	if !mCustom.HasTelemetry() || mCustom.MetricsIntervalDuration() != 15*time.Second {
+		t.Fatalf("unexpected custom telemetry: %+v", mCustom.Telemetry)
+	}
+
+	bad := []string{
+		// Addon named "otel" conflicts with reserved telemetry alias.
+		"app = \"x\"\ndomains = [\"x.example.com\"]\n[web]\nport = 8080\n[addons.otel]\nimage = \"alpine:3\"\n[telemetry]\notlp = true\n",
+		// metrics_path must start with '/'.
+		"app = \"x\"\ndomains = [\"x.example.com\"]\n[web]\nport = 8080\n[telemetry]\nmetrics_path = \"metrics\"\n",
+		// metrics_path rejects query/whitespace.
+		"app = \"x\"\ndomains = [\"x.example.com\"]\n[web]\nport = 8080\n[telemetry]\nmetrics_path = \"/metrics?foo=1\"\n",
+		// metrics_interval below 10s.
+		"app = \"x\"\ndomains = [\"x.example.com\"]\n[web]\nport = 8080\n[telemetry]\nmetrics_path = \"/metrics\"\nmetrics_interval = \"5s\"\n",
+		// metrics_interval above 5m.
+		"app = \"x\"\ndomains = [\"x.example.com\"]\n[web]\nport = 8080\n[telemetry]\nmetrics_path = \"/metrics\"\nmetrics_interval = \"10m\"\n",
+		// metrics_interval without metrics_path.
+		"app = \"x\"\ndomains = [\"x.example.com\"]\n[web]\nport = 8080\n[telemetry]\notlp = true\nmetrics_interval = \"30s\"\n",
+	}
+	for i, raw := range bad {
+		if _, err := Parse([]byte(raw)); err == nil {
+			t.Errorf("bad telemetry case %d unexpectedly succeeded:\n%s", i, raw)
+		}
+	}
+}
