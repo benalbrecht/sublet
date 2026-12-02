@@ -102,6 +102,15 @@ const (
 	priorRunning                   // live app (running or maintenance) with a restorable web unit on disk
 )
 
+type pendingVolChown struct {
+	hostPath string
+	newUID   int
+	newGID   int
+	oldUID   int
+	oldGID   int
+	hasOld   bool
+}
+
 // deployPlan captures all immutable inputs and staged artifacts for a single locked deploy transition.
 type deployPlan struct {
 	req              Request
@@ -115,6 +124,8 @@ type deployPlan struct {
 	targetPort       int
 	volDir           string
 	volumeOwners     map[string]string // target VolumeOwners to persist on SaveMeta commit
+	pendingChowns    []pendingVolChown // existing-volume re-chowns deferred until recreate stops live writers
+	appliedChowns    []pendingVolChown // subset of pendingChowns actually applied (restored on auto-rollback)
 	routeCfg         traefik.RouteConfig
 	egressSpec       *egress.AppSidecarSpec
 	egressChanged    bool
@@ -374,17 +385,24 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 
 func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, req Request, ev *telemetry.DeployEvent) (*deployPlan, string, error) {
 	meta := tx.Meta()
-	volOwners, err := e.ensureVolumes(ctx, tx, m, meta, req)
-	if err != nil {
-		return nil, "volumes", err
-	}
-
 	strat := m.EffectiveStrategy()
 	ev.Strategy = string(strat)
 	firstDeploy := meta.ActiveImage == ""
 	oldSlot := meta.ActiveSlot
 	if !oldSlot.Valid() {
 		oldSlot = state.SlotBlue
+	}
+
+	sd := e.Backend.Systemd()
+	prevUnits, err := quadlet.ReadAllTargetUnits(sd, m.App)
+	if err != nil {
+		return nil, "quadlet", fmt.Errorf("snapshot existing units: %w", err)
+	}
+	prior := classifyPriorState(firstDeploy, m.App, oldSlot, meta, prevUnits)
+
+	volOwners, pendingChowns, err := e.ensureVolumes(ctx, tx, m, meta, req, strat, prior)
+	if err != nil {
+		return nil, "volumes", err
 	}
 
 	targetSlot := state.SlotBlue
@@ -462,13 +480,6 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		return nil, "quadlet", err
 	}
 
-	sd := e.Backend.Systemd()
-	prevUnits, err := quadlet.ReadAllTargetUnits(sd, m.App)
-	if err != nil {
-		return nil, "quadlet", fmt.Errorf("snapshot existing units: %w", err)
-	}
-	prior := classifyPriorState(firstDeploy, m.App, oldSlot, meta, prevUnits)
-
 	egFile := quadlet.EgressUnitFile(m.App)
 	egChanged := egressSpec != nil && prevUnits[egFile] != candUnits[egFile]
 	o11yFile := quadlet.O11yUnitFile(m.App)
@@ -486,6 +497,7 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		targetPort:     targetPort,
 		volDir:         volDir,
 		volumeOwners:   volOwners,
+		pendingChowns:  pendingChowns,
 		routeCfg:       routeCfg,
 		egressSpec:     egressSpec,
 		egressChanged:  egChanged,
@@ -804,6 +816,11 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 		}
 		ev.DrainMS = time.Since(drainStart).Milliseconds()
 
+		// Apply deferred existing-volume ownership changes now that live writers are stopped
+		// and before deploy.release runs, so migrations and the new web container see the same UID/GID.
+		if err := e.applyDeferredChowns(ctx, p); err != nil {
+			return "volumes", e.handleRecreateFailure(ctx, tx, p, err)
+		}
 	}
 
 	// Run deploy.release inside the exclusive recreate window BEFORE mutating the
@@ -863,12 +880,12 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 		return e.autoRollbackRecreate(ctx, tx, p, cause)
 
 	default:
-		// auto_rollback = false: enforce the full StatusFailed invariant via disk-only teardownRuntime
-		// (preserving secrets for rollback) and surface any teardown or SaveMeta errors explicitly.
-		tdErr := e.teardownRuntime(ctx, p.sd, p.m.App, true)
+		// auto_rollback = false: persist StatusFailed BEFORE teardownRuntime so a crash
+		// mid-teardown cannot cause boot reconciliation to resurrect the old release.
 		applyErr := p.meta.Apply(state.EventRecreateFailNoRollback)
 		saveErr := tx.SaveMeta(p.meta)
-		if extra := errors.Join(tdErr, applyErr, saveErr); extra != nil {
+		tdErr := e.teardownRuntime(ctx, p.sd, p.m.App, true)
+		if extra := errors.Join(applyErr, saveErr, tdErr); extra != nil {
 			return fmt.Errorf("%w (auto_rollback=false teardown/state failed: %w)", cause, extra)
 		}
 		return fmt.Errorf("%w (auto_rollback=false: app marked failed, all units stopped, and route removed; fix and redeploy or run `sublet rollback`)", cause)
@@ -878,6 +895,7 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 func (e *Engine) autoRollbackRecreate(ctx context.Context, tx *state.AppTx, p *deployPlan, cause error) error {
 	webFile := quadlet.WebUnitFile(p.m.App, p.targetSlot)
 	_, _ = e.stopUnitFilesOrdered(ctx, p.sd, []string{webFile}, defaultCmdTimeout)
+	e.restoreDeferredChowns(ctx, p)
 	if err := e.restoreUnitSnapshot(ctx, p); err != nil {
 		return fmt.Errorf("%w (auto-rollback restore units failed: %w)", cause, err)
 	}
@@ -1338,26 +1356,28 @@ func (e *Engine) resolveVolumeOwner(ctx context.Context, vm manifest.VolumeMount
 	return uid, gid, known
 }
 
-func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, meta *state.Meta, req Request) (map[string]string, error) {
+func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, meta *state.Meta, req Request, strat manifest.Strategy, prior priorState) (map[string]string, []pendingVolChown, error) {
 	addonVolImage := m.AddonOnlyVolumeImages()
 	inspectedAddons := make(map[string]imageUIDGID)
 	volOwners := maps.Clone(meta.VolumeOwners)
 	if volOwners == nil {
 		volOwners = map[string]string{}
 	}
+	var pendingChowns []pendingVolChown
 
 	for _, vm := range m.AllUniqueVolumes() {
 		hostPath, created, err := tx.EnsureVolumeDir(vm.Name)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		uid, gid, known := e.resolveVolumeOwner(ctx, vm, req, addonVolImage, inspectedAddons)
 		wantOwner := fmt.Sprintf("%d:%d", uid, gid)
 
+		recorded, hasRecorded := meta.VolumeOwners[vm.Name]
 		if !created && vm.UID == nil && vm.GID == nil {
-			if recorded, hasRecorded := meta.VolumeOwners[vm.Name]; hasRecorded {
+			if hasRecorded {
 				if known && recorded != wantOwner {
-					return nil, fmt.Errorf(
+					return nil, nil, fmt.Errorf(
 						"volume %q was provisioned for container uid:gid %s, but current image uses %s; add `%s:%s:uid=%d,gid=%d` in sublet.toml to re-chown",
 						vm.Name, recorded, wantOwner, vm.Name, vm.Target, uid, gid,
 					)
@@ -1369,12 +1389,69 @@ func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest
 			// ownership matches the current image before recording wantOwner.
 		}
 
+		// Explicit uid/gid change on an existing committed volume while a prior slot is live:
+		// never mutate permissions underneath a running blue-green container; defer to recreate's
+		// exclusive window (after stopUnitFilesOrdered, before deploy.release).
+		if !created && hasRecorded && recorded != wantOwner && prior == priorRunning {
+			if strat == manifest.StrategyBlueGreen {
+				return nil, nil, fmt.Errorf(
+					"volume %q ownership change (%s -> %s) cannot run during blue-green deploy while previous slot is live; use strategy = \"recreate\" or run `sublet stop %s` first",
+					vm.Name, recorded, wantOwner, m.App,
+				)
+			}
+			oldUID, oldGID, hasOld := parseUIDGIDPair(recorded)
+			pendingChowns = append(pendingChowns, pendingVolChown{
+				hostPath: hostPath,
+				newUID:   uid,
+				newGID:   gid,
+				oldUID:   oldUID,
+				oldGID:   oldGID,
+				hasOld:   hasOld,
+			})
+			volOwners[vm.Name] = wantOwner
+			continue
+		}
+
 		if err := e.Backend.ChownVolume(ctx, hostPath, uid, gid, meta.UIDOffset); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		volOwners[vm.Name] = wantOwner
 	}
-	return volOwners, nil
+	return volOwners, pendingChowns, nil
+}
+
+func (e *Engine) applyDeferredChowns(ctx context.Context, p *deployPlan) error {
+	for _, c := range p.pendingChowns {
+		if err := e.Backend.ChownVolume(ctx, c.hostPath, c.newUID, c.newGID, p.meta.UIDOffset); err != nil {
+			return err
+		}
+		p.appliedChowns = append(p.appliedChowns, c)
+	}
+	return nil
+}
+
+func (e *Engine) restoreDeferredChowns(ctx context.Context, p *deployPlan) {
+	for _, c := range p.appliedChowns {
+		if c.hasOld {
+			_ = e.Backend.ChownVolume(ctx, c.hostPath, c.oldUID, c.oldGID, p.meta.UIDOffset)
+		}
+	}
+	p.appliedChowns = nil
+}
+
+func parseUIDGIDPair(raw string) (uid, gid int, ok bool) {
+	uStr, gStr, found := strings.Cut(raw, ":")
+	if !found {
+		return 0, 0, false
+	}
+	var u, g int
+	if _, err := fmt.Sscanf(uStr, "%d", &u); err != nil {
+		return 0, 0, false
+	}
+	if _, err := fmt.Sscanf(gStr, "%d", &g); err != nil {
+		return 0, 0, false
+	}
+	return u, g, true
 }
 
 func (e *Engine) loadEgressSpec(app string) (*egress.AppSidecarSpec, error) {

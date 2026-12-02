@@ -184,6 +184,7 @@ type Backend interface {
 	ExecContainerCmd(unitBase string, interactive bool, cmdArgs []string) Cmd
 	ForceRemoveContainerCmd(ctrName string) Cmd
 	ListAppContainersCmd(app string) Cmd
+	ListAppNetworksCmd() Cmd
 	InspectContainerLabelCmd(ctrName, labelKey string) Cmd
 	BuildScopeArgs(memLimit, cpuQuota string) []string
 }

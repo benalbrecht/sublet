@@ -373,6 +373,38 @@ func nemesisKillRollback(ctx context.Context, env *soakEnv, prober *liveProber, 
 	return true
 }
 
+// nemesisKillDeployAndRestartUserManager SIGKILLs an in-flight `_server deploy` and
+// immediately restarts `user@<uid>.service` (simulating a host reboot right after a mid-deploy
+// crash) so `sublet-reconcile@` and `sublet-boot-converge` must repair the crashed state
+// without any follow-up recovery deploy.
+func nemesisKillDeployAndRestartUserManager(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, states map[string]*appTracker) {
+	env.metrics.NemesisKillSrv.Add(1)
+	prober.SetStrictHTTP(app, false)
+
+	ver := fmt.Sprintf("crashboot%d", seq)
+	img := env.fixtures.imageV2
+	if seq%2 == 0 {
+		img = env.fixtures.imageV1
+	}
+	raw := renderManifest(manifestOpts{App: app, Version: ver, Strategy: "blue-green", WithVolume: app == "soak-a"})
+	delay := time.Duration(80+rng.IntN(450)) * time.Millisecond
+	env.logAction("nemesis: SIGKILL deploy %s after %s -> restart user@runtime.service", app, delay)
+
+	cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--",
+		env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", img, "--git-sha", ver)
+	cmd.Dir = "/tmp"
+	cmd.Stdin = strings.NewReader(raw)
+	if err := cmd.Start(); err == nil {
+		time.Sleep(delay)
+		_, _, _ = env.runAs(ctx, "root", "", "kill", "-9", strconv.Itoa(cmd.Process.Pid))
+		_, _, _ = env.runAs(ctx, "sublet-runtime", "", "pkill", "-9", "-f", "_server deploy --app "+app)
+		_ = cmd.Wait()
+	}
+
+	// Immediately restart user@<uid>.service so boot reconciliation repairs the crashed state.
+	nemesisRestartRuntimeUserManager(ctx, env, prober, batch, states)
+}
+
 // nemesisKillRm sends SIGKILL to an in-flight `sublet rm --purge-data` on a non-soak-a app
 // and verifies an idempotent re-run converges cleanly to zero leaks.
 func nemesisKillRm(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch int, states map[string]*appTracker) bool {

@@ -693,11 +693,13 @@ volumes = ["redis-data:/data"]
 		t.Fatalf("expected addon volume chowned to addon user 1000:1000 (999+1):\n%s", joined)
 	}
 
-	// Redeploy with explicit :uid=2000,gid=2000 on existing uploads volume must re-chown it.
+	// Redeploy with explicit :uid=2000,gid=2000 on existing uploads volume must re-chown it under recreate.
 	fr.cmds = nil
 	m2 := []byte(`
 app = "volapp"
 domains = ["volapp.example.com"]
+[deploy]
+strategy = "recreate"
 [web]
 port = 3000
 volumes = ["uploads:/app/uploads:uid=2000,gid=2000"]
