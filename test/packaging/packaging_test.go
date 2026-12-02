@@ -520,6 +520,8 @@ func TestStatsServiceSeccompAndPostinstallDropIn(t *testing.T) {
 	for _, want := range []string{
 		"SystemCallFilter=@system-service",
 		"SystemCallErrorNumber=EPERM",
+		"-/var/lib/sublet/egress ",
+		"-/etc/subuid",
 	} {
 		if !strings.Contains(unit, want) {
 			t.Errorf("sublet-stats.service missing %q", want)

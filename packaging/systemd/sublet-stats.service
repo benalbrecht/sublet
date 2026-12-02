@@ -40,7 +40,7 @@ SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 
 TemporaryFileSystem=/srv:ro /etc:ro /var:ro /opt:ro /run:ro /mnt:ro /media:ro /sys/fs/cgroup:ro
-BindReadOnlyPaths=/var/lib/sublet/telemetry -/var/lib/sublet/egress/uidmap.json -/etc/ld.so.cache -/etc/localtime -/etc/resolv.conf -/etc/ssl
+BindReadOnlyPaths=/var/lib/sublet/telemetry -/var/lib/sublet/egress -/etc/subuid -/etc/ld.so.cache -/etc/localtime -/etc/resolv.conf -/etc/ssl
 BindPaths=/var/lib/sublet/telemetry/stats /run/sublet-o11y
 
 MemoryMax=512M

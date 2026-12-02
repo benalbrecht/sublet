@@ -34,6 +34,8 @@ const (
 type ServerConfig struct {
 	SocketPath    string
 	UIDMapPath    string
+	SubUIDPath    string
+	RuntimeUser   string
 	Store         *store.Store
 	MaxReqsPerSec float64
 	BurstReqs     int
@@ -56,6 +58,8 @@ type Server struct {
 func NewServer(cfg ServerConfig) *Server {
 	cfg.SocketPath = cmp.Or(cfg.SocketPath, DefaultSocketPath)
 	cfg.UIDMapPath = cmp.Or(cfg.UIDMapPath, DefaultUIDMapPath)
+	cfg.SubUIDPath = cmp.Or(cfg.SubUIDPath, DefaultSubUIDPath)
+	cfg.RuntimeUser = cmp.Or(cfg.RuntimeUser, DefaultRuntimeUser)
 	if cfg.MaxReqsPerSec <= 0 {
 		cfg.MaxReqsPerSec = defaultReqsPerSec
 	}
@@ -70,7 +74,7 @@ func NewServer(cfg ServerConfig) *Server {
 	}
 	return &Server{
 		cfg:      cfg,
-		resolver: NewUIDResolver(cfg.UIDMapPath),
+		resolver: NewUIDResolver(cfg.UIDMapPath, cfg.SubUIDPath, cfg.RuntimeUser),
 		limiter:  newAppRateLimiter(cfg.MaxReqsPerSec, cfg.BurstReqs),
 		queue:    make(chan store.IngestBatch, cfg.QueueSize),
 	}
