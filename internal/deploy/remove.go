@@ -193,15 +193,18 @@ func (e *Engine) hasLocalAppStateLocked(ctx context.Context, sd backend.SystemdT
 		}
 	}
 	if e.Secrets != nil {
-		if exists, err := e.Secrets.HasAppSecrets(ctx, app); err == nil && exists {
-			return true, nil
+		if exists, err := e.Secrets.HasAppSecrets(ctx, app); err != nil || exists {
+			return exists, err
 		}
 	}
 	if e.Backend != nil && e.Runner != nil {
 		cmdCtx, cancel := context.WithTimeout(ctx, defaultCmdTimeout)
 		res, err := e.Runner.Run(cmdCtx, e.Backend.ListAppContainersCmd(app))
 		cancel()
-		if err == nil && strings.TrimSpace(res.Stdout) != "" {
+		if err != nil {
+			return false, fmt.Errorf("list containers for %q: %w", app, err)
+		}
+		if strings.TrimSpace(res.Stdout) != "" {
 			return true, nil
 		}
 	}

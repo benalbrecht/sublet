@@ -42,7 +42,8 @@ func TestDomainClaimsConcurrentNonBlockingAndStaleGC(t *testing.T) {
 		t.Fatalf("expected exactly 1 winning ClaimDomains, got %d", winners.Load())
 	}
 
-	// Commit winner's domain; loser must still be rejected.
+	// Commit winner's release and domain; loser must still be rejected.
+	_ = commitSyntheticRelease(t, store, winningApp, []string{"shared.example.com"})
 	if err := store.CommitDomains(winningApp, winningClaim, []string{"shared.example.com"}); err != nil {
 		t.Fatalf("CommitDomains failed: %v", err)
 	}
@@ -761,6 +762,40 @@ func TestDomainCrashRecoveryAndFencing(t *testing.T) {
 
 		if _, err := store.ClaimDomains("app-b", []string{"orphan.example.com"}); err != nil {
 			t.Fatalf("expected app-b to reclaim orphaned StatusUndeployed domain, got: %v", err)
+		}
+	})
+
+	t.Run("orphaned_missing_meta_owner_without_pending_claims_reclaimed_on_conflict", func(t *testing.T) {
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		store.PortAvailable = func(int) bool { return true }
+		routes := map[string][]string{"app-a": {"gone-dir.example.com"}}
+		store.RouteDomains = func(app string) ([]string, bool, error) {
+			d, ok := routes[app]
+			return d, ok, nil
+		}
+
+		_ = commitSyntheticRelease(t, store, "app-a", []string{"gone-dir.example.com"})
+		c1, err := store.ClaimDomains("app-a", []string{"gone-dir.example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := store.SyncAppDomains("app-a", c1); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate crashed purge where apps/app-a and route are gone, zero PendingClaims remain,
+		// and .alloc.state still holds gone-dir.example.com -> app-a.
+		if err := store.root.RemoveAll("apps/app-a"); err != nil {
+			t.Fatal(err)
+		}
+		delete(routes, "app-a")
+
+		if _, err := store.ClaimDomains("app-b", []string{"gone-dir.example.com"}); err != nil {
+			t.Fatalf("expected app-b to reclaim domain of deleted app-a, got: %v", err)
 		}
 	})
 }

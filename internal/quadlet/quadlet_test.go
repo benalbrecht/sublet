@@ -694,4 +694,21 @@ func TestRenderAppAdversarialContainerPathAddonAndCron(t *testing.T) {
 	if !strings.Contains(units[AddonUnitFile("adv", "cache")], "Exec=redis-server --appendfilename %%H.aof") {
 		t.Fatalf("expected %% escaped in addon Exec=:\n%s", units[AddonUnitFile("adv", "cache")])
 	}
+
+	// Adversarial ContainerPath (volume target) with newline, colon, or trailing backslash must be rejected.
+	volDir := t.TempDir()
+	for _, badTarget := range []string{"/data\nExec=/bin/sh", "/data:ro", `/data\`} {
+		badVol := &manifest.Manifest{
+			App:     "adv",
+			Domains: []string{"adv.example.com"},
+			Web: manifest.WebConfig{
+				Port:          3000,
+				Healthcheck:   "/",
+				ParsedVolumes: []manifest.VolumeMount{{Name: "data", Target: badTarget}},
+			},
+		}
+		if _, err := RenderApp(RenderOptions{Manifest: badVol, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPort: 18002, VolumeDir: volDir}); err == nil {
+			t.Fatalf("expected adversarial volume target %q to be rejected", badTarget)
+		}
+	}
 }

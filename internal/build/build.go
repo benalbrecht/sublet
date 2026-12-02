@@ -143,7 +143,7 @@ func ValidateStageName(name string) error {
 	return nil
 }
 
-// StageName returns a validated staging directory name "<app>-<tag>-<8-hex-nonce>"
+// StageName returns a validated staging directory name "<app>_<tag>_<8-hex-nonce>"
 // so concurrent builds of the same app and git SHA never collide on /var/lib/sublet/oci-stage.
 func StageName(app, tag string) (string, error) {
 	if err := validate.AppName(app); err != nil {

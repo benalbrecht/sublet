@@ -234,10 +234,24 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 	authDomains, domChanged, cErr := syncAppDomainsWithRetry(ctx, e.Store, m.App, claimID)
 	if cErr != nil {
 		depErr = attachDomainCommitWarning(out, depErr, cErr)
-	} else if e.OnDomainsChanged != nil && (domChanged || slices.Equal(authDomains, m.Domains)) {
+	} else if e.OnDomainsChanged != nil && (domChanged || sameDomainSet(authDomains, m.Domains)) {
 		e.OnDomainsChanged(ctx, m.App, authDomains)
 	}
 	return out, depErr
+}
+
+// sameDomainSet compares a normalized domain slice against manifest domains
+// independent of case or TOML declaration order.
+func sameDomainSet(authDomains, manifestDomains []string) bool {
+	if len(authDomains) != len(manifestDomains) {
+		return false
+	}
+	norm := make([]string, len(manifestDomains))
+	for i, d := range manifestDomains {
+		norm[i] = strings.ToLower(strings.TrimSpace(d))
+	}
+	slices.Sort(norm)
+	return slices.Equal(authDomains, norm)
 }
 
 // syncAppDomainsWithRetry retries Store.SyncAppDomains outside .alloc.lock when a

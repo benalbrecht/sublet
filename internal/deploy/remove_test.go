@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"os"
@@ -107,6 +108,11 @@ func TestRemovePurgeDisagreementCorruptMetaOrphanContainersAndWedgedRM(t *testin
 			t.Fatal(err)
 		}
 
+		corruptMeta, err := eng.Store.LoadMeta("corrupt")
+		if err != nil {
+			t.Fatal(err)
+		}
+
 		// Corrupt sibling meta.toml.
 		if err := os.WriteFile(filepath.Join(eng.Store.BaseDir(), "apps", "corrupt", "meta.toml"), []byte("[[[broken toml"), 0o600); err != nil {
 			t.Fatal(err)
@@ -115,6 +121,20 @@ func TestRemovePurgeDisagreementCorruptMetaOrphanContainersAndWedgedRM(t *testin
 		// Healthy sibling purge must succeed and preserve corrupt's uidmap entry!
 		if err := eng.Remove(t.Context(), "healthy", true); err != nil {
 			t.Fatalf("purging healthy sibling failed when corrupt meta.toml existed: %v", err)
+		}
+		rawUIDMap, err := os.ReadFile(filepath.Join(eng.Store.BaseDir(), state.EgressUIDMapDirName, state.UIDMapFileName))
+		if err != nil {
+			t.Fatalf("read uidmap.json after sibling purge: %v", err)
+		}
+		var uidMap state.UIDMapFile
+		if err := json.Unmarshal(rawUIDMap, &uidMap); err != nil {
+			t.Fatalf("unmarshal uidmap.json: %v", err)
+		}
+		if uidMap.Apps["corrupt"] != corruptMeta.UIDOffset {
+			t.Fatalf("uidmap.json did not preserve corrupt UIDOffset: got %d, want %d (map=%v)", uidMap.Apps["corrupt"], corruptMeta.UIDOffset, uidMap.Apps)
+		}
+		if _, stillPresent := uidMap.Apps["healthy"]; stillPresent {
+			t.Fatalf("uidmap.json still contains purged healthy app: %v", uidMap.Apps)
 		}
 		// Now purge the corrupt app itself: must clean route, units, telemetry logs, dir, and domains.
 		if err := eng.Remove(t.Context(), "corrupt", true); err != nil {
@@ -172,6 +192,60 @@ func TestRemovePurgeDisagreementCorruptMetaOrphanContainersAndWedgedRM(t *testin
 		joined := strings.Join(removedOrphans, ",")
 		if !strings.Contains(joined, "systemd-app_orp_worker-stray") || !strings.Contains(joined, "app_orp_release_deadbeef") {
 			t.Fatalf("expected both orphan containers force-removed, got %v", removedOrphans)
+		}
+	})
+
+	t.Run("mid_purge_failures_and_probe_errors_fail_closed", func(t *testing.T) {
+		fr := &fakeRunner{}
+		eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+			return httpResp(http.StatusOK), nil
+		})
+		m := []byte("app = \"midf\"\ndomains = [\"midf.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data\"]\n")
+		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-midf:v1", LocalImage: true}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Secrets.PruneUnused failure aborts purge in StatusPurging.
+		failStage := "secrets"
+		fr.failWhen = func(cmd backend.Cmd) error {
+			if failStage == "secrets" && cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "secret" && cmd.Args[1] == "ls" {
+				return errors.New("secret store unavailable")
+			}
+			if failStage == "volume" && cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "unshare" {
+				return errors.New("unshare rm failed")
+			}
+			if failStage == "ps" && cmd.Name == "podman" && len(cmd.Args) >= 1 && cmd.Args[0] == "ps" {
+				return errors.New("podman storage wedged")
+			}
+			return nil
+		}
+		if err := eng.Remove(t.Context(), "midf", true); err == nil {
+			t.Fatal("expected purge to fail when Secrets.PruneUnused fails")
+		}
+		if meta, err := eng.Store.LoadMeta("midf"); err != nil || meta.EffectiveStatus() != state.StatusPurging {
+			t.Fatalf("expected StatusPurging preserved after secret prune failure, got meta=%+v err=%v", meta, err)
+		}
+
+		// 2. PurgeVolumeDir failure also aborts purge in StatusPurging.
+		failStage = "volume"
+		if err := eng.Remove(t.Context(), "midf", true); err == nil {
+			t.Fatal("expected purge to fail when PurgeVolumeDir fails")
+		}
+		if meta, err := eng.Store.LoadMeta("midf"); err != nil || meta.EffectiveStatus() != state.StatusPurging {
+			t.Fatalf("expected StatusPurging preserved after volume purge failure, got meta=%+v err=%v", meta, err)
+		}
+
+		// 3. Clearing faults allows idempotent retry to succeed.
+		failStage = ""
+		if err := eng.Remove(t.Context(), "midf", true); err != nil {
+			t.Fatalf("retry purge after mid-purge failures: %v", err)
+		}
+
+		// 4. Missing-meta app where Podman container probe errors must fail closed (not ErrAppNotFound).
+		failStage = "ps"
+		err := eng.Remove(t.Context(), "midf", true)
+		if err == nil || errors.Is(err, state.ErrAppNotFound) {
+			t.Fatalf("expected fail-closed podman ps error (not ErrAppNotFound), got: %v", err)
 		}
 	})
 }

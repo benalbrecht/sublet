@@ -36,6 +36,7 @@ type storeStateMachine struct {
 	store   *Store
 	apps    map[string]*appModel
 	domains map[string]string
+	routes  map[string][]string
 }
 
 func (m *storeStateMachine) uidOffsetForApp(id int) int {
@@ -180,13 +181,35 @@ func (m *storeStateMachine) RuleUpdateMeta(tc hegel.TestCase) {
 	model.secrets = maps.Clone(updated.ActiveSecrets)
 }
 
+func (m *storeStateMachine) appDomainsForManifest(app string) []string {
+	var doms []string
+	for d, owner := range m.domains {
+		if owner == app {
+			doms = append(doms, d)
+		}
+	}
+	if len(doms) == 0 {
+		return []string{app + ".example.com"}
+	}
+	slices.Sort(doms)
+	return doms
+}
+
+func formatManifestDomains(doms []string) string {
+	quoted := make([]string, len(doms))
+	for i, d := range doms {
+		quoted[i] = fmt.Sprintf("%q", d)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
 func (m *storeStateMachine) RuleCommitRelease(tc hegel.TestCase) {
 	if len(m.apps) == 0 {
 		tc.Assume(false)
 	}
 	appName := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.apps))))
 	port := hegel.Draw(tc, hegel.Integers(3000, 9000))
-	raw := fmt.Sprintf("app = %q\ndomains = [%q]\n[web]\nport = %d\n", appName, appName+".example.com", port)
+	raw := fmt.Sprintf("app = %q\ndomains = %s\n[web]\nport = %d\n", appName, formatManifestDomains(m.appDomainsForManifest(appName)), port)
 	model := m.apps[appName]
 
 	var stagedID string
@@ -247,8 +270,12 @@ func (m *storeStateMachine) RuleStageUncommittedRelease(tc hegel.TestCase) {
 }
 
 func (m *storeStateMachine) RuleClaimAndCommitDomains(tc hegel.TestCase) {
-	appName := hegel.Draw(tc, hegel.SampledFrom([]string{"alpha", "beta", "gamma", "delta", "web-1", "api-2"}))
-	if model, exists := m.apps[appName]; exists && model.purging {
+	if len(m.apps) == 0 {
+		tc.Assume(false)
+	}
+	appName := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.apps))))
+	model := m.apps[appName]
+	if model.purging {
 		tc.Assume(false)
 	}
 	pool := []string{"a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com"}
@@ -278,10 +305,41 @@ func (m *storeStateMachine) RuleClaimAndCommitDomains(tc hegel.TestCase) {
 		tc.Errorf("ClaimDomains(%q, %v) unexpectedly failed: %v", appName, cand, err)
 		return
 	}
-	if err := m.store.CommitDomains(appName, claimID, cand); err != nil {
-		tc.Errorf("CommitDomains(%q, %v) failed: %v", appName, cand, err)
+	// Persist a committed release matching cand so on-disk authoritative state agrees with .alloc.state.
+	raw := fmt.Sprintf("app = %q\ndomains = %s\n[web]\nport = 3000\n", appName, formatManifestDomains(cand))
+	var stagedID string
+	if err := m.store.WithExistingApp(appName, func(tx *AppTx) error {
+		snap, sErr := tx.StageRelease(ReleaseSnapshot{Image: fmt.Sprintf("localhost/sublet-%s:dom", appName)}, []byte(raw))
+		if sErr != nil {
+			return sErr
+		}
+		stagedID = snap.ID
+		meta := tx.Meta()
+		meta.RecordRelease(snap.ID, DefaultReleaseRetention)
+		meta.Status = StatusRunning
+		if sErr := tx.SaveMeta(meta); sErr != nil {
+			return sErr
+		}
+		return tx.PruneReleases()
+	}); err != nil {
+		_ = m.store.ReleaseDomainClaim(claimID)
+		tc.Errorf("stage release for domain commit %q: %v", appName, err)
 		return
 	}
+	m.routes[appName] = slices.Clone(cand)
+	if _, _, err := m.store.SyncAppDomains(appName, claimID); err != nil {
+		tc.Errorf("SyncAppDomains(%q, %v) failed: %v", appName, cand, err)
+		return
+	}
+	model.manifests[stagedID] = raw
+	ring := make([]string, 0, min(len(model.releaseIDs)+1, DefaultReleaseRetention))
+	ring = append(ring, stagedID)
+	for _, id := range model.releaseIDs {
+		if len(ring) < DefaultReleaseRetention {
+			ring = append(ring, id)
+		}
+	}
+	model.releaseIDs = ring
 	m.dropAppDomains(appName)
 	for _, d := range cand {
 		m.domains[d] = appName
@@ -324,6 +382,7 @@ func (m *storeStateMachine) RuleClearDomains(tc hegel.TestCase) {
 			return tx.SaveMeta(meta)
 		})
 	}
+	delete(m.routes, appName)
 	if err := m.store.ClearAppDomains(appName); err != nil {
 		tc.Errorf("ClearAppDomains(%q) failed: %v", appName, err)
 		return
@@ -354,6 +413,9 @@ func (m *storeStateMachine) RuleFinalizePurge(tc hegel.TestCase) {
 	}
 	appName := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.apps))))
 	model := m.apps[appName]
+	if model.purging {
+		delete(m.routes, appName)
+	}
 	err := m.store.FinalizePurge(appName)
 	if !model.purging {
 		if err == nil {
@@ -542,6 +604,11 @@ func TestHegelStoreStateMachine(t *testing.T) {
 			store:   store,
 			apps:    map[string]*appModel{},
 			domains: map[string]string{},
+			routes:  map[string][]string{},
+		}
+		store.RouteDomains = func(app string) ([]string, bool, error) {
+			d, ok := sm.routes[app]
+			return d, ok, nil
 		}
 		hegel.RunStateful(ht, sm,
 			hegel.WithStatefulStepCount(20),

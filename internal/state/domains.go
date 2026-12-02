@@ -256,11 +256,7 @@ func (s *Store) checkAndReconcileConflictsLocked(st *allocState, selfApp string,
 func (s *Store) reconcileCommittedOwnersLocked(st *allocState, selfApp string, normalized []string) (repaired bool, err error) {
 	ownersToCheck := map[string]struct{}{}
 	for _, d := range normalized {
-		owner, exists := st.Domains[d]
-		if !exists || owner == selfApp {
-			continue
-		}
-		if hasPendingClaimsForApp(st, owner) || s.isOwnerUndeployedOrPurging(owner) {
+		if owner, exists := st.Domains[d]; exists && owner != selfApp {
 			ownersToCheck[owner] = struct{}{}
 		}
 	}
@@ -274,27 +270,6 @@ func (s *Store) reconcileCommittedOwnersLocked(st *allocState, selfApp string, n
 		}
 	}
 	return repaired, nil
-}
-
-func hasPendingClaimsForApp(st *allocState, app string) bool {
-	for _, claim := range st.PendingClaims {
-		if claim.App == app {
-			return true
-		}
-	}
-	return false
-}
-
-// isOwnerUndeployedOrPurging performs a fast unlocked peek at meta.toml to detect
-// committed owners left in StatusPurging or post-rm StatusUndeployed (ActiveReleaseID != "")
-// with zero PendingClaims (e.g. after plain rm hit a busy app.lock).
-// Actual reconciliation still acquires app.lock.
-func (s *Store) isOwnerUndeployedOrPurging(owner string) bool {
-	meta, err := s.LoadMeta(owner)
-	if err != nil || meta.ActiveReleaseID == "" {
-		return false
-	}
-	return meta.Status == StatusPurging || meta.Status == StatusUndeployed
 }
 
 func (s *Store) reconcileConflictingClaimsLocked(st *allocState, selfApp string, wantSet map[string]struct{}, inFlightMsg bool) (repaired bool, err error) {
