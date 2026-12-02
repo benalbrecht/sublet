@@ -257,6 +257,29 @@ func (s *Store) WithAppLock(app string, fn func(tx *AppTx, metaErr error) error)
 	return fn(&AppTx{store: s, app: app, meta: meta}, nil)
 }
 
+// TryWithAppLock is the non-blocking counterpart to WithAppLock. When another operation
+// currently holds apps/.locks/<app>.lock, it returns (true, nil) without invoking fn.
+// Callers MUST NOT acquire .alloc.lock inside fn.
+func (s *Store) TryWithAppLock(app string, fn func(tx *AppTx, metaErr error) error) (bool, error) {
+	if err := validate.AppName(app); err != nil {
+		return false, err
+	}
+	lock, busy, err := s.tryAcquireAppLock(app)
+	if err != nil {
+		return false, err
+	}
+	if busy {
+		return true, nil
+	}
+	defer func() { _ = lock.unlock() }()
+
+	meta, loadErr := s.LoadMeta(app)
+	if loadErr != nil {
+		return false, fn(nil, loadErr)
+	}
+	return false, fn(&AppTx{store: s, app: app, meta: meta}, nil)
+}
+
 // WithExistingApp acquires the per-app exclusive flock for an already allocated app
 // (never creating apps/<app> for typos or nonexistent apps), rejects apps in StatusPurging
 // with ErrAppPurging, and runs fn with *AppTx.
@@ -341,9 +364,8 @@ func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func
 			_ = lock.unlock()
 			return fmt.Errorf("app %q: %w", app, ErrAppPurging)
 		}
-		fnErr := fn(&AppTx{store: s, app: app, meta: meta, created: created})
-		_ = lock.unlock()
-		return fnErr
+		defer func() { _ = lock.unlock() }()
+		return fn(&AppTx{store: s, app: app, meta: meta, created: created})
 	}
 }
 

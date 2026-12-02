@@ -1141,16 +1141,16 @@ func EnableAppAutostart(unitDir, app string, activeSlot state.Slot) (bool, error
 		if u.Role == "web" {
 			return u.Name == string(activeSlot)
 		}
-		return u.Role == "addon" || u.Role == "egress" || u.Role == "worker"
+		return u.Role == "addon" || u.Role == "egress" || u.Role == "o11y" || u.Role == "worker"
 	})
 }
 
 // DisableAppAutostart strips `[Install]` from all of app's `.container` Quadlet units
-// (`web`, `addon`, `egress`, `worker`) via *os.Root so `podman-system-generator` cannot
+// (`web`, `addon`, `egress`, `o11y`, `worker`) via *os.Root so `podman-system-generator` cannot
 // resurrect a stopped app on host reboot or `user@<uid>.service` restart.
 func DisableAppAutostart(unitDir, app string) (bool, error) {
 	return updateAppAutostart(unitDir, app, false, func(u UnitMeta) bool {
-		return u.Role == "web" || u.Role == "addon" || u.Role == "egress" || u.Role == "worker"
+		return u.Role == "web" || u.Role == "addon" || u.Role == "egress" || u.Role == "o11y" || u.Role == "worker"
 	})
 }
 

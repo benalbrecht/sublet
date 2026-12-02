@@ -435,6 +435,16 @@ func (r *Rootless) ListAppContainersCmd(app string) Cmd {
 	}
 }
 
+// ListAppNetworksCmd lists all Podman networks in the runtime user's storage so boot
+// convergence can sweep orphaned `app_<app>_net` networks in a single pass.
+func (r *Rootless) ListAppNetworksCmd() Cmd {
+	return Cmd{
+		Name: "podman",
+		Args: []string{"network", "ls", "--format", "{{.Name}}"},
+		Env:  r.Systemd().Env,
+	}
+}
+
 // InspectContainerLabelCmd builds a `podman inspect` command returning "<running> <labelValue>"
 // for ctrName so level-triggered convergence can compare running containers against desired units.
 func (r *Rootless) InspectContainerLabelCmd(ctrName, labelKey string) Cmd {

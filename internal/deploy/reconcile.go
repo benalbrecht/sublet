@@ -90,6 +90,7 @@ func (e *Engine) cleanupAbsentAppPrestart(ctx context.Context, sd backend.System
 	if len(names) == 0 {
 		return nil
 	}
+	e.disableTimerUnitFiles(ctx, sd, names)
 	if _, err := quadlet.SyncTargetUnits(sd, app, map[string]string{}, nil); err != nil {
 		return fmt.Errorf("remove orphaned units for %q: %w", app, err)
 	}
@@ -112,6 +113,7 @@ func (e *Engine) quiescePrestartUnits(ctx context.Context, sd backend.SystemdTar
 	}
 	changed := false
 	if deleteUnits {
+		e.disableTimerUnitFiles(ctx, sd, names)
 		removed, sErr := quadlet.SyncTargetUnits(sd, app, map[string]string{}, nil)
 		if sErr != nil {
 			return fmt.Errorf("remove units for %q: %w", app, sErr)
@@ -152,6 +154,7 @@ func (e *Engine) reconcilePrestartLocked(ctx context.Context, sd backend.Systemd
 		obsolete := obsoleteUnitFiles(onDiskBefore, plan.fullUnits)
 		changed := changedOrMissingUnits(onDiskBefore, plan.fullUnits)
 		if len(changed) > 0 || len(obsolete) > 0 {
+			e.disableTimerUnitFiles(ctx, sd, obsolete)
 			if _, err := quadlet.SyncTargetUnits(sd, meta.App, plan.fullUnits, nil); err != nil {
 				return fmt.Errorf("sync committed units for %q: %w", meta.App, err)
 			}
@@ -180,6 +183,7 @@ func (e *Engine) ReconcileConverge(ctx context.Context) error {
 		return fmt.Errorf("list app names: %w", err)
 	}
 	if len(names) == 0 {
+		e.sweepOrphanAppNetworks(ctx)
 		return nil
 	}
 
@@ -225,7 +229,68 @@ func (e *Engine) ReconcileConverge(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("post-cleanup daemon-reload: %w", err))
 		}
 	}
+	e.sweepOrphanAppNetworks(ctx)
 	return errors.Join(errs...)
+}
+
+// disableTimerUnitFiles removes timers.target.wants/ symlinks for obsolete `.timer` units
+// WITHOUT `--now` so boot prestart never blocks synchronously on systemd's boot job queue.
+func (e *Engine) disableTimerUnitFiles(ctx context.Context, sd backend.SystemdTarget, files []string) {
+	for _, f := range files {
+		if strings.HasSuffix(f, ".timer") {
+			_ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("disable", f))
+		}
+	}
+}
+
+// sweepOrphanAppNetworks lists Podman networks once and removes any `app_<app>_net` whose
+// app is absent or has no `.network` unit in its committed plan. Each candidate is verified
+// under a non-blocking per-app flock (TryWithAppLock) so in-flight deploys are never touched.
+func (e *Engine) sweepOrphanAppNetworks(ctx context.Context) {
+	if e.Backend == nil || e.Runner == nil {
+		return
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, defaultCmdTimeout)
+	res, err := e.Runner.Run(cmdCtx, e.Backend.ListAppNetworksCmd())
+	cancel()
+	if err != nil {
+		return
+	}
+	for line := range strings.SplitSeq(res.Stdout, "\n") {
+		netName := strings.TrimSpace(line)
+		mid, ok := strings.CutPrefix(netName, "app_")
+		if !ok {
+			continue
+		}
+		app, ok := strings.CutSuffix(mid, "_net")
+		if !ok || validate.AppName(app) != nil {
+			continue
+		}
+		_, _ = e.Store.TryWithAppLock(app, func(tx *state.AppTx, metaErr error) error {
+			if e.appNeedsNetworkLocked(tx, metaErr) {
+				return nil
+			}
+			_ = e.Backend.RemoveNetwork(ctx, app)
+			return nil
+		})
+	}
+}
+
+func (e *Engine) appNeedsNetworkLocked(tx *state.AppTx, metaErr error) bool {
+	if metaErr != nil {
+		// Fail closed on corrupt meta.toml (only sweep when absent or committed without network).
+		return !errors.Is(metaErr, os.ErrNotExist)
+	}
+	st := tx.Meta().EffectiveStatus()
+	if st == state.StatusUndeployed || st == state.StatusPurging || st == state.StatusFailed {
+		return false
+	}
+	plan, err := e.loadCommittedRenderPlan(tx)
+	if err != nil {
+		return true
+	}
+	_, hasNet := plan.fullUnits[quadlet.NetworkUnitFile(tx.Meta().App)]
+	return hasNet
 }
 
 func (e *Engine) stageConvergeUnits(sd backend.SystemdTarget, app string) error {

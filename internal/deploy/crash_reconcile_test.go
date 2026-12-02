@@ -1,0 +1,438 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/quadlet"
+	"github.com/benalbrecht/sublet/internal/state"
+)
+
+var errSimulatedCrash = errors.New("simulated hard SIGKILL crash")
+
+// crashMatrixRunner wraps fakeRunner to count side-effecting commands, track Podman
+// networks and disabled timers, and panic with errSimulatedCrash at step == crashAt.
+type crashMatrixRunner struct {
+	base           *fakeRunner
+	step           int
+	crashAt        int // 0 disables crashing
+	networks       map[string]struct{}
+	disabledTimers map[string]struct{}
+	chownCalls     []string
+}
+
+func newCrashMatrixRunner() *crashMatrixRunner {
+	return &crashMatrixRunner{
+		base:           &fakeRunner{},
+		networks:       map[string]struct{}{},
+		disabledTimers: map[string]struct{}{},
+	}
+}
+
+func (r *crashMatrixRunner) Run(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
+	r.step++
+	if r.crashAt > 0 && r.step == r.crashAt {
+		panic(errSimulatedCrash)
+	}
+	if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "network" {
+		switch cmd.Args[1] {
+		case "ls":
+			names := slices.Sorted(maps.Keys(r.networks))
+			return backend.Result{Stdout: strings.Join(names, "\n") + "\n"}, nil
+		case "rm":
+			if len(cmd.Args) >= 3 {
+				delete(r.networks, cmd.Args[len(cmd.Args)-1])
+			}
+			return backend.Result{}, nil
+		case "exists":
+			if len(cmd.Args) >= 3 {
+				if _, ok := r.networks[cmd.Args[len(cmd.Args)-1]]; ok {
+					return backend.Result{}, nil
+				}
+			}
+			return backend.Result{}, errors.New("network not found")
+		}
+	}
+	if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "unshare" && cmd.Args[1] == "chown" {
+		r.chownCalls = append(r.chownCalls, strings.Join(cmd.Args, " "))
+	}
+	if cmd.Name == "systemctl" {
+		for i, a := range cmd.Args {
+			if (a == "start" || a == "restart") && i+1 < len(cmd.Args) {
+				if net, ok := strings.CutSuffix(cmd.Args[i+1], "-network.service"); ok {
+					r.networks[net] = struct{}{}
+				}
+			}
+			if a == "disable" && i+1 < len(cmd.Args) {
+				target := cmd.Args[len(cmd.Args)-1]
+				if strings.HasSuffix(target, ".timer") {
+					r.disabledTimers[target] = struct{}{}
+				}
+			}
+		}
+	}
+	return r.base.Run(ctx, cmd)
+}
+
+func (r *crashMatrixRunner) simulateReboot() {
+	r.crashAt = 0
+	r.base.ensureInner().DropAllContainers()
+}
+
+func runWithCrashCatch(fn func()) (crashed bool) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			if err, ok := rec.(error); ok && errors.Is(err, errSimulatedCrash) {
+				crashed = true
+				return
+			}
+			panic(rec)
+		}
+	}()
+	fn()
+	return false
+}
+
+func assertReconciledParity(t *testing.T, eng *Engine, cr *crashMatrixRunner, app string) {
+	t.Helper()
+	sd := eng.Backend.Systemd()
+	meta, err := eng.Store.LoadMeta(app)
+	if err != nil {
+		t.Fatalf("LoadMeta(%q): %v", app, err)
+	}
+	onDisk, err := quadlet.ReadAllTargetUnits(sd, app)
+	if err != nil {
+		t.Fatalf("ReadAllTargetUnits(%q): %v", app, err)
+	}
+	_, routeExists, err := eng.Traefik.ReadDomains(app)
+	if err != nil {
+		t.Fatalf("ReadDomains(%q): %v", app, err)
+	}
+
+	switch meta.EffectiveStatus() {
+	case state.StatusFailed, state.StatusStopped:
+		if routeExists {
+			t.Fatalf("status=%s but Traefik route still exists for %q", meta.EffectiveStatus(), app)
+		}
+		for file, content := range onDisk {
+			if strings.HasSuffix(file, ".container") && strings.Contains(content, "[Install]") {
+				t.Fatalf("status=%s but %s still has [Install] section:\n%s", meta.EffectiveStatus(), file, content)
+			}
+		}
+		if len(cr.networks) > 0 && meta.EffectiveStatus() == state.StatusFailed {
+			// StatusFailed from auto_rollback=false may have removed units; ensure no leaked network if no .network unit exists.
+			if _, hasNet := onDisk[quadlet.NetworkUnitFile(app)]; !hasNet {
+				netName := "app_" + app + "_net"
+				if _, leaked := cr.networks[netName]; leaked {
+					t.Fatalf("status=failed without .network unit still leaked Podman network %s", netName)
+				}
+			}
+		}
+	case state.StatusRunning:
+		if !routeExists {
+			t.Fatalf("status=running but Traefik route missing for %q", app)
+		}
+		activeWeb := quadlet.WebUnitFile(app, meta.ActiveSlot)
+		inactiveSlot, _ := meta.InactiveSlot()
+		inactiveWeb := quadlet.WebUnitFile(app, inactiveSlot)
+		if _, ok := onDisk[activeWeb]; !ok {
+			t.Fatalf("active web unit %s missing on disk: %v", activeWeb, slices.Sorted(maps.Keys(onDisk)))
+		}
+		if !strings.Contains(onDisk[activeWeb], "[Install]") {
+			t.Fatalf("active web unit %s missing [Install] section", activeWeb)
+		}
+		if _, stray := onDisk[inactiveWeb]; stray {
+			t.Fatalf("inactive web unit %s still on disk after boot reconcile", inactiveWeb)
+		}
+		_, wantNet := onDisk[quadlet.NetworkUnitFile(app)]
+		netName := "app_" + app + "_net"
+		_, hasNet := cr.networks[netName]
+		if !wantNet && hasNet {
+			t.Fatalf("leaked Podman network %s when committed release is single-container", netName)
+		}
+	case state.StatusMaintenance, state.StatusUndeployed, state.StatusPurging:
+		t.Fatalf("unexpected post-reconcile status %q for %q", meta.EffectiveStatus(), app)
+	}
+}
+
+func TestCrashMatrixBootReconcile(t *testing.T) {
+	v1Multi := []byte(`
+app = "mx"
+domains = ["mx-v1.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+[workers.bg]
+command = "work --v1"
+[cron.nightly]
+schedule = "@daily"
+command = "cleanup"
+[telemetry]
+metrics_path = "/metrics"
+`)
+	v2Single := []byte(`
+app = "mx"
+domains = ["mx-v2.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+`)
+	recreateFailManifest := []byte(`
+app = "mx"
+domains = ["mx-v2.example.com"]
+[deploy]
+strategy = "recreate"
+auto_rollback = false
+deploy_timeout = "100ms"
+[web]
+port = 3000
+healthcheck = "/healthz"
+[telemetry]
+metrics_path = "/metrics"
+`)
+
+	setupV1 := func(t *testing.T, healthy *bool) (*Engine, *crashMatrixRunner) {
+		t.Helper()
+		cr := newCrashMatrixRunner()
+		eng, _, _ := newTestEngine(t, cr.base, func(*http.Request) (*http.Response, error) {
+			if !*healthy {
+				return httpResp(http.StatusInternalServerError), nil
+			}
+			return httpResp(http.StatusOK), nil
+		})
+		eng.Runner = cr
+		b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir(), Runner: cr})
+		cr.base.ensureInner().BindSystemd(b.Systemd())
+		eng.Backend = b
+		eng.Store.RouteDomains = eng.Traefik.ReadDomains
+		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v1Multi, Image: "localhost/sublet-mx:v1", LocalImage: true}); err != nil {
+			t.Fatalf("setup v1 deploy: %v", err)
+		}
+		return eng, cr
+	}
+
+	t.Run("blue_green_multi_to_single_crash_at_every_step", func(t *testing.T) {
+		// Measure total steps N on a clean run first.
+		healthy := true
+		eng0, cr0 := setupV1(t, &healthy)
+		cr0.step = 0
+		if _, err := eng0.Deploy(t.Context(), Request{ManifestRaw: v2Single, Image: "localhost/sublet-mx:v2", LocalImage: true}); err != nil {
+			t.Fatalf("baseline v2 deploy: %v", err)
+		}
+		totalSteps := cr0.step
+		if totalSteps == 0 {
+			t.Fatal("expected non-zero command steps")
+		}
+
+		for k := 1; k <= totalSteps; k++ {
+			h := true
+			eng, cr := setupV1(t, &h)
+			cr.step = 0
+			cr.crashAt = k
+			crashed := runWithCrashCatch(func() {
+				_, _ = eng.Deploy(t.Context(), Request{ManifestRaw: v2Single, Image: "localhost/sublet-mx:v2", LocalImage: true})
+			})
+			if !crashed {
+				continue
+			}
+			cr.simulateReboot()
+			if err := eng.ReconcilePrestart(t.Context(), "mx"); err != nil {
+				t.Fatalf("step %d/%d ReconcilePrestart: %v", k, totalSteps, err)
+			}
+			if err := eng.ReconcileConverge(t.Context()); err != nil {
+				t.Fatalf("step %d/%d ReconcileConverge: %v", k, totalSteps, err)
+			}
+			assertReconciledParity(t, eng, cr, "mx")
+		}
+	})
+
+	t.Run("recreate_auto_rollback_false_crash_never_resurrects_v1", func(t *testing.T) {
+		healthy := true
+		eng0, cr0 := setupV1(t, &healthy)
+		healthy = false
+		cr0.step = 0
+		_, _ = eng0.Deploy(t.Context(), Request{ManifestRaw: recreateFailManifest, Image: "localhost/sublet-mx:v2", LocalImage: true})
+		totalSteps := cr0.step
+
+		for k := 1; k <= totalSteps; k++ {
+			h := true
+			eng, cr := setupV1(t, &h)
+			h = false
+			cr.step = 0
+			cr.crashAt = k
+			crashed := runWithCrashCatch(func() {
+				_, _ = eng.Deploy(t.Context(), Request{ManifestRaw: recreateFailManifest, Image: "localhost/sublet-mx:v2", LocalImage: true})
+			})
+			if !crashed {
+				continue
+			}
+			cr.simulateReboot()
+			h = true // allow v1 healthcheck to succeed if pre-failure crash kept v1 committed
+			if err := eng.ReconcilePrestart(t.Context(), "mx"); err != nil {
+				t.Fatalf("step %d/%d ReconcilePrestart: %v", k, totalSteps, err)
+			}
+			if err := eng.ReconcileConverge(t.Context()); err != nil {
+				t.Fatalf("step %d/%d ReconcileConverge: %v", k, totalSteps, err)
+			}
+			assertReconciledParity(t, eng, cr, "mx")
+		}
+	})
+
+	t.Run("rollback_crash_at_every_step", func(t *testing.T) {
+		setupV2 := func(t *testing.T) (*Engine, *crashMatrixRunner) {
+			t.Helper()
+			h := true
+			eng, cr := setupV1(t, &h)
+			if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v2Single, Image: "localhost/sublet-mx:v2", LocalImage: true}); err != nil {
+				t.Fatalf("setup v2: %v", err)
+			}
+			return eng, cr
+		}
+		eng0, cr0 := setupV2(t)
+		cr0.step = 0
+		if _, err := eng0.Rollback(t.Context(), "mx", "", RollbackOptions{}); err != nil {
+			t.Fatalf("baseline rollback: %v", err)
+		}
+		totalSteps := cr0.step
+
+		for k := 1; k <= totalSteps; k++ {
+			eng, cr := setupV2(t)
+			cr.step = 0
+			cr.crashAt = k
+			crashed := runWithCrashCatch(func() {
+				_, _ = eng.Rollback(t.Context(), "mx", "", RollbackOptions{})
+			})
+			if !crashed {
+				continue
+			}
+			cr.simulateReboot()
+			if err := eng.ReconcilePrestart(t.Context(), "mx"); err != nil {
+				t.Fatalf("step %d/%d ReconcilePrestart: %v", k, totalSteps, err)
+			}
+			if err := eng.ReconcileConverge(t.Context()); err != nil {
+				t.Fatalf("step %d/%d ReconcileConverge: %v", k, totalSteps, err)
+			}
+			assertReconciledParity(t, eng, cr, "mx")
+		}
+	})
+}
+
+func TestDisableAndEnableAppAutostartIncludesO11y(t *testing.T) {
+	unitDir := t.TempDir()
+	o11yFile := quadlet.O11yUnitFile("obs")
+	content := "[Unit]\nDescription=o11y\n\n[Container]\nImage=o11y\n\n[Install]\nWantedBy=default.target\n"
+	if err := os.WriteFile(filepath.Join(unitDir, o11yFile), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := quadlet.DisableAppAutostart(unitDir, "obs")
+	if err != nil || !changed {
+		t.Fatalf("DisableAppAutostart = (%v, %v), want (true, nil)", changed, err)
+	}
+	afterDisable, _ := os.ReadFile(filepath.Join(unitDir, o11yFile))
+	if strings.Contains(string(afterDisable), "[Install]") {
+		t.Fatalf("o11y unit still contains [Install] after DisableAppAutostart:\n%s", afterDisable)
+	}
+	changed, err = quadlet.EnableAppAutostart(unitDir, "obs", state.SlotBlue)
+	if err != nil || !changed {
+		t.Fatalf("EnableAppAutostart = (%v, %v), want (true, nil)", changed, err)
+	}
+	afterEnable, _ := os.ReadFile(filepath.Join(unitDir, o11yFile))
+	if !strings.Contains(string(afterEnable), "[Install]") {
+		t.Fatalf("o11y unit missing [Install] after EnableAppAutostart:\n%s", afterEnable)
+	}
+}
+
+func TestChownVolumeBlueGreenRejectedAndRecreateDeferredWithRollback(t *testing.T) {
+	cr := newCrashMatrixRunner()
+	healthy := true
+	eng, _, _ := newTestEngine(t, cr.base, func(*http.Request) (*http.Response, error) {
+		if !healthy {
+			return httpResp(http.StatusInternalServerError), nil
+		}
+		return httpResp(http.StatusOK), nil
+	})
+	eng.Runner = cr
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir(), Runner: cr})
+	cr.base.ensureInner().BindSystemd(b.Systemd())
+	eng.Backend = b
+
+	v1 := []byte("app = \"vol\"\ndomains = [\"vol.example.com\"]\n[deploy]\ndeploy_timeout = \"100ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=100,gid=100\"]\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v1, Image: "localhost/sublet-vol:v1", LocalImage: true}); err != nil {
+		t.Fatalf("v1 deploy: %v", err)
+	}
+	cr.chownCalls = nil
+
+	// 1. Blue-green re-chown on existing live volume must be rejected BEFORE mutating ownership.
+	v2BG := []byte("app = \"vol\"\ndomains = [\"vol.example.com\"]\n[deploy]\nstrategy = \"blue-green\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=200,gid=200\"]\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v2BG, Image: "localhost/sublet-vol:v2", LocalImage: true}); err == nil || !strings.Contains(err.Error(), "recreate") {
+		t.Fatalf("expected blue-green re-chown rejection mentioning recreate, got: %v", err)
+	}
+	if len(cr.chownCalls) != 0 {
+		t.Fatalf("blue-green re-chown mutated volume before rejection: %v", cr.chownCalls)
+	}
+
+	// 2. Recreate re-chown runs after stopping v1, and auto-rollback restores old ownership on failure.
+	v2Rec := []byte("app = \"vol\"\ndomains = [\"vol.example.com\"]\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = true\ndeploy_timeout = \"100ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=200,gid=200\"]\n")
+	healthy = false
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v2Rec, Image: "localhost/sublet-vol:v2", LocalImage: true}); err == nil {
+		t.Fatal("expected recreate deploy with failing healthcheck to fail")
+	}
+	if len(cr.chownCalls) != 2 {
+		t.Fatalf("expected 2 chown calls (apply new + restore old on auto-rollback), got %d: %v", len(cr.chownCalls), cr.chownCalls)
+	}
+	// UIDOffset=1 maps container uid 200 -> 201 and 100 -> 101.
+	if !strings.Contains(cr.chownCalls[0], "201:201") || !strings.Contains(cr.chownCalls[1], "101:101") {
+		t.Fatalf("unexpected chown sequence: %v", cr.chownCalls)
+	}
+}
+
+func TestReconcileConvergeSweepsOrphanNetworksSkippingBusyLock(t *testing.T) {
+	cr := newCrashMatrixRunner()
+	eng, _, _ := newTestEngine(t, cr.base, func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	eng.Runner = cr
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir(), Runner: cr})
+	cr.base.ensureInner().BindSystemd(b.Systemd())
+	eng.Backend = b
+
+	// Seed two orphan networks: one unlocked ("orphan") and one locked by an in-flight deploy ("inflight").
+	cr.networks["app_orphan_net"] = struct{}{}
+	cr.networks["app_inflight_net"] = struct{}{}
+
+	locked := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = eng.Store.WithAppLock("inflight", func(*state.AppTx, error) error {
+			close(locked)
+			<-release
+			return nil
+		})
+	}()
+	<-locked
+
+	if err := eng.ReconcileConverge(t.Context()); err != nil {
+		close(release)
+		<-done
+		t.Fatalf("ReconcileConverge: %v", err)
+	}
+	close(release)
+	<-done
+
+	if _, stillExists := cr.networks["app_orphan_net"]; stillExists {
+		t.Fatal("expected unlocked orphan network app_orphan_net to be swept")
+	}
+	if _, stillExists := cr.networks["app_inflight_net"]; !stillExists {
+		t.Fatal("expected locked in-flight network app_inflight_net to be preserved")
+	}
+}
