@@ -383,3 +383,87 @@ func TestTruncateTailBytesAndHistoryClamp(t *testing.T) {
 		t.Fatalf("history event count = %d, want capped at %d", gotCount, maxHistoryLimit)
 	}
 }
+
+func TestMCPRejectsHostileAppNamesAndReleaseIDs(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := state.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	tw, err := traefik.Open(filepath.Join(baseDir, "traefik", "apps.d"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tw.Close() })
+	tel, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tel.Close() })
+
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+	srv := &Server{
+		BaseDir: baseDir,
+		Engine: &deploy.Engine{
+			Store:     store,
+			Traefik:   tw,
+			Telemetry: tel,
+			Backend:   b,
+		},
+	}
+
+	srvIn, cliOut := io.Pipe()
+	cliIn, srvOut := io.Pipe()
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = srv.ServeStdio(t.Context(), srvIn, srvOut)
+	}()
+
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	session, err := client.Connect(t.Context(), &sdkmcp.IOTransport{Reader: cliIn, Writer: cliOut}, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = session.Close()
+		_ = cliOut.Close()
+		_ = cliIn.Close()
+		_ = srvIn.Close()
+		_ = srvOut.Close()
+		<-srvDone
+	})
+	ctx := t.Context()
+
+	hostileApps := []string{"../etc", "app_with_underscore", "-flag", "bad\nname", "bad\x00name"}
+	for _, bad := range hostileApps {
+		toolCalls := []struct {
+			name string
+			args map[string]any
+		}{
+			{"sublet_secret_ls", map[string]any{"app": bad}},
+			{"sublet_diagnose", map[string]any{"app": bad}},
+			{"sublet_rollback", map[string]any{"app": bad}},
+			{"sublet_maintenance", map[string]any{"app": bad, "on": true}},
+			{"sublet_history", map[string]any{"app": bad}},
+			{"sublet_logs", map[string]any{"app": bad}},
+		}
+		for _, tc := range toolCalls {
+			res, callErr := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: tc.name, Arguments: tc.args})
+			if callErr == nil && (res == nil || !res.IsError) {
+				t.Fatalf("%s(%q) unexpectedly succeeded: %+v", tc.name, bad, res)
+			}
+		}
+	}
+
+	for _, badRel := range []string{"../000001", "000001\nfoo", "abc", "000001/../../etc"} {
+		res, callErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name:      "sublet_rollback",
+			Arguments: map[string]any{"app": "demo", "release": badRel},
+		})
+		if callErr == nil && (res == nil || !res.IsError) {
+			t.Fatalf("sublet_rollback(release=%q) unexpectedly succeeded: %+v", badRel, res)
+		}
+	}
+}

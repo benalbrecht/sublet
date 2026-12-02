@@ -182,6 +182,16 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 		if err := json.Unmarshal([]byte(strings.TrimSpace(buildOut.Stdout)), &bres); err != nil {
 			return fmt.Errorf("decode remote _build response: %w (output: %s)", err, buildOut.Stdout)
 		}
+		wantImage, err := build.ImageTag(opts.Manifest.App, releaseTag)
+		if err != nil {
+			return err
+		}
+		if bres.Image != wantImage {
+			return fmt.Errorf("remote _build returned unexpected image %q (expected %q)", bres.Image, wantImage)
+		}
+		if bres.StageName == "" || !strings.HasPrefix(bres.StageName, opts.Manifest.App+"-") || build.ValidateStageName(bres.StageName) != nil {
+			return fmt.Errorf("remote _build returned invalid stage_name %q for app %q", bres.StageName, opts.Manifest.App)
+		}
 		image = bres.Image
 		stageName = bres.StageName
 		buildMS = bres.BuildMS
@@ -262,14 +272,19 @@ type serverDeployCmd struct {
 	BuildMS   int64  `name:"build-ms" default:"0" help:"Builder build duration in ms."`
 }
 
+const maxManifestStdinBytes = 1 << 20 // 1 MiB
+
 func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
 	if err := validate.AppName(cmd.App); err != nil {
 		return fmt.Errorf("_server deploy requires valid --app: %w", err)
 	}
 
-	raw, err := io.ReadAll(c.stdin)
+	raw, err := io.ReadAll(io.LimitReader(c.stdin, maxManifestStdinBytes+1))
 	if err != nil {
 		return fmt.Errorf("read manifest from stdin: %w", err)
+	}
+	if len(raw) > maxManifestStdinBytes {
+		return fmt.Errorf("manifest exceeds maximum size (%d bytes)", maxManifestStdinBytes)
 	}
 	m, err := manifest.Parse(raw)
 	if err != nil {
@@ -280,6 +295,15 @@ func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
 	}
 
 	img := cmp.Or(cmd.Image, m.Build.Image)
+	if cmd.Stage != "" {
+		if !strings.HasPrefix(cmd.Stage, cmd.App+"-") {
+			return fmt.Errorf("staged artifact %q is not scoped to app %q", cmd.Stage, cmd.App)
+		}
+		wantPrefix := "localhost/sublet-" + cmd.App + ":"
+		if !strings.HasPrefix(img, wantPrefix) {
+			return fmt.Errorf("staged image tag %q must have prefix %q", img, wantPrefix)
+		}
+	}
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
 		return err

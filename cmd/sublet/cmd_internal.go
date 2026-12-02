@@ -20,6 +20,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/hostsync"
+	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/o11y"
 	"github.com/benalbrecht/sublet/internal/prune"
 	"github.com/benalbrecht/sublet/internal/state"
@@ -66,6 +67,14 @@ func (cmd *internalBuildCmd) Execute(ctx context.Context, c *cli) error {
 	if strings.TrimSpace(cmd.Src) == "" {
 		return fmt.Errorf("--src is required")
 	}
+	memLimit, err := manifest.ParseMemoryLimit(cmd.Memory)
+	if err != nil {
+		return fmt.Errorf("--memory: %w", err)
+	}
+	cpuQuota, err := manifest.ParseCPUQuota(cmd.CPU)
+	if err != nil {
+		return fmt.Errorf("--cpu: %w", err)
+	}
 
 	b, err := c.backendFactory()
 	if err != nil {
@@ -92,8 +101,8 @@ func (cmd *internalBuildCmd) Execute(ctx context.Context, c *cli) error {
 		Dockerfile: cmd.Dockerfile,
 		Target:     cmd.Target,
 		StageRoot:  cmd.StageRoot,
-		MemLimit:   cmd.Memory,
-		CPUQuota:   cmd.CPU,
+		MemLimit:   memLimit,
+		CPUQuota:   cpuQuota,
 	})
 	if err != nil {
 		return err

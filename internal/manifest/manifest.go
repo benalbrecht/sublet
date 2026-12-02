@@ -262,12 +262,11 @@ func (m *Manifest) validateResources() error {
 		m.Resources.Memory = norm
 	}
 	if m.Resources.CPU != "" {
-		if err := validate.NoControlChars(m.Resources.CPU); err != nil {
+		norm, err := ParseCPUQuota(m.Resources.CPU)
+		if err != nil {
 			return fmt.Errorf("resources.cpu: %w", err)
 		}
-		if !cpuQuotaRe.MatchString(m.Resources.CPU) {
-			return fmt.Errorf("resources.cpu %q: invalid systemd CPUQuota (e.g. 50%%, 200%%)", m.Resources.CPU)
-		}
+		m.Resources.CPU = norm
 	}
 	return nil
 }
@@ -530,6 +529,18 @@ func ParseMemoryLimit(raw string) (string, error) {
 	}
 	if sub[3] != "" {
 		return sub[2] + sub[3], nil
+	}
+	return s, nil
+}
+
+// ParseCPUQuota validates and normalizes a systemd CPUQuota value (e.g. "50%", "200%").
+func ParseCPUQuota(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if err := validate.NoControlChars(s); err != nil {
+		return "", err
+	}
+	if !cpuQuotaRe.MatchString(s) {
+		return "", fmt.Errorf("%q: invalid systemd CPUQuota (e.g. 50%%, 200%%)", raw)
 	}
 	return s, nil
 }
