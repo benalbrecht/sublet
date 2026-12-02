@@ -224,8 +224,29 @@ func fleetRoll(ctx context.Context, baseCfg soakConfig, opts fleetOptions) error
 		}
 		fmt.Printf("Roll OK on %s (%s.service active).\n", h.Name, hostCfg.Unit)
 	}
+	reportNewFailures(filepath.Join(".soak", "history.jsonl"), filepath.Join(".soak", ".seen_failures"))
 	fmt.Println()
 	return fleetStatus(ctx, baseCfg, opts)
+}
+
+func reportNewFailures(histPath, seenPath string) {
+	if _, err := os.Stat(histPath); err != nil {
+		return
+	}
+	newFails, err := detectNewFailures(histPath, seenPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: check new failures: %v\n", err)
+		return
+	}
+	if len(newFails) == 0 {
+		return
+	}
+	fmt.Println("\n!!! NEW SOAK FAILURES DETECTED SINCE LAST COLLECT !!!")
+	for _, r := range newFails {
+		fmt.Printf("  run_id=%s host=%s os=%s profile=%s sha=%s seed=%d failures=%d -> .soak/runs/%s/\n",
+			r.RunID, cmp.Or(r.Host, "-"), cmp.Or(r.OS, "-"), cmp.Or(r.Profile, "-"),
+			r.GitSHA, r.Seed, r.Failures, r.RunID)
+	}
 }
 
 func fleetCollect(ctx context.Context, baseCfg soakConfig, opts fleetOptions) error {

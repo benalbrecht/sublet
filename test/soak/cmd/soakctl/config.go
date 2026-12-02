@@ -21,6 +21,7 @@ const (
 	defaultMaxDiskPct         = 85
 	defaultHegelCases         = 3
 	defaultHegelSteps         = 10
+	defaultDrainTimeout       = 120 * time.Second
 	minGoTimeout              = 45 * time.Minute
 	goTimeoutBuffer           = 30 * time.Minute
 	hardTimeoutBuffer         = 5 * time.Minute
@@ -42,6 +43,7 @@ type soakConfig struct {
 
 	Duration             string
 	HegelDuration        string
+	ScaleDuration        string
 	HegelCases           int
 	HegelSteps           int
 	ScaleApps            int
@@ -53,6 +55,7 @@ type soakConfig struct {
 
 	hasDuration      bool
 	hasHegelDuration bool
+	hasScaleDuration bool
 	hasRun           bool
 	hasScaleApps     bool
 }
@@ -60,6 +63,7 @@ type soakConfig struct {
 func configFromEnv(getenv func(string) string, lookupEnv func(string) (string, bool)) soakConfig {
 	dur, hasDur := lookupEnv("SOAK_DURATION")
 	hegelDur, hasHegelDur := lookupEnv("SOAK_HEGEL_DURATION")
+	scaleDur, hasScaleDur := lookupEnv("SOAK_SCALE_DURATION")
 	runExpr, hasRun := lookupEnv("SOAK_RUN")
 	scaleRaw, hasScale := lookupEnv("SOAK_SCALE_APPS")
 
@@ -77,6 +81,7 @@ func configFromEnv(getenv func(string) string, lookupEnv func(string) (string, b
 		SkipStats:            strings.TrimSpace(getenv("SOAK_SKIP_STATS")) == "1",
 		Duration:             strings.TrimSpace(dur),
 		HegelDuration:        strings.TrimSpace(hegelDur),
+		ScaleDuration:        strings.TrimSpace(scaleDur),
 		HegelCases:           parseEnvInt(getenv("SOAK_HEGEL_CASES"), defaultHegelCases),
 		HegelSteps:           parseEnvInt(getenv("SOAK_HEGEL_STEPS"), defaultHegelSteps),
 		ScaleApps:            parseEnvInt(scaleRaw, 0),
@@ -87,6 +92,7 @@ func configFromEnv(getenv func(string) string, lookupEnv func(string) (string, b
 		KeepEvents:           strings.TrimSpace(getenv("SOAK_KEEP_EVENTS")) == "1",
 		hasDuration:          hasDur,
 		hasHegelDuration:     hasHegelDur,
+		hasScaleDuration:     hasScaleDur,
 		hasRun:               hasRun,
 		hasScaleApps:         hasScale,
 	}
@@ -117,9 +123,10 @@ func (c *soakConfig) applyProfileDefaults() error {
 		defaultNonEmpty(&c.Duration, c.hasDuration, "2m")
 		defaultNonEmpty(&c.HegelDuration, c.hasHegelDuration, "2h")
 	case "scale":
-		defaultIfUnset(&c.Run, c.hasRun, "")
-		defaultNonEmpty(&c.Duration, c.hasDuration, "1h")
-		defaultNonEmpty(&c.HegelDuration, c.hasHegelDuration, "30m")
+		defaultIfUnset(&c.Run, c.hasRun, "TestSoakScale|TestSoakHegelLifecycle|TestSoakChaosDuration")
+		defaultNonEmpty(&c.ScaleDuration, c.hasScaleDuration, "45m")
+		defaultNonEmpty(&c.HegelDuration, c.hasHegelDuration, "10m")
+		defaultNonEmpty(&c.Duration, c.hasDuration, "15m")
 		if !c.hasScaleApps {
 			c.ScaleApps = 25
 		}
@@ -157,6 +164,10 @@ func (c *soakConfig) computeTimeouts() (goTimeout, hardTimeout time.Duration, er
 	if err != nil {
 		return 0, 0, fmt.Errorf("SOAK_HEGEL_DURATION: %w", err)
 	}
+	scaleDur, err := parseOptionalDuration(c.ScaleDuration)
+	if err != nil {
+		return 0, 0, fmt.Errorf("SOAK_SCALE_DURATION: %w", err)
+	}
 	if c.Timeout != "" {
 		goTimeout, err = parseOptionalDuration(c.Timeout)
 		if err != nil || goTimeout <= 0 {
@@ -164,7 +175,7 @@ func (c *soakConfig) computeTimeouts() (goTimeout, hardTimeout time.Duration, er
 		}
 	} else {
 		scaleBuf := time.Duration(max(c.ScaleApps, 0)) * 10 * time.Second
-		goTimeout = max(chaosDur+hegelDur+scaleBuf+goTimeoutBuffer, minGoTimeout)
+		goTimeout = max(chaosDur+hegelDur+scaleDur+scaleBuf+goTimeoutBuffer, minGoTimeout)
 	}
 	hardTimeout = goTimeout + hardTimeoutBuffer
 	return goTimeout, hardTimeout, nil
@@ -255,6 +266,7 @@ type lastRunEnv struct {
 	StopReason        string
 	SoakDuration      string
 	SoakHegelDuration string
+	SoakScaleDuration string
 	SoakHegelCases    int
 	SoakHegelSteps    int
 	SoakScaleApps     int
@@ -281,6 +293,7 @@ func (e lastRunEnv) format() string {
 	fmt.Fprintf(&b, "STOP_REASON=%s\n", e.StopReason)
 	fmt.Fprintf(&b, "SOAK_DURATION=%s\n", e.SoakDuration)
 	fmt.Fprintf(&b, "SOAK_HEGEL_DURATION=%s\n", e.SoakHegelDuration)
+	fmt.Fprintf(&b, "SOAK_SCALE_DURATION=%s\n", e.SoakScaleDuration)
 	fmt.Fprintf(&b, "SOAK_HEGEL_CASES=%d\n", e.SoakHegelCases)
 	fmt.Fprintf(&b, "SOAK_HEGEL_STEPS=%d\n", e.SoakHegelSteps)
 	fmt.Fprintf(&b, "SOAK_SCALE_APPS=%d\n", e.SoakScaleApps)
@@ -296,7 +309,7 @@ func writeLastRunEnv(path string, e lastRunEnv) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil { // #nosec G703 -- soak metadata dir from configured soakDir
 		return err
 	}
-	return atomicWriteFile(path, []byte(e.format()), 0o644)
+	return atomicWriteFile(path, []byte(e.format()))
 }
 
 func parseLastRunEnv(data []byte) map[string]string {
@@ -323,9 +336,9 @@ func readLastRunEnvMap(path string) (map[string]string, error) {
 	return parseLastRunEnv(data), nil
 }
 
-func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+func atomicWriteFile(path string, data []byte) error {
 	tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid())
-	if err := os.WriteFile(tmp, data, perm); err != nil { // #nosec G703 -- atomic temp file alongside target path
+	if err := os.WriteFile(tmp, data, 0o644); err != nil { // #nosec G306,G703 -- atomic temp file alongside target path
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil { // #nosec G703 -- atomic rename to target path

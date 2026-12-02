@@ -924,6 +924,9 @@ func (m *liveHegelSM) InvariantNoSecretLeaks(tc hegel.TestCase) {
 }
 
 func TestSoakHegelLifecycle(t *testing.T) {
+	if soakDrainRequested() {
+		t.Skip("drain requested before test start")
+	}
 	hegelDur := envDuration("SOAK_HEGEL_DURATION", 0)
 	cases := envInt("SOAK_HEGEL_CASES", 3)
 	if hegelDur == 0 && cases == 0 {
@@ -975,7 +978,7 @@ func TestSoakHegelLifecycle(t *testing.T) {
 	rounds := 0
 	totalPassed := 0
 	failedRounds := 0
-	for round := 1; t.Context().Err() == nil; round++ {
+	for round := 1; t.Context().Err() == nil && !soakDrainRequested(); round++ {
 		var roundBudget int
 		if hegelDur > 0 {
 			if !time.Now().Before(deadline) {
@@ -1008,6 +1011,10 @@ func TestSoakHegelLifecycle(t *testing.T) {
 						roundSawFail = true
 					}
 				}()
+				if soakDrainRequested() {
+					completed = true
+					return
+				}
 
 				for _, app := range apps {
 					prober.SetStrictHTTP(app, false)
@@ -1111,7 +1118,7 @@ func TestSoakHegelLifecycle(t *testing.T) {
 
 	prober.Stop()
 	elapsed := time.Since(start)
-	if hegelDur >= 4*time.Minute {
+	if !soakDrainRequested() && hegelDur >= 4*time.Minute {
 		env.checkCoverageGates(t, map[string]int64{
 			"deploys":          env.metrics.Deploys.Load(),
 			"rollbacks":        env.metrics.Rollbacks.Load(),
@@ -1149,6 +1156,9 @@ func TestSoakHegelLifecycle(t *testing.T) {
 // ============================================================================
 
 func TestSoakChaosDuration(t *testing.T) {
+	if soakDrainRequested() {
+		t.Skip("drain requested before test start")
+	}
 	duration := envDuration("SOAK_DURATION", 2*time.Minute)
 	batchOps := envInt("SOAK_BATCH_OPS", 14)
 	if batchOps < 4 {
@@ -1201,7 +1211,7 @@ func TestSoakChaosDuration(t *testing.T) {
 	deadline := start.Add(duration)
 	seq := 0
 
-	for batch := 1; time.Now().Before(deadline) && t.Context().Err() == nil; batch++ {
+	for batch := 1; time.Now().Before(deadline) && t.Context().Err() == nil && !soakDrainRequested(); batch++ {
 		env.metrics.Batches.Store(int64(batch))
 		env.logAction("=== BATCH %d START (remaining=%s) ===", batch, time.Until(deadline).Round(time.Second))
 		vw.ResetBatch(batch)
@@ -1238,7 +1248,7 @@ func TestSoakChaosDuration(t *testing.T) {
 
 		batchIgnoreSIGTERM := false
 		asyncNem.StartBatch(t.Context())
-		for step := 0; step < batchOps && time.Now().Before(deadline) && t.Context().Err() == nil; step++ {
+		for step := 0; step < batchOps && time.Now().Before(deadline) && t.Context().Err() == nil && !soakDrainRequested(); step++ {
 			env.metrics.OpsTotal.Add(1)
 			app := soakApps[rng.IntN(len(soakApps))]
 			st := states[app]
@@ -1376,7 +1386,7 @@ func TestSoakChaosDuration(t *testing.T) {
 	prober.Stop()
 	asyncOverlaps := env.verifyAvailabilityAndOverlaps(int(env.metrics.Batches.Load()))
 	elapsed := time.Since(start)
-	if duration >= 4*time.Minute {
+	if !soakDrainRequested() && duration >= 4*time.Minute {
 		gates := map[string]int64{
 			"deploys":                  env.metrics.Deploys.Load(),
 			"rollbacks":                env.metrics.Rollbacks.Load(),

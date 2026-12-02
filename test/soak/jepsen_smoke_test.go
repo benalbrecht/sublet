@@ -21,6 +21,9 @@ import (
 //     in-process SIGCONT; verify independent watchdog resumes it within its bound).
 //  4. Async non-disruptive host nemeses overlapping live client deploys (overlap >= 1).
 func TestSoakJepsenSmoke(t *testing.T) {
+	if soakDrainRequested() {
+		t.Skip("drain requested before test start")
+	}
 	soakApps := []string{"soak-a", "soak-b"}
 	wsApp := "soak-ws"
 	seed := int64(424242)

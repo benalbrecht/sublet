@@ -17,6 +17,7 @@ SOAK_UNIT        ?= sublet-soak
 VM_PATH          := /usr/local/go/bin:$$HOME/go/bin:$$PATH
 SOAK_DURATION       ?= 2m
 SOAK_HEGEL_DURATION ?=
+SOAK_SCALE_DURATION ?=
 SOAK_HEGEL_CASES    ?= 3
 SOAK_HEGEL_STEPS    ?= 10
 SOAK_SCALE_APPS     ?= 0
@@ -155,8 +156,8 @@ test-client:
 ## Overnight Soak (Tier 2/3 Hegel + Timed Mini-Jepsen chaos, opt-in).
 test-soak:
 	@test "$$($(GO) env GOOS)" = linux || { echo "test-soak requires Linux" >&2; exit 1; }
-	SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS) SOAK_SCALE_APPS=$(SOAK_SCALE_APPS) \
-		$(GO) test -count=1 -v -race -timeout=$(SOAK_TIMEOUT) -tags=podman,soak $(if $(SOAK_RUN),-run '$(SOAK_RUN)',) ./test/soak/...
+	SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_SCALE_DURATION=$(SOAK_SCALE_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS) SOAK_SCALE_APPS=$(SOAK_SCALE_APPS) \
+		$(GO) test -count=1 -v -race -timeout=$(SOAK_TIMEOUT) -tags=podman,soak $(if $(SOAK_RUN),-run '$(SOAK_RUN)',) ./test/soak
 
 define _vm_soak_env
 	SUBLET_VM="$(SUBLET_VM)" VM_SOAK_DIR="$(VM_SOAK_DIR)" SOAK_UNIT="$(SOAK_UNIT)" \
@@ -171,6 +172,7 @@ define _vm_soak_env
 	$(if $(filter command line environment,$(origin SOAK_KEEP_REMOTE)),SOAK_KEEP_REMOTE="$(SOAK_KEEP_REMOTE)",) \
 	$(if $(filter command line environment,$(origin SOAK_DURATION)),SOAK_DURATION="$(SOAK_DURATION)",) \
 	$(if $(filter command line environment,$(origin SOAK_HEGEL_DURATION)),SOAK_HEGEL_DURATION="$(SOAK_HEGEL_DURATION)",) \
+	$(if $(filter command line environment,$(origin SOAK_SCALE_DURATION)),SOAK_SCALE_DURATION="$(SOAK_SCALE_DURATION)",) \
 	$(if $(filter command line environment,$(origin SOAK_SCALE_APPS)),SOAK_SCALE_APPS="$(SOAK_SCALE_APPS)",) \
 	$(if $(filter command line environment,$(origin SOAK_RUN)),SOAK_RUN="$(SOAK_RUN)",) \
 	$(if $(filter command line environment,$(origin SOAK_ASYNC_NEMESIS_INTERVAL)),SOAK_ASYNC_NEMESIS_INTERVAL="$(SOAK_ASYNC_NEMESIS_INTERVAL)",) \
@@ -194,6 +196,7 @@ define _fleet_env
 	$(if $(filter command line environment,$(origin SOAK_SEED)),SOAK_SEED="$(SOAK_SEED)",) \
 	$(if $(filter command line environment,$(origin SOAK_DURATION)),SOAK_DURATION="$(SOAK_DURATION)",) \
 	$(if $(filter command line environment,$(origin SOAK_HEGEL_DURATION)),SOAK_HEGEL_DURATION="$(SOAK_HEGEL_DURATION)",) \
+	$(if $(filter command line environment,$(origin SOAK_SCALE_DURATION)),SOAK_SCALE_DURATION="$(SOAK_SCALE_DURATION)",) \
 	$(if $(filter command line environment,$(origin SOAK_SCALE_APPS)),SOAK_SCALE_APPS="$(SOAK_SCALE_APPS)",) \
 	$(if $(filter command line environment,$(origin SOAK_RUN)),SOAK_RUN="$(SOAK_RUN)",) \
 	$(if $(filter command line environment,$(origin SOAK_ASYNC_NEMESIS_INTERVAL)),SOAK_ASYNC_NEMESIS_INTERVAL="$(SOAK_ASYNC_NEMESIS_INTERVAL)",) \
@@ -265,7 +268,7 @@ vm-soak:
 	rsync -az --delete --exclude '.git' --exclude '.soak/' --exclude '$(BIN_DIR)/' --exclude '$(DIST_DIR)/' ./ $(SUBLET_VM):$(VM_SOAK_DIR)/
 	@git_sha="$$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"; \
 	rc=0; \
-	ssh $(SUBLET_VM) "export PATH=\"$(VM_PATH)\" SOAK_GIT_SHA=\"$$git_sha\" SOAK_SEED=\"$(SOAK_SEED)\" && cd $(VM_SOAK_DIR) && make test-soak SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS) SOAK_SCALE_APPS=$(SOAK_SCALE_APPS) SOAK_TIMEOUT=$(SOAK_TIMEOUT) SOAK_RUN='$(SOAK_RUN)'" || rc=$$?; \
+	ssh $(SUBLET_VM) "export PATH=\"$(VM_PATH)\" SOAK_GIT_SHA=\"$$git_sha\" SOAK_SEED=\"$(SOAK_SEED)\" && cd $(VM_SOAK_DIR) && make test-soak SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_SCALE_DURATION=$(SOAK_SCALE_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS) SOAK_SCALE_APPS=$(SOAK_SCALE_APPS) SOAK_TIMEOUT=$(SOAK_TIMEOUT) SOAK_RUN='$(SOAK_RUN)'" || rc=$$?; \
 	SUBLET_VM="$(SUBLET_VM)" VM_SOAK_DIR="$(VM_SOAK_DIR)" $(GO) run ./test/soak/cmd/soakctl vm sync-artifacts || true; \
 	exit $$rc
 
