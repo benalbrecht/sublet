@@ -796,7 +796,7 @@ func unitsToStopOnRestore(p *deployPlan, added []string) []string {
 		if _, existed := p.prevUnits[name]; !existed {
 			continue
 		}
-		if u, ok := quadlet.ParseUnitFile(name); ok && (u.Role == "egress" || u.Role == "o11y" || u.Role == "addon") {
+		if u, ok := quadlet.ParseUnitFile(name); ok && (u.Role == "web" || u.Role == "egress" || u.Role == "o11y" || u.Role == "addon") {
 			toStop = append(toStop, name)
 		}
 	}

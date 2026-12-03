@@ -20,7 +20,26 @@ var (
 	tmpSeq             atomic.Uint64
 	skipSyncForTesting atomic.Bool
 	dirSyncHook        atomic.Pointer[func(dir string) error]
+	beforeWriteHook    atomic.Pointer[func(relPath string) error]
 )
+
+// SetBeforeWriteHookForTesting intercepts atomicfile.Write before creating a temp file so
+// tests can deterministically inject pre-rename write failures (e.g. SaveMeta errors).
+// It is a no-op outside `go test` binaries and restores the previous hook via tb.Cleanup.
+func SetBeforeWriteHookForTesting(tb testing.TB, fn func(relPath string) error) {
+	tb.Helper()
+	if !testing.Testing() {
+		return
+	}
+	var ptr *func(relPath string) error
+	if fn != nil {
+		ptr = &fn
+	}
+	prev := beforeWriteHook.Swap(ptr)
+	tb.Cleanup(func() {
+		beforeWriteHook.Store(prev)
+	})
+}
 
 // SetDirSyncHookForTesting intercepts directory fsync calls during tests so callers can
 // deterministically inject post-rename or parent-directory sync failures. It is a no-op
@@ -90,6 +109,13 @@ func SetSkipSyncForTesting(tb testing.TB, skip bool) {
 // Temporary files use a dot-prefixed, PID + monotonic-counter name so concurrent
 // callers never collide on O_EXCL and directory watchers ignore in-flight writes.
 func Write(root *os.Root, relPath string, data []byte, mode os.FileMode) error {
+	if testing.Testing() {
+		if hook := beforeWriteHook.Load(); hook != nil {
+			if err := (*hook)(relPath); err != nil {
+				return err
+			}
+		}
+	}
 	dir := filepath.Dir(relPath)
 	base := filepath.Base(relPath)
 	if dir != "." && dir != "" {

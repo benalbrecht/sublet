@@ -37,6 +37,7 @@ const (
 	faultWorkerRestart
 	faultDrain
 	faultNetworkDrift
+	faultSaveMeta
 )
 
 type statefulRunner struct {
@@ -45,6 +46,7 @@ type statefulRunner struct {
 	failStartWeb     bool
 	failWorkerRes    bool
 	failDrainSlot    state.Slot
+	failDrainOnce    bool
 	networkMissing   bool
 	restartedNetwork bool
 }
@@ -63,6 +65,10 @@ func (r *statefulRunner) Run(ctx context.Context, cmd backend.Cmd) (backend.Resu
 	if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "stop") && r.failDrainSlot != "" {
 		last := cmd.Args[len(cmd.Args)-1]
 		if strings.HasSuffix(last, fmt.Sprintf("_web-%s.service", r.failDrainSlot)) {
+			if r.failDrainOnce {
+				r.failDrainSlot = ""
+				r.failDrainOnce = false
+			}
 			return backend.Result{}, errors.New("injected old-slot drain failure")
 		}
 	}
@@ -115,6 +121,7 @@ type deployStateMachine struct {
 	traefikDir       string
 	unhealthyApp     string
 	unhealthyImage   string
+	failSaveMetaApp  string
 	deploySeq        int
 	allRawSecretVals map[string]struct{}
 }
@@ -200,6 +207,7 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 		faultWorkerRestart,
 		faultDrain,
 		faultNetworkDrift,
+		faultSaveMeta,
 	}))
 	if fault == faultReleaseHook && !withRelease {
 		fault = faultNone
@@ -207,7 +215,10 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	if fault == faultWorkerRestart && !withWorker {
 		fault = faultNone
 	}
-	if fault == faultDrain && (strat != manifest.StrategyBlueGreen || !st.hasDeployed || st.webUnitAbsent) {
+	if fault == faultDrain && (!st.hasDeployed || st.webUnitAbsent || (strat == manifest.StrategyRecreate && st.stopped)) {
+		fault = faultNone
+	}
+	if fault == faultSaveMeta && !st.hasDeployed {
 		fault = faultNone
 	}
 	if fault == faultNetworkDrift && (!withAddon && !withWorker && !withCron && !withO11y) {
@@ -254,8 +265,15 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	m.runner.failStartWeb = fault == faultStartWeb
 	m.runner.failWorkerRes = fault == faultWorkerRestart
 	m.runner.failDrainSlot = ""
+	m.runner.failDrainOnce = false
 	if fault == faultDrain {
 		m.runner.failDrainSlot = st.expectedSlot
+		m.runner.failDrainOnce = strat == manifest.StrategyRecreate
+	}
+	if fault == faultSaveMeta {
+		m.failSaveMetaApp = app
+	} else {
+		m.failSaveMetaApp = ""
 	}
 	m.runner.networkMissing = fault == faultNetworkDrift
 	m.runner.restartedNetwork = false
@@ -278,9 +296,11 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	m.runner.failStartWeb = false
 	m.runner.failWorkerRes = false
 	m.runner.failDrainSlot = ""
+	m.runner.failDrainOnce = false
 	m.runner.networkMissing = false
 	m.unhealthyApp = ""
 	m.unhealthyImage = ""
+	m.failSaveMetaApp = ""
 
 	meta, loadErr := m.eng.Store.LoadMeta(app)
 	if loadErr != nil {
@@ -288,7 +308,7 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	}
 	m.recordImmutableAlloc(tc, st, meta)
 
-	if fault == faultWorkerRestart || fault == faultDrain {
+	if fault == faultWorkerRestart || (fault == faultDrain && strat == manifest.StrategyBlueGreen) {
 		// Post-commit convergence failure: returns *PostCommitWarningError while
 		// live web + meta.toml reflect the new release AND best-effort convergence finishes.
 		if _, ok := errors.AsType[*PostCommitWarningError](err); !ok {
@@ -334,16 +354,18 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 		if err == nil {
 			tc.Errorf("Deploy #%d with fault=%d unexpectedly succeeded: %+v", m.deploySeq, fault, res)
 		}
-		if strat == manifest.StrategyBlueGreen && prevDeployed && (fault == faultHealthcheck || fault == faultStartWeb) {
+		if strat == manifest.StrategyBlueGreen && prevDeployed && (fault == faultHealthcheck || fault == faultStartWeb || fault == faultSaveMeta) {
 			// Blue-green failure explicitly stops the candidate web slot (which is the inactive/stray slot).
 			st.strayOldWebActive = false
 		}
-		if strat == manifest.StrategyRecreate && prevDeployed && (fault == faultHealthcheck || fault == faultStartWeb || fault == faultReleaseHook) {
+		if strat == manifest.StrategyRecreate && prevDeployed && (fault == faultHealthcheck || fault == faultStartWeb || fault == faultReleaseHook || fault == faultDrain || fault == faultSaveMeta) {
 			// Recreate stops all pre-existing app containers (including any stray inactive slot)
 			// before entering the faulted stage; auto-rollback restarts only the active release.
+			// On SaveMeta failure for an already-stopped app (priorStopped), rollbackBeforeCommit
+			// restores the previous stopped unit snapshot rather than calling handleRecreateFailure.
 			st.strayOldWebActive = false
 			st.workerDrifted = false
-			if !autoRollback || st.webUnitAbsent {
+			if (!autoRollback && (fault != faultSaveMeta || !prevStopped)) || st.webUnitAbsent {
 				st.stopped = true
 				st.webUnitAbsent = true
 			}
@@ -730,6 +752,14 @@ func TestHegelDeployStateMachine(t *testing.T) {
 		}
 		sm.unitDir = b.Systemd().UnitDir
 		sm.traefikDir = traefikDir
+
+		atomicfile.SetBeforeWriteHookForTesting(t, func(relPath string) error {
+			if sm.failSaveMetaApp != "" && relPath == filepath.Join("apps", sm.failSaveMetaApp, "meta.toml") {
+				sm.failSaveMetaApp = ""
+				return errors.New("injected SaveMeta failure")
+			}
+			return nil
+		})
 
 		hegel.RunStateful(ht, sm,
 			hegel.WithStatefulStepCount(14),
