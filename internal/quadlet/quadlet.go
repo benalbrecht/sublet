@@ -388,6 +388,9 @@ func validateRenderOptions(opts RenderOptions) error {
 	if !opts.Slot.Valid() {
 		return fmt.Errorf("invalid slot %q", opts.Slot)
 	}
+	if opts.Meta.UIDOffset < 1 {
+		return fmt.Errorf("invalid uid_offset %d: must be >= 1", opts.Meta.UIDOffset)
+	}
 	if opts.Image == "" {
 		return fmt.Errorf("image is required")
 	}

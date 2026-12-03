@@ -436,6 +436,13 @@ func (m *storeStateMachine) RulePurgeApp(tc hegel.TestCase) {
 		tc.Assume(false)
 	}
 	appName := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.apps))))
+	if len(m.routes[appName]) > 0 {
+		if err := m.store.PurgeApp(appName); err == nil {
+			tc.Errorf("PurgeApp(%q) succeeded while Traefik route still exists", appName)
+			return
+		}
+		delete(m.routes, appName)
+	}
 	if err := m.store.PurgeApp(appName); err != nil {
 		tc.Errorf("PurgeApp(%q) failed: %v", appName, err)
 		return

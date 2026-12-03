@@ -799,3 +799,82 @@ func TestDomainCrashRecoveryAndFencing(t *testing.T) {
 		}
 	})
 }
+
+func TestDomainClaimReclaimAcrossRebootAndPIDReuse(t *testing.T) {
+	t.Run("reclaims_stale_claim_from_previous_boot_even_if_pid_is_alive", func(t *testing.T) {
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		store.PortAvailable = func(int) bool { return true }
+		store.RouteDomains = func(string) ([]string, bool, error) { return nil, false, nil }
+		store.PIDAlive = func(int) bool { return true }
+		store.BootID = func() string { return "boot-2" }
+
+		st, err := store.loadAllocStateLocked()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.PendingClaims["old-boot"] = DomainClaim{
+			App:       "app-a",
+			Domains:   []string{"reboot.example.com"},
+			PID:       4242,
+			BootID:    "boot-1",
+			StartTime: 100,
+		}
+		if err := store.saveAllocStateLocked(st); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := store.ClaimDomains("app-b", []string{"reboot.example.com"}); err != nil {
+			t.Fatalf("expected app-b to reclaim domain from previous boot, got: %v", err)
+		}
+	})
+
+	t.Run("reclaims_stale_claim_on_pid_reuse_same_boot", func(t *testing.T) {
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		store.PortAvailable = func(int) bool { return true }
+		store.RouteDomains = func(string) ([]string, bool, error) { return nil, false, nil }
+		store.PIDAlive = func(int) bool { return true }
+		store.BootID = func() string { return "boot-1" }
+		store.PIDStartTime = func(pid int) (uint64, bool) {
+			if pid == 4242 {
+				return 999, true // recycled PID with newer start time
+			}
+			return 500, true
+		}
+
+		st, err := store.loadAllocStateLocked()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.PendingClaims["reused-pid"] = DomainClaim{
+			App:       "app-a",
+			Domains:   []string{"reused.example.com"},
+			PID:       4242,
+			BootID:    "boot-1",
+			StartTime: 100,
+		}
+		if err := store.saveAllocStateLocked(st); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := store.ClaimDomains("app-b", []string{"reused.example.com"}); err != nil {
+			t.Fatalf("expected app-b to reclaim domain after PID reuse, got: %v", err)
+		}
+	})
+
+	t.Run("parseProcStatStartTime_handles_spaces_and_parens_in_comm", func(t *testing.T) {
+		// Field 1: pid, Field 2: (comm with ) parens), Field 3..21: 19 placeholders, Field 22: 123456789
+		line := []byte("4242 (sublet (v2) worker) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 123456789 999 888\n")
+		got, ok := parseProcStatStartTime(line)
+		if !ok || got != 123456789 {
+			t.Fatalf("parseProcStatStartTime = (%d, %v), want (123456789, true)", got, ok)
+		}
+	})
+}

@@ -613,3 +613,43 @@ func TestPruneRuntimeProtectsActiveReleaseDeployedSecrets(t *testing.T) {
 		t.Fatalf("PrunedSecrets = %v, want [%s]", rep.PrunedSecrets, secOld)
 	}
 }
+
+func TestPruneRuntimeProtectsPurgingAppImages(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := state.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.PortAvailable = func(int) bool { return true }
+
+	if err := store.WithEnsuredApp("purgingapp", func(id int) int { return (id-1)*65536 + 1 }, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		meta.ActiveImage = "localhost/sublet-purgingapp:v1"
+		if err := meta.Apply(state.EventPurgeBegin); err != nil {
+			return err
+		}
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir()})
+	fr := &fakePruneRunner{
+		imagesStdout: `[
+			{"Names":["localhost/sublet-purgingapp:v1"],"Created":1000},
+			{"Names":["localhost/sublet-orphan:v1"],"Created":1000}
+		]`,
+	}
+
+	rep, err := pruneRuntimeAt(t.Context(), b, fr, store, 3, time.Unix(10000, 0), 0)
+	if err != nil {
+		t.Fatalf("pruneRuntimeAt: %v", err)
+	}
+	if slices.Contains(rep.RemovedImages, "localhost/sublet-purgingapp:v1") {
+		t.Fatalf("prune removed image of StatusPurging app: removed=%v", rep.RemovedImages)
+	}
+	if !slices.Equal(rep.RemovedImages, []string{"localhost/sublet-orphan:v1"}) {
+		t.Fatalf("RemovedImages = %v, want [localhost/sublet-orphan:v1]", rep.RemovedImages)
+	}
+}
