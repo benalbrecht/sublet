@@ -23,6 +23,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/o11y"
 	"github.com/benalbrecht/sublet/internal/prune"
+	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/validate"
 
@@ -164,8 +165,9 @@ func (cmd *internalRejoinNetCmd) executePre(ctx context.Context, c *cli, b backe
 		return err
 	}
 	exclude := strings.TrimSpace(cmd.Exclude)
+	bgStaging := bothWebSlotsStaged(b.Systemd().UnitDir, cmd.App)
 	units = slices.DeleteFunc(units, func(u string) bool {
-		return shouldSkipRejoinUnit(cmd.App, exclude, u)
+		return shouldSkipRejoinUnit(cmd.App, exclude, u, bgStaging)
 	})
 	if len(units) == 0 {
 		return nil
@@ -201,8 +203,9 @@ func (cmd *internalRejoinNetCmd) executePost(ctx context.Context, c *cli, b back
 	if err != nil || len(displaced) == 0 {
 		return err
 	}
+	bgStaging := bothWebSlotsStaged(b.Systemd().UnitDir, cmd.App)
 	displaced = slices.DeleteFunc(displaced, func(u string) bool {
-		return started[u] || shouldSkipRejoinUnit(cmd.App, exclude, u)
+		return started[u] || shouldSkipRejoinUnit(cmd.App, exclude, u, bgStaging)
 	})
 	if len(displaced) == 0 {
 		return nil
@@ -296,13 +299,33 @@ func lockRejoinApp(dir, app string) (func(), error) {
 	}, nil
 }
 
+// bothWebSlotsStaged reports whether both blue and green web Quadlet unit files
+// for app currently exist on disk, indicating a blue-green deploy is actively
+// staging a candidate slot while the live slot serves traffic.
+func bothWebSlotsStaged(unitDir, app string) bool {
+	if strings.TrimSpace(unitDir) == "" {
+		return false
+	}
+	root, err := os.OpenRoot(unitDir)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = root.Close() }()
+	_, blueErr := root.Stat(quadlet.WebUnitFile(app, state.SlotBlue))
+	_, greenErr := root.Stat(quadlet.WebUnitFile(app, state.SlotGreen))
+	return blueErr == nil && greenErr == nil
+}
+
 // shouldSkipRejoinUnit reports whether unit u must be left untouched when
 // exclude is the invoking systemd unit (%n) for app. It always skips self,
-// skips the opposite web slot when a web slot starts (protecting live traffic
-// during blue-green cutover/drain), and skips web slots when a cron or worker
+// skips web slots while a blue-green deploy has both web slots staged on disk
+// (protecting live traffic when deploy restarts displaced addon/egress/o11y
+// units before candidate healthcheck and cutover; failed blue-green deploys
+// heal the surviving displaced web slot during rollback), skips the opposite
+// web slot when a web slot starts, and skips web slots when a cron or worker
 // unit starts (workers and crons have no NetworkAlias, so web cannot address
 // them over the bridge network).
-func shouldSkipRejoinUnit(app, exclude, u string) bool {
+func shouldSkipRejoinUnit(app, exclude, u string, blueGreenStaging bool) bool {
 	if exclude == "" {
 		return false
 	}
@@ -310,12 +333,17 @@ func shouldSkipRejoinUnit(app, exclude, u string) bool {
 		return true
 	}
 	webPrefix := "app_" + app + "_web-"
+	if !strings.HasPrefix(u, webPrefix) {
+		return false
+	}
+	if blueGreenStaging {
+		return true
+	}
 	cronPrefix := "app_" + app + "_cron-"
 	workerPrefix := "app_" + app + "_worker-"
-	return strings.HasPrefix(u, webPrefix) &&
-		(strings.HasPrefix(exclude, webPrefix) ||
-			strings.HasPrefix(exclude, cronPrefix) ||
-			strings.HasPrefix(exclude, workerPrefix))
+	return strings.HasPrefix(exclude, webPrefix) ||
+		strings.HasPrefix(exclude, cronPrefix) ||
+		strings.HasPrefix(exclude, workerPrefix)
 }
 
 func rejoinStateDir(c *cli) string {

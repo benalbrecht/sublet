@@ -1,15 +1,18 @@
 package deploy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/telemetry"
 )
 
 func TestPhase2FailedBlueGreenDrainPreservesUnitStripsInstallProtectsSecretsAndWarns(t *testing.T) {
@@ -446,6 +450,155 @@ image = "redis:7-alpine"
 		}) {
 			t.Fatalf("expected Start to run %q for displaced unit; cmds=%v", want, fr.cmds)
 		}
+	}
+}
+
+func TestBlueGreenRollbackHealsDisplacedWebAfterInfraRestart(t *testing.T) {
+	t.Parallel()
+	var failHealth atomic.Bool
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		if failHealth.Load() {
+			return httpResp(http.StatusInternalServerError), nil
+		}
+		return httpResp(http.StatusOK), nil
+	})
+	db := &displacedUnitsBackend{Backend: eng.Backend}
+	eng.Backend = db
+	telStore, err := telemetry.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open telemetry: %v", err)
+	}
+	t.Cleanup(func() { _ = telStore.Close() })
+	eng.Telemetry = telStore
+	var logBuf bytes.Buffer
+	eng.Logger = slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	manifestRaw := []byte(`
+app = "bgheal"
+domains = ["bgheal.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+[deploy]
+strategy = "blue-green"
+deploy_timeout = "50ms"
+[addons.cache]
+image = "redis:7-alpine"
+`)
+	// Initial deploy on slot blue.
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-bgheal:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+
+	// 1. Failing blue-green deploy with NO displaced units must leave web-blue untouched.
+	fr.cmds = nil
+	logBuf.Reset()
+	failHealth.Store(true)
+	_, err = eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-bgheal:v2-bad",
+		LocalImage:  true,
+	})
+	if err == nil {
+		t.Fatal("expected v2-bad healthcheck to fail")
+	}
+	if !strings.Contains(err.Error(), "previous slot untouched") {
+		t.Fatalf("expected normal failed blue-green error to report previous slot untouched, got %v", err)
+	}
+	if logBuf.Len() != 0 {
+		t.Fatalf("expected no recovery warning log on normal failed blue-green, got %q", logBuf.String())
+	}
+	if slices.ContainsFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "restart app_bgheal_web-blue.service")
+	}) {
+		t.Fatalf("normal failed blue-green deploy must not restart live web-blue; cmds=%v", fr.cmds)
+	}
+
+	// 2. Failing blue-green deploy AFTER a netns split where addon-cache and web-blue
+	// are both displaced: addon-cache restarts into the live netns, candidate web-green
+	// fails healthcheck, and rollback MUST restart web-blue so it rejoins addon-cache.
+	fr.cmds = nil
+	logBuf.Reset()
+	db.displaced = []string{"app_bgheal_addon-cache.service", "app_bgheal_web-blue.service"}
+	_, err = eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-bgheal:v3-bad",
+		LocalImage:  true,
+	})
+	if err == nil {
+		t.Fatal("expected v3-bad healthcheck to fail")
+	}
+	if !strings.Contains(err.Error(), "previous slot restarted for rootless-netns-split-brain-recovery") {
+		t.Fatalf("expected double-fault rollback error to report split-brain recovery restart, got %v", err)
+	}
+	for _, wantLog := range []string{
+		"level=WARN",
+		"reason=rootless-netns-split-brain-recovery",
+		"app=bgheal",
+		"slot=blue",
+		"unit=app_bgheal_web-blue.service",
+	} {
+		if !strings.Contains(logBuf.String(), wantLog) {
+			t.Fatalf("expected recovery warning log to contain %q, got %q", wantLog, logBuf.String())
+		}
+	}
+	addonIdx := slices.IndexFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "restart app_bgheal_addon-cache.service")
+	})
+	greenStopIdx := slices.IndexFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "stop app_bgheal_web-green.service")
+	})
+	blueRestartIdx := slices.IndexFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "restart app_bgheal_web-blue.service")
+	})
+	if addonIdx < 0 || greenStopIdx < 0 || blueRestartIdx < 0 {
+		t.Fatalf("expected addon restart, failed green stop, and rollback web-blue heal; cmds=%v", fr.cmds)
+	}
+	if addonIdx >= greenStopIdx || greenStopIdx >= blueRestartIdx {
+		t.Fatalf("expected order addon-restart (%d) < green-stop (%d) < web-blue-heal (%d); cmds=%v",
+			addonIdx, greenStopIdx, blueRestartIdx, fr.cmds)
+	}
+
+	// 3. Healthy blue-green deploy with displaced addon-cache and web-blue must NOT
+	// restart web-blue (it cuts over to web-green and stops web-blue cleanly).
+	fr.cmds = nil
+	failHealth.Store(false)
+	db.displaced = []string{"app_bgheal_addon-cache.service", "app_bgheal_web-blue.service"}
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-bgheal:v4-ok",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy v4-ok: %v", err)
+	}
+	if slices.ContainsFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "restart app_bgheal_web-blue.service")
+	}) {
+		t.Fatalf("healthy blue-green deploy must not restart live web-blue; cmds=%v", fr.cmds)
+	}
+
+	// Verify deploys.jsonl records RejoinedDisplacedWeb=true ONLY for the double-fault rollback (v3-bad).
+	evs, err := telStore.ReadDeploys("bgheal", 10)
+	if err != nil {
+		t.Fatalf("ReadDeploys: %v", err)
+	}
+	byImg := map[string]telemetry.DeployEvent{}
+	for _, ev := range evs {
+		byImg[ev.Image] = ev
+	}
+	if byImg["localhost/sublet-bgheal:v2-bad"].RejoinedDisplacedWeb {
+		t.Fatalf("normal failed blue-green v2-bad must have RejoinedDisplacedWeb=false")
+	}
+	if !byImg["localhost/sublet-bgheal:v3-bad"].RejoinedDisplacedWeb {
+		t.Fatalf("double-fault rollback v3-bad must record RejoinedDisplacedWeb=true; ev=%+v", byImg["localhost/sublet-bgheal:v3-bad"])
+	}
+	if byImg["localhost/sublet-bgheal:v4-ok"].RejoinedDisplacedWeb {
+		t.Fatalf("healthy blue-green v4-ok must have RejoinedDisplacedWeb=false")
 	}
 }
 

@@ -256,3 +256,94 @@ func TestAwaitContenderEarlyExitDoesNotHang(t *testing.T) {
 		t.Fatalf("expected exited=true, exitErr=nil; got exited=%v err=%v", exited, exitErr)
 	}
 }
+
+func TestAvailabilityWindowsBlueGreenRollbackNetNSRejoin(t *testing.T) {
+	t.Parallel()
+
+	events := []soakEvent{
+		// Double-fault failed blue-green deploy that restarted displaced web-<oldSlot> on rollback.
+		{Actor: "client", Op: "deploy", App: "soak-c", Strategy: "blue-green", Result: "error", Impact: "app", TStartMS: 1000, TEndMS: 1600, StartSeq: 1, Seq: 6},
+		// Excused: soak-c 502 during rollback rejoin window.
+		{Actor: "prober", Op: "http_5xx", App: "soak-c", HTTPStatus: 502, Result: "event", TStartMS: 1400, TEndMS: 1410, Seq: 2},
+		// Excused: soak-c 502 inside grace tail (1600 + 500 = 2100).
+		{Actor: "prober", Op: "http_5xx", App: "soak-c", HTTPStatus: 502, Result: "event", TStartMS: 1850, TEndMS: 1860, Seq: 7},
+		// NOT excused: sibling app soak-a 502 during soak-c rollback rejoin.
+		{Actor: "prober", Op: "http_5xx", App: "soak-a", HTTPStatus: 502, Result: "event", TStartMS: 1420, TEndMS: 1430, Seq: 3},
+		// NOT excused: body mismatch on soak-c even inside rollback rejoin window.
+		{Actor: "prober", Op: "http_body_mismatch", App: "soak-c", HTTPStatus: 200, Result: "event", TStartMS: 1440, TEndMS: 1450, Seq: 4},
+		// NOT excused: soak-c 502 after grace tail expires (2200 > 1600+500).
+		{Actor: "prober", Op: "http_5xx", App: "soak-c", HTTPStatus: 502, Result: "event", TStartMS: 2200, TEndMS: 2210, Seq: 8},
+		// Healthy blue-green deploy must NEVER excuse 502s even if Impact were set.
+		{Actor: "client", Op: "deploy", App: "soak-c", Strategy: "blue-green", Result: "ok", Impact: "app", TStartMS: 3000, TEndMS: 3500, StartSeq: 9, Seq: 11},
+		{Actor: "prober", Op: "http_5xx", App: "soak-c", HTTPStatus: 502, Result: "event", TStartMS: 3200, TEndMS: 3210, Seq: 10},
+		// Normal failed blue-green deploy (no rollback rejoin -> Impact="") must NEVER excuse 502s.
+		{Actor: "client", Op: "deploy", App: "soak-c", Strategy: "blue-green", Result: "error", TStartMS: 5000, TEndMS: 5500, StartSeq: 12, Seq: 14},
+		{Actor: "prober", Op: "http_5xx", App: "soak-c", HTTPStatus: 502, Result: "event", TStartMS: 5200, TEndMS: 5210, Seq: 13},
+	}
+
+	violations := checkAvailabilityWindows(events, 500)
+	if len(violations) != 5 {
+		t.Fatalf("expected 5 violations (sibling, body_mismatch, post-grace, healthy-bg, normal-failed-bg), got %d: %+v", len(violations), violations)
+	}
+
+	// Verify live eventLog.endSpan registers the closed app-scoped window for the grace tail.
+	log, err := newEventLog("")
+	if err != nil {
+		t.Fatalf("newEventLog: %v", err)
+	}
+	sp := log.Begin(soakEvent{Actor: "client", Op: "deploy", App: "soak-c", Strategy: "blue-green"})
+	sp.End("error", "healthcheck failed", func(ev *soakEvent) {
+		ev.Impact = "app"
+	})
+	nowMS := log.NowMS()
+	if !log.IsCoveredByDisruptiveNemesis("soak-c", nowMS, nowMS+10, 500) {
+		t.Fatal("expected live grace tail to cover soak-c after rollback rejoin")
+	}
+	if log.IsCoveredByDisruptiveNemesis("soak-a", nowMS, nowMS+10, 500) {
+		t.Fatal("expected live grace tail NOT to cover sibling soak-a")
+	}
+}
+
+func TestBlueGreenProbeGateDeferAndResolve(t *testing.T) {
+	t.Parallel()
+	gate := newBlueGreenProbeGate()
+
+	var emitted []deferredProbeFailure
+	emit := func(f deferredProbeFailure) { emitted = append(emitted, f) }
+
+	// 1. Outside any gate: emits immediately.
+	gate.RecordOrDefer("soak-c", deferredProbeFailure{batch: 1, category: "http_5xx", msg: "outside"}, emit)
+	if len(emitted) != 1 || emitted[0].msg != "outside" {
+		t.Fatalf("expected immediate emit outside gate, got %+v", emitted)
+	}
+
+	// 2. Inside gate resolved with excused=false (healthy or normal failed blue-green):
+	// sibling still emits immediately; gated app flushes on Resolve.
+	emitted = nil
+	tok := gate.Begin("soak-c")
+	gate.RecordOrDefer("soak-c", deferredProbeFailure{batch: 2, category: "http_5xx", msg: "bg-502-a"}, emit)
+	gate.RecordOrDefer("soak-a", deferredProbeFailure{batch: 2, category: "http_5xx", msg: "sibling-502"}, emit)
+	gate.RecordOrDefer("soak-c", deferredProbeFailure{batch: 2, category: "http_5xx", msg: "bg-502-b"}, emit)
+	if len(emitted) != 1 || emitted[0].msg != "sibling-502" {
+		t.Fatalf("expected only sibling emitted before Resolve, got %+v", emitted)
+	}
+	gate.Resolve("soak-c", tok, false, emit)
+	if len(emitted) != 3 || emitted[1].msg != "bg-502-a" || emitted[2].msg != "bg-502-b" {
+		t.Fatalf("expected buffered failures flushed in order on excused=false, got %+v", emitted)
+	}
+
+	// 3. Inside gate resolved with excused=true (double-fault rollback rejoin):
+	// buffered failures for soak-c are dropped.
+	emitted = nil
+	tok2 := gate.Begin("soak-c")
+	gate.RecordOrDefer("soak-c", deferredProbeFailure{batch: 3, category: "http_5xx", msg: "rejoin-502"}, emit)
+	gate.Resolve("soak-c", tok2, true, emit)
+	if len(emitted) != 0 {
+		t.Fatalf("expected buffered failures dropped on excused=true, got %+v", emitted)
+	}
+	// Stale token Resolve is a no-op.
+	gate.Resolve("soak-c", tok, false, emit)
+	if len(emitted) != 0 {
+		t.Fatalf("stale token Resolve must be a no-op, got %+v", emitted)
+	}
+}

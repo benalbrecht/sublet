@@ -515,9 +515,11 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 	oldBody := st.expectedBody()
 	candBody := ver + ":" + st.pendingSecretHash
 	wasLiveBG := strat == "blue-green" && st.isLive()
+	var bgGateTok uint64
 	if m.prober != nil {
 		if wasLiveBG {
 			m.prober.SetStrictHTTPBodies(app, oldBody, candBody)
+			bgGateTok = m.prober.BeginBlueGreenDeploy(app)
 		} else {
 			m.prober.SetStrictHTTP(app, false)
 		}
@@ -546,8 +548,13 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 
 	m.env.logAction("hegel[r%d]: deploy %s ver=%s strat=%s auto_rb=%v vol=%v worker=%v cron=%v addon=%v fault=%s",
 		m.round, app, ver, strat, autoRollback, withVol, withWorker, withCron, withAddon, fault)
+	deploySpan := m.env.events.Begin(soakEvent{
+		Actor: "client", Op: "deploy", App: app, Batch: m.round,
+		Strategy: strat, Version: ver, Detail: "fault=" + fault,
+	})
 	_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", raw,
 		m.env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", img, "--git-sha", ver)
+	finishBlueGreenDeployGate(m.ctx, m.env, m.prober, deploySpan, app, ver, err, bgGateTok)
 	if fault == "none" {
 		if err != nil {
 			if m.prober != nil {
@@ -1206,6 +1213,7 @@ func TestSoakChaosDuration(t *testing.T) {
 
 	asyncNem := newAsyncNemesisController(env, seed)
 	defer asyncNem.StopBatch()
+	nemesisBag := newShuffleBag(rng, 19)
 
 	start := time.Now()
 	deadline := start.Add(duration)
@@ -1308,7 +1316,7 @@ func TestSoakChaosDuration(t *testing.T) {
 				// conflicting host mutations like user@<uid> restart vs async daemon-reload never race).
 				seq++
 				resumeAsync := asyncNem.PauseForeground()
-				runNemesisFault(t.Context(), env, prober, rng, batch, seq, app, st, states)
+				runNemesisFault(t.Context(), env, prober, rng, nemesisBag, batch, seq, app, st, states)
 				resumeAsync()
 			}
 			// Keep continuous volume writer strictly gated on soak-a being live with /data volume.
@@ -1515,8 +1523,10 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 	oldBody := st.expectedBody()
 	candBody := ver + ":" + st.pendingSecretHash
 	wasLiveBG := strat == "blue-green" && st.isLive()
+	var bgGateTok uint64
 	if wasLiveBG {
 		prober.SetStrictHTTPBodies(app, oldBody, candBody)
+		bgGateTok = prober.BeginBlueGreenDeploy(app)
 	} else {
 		prober.SetStrictHTTP(app, false)
 	}
@@ -1534,11 +1544,7 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 		Strategy: strat, Version: ver, Detail: "fault=" + fault,
 	})
 	_, stderr, err := env.runAs(ctx, "sublet-runtime", raw, args...)
-	if err != nil {
-		deploySpan.End("error", err.Error())
-	} else {
-		deploySpan.End("ok", "")
-	}
+	finishBlueGreenDeployGate(ctx, env, prober, deploySpan, app, ver, err, bgGateTok)
 	if fault == "none" {
 		if err != nil {
 			env.recordFailure(batch, "deploy_err", "healthy deploy %s (%s) failed: %v (%s)", app, strat, err, stderr)
@@ -1882,8 +1888,9 @@ func runCrossAppContentionBurst(ctx context.Context, env *soakEnv, prober *liveP
 // runNemesisFault injects real OS/runtime chaos (SIGKILL mid-deploy, SIGKILL container,
 // SIGKILL mid-prune, daemon-reload, Traefik restart, SIGKILL mid-build, external drift)
 // and verifies recovery & convergence.
-func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *appTracker, states map[string]*appTracker) {
-	switch rng.IntN(18) {
+func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, bag *shuffleBag, batch, seq int, app string, st *appTracker, states map[string]*appTracker) {
+	choice := bag.Next()
+	switch choice {
 	case 0:
 		// SIGKILL `sublet _server deploy` mid-flight, then verify .lock recovers and next deploy converges.
 		env.metrics.NemesisKillSrv.Add(1)
@@ -1932,6 +1939,7 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 	case 1:
 		// SIGKILL a running soak container -> systemd Restart=on-failure should revive it or deploy recovers.
 		if !st.deployed || st.stopped || st.failed {
+			bag.Requeue(choice)
 			return
 		}
 		env.metrics.NemesisKillCtr.Add(1)
@@ -2036,6 +2044,7 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		// Negative drift detection check: stop active web unit directly via systemctl (bypassing sublet),
 		// verify `sublet status` flags `!` live drift, then recover with `sublet start` and verify drift clears.
 		if !st.deployed || st.stopped || st.failed {
+			bag.Requeue(choice)
 			return
 		}
 		meta, ok, err := env.readMeta(ctx, app)
@@ -2089,11 +2098,13 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 
 	case 10:
 		if !nemesisKillRollback(ctx, env, prober, rng, batch, seq, states) {
+			bag.Requeue(choice)
 			nemesisKillSecret(ctx, env, rng, batch, seq, app, st)
 		}
 
 	case 11:
 		if !nemesisKillRm(ctx, env, prober, rng, batch, states) {
+			bag.Requeue(choice)
 			nemesisKillSecret(ctx, env, rng, batch, seq, app, st)
 		}
 
@@ -2104,7 +2115,7 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		nemesisKillEgress(ctx, env, batch)
 
 	case 14:
-		nemesisPauseDeployContention(ctx, env, prober, rng, batch, seq, app, states, 0)
+		nemesisPauseDeployContention(ctx, env, prober, rng, batch, seq, app, states, 1)
 
 	case 15:
 		nemesisPauseEgress(ctx, env, batch)
@@ -2114,5 +2125,8 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 
 	case 17:
 		nemesisKillDeployAndRestartUserManager(ctx, env, prober, rng, batch, seq, app, states)
+
+	case 18:
+		nemesisPauseDeployContention(ctx, env, prober, rng, batch, seq, app, states, 2)
 	}
 }

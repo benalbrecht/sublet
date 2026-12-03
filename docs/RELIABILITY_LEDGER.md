@@ -18,7 +18,7 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | [`REL-015`](#rel-015--sigkill-mid-allocation-leaves-uidmapjson-missing-app-across-boot-reconcile) | `verifying` | `state/deploy` | `SIGKILL` mid-allocation leaves `uidmap.json` missing app across boot reconcile | `a39dba8` | `cc1d04e` |
 | [`REL-014`](#rel-014--boot-reconcile-leaves-uncommitted-candidate-web-slot-quadlet-for-stoppedfailed-apps) | `verifying` | `deploy` | Boot reconcile leaves uncommitted candidate web slot Quadlet for `stopped`/`failed` apps | `a39dba8` | `cc1d04e` |
-| [`REL-013`](#rel-013--_rejoin-net-restarts-live-sibling-web-slot-during-blue-green-deploy) | `verifying` | `cmd` | `_rejoin-net` restarts live sibling web slot during blue-green deploy | `60db606` | `14702c0` |
+| [`REL-013`](#rel-013--_rejoin-net-restarts-live-sibling-web-slot-during-blue-green-deploy) | `verifying` | `cmd/deploy` | `_rejoin-net` restarts live sibling web slot during blue-green deploy | `60db606` | `14702c0`, pending |
 | [`REL-012`](#rel-012--o11y-uds-otlp-503--so_peercred-subuid-resolution-mismatch) | `verifying` | `o11y/stats/soak` | O11y UDS OTLP 503 & `SO_PEERCRED` subuid resolution mismatch | `98ce24c` | `98ce24c`, `9bd0f2f` |
 | [`REL-011`](#rel-011--rapid-sublet-nftablesservice-restarts-hit-systemd-start-limit) | `verifying` | `packaging/soak` | Rapid `sublet-nftables.service` restarts hit systemd start-limit | `cc9e400` | `73703b9` |
 | [`REL-010`](#rel-010--crash-mid-rm---purge-data-leaves-unrecoverable-missing-metatoml) | `verifying` | `state/deploy` | Crash mid-`rm --purge-data` leaves unrecoverable missing `meta.toml` | `cc9e400` | `73703b9` |
@@ -60,7 +60,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 | `isolation_egress_missing_sock` | `REL-006` | `sublet-egress.service` active while `/run/sublet-egress/sni/sni.sock` is missing. |
 | `deploy_err` | `REL-009` | Release hook or addon unit start failure during concurrent/post-crash recovery. |
 | `nemesis_pause_body`, `cross_app_direct_err`, `volume_durability_err`, `vol_log_read_err`, `isolation_pos_ctrl` | `REL-007` | Downstream symptoms when a sibling web container is left `failed` / connection-refused after `REL-007`. |
-| `coverage_zero_hit` | `REL-005` | Soak coverage gate firing when `rollbacks` recorded 0 executions in short Hegel runs. |
+| `coverage_zero_hit` | `REL-005` | Soak coverage gate firing when a rare op/nemesis recorded 0 executions in short Hegel or 15m `scale`-profile chaos runs (fixed with seeded shuffle-bag in `test/soak/shuffle_bag.go`). |
 
 ---
 
@@ -69,17 +69,24 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ### Rootless Podman Networking, NetNS & `aardvark-dns`
 
 #### `REL-013` — `_rejoin-net` restarts live sibling web slot during blue-green deploy
-- **Status:** `verifying` (rolled on `14702c0`) · **Subsystem:** `cmd`
-- **Symptoms:** `http_5xx` (1x), `http_slow_status` (1x), `availability_window_violation` (3x covering `http_5xx`, `http_slow_status`, and `swap_ws_err`) during a healthy blue-green deploy on a live app.
+- **Status:** `verifying` (rolled on `14702c0`; second vector fixed locally) · **Subsystem:** `cmd/deploy`
+- **Symptoms:** `http_5xx`, `http_slow_status`, `availability_window_violation` during a healthy blue-green deploy on a live app.
   - `unexpected HTTP 502 on live blue-green app soak-a`
+  - `unexpected HTTP 502 on live blue-green app soak-c`
   - `in-flight slow GET /slow?ms=1500 on live app soak-a returned status=502 body="Bad Gateway"`
   - `ws upgrade failed: "HTTP/1.1 502 Bad Gateway" (<nil>)`
 - **Representative Evidence:**
-  - `20261202-110152-sublet-soak-3-chaos` (`ubuntu-26.04`, `60db606`, seed `1796209312189456424`, batch `35`, `11:26:30.144Z`–`11:26:30.348Z`) — 204ms HTTP 502 burst while `soak-a` deployed `v402` (`blue -> green`).
-- **Root Cause:** After another container crash triggered a fresh `rootless-netns` (see `REL-007`), `soak-a`'s live `app_soak-a_web-blue.service` was flagged by `DisplacedAppUnits`. When blue-green deploy `v402` started candidate `app_soak-a_web-green.service`, its `ExecStartPost` (`_rejoin-net --phase post --exclude app_soak-a_web-green.service`) only excluded `%n` (`web-green`) and issued `systemctl --user restart --no-block app_soak-a_web-blue.service` ~400ms before `web-green` passed healthcheck and Traefik cut over. The same gap existed in `--phase pre` and for scheduled `cron-*` ticks.
-- **Fix:** Update `_rejoin-net` (`cmd/sublet/cmd_internal.go`) to: (1) serialize per-app `pre`/`post` invocations via `flock` (`<app>.lock`), (2) skip `web-*` units when invoked by `web-*`, `cron-*`, or `worker-*` (workers/crons have no `NetworkAlias`, while `addon-*`/`egress`/`o11y` keep automatic `web-*` healing), and (3) emit structured repair-only logs (`netns_ino`, `ref_count`, `units`) via `backend.NetNSStatus`.
-- **Regression Guards:** `TestInternalRejoinNetRoleExclusionsAndLogging`, `TestInternalRejoinNetConcurrentSerialization`, `TestInternalRejoinNetSIGKILLMidPreRecovery`.
-- **Invariant:** `_rejoin-net` must serialize per-app state transitions via `flock` and must never stop or restart `app_<app>_web-*.service` when invoked by `web-*`, `cron-*`, or `worker-*`.
+  - `20261202-110152-sublet-soak-3-chaos` (`ubuntu-26.04`, `60db606`, seed `1796209312189456424`, batch `35`, `11:26:30.144Z`–`11:26:30.348Z`) — 204ms HTTP 502 burst while `soak-a` deployed `v402` (`blue -> green`) via `web-green`'s `_rejoin-net`.
+  - `20261203-023125-sublet-soak-1-chaos` (`debian-13`, `b6ac5e3`, seed `1796265085295313429`, batch `138`, `03:30:32.021Z` & `03:30:32.352Z`, `seq=71164,71166`) — 2x HTTP 502 while `soak-c` deployed `v1542` (`blue -> green`) 1s after `GET /crash` on `soak-b` split `rootless-netns`; `stageAndVerifyCandidate` restarted displaced `app_soak-c_addon-cache.service`, whose `_rejoin-net --phase post` restarted live `app_soak-c_web-blue.service`.
+- **Root Cause:** After another container crash triggered a fresh `rootless-netns` (see `REL-007`), a live app's active `web-<oldSlot>` was flagged by `DisplacedAppUnits`. Two blue-green staging paths triggered `_rejoin-net` to restart `web-<oldSlot>` before candidate healthcheck and Traefik cutover:
+  1. (`60db606`) Starting candidate `web-<newSlot>` ran `_rejoin-net --exclude web-<newSlot>`, which restarted `web-<oldSlot>` (same gap for `cron-*`/`worker-*`).
+  2. (`b6ac5e3`) `stageAndVerifyCandidate` restarted displaced `addon-*`/`egress`/`o11y` units before starting `web-<newSlot>`, and `_rejoin-net` still healed `web-*` when invoked by `addon-*`/`egress`/`o11y`.
+- **Fix:**
+  - `14702c0` — serialize per-app `_rejoin-net` `pre`/`post` invocations via `flock` (`<app>.lock`), skip `web-*` when invoked by `web-*`/`cron-*`/`worker-*`, and emit structured repair-only logs (`netns_ino`, `ref_count`, `units`).
+  - Follow-up (`cmd/sublet/cmd_internal.go`, `internal/deploy/deploy.go`) — skip `web-*` in `_rejoin-net` (`pre` and `post`) whenever both `app_<app>_web-blue.container` and `app_<app>_web-green.container` are staged on disk (`bothWebSlotsStaged`), so restarting displaced `addon-*`/`egress`/`o11y` during blue-green staging never disrupts live `web-<oldSlot>` (while standalone `addon`/`egress`/`o11y` crashes outside a deploy keep automatic `web-*` healing).
+  - **Double-fault rollback trade-off:** If a `REL-007` split occurs *and* `stageAndVerifyCandidate` restarts a displaced `addon`/`egress`/`o11y` into the live `rootless-netns` *and* the blue-green candidate then fails healthcheck, Podman cannot move `web-<oldSlot>` across namespaces without restarting it or re-attach the infra unit to the unmounted old namespace. Leaving `web-<oldSlot>` untouched would avoid a brief rollback restart but leave the app permanently unable to reach its addon/egress/o11y (`lookup <addon>: i/o timeout`) until manual intervention. `restoreUnitSnapshot` therefore explicitly restarts displaced `web-<oldSlot>` on failed blue-green rollback *only* when both `displacedOldWeb` and `restartedDisplacedInfra` are true (normal failed blue-green deploys leave `web-<oldSlot>` completely untouched) and records `rejoined_displaced_web: true` on `DeployEvent` (`deploys.jsonl`). The soak harness defers live availability failures strictly during in-flight blue-green deploys and excuses app-scoped transient anomalies *only* when `deploys.jsonl` confirms `rejoined_displaced_web: true` on that failed blue-green deploy (flushing all other anomalies as immediate failures, and never excusing sibling apps or `http_body_mismatch`).
+- **Regression Guards:** `TestInternalRejoinNetRoleExclusionsAndLogging`, `TestInternalRejoinNetSkipsWebDuringBlueGreenStaging`, `TestInternalRejoinNetConcurrentSerialization`, `TestInternalRejoinNetSIGKILLMidPreRecovery`, `TestBlueGreenRollbackHealsDisplacedWebAfterInfraRestart`, `TestAvailabilityWindowsBlueGreenRollbackNetNSRejoin`, `TestBlueGreenProbeGateDeferAndResolve`.
+- **Invariant:** `_rejoin-net` must serialize per-app state transitions via `flock`, must never stop or restart `app_<app>_web-*.service` when invoked by `web-*`/`cron-*`/`worker-*` or while both web slots are staged on disk for a blue-green deploy, and failed blue-green rollbacks must restart a displaced surviving `web-<oldSlot>` if (and only if) a displaced `addon`/`egress`/`o11y` was moved to the live `rootless-netns` during staging.
 
 #### `REL-007` — Rootless-netns split-brain, `aardvark-dns` orphans & `_rejoin-net` ref-count=0 teardown
 - **Status:** `verifying` (rolled on `60db606`) · **Subsystem:** `backend/quadlet/cmd/doctor`

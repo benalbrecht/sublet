@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -296,6 +297,7 @@ func (c *cli) openEngine(baseDir string) (*deploy.Engine, func(), error) {
 		OnDomainsChanged: c.onDomainsChanged,
 		EgressConfigPath: c.egressConfigPath,
 		O11ySocketDir:    c.o11ySocketDir,
+		Logger:           slog.New(slog.NewTextHandler(c.stderr, nil)),
 	}
 	cleanup := func() {
 		_ = tel.Close()

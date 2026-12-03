@@ -274,14 +274,21 @@ func runChaosMisbehavingApp(
 		})
 		oldBody := targetSt.expectedBody()
 		wasLiveBG := targetSt.isLive()
+		var bgGateTok uint64
 		if wasLiveBG {
 			prober.SetStrictHTTPBodies(target, oldBody)
+			bgGateTok = prober.BeginBlueGreenDeploy(target)
 		} else {
 			prober.SetStrictHTTP(target, false)
 		}
 		env.logAction("op: phase4 boot-delay-timeout deploy %s (BOOT_DELAY=8s > 3s)", target)
+		deploySpan := env.events.Begin(soakEvent{
+			Actor: "client", Op: "deploy", App: target, Batch: batch,
+			Strategy: "blue-green", Version: ver, Detail: "fault=boot_delay_timeout",
+		})
 		_, stderr, err := env.runAs(ctx, "sublet-runtime", raw,
 			env.subletBin, "_server", "deploy", "--app", target, "--local", "--image", env.fixtures.imageV2, "--git-sha", ver)
+		finishBlueGreenDeployGate(ctx, env, prober, deploySpan, target, ver, err, bgGateTok)
 		if err == nil {
 			env.recordFailure(batch, "fault_boot_timeout_succeeded", "slow-boot timeout deploy on %s unexpectedly succeeded", target)
 		} else {
@@ -312,16 +319,23 @@ func runChaosMisbehavingApp(
 		})
 		oldBody := targetSt.expectedBody()
 		wasLiveBG := targetSt.isLive()
+		var bgGateTok uint64
 		if wasLiveBG {
 			prober.SetStrictHTTPBodies(target, oldBody)
+			bgGateTok = prober.BeginBlueGreenDeploy(target)
 		} else {
 			prober.SetStrictHTTP(target, false)
 		}
 		env.logAction("op: phase4 exit-on-boot deploy %s (expect fail-fast via NRestarts ceiling)", target)
+		deploySpan := env.events.Begin(soakEvent{
+			Actor: "client", Op: "deploy", App: target, Batch: batch,
+			Strategy: "blue-green", Version: ver, Detail: "fault=exit_on_boot",
+		})
 		t0 := time.Now()
 		_, stderr, err := env.runAs(ctx, "sublet-runtime", raw,
 			env.subletBin, "_server", "deploy", "--app", target, "--local", "--image", env.fixtures.imageV2, "--git-sha", ver)
 		elapsed := time.Since(t0)
+		finishBlueGreenDeployGate(ctx, env, prober, deploySpan, target, ver, err, bgGateTok)
 		if err == nil {
 			env.recordFailure(batch, "fault_exit_boot_succeeded", "EXIT_ON_BOOT=1 deploy on %s unexpectedly succeeded", target)
 		} else {
@@ -360,16 +374,23 @@ func runChaosMisbehavingApp(
 		})
 		oldBody := targetSt.expectedBody()
 		wasLiveBG := targetSt.isLive()
+		var bgGateTok uint64
 		if wasLiveBG {
 			prober.SetStrictHTTPBodies(target, oldBody)
+			bgGateTok = prober.BeginBlueGreenDeploy(target)
 		} else {
 			prober.SetStrictHTTP(target, false)
 		}
 		env.logAction("op: phase4 oom-kill deploy %s (ALLOC_MB=96 > MemoryMax=64M)", target)
+		deploySpan := env.events.Begin(soakEvent{
+			Actor: "client", Op: "deploy", App: target, Batch: batch,
+			Strategy: "blue-green", Version: ver, Detail: "fault=oom_kill",
+		})
 		t0 := time.Now()
 		_, stderr, err := env.runAs(ctx, "sublet-runtime", raw,
 			env.subletBin, "_server", "deploy", "--app", target, "--local", "--image", env.fixtures.imageV2, "--git-sha", ver)
 		elapsed := time.Since(t0)
+		finishBlueGreenDeployGate(ctx, env, prober, deploySpan, target, ver, err, bgGateTok)
 		if err == nil {
 			env.recordFailure(batch, "fault_oom_succeeded", "ALLOC_MB=96 with MemoryMax=64M deploy on %s unexpectedly succeeded", target)
 		} else {

@@ -67,6 +67,7 @@ type liveProber struct {
 
 	mu           sync.RWMutex
 	apps         map[string]*appProbeState
+	bgGate       *blueGreenProbeGate
 	traefikPause atomic.Bool   // legacy hint; primary restart suppression uses env.events.IsCoveredByDisruptiveNemesis
 	wsGen        atomic.Uint64 // monotonic generation bumped on Traefik pause transitions
 
@@ -89,9 +90,39 @@ func (p *liveProber) isCoveredByRestart(app string, reqStartMS, reqEndMS int64) 
 
 func newLiveProber(env *soakEnv) *liveProber {
 	return &liveProber{
-		env:  env,
-		apps: map[string]*appProbeState{},
+		env:    env,
+		apps:   map[string]*appProbeState{},
+		bgGate: newBlueGreenProbeGate(),
 	}
+}
+
+func (p *liveProber) BeginBlueGreenDeploy(app string) uint64 {
+	return p.bgGate.Begin(app)
+}
+
+func (p *liveProber) ResolveBlueGreenDeploy(app string, token uint64, excused bool) {
+	p.bgGate.Resolve(app, token, excused, p.emitDeferredFailure)
+}
+
+func (p *liveProber) emitDeferredFailure(f deferredProbeFailure) {
+	var n int64
+	if f.category == "http_status_mismatch" {
+		n = p.httpBodyMismatches.Add(1)
+	} else {
+		n = p.httpUnexpected5xx.Add(1)
+	}
+	if n <= 10 {
+		p.env.recordFailure(f.batch, f.category, "%s", f.msg)
+	}
+}
+
+func (p *liveProber) recordAvailabilityFailure(app, category, format string, args ...any) {
+	f := deferredProbeFailure{
+		batch:    int(p.env.metrics.Batches.Load()),
+		category: category,
+		msg:      fmt.Sprintf(format, args...),
+	}
+	p.bgGate.RecordOrDefer(app, f, p.emitDeferredFailure)
 }
 
 func (p *liveProber) ensureAppLocked(app string) *appProbeState {
@@ -270,11 +301,8 @@ func (p *liveProber) runSlowHTTPProbe(ctx context.Context, app string) {
 					Error:    err.Error(),
 				})
 				if !covered {
-					n := p.httpUnexpected5xx.Add(1)
-					if n <= 10 {
-						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_slow_err",
-							"in-flight slow GET /slow?ms=1500 on live blue-green app %s failed: %v", app, err)
-					}
+					p.recordAvailabilityFailure(app, "http_slow_err",
+						"in-flight slow GET /slow?ms=1500 on live blue-green app %s failed: %v", app, err)
 				}
 			}
 			select {
@@ -303,11 +331,8 @@ func (p *liveProber) runSlowHTTPProbe(ctx context.Context, app string) {
 				Detail:     body,
 			})
 			if !covered {
-				n := p.httpUnexpected5xx.Add(1)
-				if n <= 10 {
-					p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_slow_status",
-						"in-flight slow GET /slow?ms=1500 on live app %s returned status=%d body=%q", app, resp.StatusCode, body)
-				}
+				p.recordAvailabilityFailure(app, "http_slow_status",
+					"in-flight slow GET /slow?ms=1500 on live app %s returned status=%d body=%q", app, resp.StatusCode, body)
 			}
 			continue
 		}
@@ -603,11 +628,8 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 						Error:    err.Error(),
 					})
 					if !covered {
-						n := p.httpUnexpected5xx.Add(1)
-						if n <= 10 {
-							p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_probe_err",
-								"unexpected HTTP error on live blue-green app %s: %v", app, err)
-						}
+						p.recordAvailabilityFailure(app, "http_probe_err",
+							"unexpected HTTP error on live blue-green app %s: %v", app, err)
 					}
 				}
 				continue
@@ -629,11 +651,8 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 					HTTPStatus: resp.StatusCode,
 				})
 				if !covered {
-					n := p.httpUnexpected5xx.Add(1)
-					if n <= 10 {
-						p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_5xx",
-							"unexpected HTTP %d on live blue-green app %s", resp.StatusCode, app)
-					}
+					p.recordAvailabilityFailure(app, "http_5xx",
+						"unexpected HTTP %d on live blue-green app %s", resp.StatusCode, app)
 				}
 				continue
 			}
@@ -653,12 +672,9 @@ func (p *liveProber) runHTTPProbe(ctx context.Context, app string) {
 						Detail:     body,
 					})
 					if !covered {
-						n := p.httpBodyMismatches.Add(1)
-						if n <= 10 {
-							p.env.recordFailure(int(p.env.metrics.Batches.Load()), "http_status_mismatch",
-								"unexpected HTTP %d on live app %s (body=%q allowed=%v)",
-								resp.StatusCode, app, body, slices.Sorted(maps.Keys(start.allowedBodies)))
-						}
+						p.recordAvailabilityFailure(app, "http_status_mismatch",
+							"unexpected HTTP %d on live app %s (body=%q allowed=%v)",
+							resp.StatusCode, app, body, slices.Sorted(maps.Keys(start.allowedBodies)))
 					}
 				} else if _, ok := start.allowedBodies[body]; !ok {
 					// HTTP 200 with wrong-app or unexpected body is NEVER excused, even during restarts.
