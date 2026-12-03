@@ -54,6 +54,24 @@ type Metadata struct {
 	UpdatedAt  string
 }
 
+// KeyState describes a secret key's staged-vs-deployed state relative to an app's active release.
+type KeyState string
+
+const (
+	StateDeployed      KeyState = "deployed"
+	StateStaged        KeyState = "staged"
+	StateStagedUpdated KeyState = "staged (updated)"
+	StateStagedRemoved KeyState = "staged (removed)"
+)
+
+// KeyStatus pairs a secret key's metadata with its staged-vs-deployed state.
+type KeyStatus struct {
+	Key        string
+	SecretName string
+	UpdatedAt  string
+	State      KeyState
+}
+
 // Manager manages immutable, versioned podman secrets for apps.
 type Manager struct {
 	runner  backend.Runner
@@ -198,6 +216,65 @@ func (m *Manager) List(meta *state.Meta) []Metadata {
 		})
 	}
 	return out
+}
+
+// StatusList compares meta.ActiveSecrets against deployedSecrets (from the active release)
+// and returns sorted per-key status entries covering deployed, newly staged, updated, and
+// staged-for-removal keys without ever exposing secret values.
+func StatusList(meta *state.Meta, deployedSecrets map[string]string) []KeyStatus {
+	keys := make(map[string]struct{}, len(meta.ActiveSecrets)+len(deployedSecrets))
+	for k := range meta.ActiveSecrets {
+		keys[k] = struct{}{}
+	}
+	for k := range deployedSecrets {
+		keys[k] = struct{}{}
+	}
+	out := make([]KeyStatus, 0, len(keys))
+	for _, k := range slices.Sorted(maps.Keys(keys)) {
+		activeName, inActive := meta.ActiveSecrets[k]
+		deployedName, inDeployed := deployedSecrets[k]
+		var st KeyState
+		switch {
+		case inActive && !inDeployed:
+			st = StateStaged
+		case !inActive && inDeployed:
+			st = StateStagedRemoved
+		case activeName != deployedName:
+			st = StateStagedUpdated
+		default:
+			st = StateDeployed
+		}
+		out = append(out, KeyStatus{
+			Key:        k,
+			SecretName: activeName,
+			UpdatedAt:  meta.SecretUpdated[k],
+			State:      st,
+		})
+	}
+	return out
+}
+
+// DiffKeys returns the sorted secret key names whose versioned secret name differs
+// between activeSecrets and deployedSecrets (added, updated, or removed).
+func DiffKeys(activeSecrets, deployedSecrets map[string]string) []string {
+	var diff []string
+	seen := make(map[string]struct{}, len(activeSecrets)+len(deployedSecrets))
+	for k, v := range activeSecrets {
+		seen[k] = struct{}{}
+		if deployedSecrets[k] != v {
+			diff = append(diff, k)
+		}
+	}
+	for k, v := range deployedSecrets {
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		if activeSecrets[k] != v {
+			diff = append(diff, k)
+		}
+	}
+	slices.Sort(diff)
+	return diff
 }
 
 // HasAppSecrets reports whether Podman currently holds any secret belonging to app (<app>_*).

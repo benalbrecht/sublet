@@ -472,3 +472,96 @@ func TestMCPRejectsHostileAppNamesAndReleaseIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPUnreadableActiveReleaseFailsClosed(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := statetest.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	tw, err := traefik.Open(filepath.Join(baseDir, "traefik", "apps.d"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tw.Close() })
+
+	fr := funcRunner(func(backend.Cmd) (backend.Result, error) { return backend.Result{}, nil })
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir(), Runner: fr})
+	eng := &deploy.Engine{
+		Store:        store,
+		Traefik:      tw,
+		Backend:      b,
+		Runner:       fr,
+		Secrets:      secrets.NewManager(b, fr),
+		HTTPClient:   &http.Client{Transport: okRoundTripper{}},
+		PollInterval: 2 * time.Millisecond,
+		CutoverDelay: -1,
+	}
+
+	raw := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), deploy.Request{ManifestRaw: raw, Image: "localhost/sublet-demo:v1", LocalImage: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WithExistingApp("demo", func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		meta.ActiveSecrets = map[string]string{"API_KEY": "demo_API_KEY_1111111111111111"}
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Deploy(t.Context(), deploy.Request{ManifestRaw: raw, Image: "localhost/sublet-demo:v2", LocalImage: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	meta, err := store.LoadMeta("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(baseDir, "apps", "demo", "releases", meta.ActiveReleaseID, "release.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{Version: "0.2.0-test", BaseDir: baseDir, Engine: eng}
+	srvIn, cliOut := io.Pipe()
+	cliIn, srvOut := io.Pipe()
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = srv.ServeStdio(t.Context(), srvIn, srvOut)
+	}()
+	t.Cleanup(func() {
+		_ = cliOut.Close()
+		_ = cliIn.Close()
+		<-srvDone
+	})
+
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(t.Context(), &sdkmcp.IOTransport{Reader: cliIn, Writer: cliOut}, nil)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	// sublet_secret_ls must fail closed rather than reporting deployed keys as staged.
+	secRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{
+		Name:      "sublet_secret_ls",
+		Arguments: map[string]any{"app": "demo"},
+	})
+	if err == nil && (secRes == nil || !secRes.IsError) {
+		t.Fatalf("expected sublet_secret_ls to fail closed on unreadable active release, got: %s", firstText(t, secRes))
+	}
+
+	// sublet_status must surface pending_secrets_unknown:true rather than looking like a clean deploy.
+	stRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{
+		Name:      "sublet_status",
+		Arguments: map[string]any{},
+	})
+	if err != nil || stRes.IsError {
+		t.Fatalf("sublet_status failed: err=%v res=%+v", err, stRes)
+	}
+	body := firstText(t, stRes)
+	if !strings.Contains(body, `"pending_secrets_unknown":true`) {
+		t.Fatalf("expected pending_secrets_unknown:true in sublet_status output, got:\n%s", body)
+	}
+}

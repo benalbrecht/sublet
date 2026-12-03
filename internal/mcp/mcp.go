@@ -17,6 +17,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/diagnose"
 	"github.com/benalbrecht/sublet/internal/doctor"
+	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/validate"
@@ -226,18 +227,20 @@ func (s *Server) handleStatus(ctx context.Context, _ *sdkmcp.CallToolRequest, _ 
 	}
 	live := deploy.QueryLiveStatus(ctx, s.Engine.Backend.Systemd(), s.Engine.Runner, apps)
 	type appStatus struct {
-		App          string          `json:"app"`
-		ID           int             `json:"id"`
-		Status       state.AppStatus `json:"status"`
-		LiveState    string          `json:"live_state"`
-		LiveSubState string          `json:"live_sub_state,omitempty"`
-		LiveDisplay  string          `json:"live_display"`
-		Drifted      bool            `json:"drifted"`
-		ActiveSlot   state.Slot      `json:"active_slot"`
-		ActivePort   int             `json:"active_port"`
-		ActiveImage  string          `json:"active_image,omitempty"`
-		Maintenance  bool            `json:"maintenance"`
-		SecretKeys   []string        `json:"secret_keys"`
+		App                   string          `json:"app"`
+		ID                    int             `json:"id"`
+		Status                state.AppStatus `json:"status"`
+		LiveState             string          `json:"live_state"`
+		LiveSubState          string          `json:"live_sub_state,omitempty"`
+		LiveDisplay           string          `json:"live_display"`
+		Drifted               bool            `json:"drifted"`
+		ActiveSlot            state.Slot      `json:"active_slot"`
+		ActivePort            int             `json:"active_port"`
+		ActiveImage           string          `json:"active_image,omitempty"`
+		Maintenance           bool            `json:"maintenance"`
+		SecretKeys            []string        `json:"secret_keys"`
+		PendingSecrets        int             `json:"pending_secrets,omitzero"`
+		PendingSecretsUnknown bool            `json:"pending_secrets_unknown,omitzero"`
 	}
 	out := make([]appStatus, 0, len(apps))
 	for _, a := range apps {
@@ -245,20 +248,33 @@ func (s *Server) handleStatus(ctx context.Context, _ *sdkmcp.CallToolRequest, _ 
 		if keys == nil {
 			keys = []string{}
 		}
+		var pendingSecrets int
+		var pendingUnknown bool
+		if a.ActiveReleaseID != "" {
+			if snap, _, relErr := s.Engine.Store.LoadRelease(a.App, a.ActiveReleaseID); relErr == nil {
+				pendingSecrets = len(secrets.DiffKeys(a.ActiveSecrets, snap.DeployedSecrets))
+			} else {
+				pendingUnknown = true
+			}
+		} else {
+			pendingSecrets = len(a.ActiveSecrets)
+		}
 		ls := live[a.App]
 		out = append(out, appStatus{
-			App:          a.App,
-			ID:           a.ID,
-			Status:       a.Status,
-			LiveState:    cmp.Or(ls.Active, "unknown"),
-			LiveSubState: ls.Sub,
-			LiveDisplay:  cmp.Or(ls.Display, "unknown"),
-			Drifted:      ls.Drifted,
-			ActiveSlot:   a.ActiveSlot,
-			ActivePort:   a.ActivePort(),
-			ActiveImage:  a.ActiveImage,
-			Maintenance:  a.Maintenance,
-			SecretKeys:   keys,
+			App:                   a.App,
+			ID:                    a.ID,
+			Status:                a.Status,
+			LiveState:             cmp.Or(ls.Active, "unknown"),
+			LiveSubState:          ls.Sub,
+			LiveDisplay:           cmp.Or(ls.Display, "unknown"),
+			Drifted:               ls.Drifted,
+			ActiveSlot:            a.ActiveSlot,
+			ActivePort:            a.ActivePort(),
+			ActiveImage:           a.ActiveImage,
+			Maintenance:           a.Maintenance,
+			SecretKeys:            keys,
+			PendingSecrets:        pendingSecrets,
+			PendingSecretsUnknown: pendingUnknown,
 		})
 	}
 	return jsonTextResult(out)
@@ -340,19 +356,23 @@ func (s *Server) handleSecretLs(_ context.Context, _ *sdkmcp.CallToolRequest, ar
 	if err != nil {
 		return nil, nil, err
 	}
-	type safeSecret struct {
-		Key       string `json:"key"`
-		UpdatedAt string `json:"updated_at,omitempty"`
+	var deployed map[string]string
+	if meta.ActiveReleaseID != "" {
+		snap, _, relErr := s.Engine.Store.LoadRelease(args.App, meta.ActiveReleaseID)
+		if relErr != nil {
+			return nil, nil, fmt.Errorf("load active release %q: %w", meta.ActiveReleaseID, relErr)
+		}
+		deployed = snap.DeployedSecrets
 	}
-	out := make([]safeSecret, 0, len(meta.ActiveSecrets))
-	if s.Engine.Secrets != nil {
-		for _, item := range s.Engine.Secrets.List(meta) {
-			out = append(out, safeSecret{Key: item.Key, UpdatedAt: item.UpdatedAt})
-		}
-	} else {
-		for _, k := range slices.Sorted(maps.Keys(meta.ActiveSecrets)) {
-			out = append(out, safeSecret{Key: k, UpdatedAt: meta.SecretUpdated[k]})
-		}
+	type safeSecret struct {
+		Key       string           `json:"key"`
+		State     secrets.KeyState `json:"state"`
+		UpdatedAt string           `json:"updated_at,omitempty"`
+	}
+	items := secrets.StatusList(meta, deployed)
+	out := make([]safeSecret, 0, len(items))
+	for _, item := range items {
+		out = append(out, safeSecret{Key: item.Key, State: item.State, UpdatedAt: item.UpdatedAt})
 	}
 	return jsonTextResult(out)
 }
