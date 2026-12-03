@@ -227,10 +227,11 @@ vm-install-all-debs: vm-sync
 vm-test-unit: vm-sync
 	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && cd $(VM_DIR) && make build vet test-unit test-stats'
 
-## Run build, vet, and all test tiers on the Debian 13 test VM.
+## Run build, vet, and all test tiers (including client -> host SSH/rsync E2E) on the Debian 13 test VM.
 vm-test: vm-sync
 	$(_vm_check_no_soak)
 	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && cd $(VM_DIR) && make build vet test-unit test-stats test-podman test-isolation'
+	$(MAKE) --no-print-directory test-client SUBLET_VM=$(SUBLET_VM)
 
 ## Run local client (macOS/Linux) -> Debian 13 VM real SSH/rsync E2E tests (`--host` doctor, deploy, cutover, diagnose).
 vm-test-client:

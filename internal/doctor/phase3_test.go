@@ -281,6 +281,39 @@ func TestDoctorLiveProbesRootAndUnprivileged(t *testing.T) {
 	}
 }
 
+func TestDoctorRuntimeScopeSkipsUnreadableBuilderStorage(t *testing.T) {
+	newDoctorWithUnreadableBuilderStorage := func(scope string) *Doctor {
+		d := healthyDoctor()
+		d.Scope = scope
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			if p == "/home/sublet-builder/.config/containers/storage.conf" {
+				return nil, os.ErrPermission
+			}
+			return origRead(p)
+		}
+		return d
+	}
+
+	// Scope=runtime (invoked as sublet-runtime over SSH) must not inspect sublet-builder's home.
+	repRT := newDoctorWithUnreadableBuilderStorage("runtime").Run(t.Context())
+	if !repRT.OK() {
+		t.Fatalf("scope=runtime should remain OK when builder storage.conf returns EACCES, got: %+v", repRT.Checks)
+	}
+	if c, ok := checkByName(repRT, "storage-builder"); ok {
+		t.Fatalf("scope=runtime should omit storage-builder check, got: %+v", c)
+	}
+
+	// Scope=all (default / root) must still fail closed on unreadable builder storage.conf.
+	repAll := newDoctorWithUnreadableBuilderStorage("all").Run(t.Context())
+	if repAll.OK() {
+		t.Fatalf("scope=all should fail when builder storage.conf returns EACCES, got: %+v", repAll.Checks)
+	}
+	if c, ok := checkByName(repAll, "storage-builder"); !ok || c.Status != StatusFail {
+		t.Fatalf("scope=all storage-builder = (%+v, ok=%v), want fail", c, ok)
+	}
+}
+
 func TestDoctorFixGuardsRootSymlinkAndGroupNote(t *testing.T) {
 	d := healthyDoctor()
 	d.CurrentUID = func() int { return 1001 }

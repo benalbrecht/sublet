@@ -17,7 +17,7 @@ make test-unit              # go test -race ./... (Tier 1: pure-Go, macOS & Linu
 make test-stats             # cd stats && go test -race ./... && go vet ./...
 make vet                    # go vet ./...
 make lint                   # golangci-lint v2 across root and stats modules (0 issues) + cccc
-make vm-test                # rsync to Debian 13 VM and run build, vet, test-unit, test-stats, test-podman, test-isolation
+make vm-test                # rsync to Debian 13 VM and run build, vet, test-unit, test-stats, test-podman, test-isolation, test-client
 make vm-doctor              # run `sudo sublet doctor --probe` on Debian 13 VM
 make vm-runtime CMD='...'   # run command as sublet-runtime on VM (XDG/DBUS set)
 make vm-builder CMD='...'   # run command as sublet-builder on VM (XDG/DBUS set)

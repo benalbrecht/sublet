@@ -208,7 +208,11 @@ func (d *Doctor) Run(ctx context.Context) Report {
 		d.checkLinger(),
 		d.checkDirectories(),
 		d.checkDiskSpace(),
-		d.checkBuilderStorage(),
+	}
+	if d.Scope != "runtime" {
+		checks = append(checks, d.checkBuilderStorage())
+	}
+	checks = append(checks,
 		d.checkRuntimeStorage(),
 		d.checkRuntimeDNS(ctx),
 		d.checkStoragePOSIXACL(),
@@ -218,7 +222,7 @@ func (d *Doctor) Run(ctx context.Context) Report {
 		d.checkEgress(ctx),
 		d.checkO11y(ctx),
 		d.checkUpgradeDrift(),
-	}
+	)
 	if d.Probe {
 		checks = append(checks, d.runLiveProbes(ctx)...)
 	}
