@@ -412,7 +412,7 @@ image = "ghcr.io/org/demo:v1"
 
 	// Remove fires domain hook with nil domains.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"rm", "--dir", baseDir, "--purge-data", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"rm", "--dir", baseDir, "--purge-data", "--yes", "demo"}); err != nil {
 		t.Fatalf("rm: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "data purged") {
@@ -1544,5 +1544,75 @@ healthcheck = "/healthz"
 	}
 	if !strings.Contains(stdout.String(), "SECRETS") || !strings.Contains(stdout.String(), "unknown") {
 		t.Fatalf("expected SECRETS=unknown in status when active release is unreadable:\n%s", stdout.String())
+	}
+}
+
+func TestRmPurgeDataConfirmationGuard(t *testing.T) {
+	c, baseDir, _, stdout, stderr := newTestCLI(t)
+	ctx := t.Context()
+
+	seedApp := func(app string) {
+		t.Helper()
+		store, err := c.openStore(baseDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		if err := store.WithEnsuredApp(app, func(id int) int { return id*65536 + 1 }, func(tx *state.AppTx) error {
+			meta := tx.Meta()
+			meta.Status = state.StatusStopped
+			meta.ActiveSlot = state.SlotBlue
+			return tx.SaveMeta(meta)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Non-interactive --purge-data without --yes must fail closed and preserve app data.
+	seedApp("guard-nonint")
+	if err := c.run(ctx, []string{"rm", "--dir", baseDir, "--purge-data", "guard-nonint"}); err == nil || !strings.Contains(err.Error(), "--yes") {
+		t.Fatalf("expected non-interactive --purge-data to require --yes, got err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(baseDir, "apps", "guard-nonint")); err != nil {
+		t.Fatalf("app dir should remain intact after refused purge: %v", err)
+	}
+
+	// 2. Interactive TTY with wrong confirmation must abort and preserve app data.
+	c.isTTY = func(io.Reader) bool { return true }
+	c.stdin = strings.NewReader("wrong-name\n")
+	stderr.Reset()
+	if err := c.run(ctx, []string{"rm", "--dir", baseDir, "--purge-data", "guard-nonint"}); err == nil || !strings.Contains(err.Error(), "aborted purge") {
+		t.Fatalf("expected aborted purge on wrong TTY confirmation, got err=%v", err)
+	}
+	if !strings.Contains(stderr.String(), `Type "guard-nonint" to confirm:`) {
+		t.Fatalf("expected TTY prompt on stderr, got: %q", stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(baseDir, "apps", "guard-nonint")); err != nil {
+		t.Fatalf("app dir should remain intact after aborted TTY purge: %v", err)
+	}
+
+	// 3. Interactive TTY with matching app name purges cleanly.
+	c.stdin = strings.NewReader("guard-nonint\n")
+	stdout.Reset()
+	if err := c.run(ctx, []string{"rm", "--dir", baseDir, "--purge-data", "guard-nonint"}); err != nil {
+		t.Fatalf("expected matching TTY confirmation to purge, got: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "data purged") {
+		t.Fatalf("unexpected stdout after TTY purge: %q", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(baseDir, "apps", "guard-nonint")); !os.IsNotExist(err) {
+		t.Fatalf("app dir should be deleted after confirmed TTY purge, stat err=%v", err)
+	}
+
+	// 4. Non-interactive with -y short flag succeeds.
+	c.isTTY = func(io.Reader) bool { return false }
+	c.stdin = strings.NewReader("")
+	seedApp("guard-shorty")
+	stdout.Reset()
+	if err := c.run(ctx, []string{"rm", "--dir", baseDir, "--purge-data", "-y", "guard-shorty"}); err != nil {
+		t.Fatalf("expected -y to bypass prompt, got: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(baseDir, "apps", "guard-shorty")); !os.IsNotExist(err) {
+		t.Fatalf("app dir should be deleted after -y purge, stat err=%v", err)
 	}
 }

@@ -443,19 +443,19 @@ func nemesisKillRm(ctx context.Context, env *soakEnv, prober *liveProber, rng *r
 	delay := time.Duration(40+rng.IntN(250)) * time.Millisecond
 	env.logAction("nemesis: SIGKILL rm --purge-data %s after %s", app, delay)
 
-	cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--", env.subletBin, "rm", "--purge-data", app)
+	cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--", env.subletBin, "rm", "--purge-data", "--yes", app)
 	cmd.Dir = "/tmp"
 	if err := cmd.Start(); err == nil {
 		time.Sleep(delay)
 		_, _, _ = env.runAs(ctx, "root", "", "kill", "-9", strconv.Itoa(cmd.Process.Pid))
-		_, _, _ = env.runAs(ctx, "sublet-runtime", "", "pkill", "-9", "-f", "rm --purge-data "+app)
+		_, _, _ = env.runAs(ctx, "sublet-runtime", "", "pkill", "-9", "-f", "rm --purge-data --yes "+app)
 		_ = cmd.Wait()
 	}
 
 	// Idempotent re-run must either succeed or report already removed ("not found"), and leave zero leaks.
 	recCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if _, stderr, err := env.runAs(recCtx, "sublet-runtime", "", env.subletBin, "rm", "--purge-data", app); err != nil {
+	if _, stderr, err := env.runAs(recCtx, "sublet-runtime", "", env.subletBin, "rm", "--purge-data", "--yes", app); err != nil {
 		if !strings.Contains(strings.ToLower(stderr), "not found") {
 			env.recordFailure(batch, "nemesis_rm_recover", "idempotent rm --purge-data %s after SIGKILL failed: %v (%s)", app, err, stderr)
 			return true

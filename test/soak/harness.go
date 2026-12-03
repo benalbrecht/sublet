@@ -631,7 +631,7 @@ func (e *soakEnv) cleanupApps(apps []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	for _, app := range apps {
-		_, _, _ = e.runAs(ctx, "sublet-runtime", "", e.subletBin, "rm", "--purge-data", app)
+		_, _, _ = e.runAs(ctx, "sublet-runtime", "", e.subletBin, "rm", "--purge-data", "--yes", app)
 		// Best-effort cleanup of any leftover units/routes/dirs after a Nemesis SIGKILL.
 		_, _, _ = e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
 			`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus

@@ -363,3 +363,82 @@ func TestAttributeKernelRejectLine(t *testing.T) {
 		t.Fatalf("missing UID got (%q, %v), want (host-wide, true)", scope, matched)
 	}
 }
+
+func TestDiagnoseLoopbackRedirectPolicy(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := state.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.PortAvailable = func(int) bool { return true }
+	store.SubIDProvider = func() (int, int, bool) { return 1000000, 1000000, true }
+
+	for _, tc := range []struct {
+		name     string
+		app      string
+		manifest string
+		wantOK   bool
+		wantMsg  string
+	}{
+		{
+			name:     "default allows 302",
+			app:      "redir-ok",
+			manifest: "app = \"redir-ok\"\ndomains = [\"redir-ok.example.com\"]\n[web]\nport = 8080\n",
+			wantOK:   true,
+			wantMsg:  "HTTP 302",
+		},
+		{
+			name:     "strict rejects 302 with Location hint",
+			app:      "redir-strict",
+			manifest: "app = \"redir-strict\"\ndomains = [\"redir-strict.example.com\"]\n[web]\nport = 8080\nhealthcheck_allow_redirect = false\n",
+			wantOK:   false,
+			wantMsg:  "GET / returned 302 -> /login; set [web] healthcheck or remove healthcheck_allow_redirect = false",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+			if err := store.WithEnsuredApp(tc.app, b.UIDOffsetForApp, func(tx *state.AppTx) error {
+				meta := tx.Meta()
+				meta.Status = state.StatusRunning
+				meta.ActiveSlot = state.SlotBlue
+				meta.ActiveImage = "localhost/sublet-" + tc.app + ":v1"
+				snap, err := tx.StageRelease(state.ReleaseSnapshot{Image: meta.ActiveImage}, []byte(tc.manifest))
+				if err != nil {
+					return err
+				}
+				meta.RecordRelease(snap.ID, 5)
+				return tx.SaveMeta(meta)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			d := &diagnose.Diagnoser{
+				Store:   store,
+				Backend: b,
+				Runner:  &diagFakeRunner{},
+				HTTPClient: &http.Client{
+					Transport: rtFunc(func(_ *http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusFound,
+							Header:     http.Header{"Location": []string{"/login"}},
+							Body:       io.NopCloser(strings.NewReader("")),
+						}, nil
+					}),
+				},
+			}
+			rep, err := d.Run(t.Context(), tc.app)
+			if err != nil {
+				t.Fatalf("Diagnoser.Run failed: %v", err)
+			}
+			if rep.Loopback.OK != tc.wantOK {
+				t.Fatalf("Loopback.OK = %v, want %v (msg=%q)", rep.Loopback.OK, tc.wantOK, rep.Loopback.Message)
+			}
+			if rep.Loopback.StatusCode != http.StatusFound {
+				t.Fatalf("Loopback.StatusCode = %d, want 302", rep.Loopback.StatusCode)
+			}
+			if !strings.Contains(rep.Loopback.Message, tc.wantMsg) {
+				t.Fatalf("Loopback.Message = %q, want substring %q", rep.Loopback.Message, tc.wantMsg)
+			}
+		})
+	}
+}

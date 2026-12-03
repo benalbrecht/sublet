@@ -516,3 +516,30 @@ metrics_interval = "15s"
 		}
 	}
 }
+
+func TestHealthcheckAllowRedirectDefaultAndToggle(t *testing.T) {
+	base := "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n"
+	m, err := Parse([]byte(base))
+	if err != nil {
+		t.Fatalf("Parse default failed: %v", err)
+	}
+	if !m.Web.HealthcheckAllowsRedirect() {
+		t.Fatal("HealthcheckAllowsRedirect() = false, want true by default")
+	}
+
+	strict, err := Parse([]byte(base + "healthcheck_allow_redirect = false\n"))
+	if err != nil {
+		t.Fatalf("Parse strict failed: %v", err)
+	}
+	if strict.Web.HealthcheckAllowsRedirect() {
+		t.Fatal("HealthcheckAllowsRedirect() = true, want false when explicitly disabled")
+	}
+
+	explicitTrue, err := Parse([]byte(base + "healthcheck_allow_redirect = true\n"))
+	if err != nil {
+		t.Fatalf("Parse explicit true failed: %v", err)
+	}
+	if !explicitTrue.Web.HealthcheckAllowsRedirect() {
+		t.Fatal("HealthcheckAllowsRedirect() = false, want true when explicitly enabled")
+	}
+}

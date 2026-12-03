@@ -45,7 +45,7 @@ restore_egress() {
 cleanup() {
   set +e
   if [[ "$DEPLOYED_APP" -eq 1 ]]; then
-    ssh -o ConnectTimeout=5 "$SUBLET_VM" "sudo -u sublet-runtime -- sublet rm --purge-data '${APP_NAME}' >/dev/null 2>&1 || true" >/dev/null 2>&1
+    ssh -o ConnectTimeout=5 "$SUBLET_VM" "sudo -u sublet-runtime -- sublet rm --purge-data --yes '${APP_NAME}' >/dev/null 2>&1 || true" >/dev/null 2>&1
   fi
   if [[ "$MODIFIED_EGRESS" -eq 1 ]]; then
     restore_egress >/dev/null 2>&1
@@ -94,7 +94,7 @@ MODIFIED_EGRESS=1
 DEPLOYED_APP=1
 ssh "$SUBLET_VM" "set -eu
   cd /tmp
-  sudo -u sublet-runtime -- sublet rm --purge-data '${APP_NAME}' >/dev/null 2>&1 || true
+  sudo -u sublet-runtime -- sublet rm --purge-data --yes '${APP_NAME}' >/dev/null 2>&1 || true
 
   # Configure an egress rule for ${APP_NAME} so the app_vm-reboot-e2e_egress.container
   # sidecar + uidmap.json are exercised across upgrade & reboot.
@@ -244,7 +244,7 @@ EOF
   printf '%s' \"\$DIAG_V2\" | grep -Fq 'app_${APP_NAME}_worker-bg.service'
 
   # Clean up temporary test app & debs.
-  sudo -u sublet-runtime -- sublet rm --purge-data '${APP_NAME}' >/dev/null
+  sudo -u sublet-runtime -- sublet rm --purge-data --yes '${APP_NAME}' >/dev/null
   rm -f /tmp/sublet_0.1.0_amd64.deb /tmp/sublet_0.1.1_amd64.deb
   echo \"    [OK] post-reboot recovery, doctor --probe, multi-container + egress diagnose, and v2 blue/green deploy PASSED\"
 "

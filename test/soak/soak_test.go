@@ -1083,7 +1083,7 @@ func TestSoakHegelLifecycle(t *testing.T) {
 				// End-of-case zero-leak verification.
 				for _, app := range apps {
 					env.metrics.Removes.Add(1)
-					_, _, _ = env.runAs(t.Context(), "sublet-runtime", "", env.subletBin, "rm", "--purge-data", app)
+					_, _, _ = env.runAs(t.Context(), "sublet-runtime", "", env.subletBin, "rm", "--purge-data", "--yes", app)
 				}
 				before := env.failureCount()
 				env.checkZeroLeaks(t.Context(), round, apps)
@@ -1370,7 +1370,7 @@ func TestSoakChaosDuration(t *testing.T) {
 		for _, app := range soakApps {
 			env.metrics.Removes.Add(1)
 			env.logAction("teardown: rm --purge-data %s", app)
-			if _, stderr, err := env.runAs(t.Context(), "sublet-runtime", "", env.subletBin, "rm", "--purge-data", app); err != nil {
+			if _, stderr, err := env.runAs(t.Context(), "sublet-runtime", "", env.subletBin, "rm", "--purge-data", "--yes", app); err != nil {
 				// Non-existent app is fine if never deployed in this batch or already purged by a nemesis.
 				lowErr := strings.ToLower(stderr)
 				if !strings.Contains(lowErr, "no such file") && !strings.Contains(lowErr, "not exist") && !strings.Contains(lowErr, "not found") {
@@ -1751,7 +1751,7 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 	switch {
 	case withPurgeRace:
 		wg.Go(func() {
-			_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "rm", "--purge-data", app)
+			_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "rm", "--purge-data", "--yes", app)
 		})
 	case rng.IntN(2) == 0:
 		wg.Go(func() {
@@ -1837,7 +1837,7 @@ func runCrossAppContentionBurst(ctx context.Context, env *soakEnv, prober *liveP
 	})
 	wg.Go(func() {
 		if purgeA2 {
-			_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "rm", "--purge-data", "soak-a-v2")
+			_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "rm", "--purge-data", "--yes", "soak-a-v2")
 		} else {
 			_, _, _ = env.runAs(ctx, "sublet-runtime", sentinelA2+"\n", env.subletBin, "secret", "set", "--stdin", "soak-a-v2", "API_KEY")
 			_, _, _ = env.runAs(ctx, "sublet-runtime", rawA2,

@@ -162,7 +162,7 @@ func runScaleRound(
 	runBoundedPool(ctx, workers, nApps, func(i int) {
 		app := apps[i]
 		env.metrics.Removes.Add(1)
-		if _, stderr, rErr := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "rm", "--purge-data", app); rErr != nil {
+		if _, stderr, rErr := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "rm", "--purge-data", "--yes", app); rErr != nil {
 			env.recordFailure(round, "scale_rm", "rm --purge-data %s failed: %v (%s)", app, rErr, stderr)
 		}
 		_, _, _ = env.runAs(ctx, "root", "", "rm", "-rf", "/var/lib/sublet/telemetry/apps/"+app)

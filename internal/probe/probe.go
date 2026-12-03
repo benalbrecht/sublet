@@ -8,7 +8,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -50,8 +52,10 @@ func LoopbackURL(port int, healthPath string) string {
 }
 
 // HTTPOnce performs one GET healthcheck probe against targetURL using client.
-// Only 2xx status codes (200..299) are treated as healthy; 3xx redirects, 4xx, and 5xx fail.
-func HTTPOnce(ctx context.Context, client *http.Client, targetURL string) (statusCode int, latencyMS int64, ok bool, err error) {
+// 2xx responses are always healthy; 3xx responses are healthy when allowRedirect is true
+// (without ever following redirects so probes stay pinned to loopback). When allowRedirect
+// is false, 3xx responses fail with the Location header and an actionable hint.
+func HTTPOnce(ctx context.Context, client *http.Client, targetURL string, allowRedirect bool) (statusCode int, latencyMS int64, ok bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return 0, 0, false, err
@@ -68,5 +72,27 @@ func HTTPOnce(ctx context.Context, client *http.Client, targetURL string) (statu
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return resp.StatusCode, lat, true, nil
 	}
-	return resp.StatusCode, lat, false, fmt.Errorf("HTTP %d from %s", resp.StatusCode, targetURL)
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		if allowRedirect {
+			return resp.StatusCode, lat, true, nil
+		}
+		path := displayProbePath(targetURL)
+		if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
+			return resp.StatusCode, lat, false, fmt.Errorf("GET %s returned %d -> %s; set [web] healthcheck or remove healthcheck_allow_redirect = false", path, resp.StatusCode, loc)
+		}
+		return resp.StatusCode, lat, false, fmt.Errorf("GET %s returned %d; set [web] healthcheck or remove healthcheck_allow_redirect = false", path, resp.StatusCode)
+	}
+	return resp.StatusCode, lat, false, fmt.Errorf("GET %s returned HTTP %d", displayProbePath(targetURL), resp.StatusCode)
+}
+
+func displayProbePath(targetURL string) string {
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		return targetURL
+	}
+	p := u.RequestURI()
+	if p == "" {
+		return "/"
+	}
+	return p
 }
