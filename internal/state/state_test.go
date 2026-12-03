@@ -889,3 +889,97 @@ func TestPurgeAppRefusesWhileRouteExists(t *testing.T) {
 		t.Fatalf("expected PurgeApp to observe route published before app.lock release, got: %v", err)
 	}
 }
+
+func TestLockOrderContentionBounded(t *testing.T) {
+	// Exercise concurrent allocator-first paths (ClaimDomains, SyncAppDomains, SyncEgressUIDMap,
+	// WithEnsuredApp) alongside per-app lock holders (WithExistingApp) under a strict deadline
+	// so any inverted lock acquisition or livelock fails CI instead of hanging.
+	store, err := openTestStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	uidFn := func(id int) int { return (id-1)*65536 + 1 }
+	for _, app := range []string{"lock-a", "lock-b"} {
+		if err := store.WithEnsuredApp(app, uidFn, func(tx *AppTx) error {
+			m := tx.Meta()
+			if err := m.Apply(EventDeployOK); err != nil {
+				return err
+			}
+			m.ActiveImage = "img:v1"
+			return tx.SaveMeta(m)
+		}); err != nil {
+			t.Fatalf("seed %s: %v", app, err)
+		}
+	}
+
+	done := make(chan error, 4)
+	const iters = 15
+
+	// Actor 1: repeated per-app transactions holding app.lock.
+	go func() {
+		for range iters {
+			if err := store.WithExistingApp("lock-a", func(tx *AppTx) error {
+				time.Sleep(time.Millisecond)
+				return tx.SaveMeta(tx.Meta())
+			}); err != nil {
+				done <- fmt.Errorf("WithExistingApp(lock-a): %w", err)
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	// Actor 2: repeated allocator-first domain claims + releases competing for lock-a/lock-b.
+	go func() {
+		for i := range iters {
+			dom := fmt.Sprintf("c-%d.example.com", i)
+			cid, err := store.ClaimDomains("lock-b", []string{dom})
+			if err != nil {
+				done <- fmt.Errorf("ClaimDomains: %w", err)
+				return
+			}
+			if err := store.ReleaseDomainClaim(cid); err != nil {
+				done <- fmt.Errorf("ReleaseDomainClaim: %w", err)
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	// Actor 3: repeated SyncAppDomains (takes .alloc.lock then try-locks app.lock).
+	go func() {
+		for range iters {
+			if _, _, err := store.SyncAppDomains("lock-a", ""); err != nil && !errors.Is(err, ErrAppLockBusy) {
+				done <- fmt.Errorf("SyncAppDomains(lock-a): %w", err)
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	// Actor 4: repeated SyncEgressUIDMap under .alloc.lock.
+	go func() {
+		for range iters {
+			if err := store.SyncEgressUIDMap(); err != nil {
+				done <- fmt.Errorf("SyncEgressUIDMap: %w", err)
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for range 4 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-timer.C:
+			t.Fatal("lock-order contention test timed out (possible deadlock)")
+		}
+	}
+}

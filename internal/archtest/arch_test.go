@@ -360,3 +360,122 @@ func TestNoBlankDiscardedStateErrors(t *testing.T) {
 		})
 	}
 }
+
+var appLockEntrypoints = map[string]bool{
+	"WithAppLock":     true,
+	"TryWithAppLock":  true,
+	"WithExistingApp": true,
+	"WithAppForPurge": true,
+	"WithEnsuredApp":  true,
+}
+
+var allocLockMethods = map[string]bool{
+	"ClaimDomains":           true,
+	"CommitDomains":          true,
+	"SyncAppDomains":         true,
+	"ReleaseDomainClaim":     true,
+	"ClearAppDomains":        true,
+	"SyncEgressUIDMap":       true,
+	"WithEnsuredApp":         true,
+	"FinalizePurge":          true,
+	"RecoverPurge":           true,
+	"FinalizeOrRecoverPurge": true,
+	"PurgeApp":               true,
+}
+
+func findLockOrderViolations(fset *token.FileSet, file *ast.File) []string {
+	var violations []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || !appLockEntrypoints[sel.Sel.Name] {
+			return true
+		}
+		for _, arg := range call.Args {
+			fnLit, ok := arg.(*ast.FuncLit)
+			if !ok || fnLit.Body == nil {
+				continue
+			}
+			ast.Inspect(fnLit.Body, func(inner ast.Node) bool {
+				innerCall, ok := inner.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				innerSel, ok := innerCall.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				if allocLockMethods[innerSel.Sel.Name] {
+					pos := fset.Position(innerCall.Pos())
+					violations = append(violations, strconv.Itoa(pos.Line)+": "+innerSel.Sel.Name+" inside "+sel.Sel.Name)
+				}
+				return true
+			})
+		}
+		return true
+	})
+	return violations
+}
+
+func TestLockOrderGuard(t *testing.T) {
+	// Production packages must never acquire .alloc.lock (directly or via allocator-taking
+	// Store methods) inside a per-app lock callback (WithAppLock / WithExistingApp / WithEnsuredApp).
+	for _, pkg := range []string{"cmd", "internal"} {
+		walkProdGoFiles(t, pkg, func(rel string, fset *token.FileSet, file *ast.File) {
+			for _, v := range findLockOrderViolations(fset, file) {
+				t.Errorf("%s:%s (lock order violation: .alloc.lock must strictly precede app.lock)", rel, v)
+			}
+		})
+	}
+
+	// Verify the guard catches intentionally inverted acquisitions and permits allocator-first order.
+	forbiddenSrc := `package fixture
+func bad(s Store) error {
+	return s.WithExistingApp("demo", func(tx *AppTx) error {
+		_, err := s.ClaimDomains("demo", []string{"a.example.com"})
+		return err
+	})
+}
+func badNested(s Store) error {
+	return s.WithAppLock("demo", func(tx *AppTx, _ error) error {
+		return s.SyncEgressUIDMap()
+	})
+}
+`
+	fset := token.NewFileSet()
+	badFile, err := parser.ParseFile(fset, "forbidden.go", forbiddenSrc, 0)
+	if err != nil {
+		t.Fatalf("parse forbidden fixture: %v", err)
+	}
+	gotBad := findLockOrderViolations(fset, badFile)
+	if len(gotBad) != 2 {
+		t.Fatalf("forbidden fixture violations = %v, want 2", gotBad)
+	}
+
+	permittedSrc := `package fixture
+func good(s Store) error {
+	claimID, err := s.ClaimDomains("demo", []string{"a.example.com"})
+	if err != nil {
+		return err
+	}
+	if err := s.WithExistingApp("demo", func(tx *AppTx) error {
+		return tx.SaveMeta(tx.Meta())
+	}); err != nil {
+		_ = s.ReleaseDomainClaim(claimID)
+		return err
+	}
+	return s.CommitDomains("demo", claimID, []string{"a.example.com"})
+}
+`
+	fsetGood := token.NewFileSet()
+	goodFile, err := parser.ParseFile(fsetGood, "permitted.go", permittedSrc, 0)
+	if err != nil {
+		t.Fatalf("parse permitted fixture: %v", err)
+	}
+	if gotGood := findLockOrderViolations(fsetGood, goodFile); len(gotGood) != 0 {
+		t.Fatalf("permitted fixture unexpectedly flagged: %v", gotGood)
+	}
+}
