@@ -30,13 +30,34 @@ type appModel struct {
 	manifests  map[string]string
 }
 
+type pendingClaimModel struct {
+	app     string
+	domains []string
+}
+
 type storeStateMachine struct {
-	t       *testing.T
-	baseDir string
-	store   *Store
-	apps    map[string]*appModel
-	domains map[string]string
-	routes  map[string][]string
+	t             *testing.T
+	baseDir       string
+	store         *Store
+	apps          map[string]*appModel
+	domains       map[string]string
+	routes        map[string][]string
+	pendingClaims map[string]pendingClaimModel
+	failSaveMeta  bool
+}
+
+func (m *storeStateMachine) domainConflictsOther(app string, cand []string) bool {
+	for _, d := range cand {
+		if owner, exists := m.domains[d]; exists && owner != app {
+			return true
+		}
+		for _, pc := range m.pendingClaims {
+			if pc.app != app && slices.Contains(pc.domains, d) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m *storeStateMachine) uidOffsetForApp(id int) int {
@@ -285,13 +306,7 @@ func (m *storeStateMachine) RuleClaimAndCommitDomains(tc hegel.TestCase) {
 		cand = append(cand, hegel.Draw(tc, hegel.SampledFrom(pool)))
 	}
 
-	wantConflict := false
-	for _, d := range cand {
-		if owner, exists := m.domains[d]; exists && owner != appName {
-			wantConflict = true
-			break
-		}
-	}
+	wantConflict := m.domainConflictsOther(appName, cand)
 
 	claimID, err := m.store.ClaimDomains(appName, cand)
 	if wantConflict {
@@ -351,9 +366,9 @@ func (m *storeStateMachine) RuleClaimAndAbortDomains(tc hegel.TestCase) {
 	otherApp := "api-2"
 	d := hegel.Draw(tc, hegel.SampledFrom([]string{"a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com"}))
 
-	if owner, exists := m.domains[d]; exists && owner != appName {
+	if m.domainConflictsOther(appName, []string{d}) {
 		if claimID, err := m.store.ClaimDomains(appName, []string{d}); err == nil {
-			tc.Errorf("ClaimDomains(%q, %q) succeeded despite owner %q", appName, d, owner)
+			tc.Errorf("ClaimDomains(%q, %q) succeeded despite conflict", appName, d)
 			_ = m.store.ReleaseDomainClaim(claimID)
 		}
 		return
@@ -370,6 +385,58 @@ func (m *storeStateMachine) RuleClaimAndAbortDomains(tc hegel.TestCase) {
 	}
 	if err := m.store.ReleaseDomainClaim(claimID); err != nil {
 		tc.Errorf("ReleaseDomainClaim(%q) failed: %v", claimID, err)
+	}
+}
+
+func (m *storeStateMachine) RuleOpenPendingClaim(tc hegel.TestCase) {
+	appName := hegel.Draw(tc, hegel.SampledFrom([]string{"alpha", "beta", "gamma", "delta", "web-1", "api-2"}))
+	d := hegel.Draw(tc, hegel.SampledFrom([]string{"a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com"}))
+	wantConflict := m.domainConflictsOther(appName, []string{d})
+	claimID, err := m.store.ClaimDomains(appName, []string{d})
+	if wantConflict {
+		if err == nil {
+			tc.Errorf("RuleOpenPendingClaim(%q, %q) succeeded despite conflict", appName, d)
+			_ = m.store.ReleaseDomainClaim(claimID)
+		}
+		return
+	}
+	if err != nil {
+		tc.Errorf("RuleOpenPendingClaim(%q, %q) failed: %v", appName, d, err)
+		return
+	}
+	m.pendingClaims[claimID] = pendingClaimModel{app: appName, domains: []string{d}}
+}
+
+func (m *storeStateMachine) RuleReleasePendingClaim(tc hegel.TestCase) {
+	if len(m.pendingClaims) == 0 {
+		tc.Assume(false)
+	}
+	claimID := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.pendingClaims))))
+	if err := m.store.ReleaseDomainClaim(claimID); err != nil {
+		tc.Errorf("RuleReleasePendingClaim(%q) failed: %v", claimID, err)
+		return
+	}
+	delete(m.pendingClaims, claimID)
+}
+
+func (m *storeStateMachine) RuleSaveMetaFault(tc hegel.TestCase) {
+	if len(m.apps) == 0 {
+		tc.Assume(false)
+	}
+	appName := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.apps))))
+	model := m.apps[appName]
+	if model.purging {
+		tc.Assume(false)
+	}
+	m.failSaveMeta = true
+	err := m.store.WithExistingApp(appName, func(tx *AppTx) error {
+		meta := tx.Meta()
+		meta.ActiveImage = "localhost/sublet-" + appName + ":should-not-persist"
+		return tx.SaveMeta(meta)
+	})
+	m.failSaveMeta = false
+	if err == nil {
+		tc.Errorf("RuleSaveMetaFault(%q): expected SaveMeta to fail", appName)
 	}
 }
 
@@ -589,8 +656,15 @@ func (m *storeStateMachine) checkDomainInvariants(tc hegel.TestCase) {
 		tc.Errorf("loadAllocStateLocked failed: %v", err)
 		return
 	}
-	if len(st.PendingClaims) != 0 {
-		tc.Errorf("leaked PendingClaims at rest: %+v", st.PendingClaims)
+	if len(st.PendingClaims) != len(m.pendingClaims) {
+		tc.Errorf("PendingClaims count = %d (%+v), want %d (%+v)", len(st.PendingClaims), st.PendingClaims, len(m.pendingClaims), m.pendingClaims)
+		return
+	}
+	for id, want := range m.pendingClaims {
+		got, ok := st.PendingClaims[id]
+		if !ok || got.App != want.app || !slices.Equal(got.Domains, want.domains) {
+			tc.Errorf("PendingClaims[%q] = %+v, want %+v", id, got, want)
+		}
 	}
 }
 
@@ -606,13 +680,20 @@ func TestHegelStoreStateMachine(t *testing.T) {
 		defer func() { _ = store.Close() }()
 
 		sm := &storeStateMachine{
-			t:       t,
-			baseDir: baseDir,
-			store:   store,
-			apps:    map[string]*appModel{},
-			domains: map[string]string{},
-			routes:  map[string][]string{},
+			t:             t,
+			baseDir:       baseDir,
+			store:         store,
+			apps:          map[string]*appModel{},
+			domains:       map[string]string{},
+			routes:        map[string][]string{},
+			pendingClaims: map[string]pendingClaimModel{},
 		}
+		atomicfile.SetBeforeWriteHookForTesting(t, func(relPath string) error {
+			if sm.failSaveMeta && strings.HasSuffix(relPath, "/meta.toml") {
+				return errors.New("injected SaveMeta failure")
+			}
+			return nil
+		})
 		store.RouteDomains = func(app string) ([]string, bool, error) {
 			d, ok := sm.routes[app]
 			return d, ok, nil
