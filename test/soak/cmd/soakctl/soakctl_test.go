@@ -380,6 +380,9 @@ func TestBuildRemoteStartScriptMixedKillModeAndScaleDuration(t *testing.T) {
 	}
 	script := buildRemoteStartScript(cfg, "abc1234", 100*time.Minute, 105*time.Minute)
 	for _, want := range []string{
+		`--property="After=${after_units}"`,
+		`after_units="sublet-traefik.service sublet-stats.service sublet-egress.service sublet-nftables.service"`,
+		`user@${runtime_uid}.service`,
 		`--property="KillMode=mixed"`,
 		`--property="TimeoutStopSec=150s"`,
 		`--setenv="SOAK_SCALE_DURATION=${soak_scale_duration}"`,
