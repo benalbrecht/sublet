@@ -14,10 +14,10 @@
 
 | Area | Spec Section | Owning Packages | Primary Verification |
 | :--- | :--- | :--- | :--- |
-| Deploy, Rollback, Stop, Start, Rm, Reconcile | [§3 Lifecycle & Crash Windows](#3-lifecycle--crash-windows) | `internal/deploy`, `internal/traefik` | `deploy_test.go`, `deploy_hegel_test.go`, `reconcile_test.go`, `test/podman` |
+| Deploy, Rollback, Stop, Start, Rm, Reconcile | [§3 Lifecycle & Crash Windows](#3-lifecycle--crash-windows) | `internal/deploy`, `internal/traefik` | `deploy_test.go`, `deploy_hegel_test.go`, `reconcile_test.go`, `crash_reconcile_test.go`, `test/podman` |
 | State, Locks, Domains, Releases, Secrets, Prune | [§4 State, Domains & Secrets](#4-state-domains--secrets) | `internal/state`, `internal/secrets`, `internal/prune`, `internal/atomicfile`, `internal/build` | `state_test.go`, `state_hegel_test.go`, `domains_test.go`, `secrets_test.go`, `prune_test.go`, `internal/archtest` |
 | Manifest, Quadlets, Commands, Volumes, NetNS | [§5 Execution & Role Matrix](#5-execution--role-matrix) | `internal/manifest`, `internal/quadlet`, `internal/backend`, `internal/deploy` (`exec.go`), `cmd/sublet` (`_rejoin-net`) | `manifest_test.go`, `quadlet_test.go`, `quadlet_hegel_test.go`, `test/podman` |
-| Privilege Boundaries, Egress, Telemetry, Doctor/Diagnose | [§6 Security & Diagnostics Contract](#6-security--diagnostics-contract) | `internal/hostsync`, `internal/egress`, `internal/probe`, `internal/doctor`, `internal/diagnose`, `internal/telemetry`, `stats/`, `packaging/` | `egress_test.go`, `doctor_test.go`, `diagnose_test.go`, `stats/...`, `test/isolation`, `test/packaging` |
+| Privilege Boundaries, Egress, Telemetry, Doctor/Diagnose | [§6 Security & Diagnostics Contract](#6-security--diagnostics-contract) | `internal/hostsync`, `internal/egress`, `internal/probe`, `internal/doctor`, `internal/diagnose`, `internal/telemetry`, `stats/`, `packaging/` | `egress_test.go`, `doctor_test.go`, `diagnose_test.go`, `telemetry_test.go`, `stats/...`, `test/isolation`, `test/packaging` |
 
 ---
 
