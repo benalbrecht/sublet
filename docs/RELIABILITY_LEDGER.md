@@ -16,7 +16,7 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| [`REL-017`](#rel-017--_heal-dns-toctou-during-concurrent-bridge-container-startup-wipes-aardvark-dns-files) | `verifying` | `backend` | `_heal-dns` TOCTOU during concurrent bridge container startup wipes `aardvark-dns` files | `1e78a46` | pending |
+| [`REL-017`](#rel-017--_heal-dns-toctou-during-concurrent-bridge-container-startup-wipes-aardvark-dns-files) | `verifying` | `backend` | `_heal-dns` TOCTOU during concurrent bridge container startup wipes `aardvark-dns` files | `1e78a46` | `334434f` |
 | [`REL-016`](#rel-016--builder-prune-silently-fails-to-parse-podman-5-rfc3339-external-container-json) | `verifying` | `prune` | Builder prune silently fails to parse Podman 5 RFC3339 external container JSON | `1cbc536` | `1e78a46` |
 | [`REL-015`](#rel-015--sigkill-mid-allocation-leaves-uidmapjson-missing-app-across-boot-reconcile) | `verified` | `state/deploy` | `SIGKILL` mid-allocation leaves `uidmap.json` missing app across boot reconcile | `b117a66` | `92f6fa3` |
 | [`REL-014`](#rel-014--boot-reconcile-leaves-uncommitted-candidate-web-slot-quadlet-for-stoppedfailed-apps) | `verified` | `deploy` | Boot reconcile leaves uncommitted candidate web slot Quadlet for `stopped`/`failed` apps | `b117a66` | `92f6fa3` |
@@ -28,7 +28,7 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 | [`REL-008`](#rel-008--dangling-metatomltmp-files-after-sigkill-during-secret-set) | `verified` | `state/traefik` | Dangling `.meta.toml.tmp.*` files after `SIGKILL` during `secret set` | `e0142b9` | `746523c` |
 | [`REL-007`](#rel-007--rootless-netns-split-brain-aardvark-dns-orphans--_rejoin-net-ref-count0-teardown) | `verified` | `backend/quadlet/cmd` | Rootless-netns split-brain, `aardvark-dns` orphans & `_rejoin-net` ref-count=0 teardown | `f959d9f` | `187fcbd`, `7855680`, `9c51bff`, `175df10`, `213a633`, `826144a`, `8106bae` |
 | [`REL-006`](#rel-006--egress-snisock-missing-while-sublet-egressservice-is-active) | `verified` | `egress/packaging` | Egress `sni.sock` missing while `sublet-egress.service` is active | `f959d9f` | `187fcbd` / fleet `.deb` roll |
-| [`REL-005`](#rel-005--soak-harness-calibration-sigstop-wrapper-pid--zero-hit-rollback-coverage) | `verified` | `test/soak` | Soak harness calibration: `SIGSTOP` wrapper PID & zero-hit rollback coverage | `baf27e1` | `e0142b9`, `ded8622`, `1cbc536` |
+| [`REL-005`](#rel-005--soak-harness-calibration-sigstop-wrapper-pid--zero-hit-rollback-coverage) | `verified` | `test/soak` | Soak harness calibration: `SIGSTOP` wrapper PID & zero-hit rollback coverage | `baf27e1` | `e0142b9`, `ded8622`, `1cbc536`, `23fccfe` |
 | [`REL-004`](#rel-004--leaked-oci-stage-dirs--orphaned-containers-after-sigkill) | `verified` | `backend/prune/deploy` | Leaked `oci-stage` directories & orphaned containers after `SIGKILL` | `baf27e1` | `a6a9ba8`, `2254264` |
 | [`REL-003`](#rel-003--oom-kill-diagnostics-missed-on-ubuntu--cgroup-v2--stale-container-logs) | `verified` | `deploy/backend` | OOM-kill diagnostics missed on Ubuntu / cgroup v2 & stale container logs | `baf27e1` | `a6a9ba8`, `187fcbd`, `2254264` |
 | [`REL-002`](#rel-002--stopped-app-failed-deploy-leaves-addon-active--recreate-rollback-healthcheck-gap) | `verified` | `deploy` | Stopped-app failed deploy leaves addon active & recreate rollback healthcheck gap | `72cc20f` | `a6a9ba8`, `187fcbd` |
@@ -73,7 +73,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ### Rootless Podman Networking, NetNS & `aardvark-dns`
 
 #### `REL-017` — `_heal-dns` TOCTOU during concurrent bridge container startup wipes `aardvark-dns` files
-- **Status:** `verifying` (fixed locally; awaiting commit & fleet roll) · **Subsystem:** `backend`
+- **Status:** `verifying` (fixed in `334434f`; rolled on `c5e32a6`) · **Subsystem:** `backend`
 - **Symptoms:** `scale_addon_dns` (1x / 1 run, 1/299 addon checks).
   - `addon check failed for soak-sc-10: status=502 body="dial tcp: lookup cache on 10.89.1.1:53: server misbehaving"`
 - **Representative Evidence:**
@@ -81,7 +81,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 - **Root Cause:** Every bridge-networked container runs `ExecStartPre=-/usr/bin/sublet _heal-dns`. Under parallel startup after `user@<uid>.service` restart, `HealNetworkDNS` (`internal/backend/dns_heal.go`) had two TOCTOU races against concurrent `podman`/`netavark` startups:
   1. In `cleanAardvarkDir`, the `!snap.hasLiveNetNS` branch called `os.ReadDir(aardvarkDir)` *after* `inspectNetworkDNS` observed `!hasLiveNetNS` and unconditionally deleted every file — wiping `aardvark.pid` and `app_soak-sc-10_net` (written milliseconds earlier by `soak-sc-10_addon-cache`'s `netavark`) before `soak-sc-10_o11y` and `web-green` later recreated `app_soak-sc-10_net` without `cache`.
   2. `HealNetworkDNS` also terminated `orphanedPids` and unlinked `aardvark.pid` based on the earlier snapshot without re-checking `resolveLiveRootlessNetNS` or verifying `/proc/<pid>/ns/net` on the current `aardvark.pid`, allowing a concurrent `netavark` startup to spawn a duplicate `aardvark-dns`.
-- **Fix:** pending (`internal/backend/dns_heal.go`: snapshot `aardvark-dns/` filenames *before* re-checking `resolveLiveRootlessNetNS` in `cleanAardvarkDirWithoutLiveNetNS`, re-check `resolveLiveRootlessNetNS` before killing `orphanedPids`, and re-read `aardvark.pid` and verify `/proc/<pid>/ns/net` against `liveNS` before unlinking `aardvark.pid`).
+- **Fix:** `334434f` (`internal/backend/dns_heal.go`: snapshot `aardvark-dns/` filenames *before* re-checking `resolveLiveRootlessNetNS` in `cleanAardvarkDirWithoutLiveNetNS`, re-check `resolveLiveRootlessNetNS` before killing `orphanedPids`, and re-read `aardvark.pid` and verify `/proc/<pid>/ns/net` against `liveNS` before unlinking `aardvark.pid`).
 - **Regression Guards:** `TestHealNetworkDNS_ConcurrentNetNSCreationPreservesNewFiles`, `TestHealNetworkDNS_ConcurrentAardvarkPIDReplacementPreservesPIDFile`.
 - **Invariant:** `HealNetworkDNS` must never delete `aardvark-dns` per-network files or `aardvark.pid` (or kill an `aardvark-dns` process) if a live `rootless-netns` or live `aardvark.pid` appears concurrently during startup.
 
@@ -301,21 +301,24 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 #### `REL-005` — Soak harness calibration: `SIGSTOP` wrapper PID & zero-hit rollback coverage
 - **Status:** `verified` · **Subsystem:** `test/soak`
-- **Symptoms:** `coverage_zero_hit` (5x / 5 runs), stalled `SIGSTOP` pause nemesis.
+- **Symptoms:** `coverage_zero_hit` (7x / 7 runs), stalled `SIGSTOP` pause nemesis.
   - `enabled soak feature(s) recorded 0 executions: rollbacks`
+  - `enabled soak feature(s) recorded 0 executions: nemesis_kill_rollback`
 - **Representative Evidence:**
   - `20261201-152047-hegel` (`baf27e1`, seed `1796138446966600745`).
   - `20261201-182408-debian-hegel` (`debian-13`, `92d416a`, seed `1796149446638622430`).
   - `20261202-224353-sublet-soak-3-chaos` (`ubuntu-26.04`, `0108cb1`, seed `1796251432569128049`; 3× on `0108cb1` in 15m `scale`-profile chaos slices).
-- **Root Cause:** Short Hegel runs with low step counts and 15m `scale`-profile chaos runs using independent uniform random draws occasionally recorded 0 executions of a rare op/nemesis; and `SIGSTOP` pause nemesis initially resumed only the child `sublet` PID while leaving its `sudo` wrapper stopped.
-- **Fixes:** `e0142b9` (raise default `SOAK_HEGEL_STEPS` to 10 + log Phase 5A nemesis counts) → `ded8622` (resume both `sudo` wrapper and lock-holder PID on `SIGCONT`) → `1cbc536` (replace independent random nemesis sampling with seeded shuffle-bag in `test/soak/shuffle_bag.go`).
+  - `20261203-183855-sublet-soak-3-chaos` (`ubuntu-26.04`, `1e78a46`, seed `1796323135269906175`) — `coverage_zero_hit: nemesis_kill_secret` in 15m `scale`-profile chaos slice.
+  - `20261203-210131-sublet-soak-6-chaos` (`debian-13`, `c5e32a6`, seed `1796331690370562879`) — `coverage_zero_hit: nemesis_kill_rollback` in 15m `scale`-profile chaos slice when `choice=10` was popped as the last item of cycle 1 (`len(buf)==0`) before any app in the fresh batch had `deploysOK >= 2`, and `shuffleBag.Requeue` reshuffled a fresh `Perm(19)` with only 5 draws remaining.
+- **Root Cause:** Short Hegel runs with low step counts and 15m `scale`-profile chaos runs occasionally recorded 0 executions of a rare or precondition-gated op/nemesis (including a `shuffleBag.Requeue` cycle-boundary miss in 15m slices); and `SIGSTOP` pause nemesis initially resumed only the child `sublet` PID while leaving its `sudo` wrapper stopped.
+- **Fixes:** `e0142b9` (raise default `SOAK_HEGEL_STEPS` to 10 + log Phase 5A nemesis counts) → `ded8622` (resume both `sudo` wrapper and lock-holder PID on `SIGCONT`) → `1cbc536` (replace independent random nemesis sampling with seeded shuffle-bag in `test/soak/shuffle_bag.go`) → `23fccfe` (dedicate `profile=scale` to 2h `TestSoakScale`, eliminating 15m chaos sub-slices across the 6-host fleet).
 - **Regression Guards:** `TestShuffleBagCompleteCoveragePerCycle`, `TestShuffleBagDeterministicFromSeed`.
 
 ---
 
 ## 4. Fleet Verification Milestones
 
-Summary of cumulative soak history from `.soak/history.jsonl` (**142 runs · 101.08 h · 187,660 ops · 6,876,603 live HTTP probes · 0 body errors · 90 WS drops** — all 90 WS drops occurred during the `1cbc536` host-shutdown ordering race fixed in `1e78a46` — as of `2026-12-03`):
+Summary of cumulative soak history from `.soak/history.jsonl` (**157 runs · 109.71 h · 201,819 ops · 7,325,400 live HTTP probes · 0 body errors · 90 WS drops** — all 90 WS drops occurred during the `1cbc536` host-shutdown ordering race fixed in `1e78a46` — as of `2026-12-03`):
 
 | SHA | Window (UTC) | Hours | Runs (P/F) | Key Reliability Changes / Findings |
 | :--- | :--- | ---: | :--- | :--- |
@@ -331,7 +334,8 @@ Summary of cumulative soak history from `.soak/history.jsonl` (**142 runs · 101
 | `a30df36` | `2026-12-02 19:57–20:31` | 1.59 h | 3 (3p / 0f) | Fleet-wide 100% green (`chaos`, `hegel`, `scale`) validating graceful drain on roll and timed scale loop before `92f6fa3`/`0108cb1`. |
 | `0108cb1` | `2026-12-02 20:06–2026-12-03 08:50` | 30.44 h | 26 (22p / 4f) | 30h+ multi-VM soak; 3× Ubuntu short-chaos `coverage_zero_hit` (`REL-005`, fixed by shuffle-bag in `1cbc536`) and 1× Debian `chaos` `REL-013` vector 2 (fixed in `1cbc536`). |
 | `1cbc536` | `2026-12-03 09:21–14:31` | 13.49 h | 18 (16p / 2f) | `sublet-soak-2` (3/3) and `sublet-soak-3` (13/13) 100% green; `sublet-soak-1` slice 1 exposed `REL-016` (Podman 5 RFC3339 external container JSON, fixed in `1e78a46`); slice 2 hit a host-shutdown ordering race while draining (fixed by `After=` ordering in `soakctl` in `1e78a46`). |
-| `1e78a46` | `2026-12-03 15:16–17:41` | 6.40 h | 8 (7p / 1f) | First 2h Debian `chaos` (`sublet-soak-1`) and `hegel` (`sublet-soak-2`) slices 100% green (`REL-016`/`REL-013` clean); `sublet-soak-3` 5/6 green, 1× `scale_addon_dns` (`REL-017`, `_heal-dns` TOCTOU during parallel boot). |
+| `1e78a46` | `2026-12-03 15:12–19:12` | 11.76 h | 14 (12p / 2f) | Both 2h Debian `chaos` (`sublet-soak-1`, 2/2) and `hegel` (`sublet-soak-2`, 2/2) slices 100% green (`REL-016`/`REL-013` clean); `sublet-soak-3` 8/10 green, 1× `scale_addon_dns` (`REL-017`, fixed in `334434f`) and 1× 15m chaos `coverage_zero_hit` (`REL-005`). |
+| `c5e32a6` | `2026-12-03 19:11–21:16` | 3.27 h | 9 (7p / 2f) | 0 Sublet bugs across 6-host fleet expansion (`REL-017` clean on both 45m `scale` slices across Debian 13 & Ubuntu 26.04); 2× harness-only failures: 1× `scale_usermgr_restart` during host reboot drain (mitigated by mid-round drain checkpoints + `240s` drain budget in `1c6b2de`) and 1× 15m `scale`-profile chaos `coverage_zero_hit: nemesis_kill_rollback` (`REL-005`, eliminated by dedicating `profile=scale` to 2h `TestSoakScale` in `23fccfe`). |
 
 ---
 
