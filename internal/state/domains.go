@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -65,12 +66,15 @@ func (s *Store) ClaimDomains(app string, candidateDomains []string) (string, err
 
 	claimID := rand.Text()
 	pid := os.Getpid()
-	startTime, _ := s.pidStartTime(pid)
+	bootID, startTime, err := s.captureProcessIdentity(pid)
+	if err != nil {
+		return "", fmt.Errorf("capture process identity for domain claim: %w", err)
+	}
 	st.PendingClaims[claimID] = DomainClaim{
 		App:       app,
 		Domains:   normalized,
 		PID:       pid,
-		BootID:    s.currentBootID(),
+		BootID:    bootID,
 		StartTime: startTime,
 	}
 	if err := s.saveAllocStateLocked(st); err != nil {
@@ -220,6 +224,21 @@ func (s *Store) CommittedDomains() (map[string]string, error) {
 		return nil, err
 	}
 	return maps.Clone(st.Domains), nil
+}
+
+// PendingClaims returns a read-only copy of the current in-flight pending domain claims from .alloc.state.
+func (s *Store) PendingClaims() (map[string]DomainClaim, error) {
+	st, err := s.loadAllocStateLocked()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]DomainClaim, len(st.PendingClaims))
+	for id, c := range st.PendingClaims {
+		cp := c
+		cp.Domains = slices.Clone(c.Domains)
+		out[id] = cp
+	}
+	return out, nil
 }
 
 // checkAndReconcileConflictsLocked verifies that none of normalized are owned by another app's
@@ -391,6 +410,15 @@ func (s *Store) syncAppDomainsFromDiskLocked(st *allocState, targetApp string, c
 		return nil, false, true, routeErr
 	}
 
+	// When the app directory exists on disk, establish durability of its visible meta.toml
+	// under our held .alloc.lock -> app.lock before dropping or replacing any hostname
+	// reservation. On sync failure, keep both old and new hostnames fenced.
+	if metaErr == nil {
+		if syncErr := s.SyncAppDir(targetApp); syncErr != nil {
+			return nil, false, true, fmt.Errorf("sync app dir %q before domain update: %w", targetApp, syncErr)
+		}
+	}
+
 	// Undeployed, missing, or purging app: fail closed while a route file still exists.
 	if metaErr != nil || meta.EffectiveStatus() == StatusUndeployed || meta.EffectiveStatus() == StatusPurging {
 		if routeExists {
@@ -425,18 +453,27 @@ func (s *Store) syncAppDomainsFromDiskLocked(st *allocState, targetApp string, c
 		}
 	}
 
-	if clearAllPending {
-		for id, claim := range st.PendingClaims {
-			if claim.App == targetApp {
-				delete(st.PendingClaims, id)
-				changed = true
-			}
-		}
+	if s.pruneTargetPendingClaimsLocked(st, targetApp, clearAllPending) {
+		changed = true
 	}
 	if replaceAppDomains(st, targetApp, committedDoms) {
 		changed = true
 	}
 	return committedDoms, changed, false, nil
+}
+
+func (s *Store) pruneTargetPendingClaimsLocked(st *allocState, targetApp string, clearAll bool) bool {
+	changed := false
+	for id, claim := range st.PendingClaims {
+		if claim.App != targetApp {
+			continue
+		}
+		if clearAll || !s.isClaimAlive(claim) {
+			delete(st.PendingClaims, id)
+			changed = true
+		}
+	}
+	return changed
 }
 
 func replaceAppDomains(st *allocState, app string, domains []string) bool {
@@ -582,38 +619,69 @@ func (s *Store) readRouteDomains(app string) ([]string, bool, error) {
 	return out, true, nil
 }
 
+func (s *Store) captureProcessIdentity(pid int) (bootID string, startTime uint64, err error) {
+	if s.BootID != nil || runtime.GOOS == "linux" {
+		bootID, err = s.currentBootID()
+		if err != nil {
+			return "", 0, fmt.Errorf("read boot_id: %w", err)
+		}
+		if bootID == "" {
+			return "", 0, errors.New("read boot_id: empty boot_id")
+		}
+	}
+	if s.PIDStartTime != nil || runtime.GOOS == "linux" {
+		startTime, err = s.pidStartTime(pid)
+		if err != nil {
+			return "", 0, fmt.Errorf("read start_time for pid %d: %w", pid, err)
+		}
+		if startTime == 0 {
+			return "", 0, fmt.Errorf("read start_time for pid %d: zero start_time", pid)
+		}
+	}
+	return bootID, startTime, nil
+}
+
 func (s *Store) isClaimAlive(claim DomainClaim) bool {
 	if claim.PID <= 0 {
 		return false
 	}
-	if claim.BootID != "" {
-		if curBoot := s.currentBootID(); curBoot != "" && claim.BootID != curBoot {
+	if claim.BootID != "" && (s.BootID != nil || runtime.GOOS == "linux") {
+		curBoot, err := s.currentBootID()
+		if err != nil || curBoot == "" {
+			// Unknown is not absent: fail closed when host boot identity cannot be read.
+			return true
+		}
+		if claim.BootID != curBoot {
 			return false
 		}
 	}
-	if claim.StartTime != 0 {
-		curStart, ok := s.pidStartTime(claim.PID)
-		if !ok {
-			if s.PIDStartTime != nil || defaultBootID() != "" {
+	if claim.StartTime != 0 && (s.PIDStartTime != nil || runtime.GOOS == "linux") {
+		curStart, err := s.pidStartTime(claim.PID)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
 				return false
 			}
-		} else if curStart != claim.StartTime {
+			// Unknown is not absent: EACCES or transient /proc read error keeps claim fenced.
+			return true
+		}
+		if curStart != claim.StartTime {
 			return false
 		}
 	}
 	return s.isPIDAlive(claim.PID)
 }
 
-func (s *Store) currentBootID() string {
+func (s *Store) currentBootID() (string, error) {
 	if s.BootID != nil {
-		return strings.TrimSpace(s.BootID())
+		id, err := s.BootID()
+		return strings.TrimSpace(id), err
 	}
 	return defaultBootID()
 }
 
-func (s *Store) pidStartTime(pid int) (uint64, bool) {
+func (s *Store) pidStartTime(pid int) (uint64, error) {
 	if pid <= 0 {
-		return 0, false
+		return 0, os.ErrNotExist
 	}
 	if s.PIDStartTime != nil {
 		return s.PIDStartTime(pid)
@@ -630,20 +698,24 @@ func readProcFile(relPath string) ([]byte, error) {
 	return procRoot.ReadFile(relPath)
 }
 
-func defaultBootID() string {
+func defaultBootID() (string, error) {
 	raw, err := readProcFile("sys/kernel/random/boot_id")
 	if err != nil {
-		return ""
+		return "", err
 	}
-	return strings.TrimSpace(string(raw))
+	return strings.TrimSpace(string(raw)), nil
 }
 
-func defaultPIDStartTime(pid int) (uint64, bool) {
+func defaultPIDStartTime(pid int) (uint64, error) {
 	raw, err := readProcFile(filepath.Join(strconv.Itoa(pid), "stat"))
 	if err != nil {
-		return 0, false
+		return 0, err
 	}
-	return parseProcStatStartTime(raw)
+	v, ok := parseProcStatStartTime(raw)
+	if !ok {
+		return 0, fmt.Errorf("parse /proc/%d/stat start_time", pid)
+	}
+	return v, nil
 }
 
 // parseProcStatStartTime extracts field 22 (starttime in clock ticks) from Linux /proc/<pid>/stat.

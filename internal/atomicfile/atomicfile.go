@@ -12,10 +12,65 @@ import (
 	"time"
 )
 
+// ErrDirSync indicates that the file rename succeeded (so the new file is visible on disk),
+// but syncing the parent directory failed (so durability across power loss is uncertain).
+var ErrDirSync = errors.New("directory fsync failed after rename")
+
 var (
 	tmpSeq             atomic.Uint64
 	skipSyncForTesting atomic.Bool
+	dirSyncHook        atomic.Pointer[func(dir string) error]
 )
+
+// SetDirSyncHookForTesting intercepts directory fsync calls during tests so callers can
+// deterministically inject post-rename or parent-directory sync failures. It is a no-op
+// outside `go test` binaries and restores the previous hook via tb.Cleanup.
+func SetDirSyncHookForTesting(tb testing.TB, fn func(dir string) error) {
+	tb.Helper()
+	if !testing.Testing() {
+		return
+	}
+	var ptr *func(dir string) error
+	if fn != nil {
+		ptr = &fn
+	}
+	prev := dirSyncHook.Swap(ptr)
+	tb.Cleanup(func() {
+		dirSyncHook.Store(prev)
+	})
+}
+
+// SyncDir fsyncs dir inside root so directory entries (creates or renames) in dir are
+// durable across power loss.
+func SyncDir(root *os.Root, dir string) error {
+	syncDir := dir
+	if syncDir == "" {
+		syncDir = "."
+	}
+	if testing.Testing() {
+		if hook := dirSyncHook.Load(); hook != nil {
+			if err := (*hook)(syncDir); err != nil {
+				return err
+			}
+		}
+	}
+	if testing.Testing() && skipSyncForTesting.Load() {
+		return nil
+	}
+	d, err := root.Open(syncDir)
+	if err != nil {
+		return fmt.Errorf("open dir %q for sync: %w", syncDir, err)
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return fmt.Errorf("sync dir %q: %w", syncDir, syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close dir %q: %w", syncDir, closeErr)
+	}
+	return nil
+}
 
 // SetSkipSyncForTesting toggles fsync skipping inside Write during high-iteration
 // tests (such as Hegel stateful suites). It is a no-op outside `go test` binaries
@@ -81,23 +136,8 @@ func Write(root *os.Root, relPath string, data []byte, mode os.FileMode) error {
 		return fmt.Errorf("rename %q -> %q: %w", tmpPath, relPath, err)
 	}
 	cleanup = false
-	if !testing.Testing() || !skipSyncForTesting.Load() {
-		syncDir := dir
-		if syncDir == "" {
-			syncDir = "."
-		}
-		d, err := root.Open(syncDir)
-		if err != nil {
-			return fmt.Errorf("open dir %q for sync: %w", syncDir, err)
-		}
-		syncErr := d.Sync()
-		closeErr := d.Close()
-		if syncErr != nil {
-			return fmt.Errorf("sync dir %q: %w", syncDir, syncErr)
-		}
-		if closeErr != nil {
-			return fmt.Errorf("close dir %q: %w", syncDir, closeErr)
-		}
+	if err := SyncDir(root, dir); err != nil {
+		return fmt.Errorf("%w: %w", ErrDirSync, err)
 	}
 	return nil
 }

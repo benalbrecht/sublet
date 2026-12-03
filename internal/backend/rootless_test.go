@@ -327,3 +327,38 @@ func TestRedactedArgsFormsAndExecRunnerRedaction(t *testing.T) {
 		t.Fatalf("expected redacted placeholder in error: %v", err)
 	}
 }
+
+func TestNetworkExistsFailClosed(t *testing.T) {
+	t.Run("storage_lock_error_propagates", func(t *testing.T) {
+		rec := &recordingRunner{err: errors.New("exit status 125: storage lock timeout")}
+		b := NewRootless(RootlessConfig{RuntimeUID: 1002, HomeDir: "/home/sublet-runtime", Runner: rec})
+		exists, err := b.NetworkExists(t.Context(), "myapp")
+		if err == nil || exists {
+			t.Fatalf("NetworkExists = (%v, %v), want (false, error)", exists, err)
+		}
+	})
+
+	t.Run("nonzero_stderr_fails_closed", func(t *testing.T) {
+		runner := RunnerFunc(func(_ context.Context, _ Cmd) (Result, error) {
+			return Result{Stderr: "Error: database is locked\n"}, errors.New("exit status 1")
+		})
+		b := NewRootless(RootlessConfig{RuntimeUID: 1002, HomeDir: "/home/sublet-runtime", Runner: runner})
+		exists, err := b.NetworkExists(t.Context(), "myapp")
+		if err == nil || exists {
+			t.Fatalf("NetworkExists = (%v, %v), want (false, error)", exists, err)
+		}
+	})
+
+	t.Run("clean_exit_1_reports_absent", func(t *testing.T) {
+		rec := &recordingRunner{err: errors.New("exit status 1")}
+		b := NewRootless(RootlessConfig{RuntimeUID: 1002, HomeDir: "/home/sublet-runtime", Runner: rec})
+		exists, err := b.NetworkExists(t.Context(), "myapp")
+		if err != nil || exists {
+			t.Fatalf("NetworkExists = (%v, %v), want (false, nil)", exists, err)
+		}
+	})
+}
+
+type RunnerFunc func(context.Context, Cmd) (Result, error)
+
+func (f RunnerFunc) Run(ctx context.Context, cmd Cmd) (Result, error) { return f(ctx, cmd) }

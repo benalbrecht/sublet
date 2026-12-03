@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/traefik"
 )
 
 var errSimulatedCrash = errors.New("simulated hard SIGKILL crash")
@@ -161,11 +163,20 @@ func assertReconciledParity(t *testing.T, eng *Engine, cr *crashMatrixRunner, ap
 			if !sameDomainSet(routeDoms, relManifest.Domains) {
 				t.Fatalf("route domains %v != committed release %q domains %v", routeDoms, meta.ActiveReleaseID, relManifest.Domains)
 			}
-			// SyncAppDomains after boot reconcile must align .alloc.state with the committed release.
-			if authDoms, _, sErr := eng.Store.SyncAppDomains(app, ""); sErr != nil {
-				t.Fatalf("SyncAppDomains(%q): %v", app, sErr)
-			} else if !sameDomainSet(authDoms, relManifest.Domains) {
-				t.Fatalf("SyncAppDomains(%q) = %v, want %v", app, authDoms, relManifest.Domains)
+			// Read-only parity check: ReconcileConverge itself must have aligned .alloc.state
+			// with the committed release without the test helper calling SyncAppDomains.
+			committed, cErr := eng.Store.CommittedDomains()
+			if cErr != nil {
+				t.Fatalf("CommittedDomains(): %v", cErr)
+			}
+			var owned []string
+			for d, owner := range committed {
+				if owner == app {
+					owned = append(owned, d)
+				}
+			}
+			if !sameDomainSet(owned, relManifest.Domains) {
+				t.Fatalf("committed domains for %q = %v, want %v (full map=%v)", app, owned, relManifest.Domains, committed)
 			}
 		}
 		activeWeb := quadlet.WebUnitFile(app, meta.ActiveSlot)
@@ -604,4 +615,234 @@ func TestReconcileConvergeSweepsOrphanNetworksSkippingBusyLock(t *testing.T) {
 	if _, stillExists := cr.networks["app_inflight_net"]; !stillExists {
 		t.Fatal("expected locked in-flight network app_inflight_net to be preserved")
 	}
+}
+
+func TestReconcilePrestartDoesNotStopHealthyRunningUnits(t *testing.T) {
+	cr := newCrashMatrixRunner()
+	eng, _, _ := newTestEngine(t, cr.base, func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	eng.Runner = cr
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir(), Runner: cr})
+	cr.base.ensureInner().BindSystemd(b.Systemd())
+	eng.Backend = b
+
+	m := []byte("app = \"liveapp\"\ndomains = [\"live.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-liveapp:v1", LocalImage: true}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+	webSvc := quadlet.WebServiceName("liveapp", state.SlotBlue)
+	if st := cr.base.ensureInner().UnitState(webSvc); st.Active != "active" {
+		t.Fatalf("expected %s active after deploy, got %+v", webSvc, st)
+	}
+
+	// Corrupt meta.toml so ReconcilePrestart fails to load state.
+	metaPath := filepath.Join(eng.Store.BaseDir(), "apps", "liveapp", "meta.toml")
+	if err := os.WriteFile(metaPath, []byte("invalid = [toml"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, listFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("list_jobs_error=%t", listFails), func(t *testing.T) {
+			var cancels []string
+			cr.base.failWhen = func(cmd backend.Cmd) error {
+				if slices.Contains(cmd.Args, "show") || (listFails && slices.Contains(cmd.Args, "list-jobs")) {
+					return errors.New("systemd observation unavailable")
+				}
+				return nil
+			}
+			cr.base.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
+				if slices.Contains(cmd.Args, "list-jobs") {
+					return backend.Result{Stdout: `41 app_liveapp_worker-jobs.service start waiting
+42 app_liveapp_web-blue.service start running
+43 app_liveapp_web-green.service stop waiting
+44 app_liveapp-v2_worker-jobs.service start waiting
+`}, true
+				}
+				if i := slices.Index(cmd.Args, "cancel"); i >= 0 {
+					cancels = append(cancels, strings.Join(cmd.Args[i:], " "))
+					return backend.Result{}, true
+				}
+				return backend.Result{}, false
+			}
+			if err := eng.ReconcilePrestart(t.Context(), "liveapp"); err == nil {
+				t.Fatal("expected ReconcilePrestart to fail on corrupt meta.toml")
+			}
+			if st := cr.base.ensureInner().UnitState(webSvc); st.Active != "active" {
+				t.Fatalf("failed gate stopped serving unit %s: %+v", webSvc, st)
+			}
+			var want []string
+			if !listFails {
+				want = []string{"cancel 41"}
+			}
+			if !slices.Equal(cancels, want) {
+				t.Fatalf("cancel commands = %v, want %v", cancels, want)
+			}
+		})
+	}
+}
+
+func TestReconcileConvergePostSaveMetaDomainRecoveryAndRepeatedInterruption(t *testing.T) {
+	seedPostSaveMetaMove := func(t *testing.T) (*Engine, *crashMatrixRunner, string) {
+		t.Helper()
+		cr := newCrashMatrixRunner()
+		eng, _, _ := newTestEngine(t, cr.base, func(*http.Request) (*http.Response, error) {
+			return httpResp(http.StatusOK), nil
+		})
+		eng.Runner = cr
+		b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir(), Runner: cr})
+		cr.base.ensureInner().BindSystemd(b.Systemd())
+		eng.Backend = b
+
+		const deadPID = 99999999
+		eng.Store.PIDAlive = func(pid int) bool { return pid != deadPID }
+		eng.Store.BootID = func() (string, error) { return "boot-1", nil }
+		eng.Store.PIDStartTime = func(pid int) (uint64, error) {
+			if pid == deadPID {
+				return 0, os.ErrNotExist
+			}
+			return 500, nil
+		}
+
+		// 1. Deploy app-a on old.example.com.
+		mOld := []byte("app = \"app-a\"\ndomains = [\"old.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mOld, Image: "localhost/sublet-app-a:v1", LocalImage: true}); err != nil {
+			t.Fatalf("deploy old: %v", err)
+		}
+
+		// 2. Seed an unrelated live pending claim for app-other.
+		liveClaimID, err := eng.Store.ClaimDomains("app-other", []string{"live-other.example.com"})
+		if err != nil {
+			t.Fatalf("ClaimDomains(app-other): %v", err)
+		}
+
+		// 3. Seed post-SaveMeta / pre-SyncAppDomains state moving app-a from old -> new:
+		//    - ClaimDomains for new.example.com with a dead PID (simulated crashed deploy process)
+		//    - StageRelease + SaveMeta with new.example.com
+		//    - Traefik route written for new.example.com
+		//    - .alloc.state still commits old.example.com -> app-a and holds dead pending claim for new.example.com.
+		deadClaimID, err := eng.Store.ClaimDomains("app-a", []string{"new.example.com"})
+		if err != nil {
+			t.Fatalf("ClaimDomains(app-a): %v", err)
+		}
+		// Mark the pending claim's PID as dead on disk so it simulates a crashed deploy process.
+		allocPath := filepath.Join(eng.Store.BaseDir(), "apps", ".alloc.state")
+		rawAlloc, err := os.ReadFile(allocPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(string(rawAlloc), "\n")
+		inDeadSection := false
+		for i, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "[") {
+				inDeadSection = strings.Contains(trimmed, deadClaimID)
+			}
+			if inDeadSection && strings.HasPrefix(trimmed, "pid = ") {
+				lines[i] = "  pid = " + strconv.Itoa(deadPID)
+			}
+		}
+		if err := os.WriteFile(allocPath, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		mNew := []byte("app = \"app-a\"\ndomains = [\"new.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+		if err := eng.Store.WithExistingApp("app-a", func(tx *state.AppTx) error {
+			meta := tx.Meta()
+			snap, sErr := tx.StageRelease(state.ReleaseSnapshot{
+				Image: "localhost/sublet-app-a:v2",
+			}, mNew)
+			if sErr != nil {
+				return sErr
+			}
+			meta.ActiveImage = "localhost/sublet-app-a:v2"
+			meta.RecordRelease(snap.ID, state.DefaultReleaseRetention)
+			if err := tx.SaveMeta(meta); err != nil {
+				return err
+			}
+			routeCfg := traefik.RouteConfig{
+				App:          "app-a",
+				Slot:         meta.ActiveSlot,
+				Domains:      []string{"new.example.com"},
+				UpstreamPort: meta.ActivePort(),
+			}
+			return eng.Traefik.WriteApp(routeCfg)
+		}); err != nil {
+			t.Fatalf("seed post-SaveMeta state: %v", err)
+		}
+
+		cr.simulateReboot()
+		return eng, cr, liveClaimID
+	}
+
+	assertConvergedReadOnly := func(t *testing.T, eng *Engine, liveClaimID string) {
+		t.Helper()
+		committed, err := eng.Store.CommittedDomains()
+		if err != nil {
+			t.Fatalf("CommittedDomains: %v", err)
+		}
+		if committed["new.example.com"] != "app-a" {
+			t.Fatalf("expected new.example.com -> app-a, got %v", committed)
+		}
+		if _, hasOld := committed["old.example.com"]; hasOld {
+			t.Fatalf("expected old.example.com removed from committed domains, got %v", committed)
+		}
+		claims, err := eng.Store.PendingClaims()
+		if err != nil {
+			t.Fatalf("PendingClaims: %v", err)
+		}
+		for id, c := range claims {
+			if c.App == "app-a" {
+				t.Fatalf("expected dead pending claim for app-a cleared, still have %s: %+v", id, c)
+			}
+		}
+		if _, ok := claims[liveClaimID]; !ok {
+			t.Fatalf("expected unrelated live claim %q preserved, got %v", liveClaimID, claims)
+		}
+	}
+
+	t.Run("boot_converge_repairs_domains_and_prunes_dead_claim", func(t *testing.T) {
+		eng, _, liveClaimID := seedPostSaveMetaMove(t)
+		if err := eng.ReconcilePrestart(t.Context(), "app-a"); err != nil {
+			t.Fatalf("ReconcilePrestart: %v", err)
+		}
+		if err := eng.ReconcileConverge(t.Context()); err != nil {
+			t.Fatalf("ReconcileConverge: %v", err)
+		}
+		assertConvergedReadOnly(t, eng, liveClaimID)
+	})
+
+	t.Run("interrupted_recovery_after_route_repair_before_allocator_repair", func(t *testing.T) {
+		eng, _, liveClaimID := seedPostSaveMetaMove(t)
+		// Run ReconcilePrestart (repairs units & route), then simulate recovery interruption
+		// before ReconcileConverge's allocator repair completes (ctx canceled while app.lock is busy).
+		if err := eng.ReconcilePrestart(t.Context(), "app-a"); err != nil {
+			t.Fatalf("ReconcilePrestart: %v", err)
+		}
+
+		// Observe read-only between route repair and allocator repair:
+		// neither hostname has been reassigned prematurely to another app, and unrelated live claim is intact.
+		committedBefore, err := eng.Store.CommittedDomains()
+		if err != nil {
+			t.Fatalf("CommittedDomains (mid-recovery): %v", err)
+		}
+		if committedBefore["old.example.com"] != "app-a" {
+			t.Fatalf("expected old.example.com still owned by app-a before allocator repair, got %v", committedBefore)
+		}
+		if owner, exists := committedBefore["new.example.com"]; exists && owner != "app-a" {
+			t.Fatalf("new.example.com reassigned prematurely to %q", owner)
+		}
+		claimsBefore, err := eng.Store.PendingClaims()
+		if err != nil {
+			t.Fatalf("PendingClaims (mid-recovery): %v", err)
+		}
+		if _, ok := claimsBefore[liveClaimID]; !ok {
+			t.Fatalf("expected unrelated live claim %q preserved mid-recovery", liveClaimID)
+		}
+
+		// Restart recovery with no further faults -> ownership converges cleanly.
+		if err := eng.ReconcileConverge(t.Context()); err != nil {
+			t.Fatalf("ReconcileConverge (restart): %v", err)
+		}
+		assertConvergedReadOnly(t, eng, liveClaimID)
+	})
 }

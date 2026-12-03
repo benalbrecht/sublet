@@ -434,6 +434,9 @@ func collectAppRuntimeKeepSet(
 	entered := false
 	wErr := store.WithExistingApp(meta.App, func(tx *state.AppTx) error {
 		entered = true
+		if sErr := tx.SyncAppDir(); sErr != nil {
+			return fmt.Errorf("sync app dir for %q before prune: %w", meta.App, sErr)
+		}
 		latest := tx.Meta()
 		if latest.ActiveImage != "" {
 			protected[latest.ActiveImage] = struct{}{}
@@ -458,7 +461,9 @@ func collectAppRuntimeKeepSet(
 		return nil, nil
 	}
 	if !entered && errors.Is(wErr, state.ErrAppPurging) {
-		protectPurgingAppImages(store, meta, keepRollbackN, protected)
+		if pErr := protectPurgingAppImages(store, meta, keepRollbackN, protected); pErr != nil {
+			return nil, fmt.Errorf("app %q purging keep-set: %w", meta.App, pErr)
+		}
 		return nil, nil
 	}
 	return prunedSecrets, fmt.Errorf("app %q keep-set: %w", meta.App, wErr)
@@ -481,20 +486,34 @@ func collectReleaseProtectedRefs(rels []state.ReleaseSnapshot, activeReleaseID s
 	return activeDeployedSecrets
 }
 
-func protectPurgingAppImages(store *state.Store, meta *state.Meta, keepRollbackN int, protected map[string]struct{}) {
-	// Still protect a purging app's images until its containers are actually removed.
+func protectPurgingAppImages(store *state.Store, meta *state.Meta, keepRollbackN int, protected map[string]struct{}) error {
+	// Protect a purging app's images under its app lock so we neither race with FinalizePurge
+	// nor silently drop rollback images if a retained snapshot is unreadable.
 	if meta.ActiveImage != "" {
 		protected[meta.ActiveImage] = struct{}{}
 	}
-	rels, rErr := store.ListReleases(meta.App)
-	if rErr != nil {
-		return
-	}
-	for i, r := range rels {
-		if i < keepRollbackN && r.Image != "" {
-			protected[r.Image] = struct{}{}
+	return store.WithAppLock(meta.App, func(tx *state.AppTx, metaErr error) error {
+		if metaErr != nil {
+			if errors.Is(metaErr, state.ErrAppNotFound) || errors.Is(metaErr, os.ErrNotExist) {
+				return nil
+			}
+			return metaErr
 		}
-	}
+		latest := tx.Meta()
+		if latest.ActiveImage != "" {
+			protected[latest.ActiveImage] = struct{}{}
+		}
+		rels, rErr := tx.ListReleases()
+		if rErr != nil {
+			return fmt.Errorf("list releases for purging app %q: %w", meta.App, rErr)
+		}
+		for i, r := range rels {
+			if i < keepRollbackN && r.Image != "" {
+				protected[r.Image] = struct{}{}
+			}
+		}
+		return nil
+	})
 }
 
 func listSubletImages(ctx context.Context, b backend.Backend, runner backend.Runner) ([]localImage, error) {

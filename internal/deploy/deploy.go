@@ -17,13 +17,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/build"
 	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/o11y"
+	"github.com/benalbrecht/sublet/internal/probe"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
@@ -143,6 +146,7 @@ type deployPlan struct {
 	prevRoute               []byte            // saved before pre-bounce retry write in recreate mode for auto_rollback
 	releaseHookRan          bool              // set once deploy.release starts in recreate mode
 	candidateStartAt        time.Time         // recorded right before starting candidate unit to scope logs and journalctl
+	candidateOOMBaseline    uint64            // cgroup memory.events oom_kill baseline captured before starting candidate
 	warnStage               string
 	warnErrs                []error
 }
@@ -213,8 +217,9 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 		return nil, err
 	}
 	committed := false
+	uncertainCommit := false
 	defer func() {
-		if !committed {
+		if !committed && !uncertainCommit {
 			_ = e.Store.ReleaseDomainClaim(claimID)
 		}
 	}()
@@ -229,6 +234,9 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 		if depErr == nil {
 			didCommit = true
 			return nil
+		}
+		if errors.Is(depErr, atomicfile.ErrDirSync) {
+			uncertainCommit = true
 		}
 		if _, isWarn := errors.AsType[*PostCommitWarningError](depErr); isWarn {
 			didCommit = true
@@ -266,7 +274,11 @@ func sameDomainSet(authDomains, manifestDomains []string) bool {
 // syncAppDomainsWithRetry retries Store.SyncAppDomains outside .alloc.lock when a
 // contending deploy/rollback/remove immediately acquires app.lock after our lock releases.
 func syncAppDomainsWithRetry(ctx context.Context, store *state.Store, app, claimID string) ([]string, bool, error) {
-	deadline := time.Now().Add(15 * time.Second)
+	return syncAppDomainsWithBoundedRetry(ctx, store, app, claimID, 15*time.Second)
+}
+
+func syncAppDomainsWithBoundedRetry(ctx context.Context, store *state.Store, app, claimID string, limit time.Duration) ([]string, bool, error) {
+	deadline := time.Now().Add(limit)
 	for {
 		doms, changed, err := store.SyncAppDomains(app, claimID)
 		if err == nil || !errors.Is(err, state.ErrAppLockBusy) {
@@ -846,6 +858,7 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 	// Always use "restart" so a stale container left running by a prior failed drain
 	// is replaced with the candidate image rather than silently certified as healthy.
 	targetWebFile := quadlet.WebUnitFile(p.m.App, p.targetSlot)
+	p.candidateOOMBaseline = e.captureCgroupOOMBaseline(ctx, p.sd, targetSvc)
 	p.candidateStartAt = time.Now()
 	if err := e.resetAndStart(ctx, p.sd, "restart", targetSvc); err != nil {
 		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("start %s", targetSvc), err)
@@ -854,7 +867,7 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 	}
 
 	hcStart := time.Now()
-	attempts, err := e.waitCandidateReady(ctx, p.sd, targetSvc, p.targetPort, p.m.Web.Healthcheck, p.m.DeployTimeoutDuration())
+	attempts, err := e.waitCandidateReady(ctx, p.sd, targetSvc, p.targetPort, p.m.Web.Healthcheck, p.m.DeployTimeoutDuration(), p.candidateOOMBaseline)
 	ev.HealthcheckMS = time.Since(hcStart).Milliseconds()
 	ev.HealthcheckAttempts = attempts
 	if err != nil {
@@ -929,13 +942,14 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 		}
 	}
 
+	p.candidateOOMBaseline = e.captureCgroupOOMBaseline(ctx, p.sd, svc)
 	p.candidateStartAt = time.Now()
 	if err := e.resetAndStart(ctx, p.sd, "restart", svc); err != nil {
 		wrapped := e.wrapCandidateFailure(ctx, p, svc, fmt.Sprintf("start %s", svc), err)
 		return "start", e.handleRecreateFailure(ctx, tx, p, wrapped)
 	}
 	hcStart := time.Now()
-	attempts, err := e.waitCandidateReady(ctx, p.sd, svc, p.targetPort, p.m.Web.Healthcheck, p.m.DeployTimeoutDuration())
+	attempts, err := e.waitCandidateReady(ctx, p.sd, svc, p.targetPort, p.m.Web.Healthcheck, p.m.DeployTimeoutDuration(), p.candidateOOMBaseline)
 	ev.HealthcheckMS = time.Since(hcStart).Milliseconds()
 	ev.HealthcheckAttempts = attempts
 	if err != nil {
@@ -1012,11 +1026,12 @@ func (e *Engine) autoRollbackRecreate(ctx context.Context, tx *state.AppTx, p *d
 
 func (e *Engine) restartPriorRecreateUnits(ctx context.Context, tx *state.AppTx, p *deployPlan, cause error) error {
 	svc := quadlet.WebServiceName(p.m.App, p.targetSlot)
+	oomBaseline := e.captureCgroupOOMBaseline(ctx, p.sd, svc)
 	if err := e.resetAndStart(ctx, p.sd, "restart", svc); err != nil {
 		return fmt.Errorf("%w (auto-rollback start previous slot failed: %w)", cause, errors.Join(err, e.restorePrevRoute(p)))
 	}
 	prevHealthPath, prevTimeout := prevHealthcheckConfig(tx, p.m)
-	if _, err := e.waitCandidateReady(ctx, p.sd, svc, p.targetPort, prevHealthPath, prevTimeout); err != nil {
+	if _, err := e.waitCandidateReady(ctx, p.sd, svc, p.targetPort, prevHealthPath, prevTimeout, oomBaseline); err != nil {
 		return fmt.Errorf("%w (auto-rollback previous slot healthcheck failed: %w)", cause, errors.Join(err, e.restorePrevRoute(p)))
 	}
 	prevWorkers, prevCrons := workerAndCronNamesFromUnits(p.prevUnits)
@@ -1113,6 +1128,13 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 		return "state", rollbackBeforeCommit(err)
 	}
 	if err := tx.SaveMeta(nextMeta); err != nil {
+		if errors.Is(err, atomicfile.ErrDirSync) {
+			// Rename published nextMeta on disk, so Traefik route and visible meta.toml match,
+			// but durability across power loss is uncertain. Retain both previous and new
+			// releases, secrets, and domain reservations, and skip destructive cleanup.
+			*p.meta = *nextMeta
+			return "state", fmt.Errorf("commit meta.toml durability uncertain: %w", err)
+		}
 		return "state", rollbackBeforeCommit(err)
 	}
 	*p.meta = *nextMeta
@@ -1295,10 +1317,8 @@ const (
 )
 
 func (e *Engine) pollTraefikRouter(ctx context.Context, apiURL string, cfg traefik.RouteConfig) (confirmed bool, fallback bool, err error) {
-	client := e.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 1 * time.Second}
-	}
+	// Only the configured API endpoint can confirm this router, never a redirect target.
+	client := probe.NewLoopbackClient(0, e.HTTPClient, false)
 	endpoint := fmt.Sprintf("%s/api/http/routers/app-%s@file", strings.TrimRight(apiURL, "/"), cfg.App)
 	wantService := traefik.ServiceName(cfg.App, cfg.Slot, cfg.Maintenance)
 	wantRule := traefik.HostRule(cfg.Domains)
@@ -1349,29 +1369,31 @@ func probeTraefikRouterOnce(ctx context.Context, client *http.Client, endpoint, 
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return routerFallback, nil //nolint:nilerr // malformed API URL degrades to CutoverDelay
+		return routerPending, fmt.Errorf("invalid traefik API URL %q: %w", endpoint, err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return routerPending, ctx.Err()
 		}
-		// Loopback API not configured or unreachable: fall back to fixed CutoverDelay.
-		return routerFallback, nil
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			// Loopback API disabled / not listening: fall back to fixed CutoverDelay.
+			return routerFallback, nil
+		}
+		return routerPending, fmt.Errorf("query traefik loopback API %s: %w", endpoint, err)
 	}
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
 	_ = resp.Body.Close()
+	if readErr != nil {
+		return routerPending, fmt.Errorf("read traefik router response for app-%s@file: %w", app, readErr)
+	}
 
 	if resp.StatusCode == http.StatusNotFound {
 		return routerPending, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return routerFallback, nil
+		return routerPending, fmt.Errorf("traefik loopback API returned HTTP %d for app-%s@file", resp.StatusCode, app)
 	}
-	if readErr != nil {
-		return routerPending, nil
-	}
-
 	var rr routerResp
 	if json.Unmarshal(body, &rr) != nil {
 		return routerPending, nil

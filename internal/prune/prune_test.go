@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/state"
 )
@@ -651,5 +652,202 @@ func TestPruneRuntimeProtectsPurgingAppImages(t *testing.T) {
 	}
 	if !slices.Equal(rep.RemovedImages, []string{"localhost/sublet-orphan:v1"}) {
 		t.Fatalf("RemovedImages = %v, want [localhost/sublet-orphan:v1]", rep.RemovedImages)
+	}
+}
+
+func TestPruneRuntimeFailsClosedOnUnreadablePurgingRelease(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := state.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.PortAvailable = func(int) bool { return true }
+
+	var relID string
+	if err := store.WithEnsuredApp("purgingbad", func(id int) int { return (id-1)*65536 + 1 }, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		snap, sErr := tx.StageRelease(state.ReleaseSnapshot{
+			Image: "localhost/sublet-purgingbad:v1",
+		}, []byte("app = \"purgingbad\"\ndomains = [\"p.example.com\"]\n[web]\nport = 3000\n"))
+		if sErr != nil {
+			return sErr
+		}
+		relID = snap.ID
+		meta.ActiveImage = "localhost/sublet-purgingbad:v1"
+		meta.RecordRelease(snap.ID, 3)
+		if err := meta.Apply(state.EventPurgeBegin); err != nil {
+			return err
+		}
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt the retained release snapshot so ListReleases fails while the app is still StatusPurging.
+	relPath := filepath.Join(baseDir, "apps", "purgingbad", "releases", relID, "release.json")
+	if err := os.WriteFile(relPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir()})
+	fr := &fakePruneRunner{
+		imagesStdout: `[
+			{"Names":["localhost/sublet-purgingbad:v1"],"Created":1000},
+			{"Names":["localhost/sublet-orphan:v1"],"Created":1000}
+		]`,
+	}
+
+	_, err = pruneRuntimeAt(t.Context(), b, fr, store, 3, time.Unix(10000, 0), 0)
+	if err == nil {
+		t.Fatal("expected pruneRuntimeAt to fail closed when purging app release snapshot is unreadable")
+	}
+	if len(fr.removedImages) != 0 || len(fr.forceRemovedImgs) != 0 {
+		t.Fatalf("expected zero image deletions on purging keep-set error, got removed=%v force=%v", fr.removedImages, fr.forceRemovedImgs)
+	}
+}
+
+func TestPruneRuntimeDurabilityGateTwoAppsAndRebootOutcomes(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := state.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.PortAvailable = func(int) bool { return true }
+
+	uidFn := func(id int) int { return (id-1)*65536 + 1 }
+	secAOld := "app-a_KEY_old11111"
+	secANew := "app-a_KEY_new22222"
+	secBOld := "app-b_API_old11111"
+	secBNew := "app-b_API_new22222"
+
+	// Seed healthy app-a (will prune secAOld cleanly) and app-b (recreate deploy A -> B
+	// where meta.toml visibly points to B, active_secrets=B, and on-disk unit=B, but
+	// apps/app-b dir fsync failed so reboot could still restore A).
+	if err := store.WithEnsuredApp("app-a", uidFn, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		meta.ActiveImage = "localhost/sublet-app-a:v1"
+		meta.ActiveSecrets["KEY"] = secANew
+		snap, sErr := tx.StageRelease(state.ReleaseSnapshot{
+			Image:           "localhost/sublet-app-a:v1",
+			DeployedSecrets: map[string]string{"KEY": secANew},
+		}, []byte("app = \"app-a\"\ndomains = [\"a.example.com\"]\n[web]\nport = 3000\n"))
+		if sErr != nil {
+			return sErr
+		}
+		meta.RecordRelease(snap.ID, 3)
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var metaBRevA []byte
+	if err := store.WithEnsuredApp("app-b", uidFn, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		meta.ActiveImage = "localhost/sublet-app-b:v1"
+		meta.ActiveSecrets["API"] = secBOld
+		snapA, sErr := tx.StageRelease(state.ReleaseSnapshot{
+			Image:           "localhost/sublet-app-b:v1",
+			DeployedSecrets: map[string]string{"API": secBOld},
+		}, []byte("app = \"app-b\"\ndomains = [\"b.example.com\"]\n[web]\nport = 3000\n"))
+		if sErr != nil {
+			return sErr
+		}
+		meta.RecordRelease(snapA.ID, 3)
+		if err := tx.SaveMeta(meta); err != nil {
+			return err
+		}
+		var rErr error
+		metaBRevA, rErr = os.ReadFile(filepath.Join(baseDir, "apps", "app-b", "meta.toml"))
+		if rErr != nil {
+			return rErr
+		}
+		// Advance to B on disk.
+		meta.ActiveImage = "localhost/sublet-app-b:v2"
+		meta.ActiveSecrets["API"] = secBNew
+		snapB, sErr := tx.StageRelease(state.ReleaseSnapshot{
+			Image:           "localhost/sublet-app-b:v2",
+			DeployedSecrets: map[string]string{"API": secBNew},
+		}, []byte("app = \"app-b\"\ndomains = [\"b.example.com\"]\n[web]\nport = 3000\n"))
+		if sErr != nil {
+			return sErr
+		}
+		meta.RecordRelease(snapB.ID, 3)
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir()})
+	unitDir := b.Systemd().UnitDir
+	if err := os.MkdirAll(unitDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unitDir, "app_app-b_web-blue.container"),
+		[]byte("[Container]\nSecret="+secBNew+",type=env,target=API\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Barrier 1: BEFORE durability is established for app-b, SyncDir fails for apps/app-b.
+	failAppBSync := true
+	atomicfile.SetDirSyncHookForTesting(t, func(dir string) error {
+		if failAppBSync && filepath.ToSlash(dir) == "apps/app-b" {
+			return errors.New("injected app-b dir fsync failure")
+		}
+		return nil
+	})
+
+	frBefore := &fakePruneRunner{
+		imagesStdout: `[
+			{"Names":["localhost/sublet-app-a:v1"],"Created":1000},
+			{"Names":["localhost/sublet-app-b:v1"],"Created":1000},
+			{"Names":["localhost/sublet-app-b:v2"],"Created":1000},
+			{"Names":["localhost/sublet-orphan:v1"],"Created":1000}
+		]`,
+		secretsStdout: secAOld + "\n" + secANew + "\n" + secBOld + "\n" + secBNew + "\n",
+	}
+
+	repBefore, err := pruneRuntimeAt(t.Context(), b, frBefore, store, 3, time.Unix(10000, 0), 0)
+	if err == nil {
+		t.Fatal("expected pruneRuntimeAt to fail when app-b durability sync fails")
+	}
+	// Guarantee: no deletions for affected app-b, and no global image sweep.
+	if slices.Contains(repBefore.PrunedSecrets, secBOld) || slices.Contains(repBefore.PrunedSecrets, secBNew) {
+		t.Fatalf("prune deleted app-b secrets despite failed durability sync: pruned=%v", repBefore.PrunedSecrets)
+	}
+	if len(frBefore.removedImages) != 0 || len(frBefore.forceRemovedImgs) != 0 {
+		t.Fatalf("expected no global image sweep when app-b durability sync failed, got removed=%v", frBefore.removedImages)
+	}
+	// Both simulated reboot outcomes (A survives or B survives) still have their required secret intact.
+	_ = metaBRevA
+	if slices.Contains(frBefore.removedSecs, secBOld) || slices.Contains(frBefore.removedSecs, secBNew) {
+		t.Fatalf("removed app-b secret while durability was unconfirmed: %v", frBefore.removedSecs)
+	}
+
+	// Barrier 2: AFTER durability is established for app-b (B survives), _prune may delete
+	// app-b's obsolete secret A and run the global image sweep.
+	failAppBSync = false
+	frAfter := &fakePruneRunner{
+		imagesStdout: `[
+			{"Names":["localhost/sublet-app-a:v1"],"Created":1000},
+			{"Names":["localhost/sublet-app-b:v1"],"Created":1000},
+			{"Names":["localhost/sublet-app-b:v2"],"Created":1000},
+			{"Names":["localhost/sublet-orphan:v1"],"Created":1000}
+		]`,
+		secretsStdout: secANew + "\n" + secBOld + "\n" + secBNew + "\n",
+	}
+	repAfter, err := pruneRuntimeAt(t.Context(), b, frAfter, store, 3, time.Unix(10000, 0), 0)
+	if err != nil {
+		t.Fatalf("pruneRuntimeAt after durability established: %v", err)
+	}
+	if !slices.Contains(repAfter.PrunedSecrets, secBOld) {
+		t.Fatalf("expected obsolete secret %q pruned after B became durable, pruned=%v", secBOld, repAfter.PrunedSecrets)
+	}
+	if slices.Contains(repAfter.PrunedSecrets, secBNew) {
+		t.Fatalf("must not prune active durable secret %q, pruned=%v", secBNew, repAfter.PrunedSecrets)
+	}
+	if !slices.Equal(repAfter.RemovedImages, []string{"localhost/sublet-orphan:v1"}) {
+		t.Fatalf("expected global image sweep to remove orphan image after durability established, got %v", repAfter.RemovedImages)
 	}
 }

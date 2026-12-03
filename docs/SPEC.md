@@ -1,0 +1,176 @@
+# Sublet Behavioral Specification & System Map
+
+> **Role:** Normative behavioral contract for Sublet (Diátaxis *Reference* quadrant).
+> - **Architecture & rationale:** [`IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md)
+> - **Operator setup & workflows:** [`README.md`](../README.md), [`docs/HOST_SETUP.md`](./HOST_SETUP.md)
+> - **Test execution guide:** [`TESTING.md`](../TESTING.md)
+> - **Incident history:** [`docs/RELIABILITY_LEDGER.md`](./RELIABILITY_LEDGER.md)
+>
+> User-facing docs are a projection of this spec. Mechanical invariants (lock ordering, `os.Root` usage, port disjointness) are enforced in `internal/archtest` and Hegel stateful tests rather than tracked by manual test-name links here.
+
+---
+
+## 1. System Map
+
+| Area | Spec Section | Owning Packages | Primary Verification |
+| :--- | :--- | :--- | :--- |
+| Deploy, Rollback, Stop, Start, Rm, Reconcile | [§3 Lifecycle & Crash Windows](#3-lifecycle--crash-windows) | `internal/deploy`, `internal/traefik` | `deploy_test.go`, `deploy_hegel_test.go`, `reconcile_test.go`, `test/podman` |
+| State, Locks, Domains, Releases, Secrets, Prune | [§4 State, Domains & Secrets](#4-state-domains--secrets) | `internal/state`, `internal/secrets`, `internal/prune`, `internal/atomicfile`, `internal/build` | `state_test.go`, `state_hegel_test.go`, `domains_test.go`, `secrets_test.go`, `prune_test.go`, `internal/archtest` |
+| Manifest, Quadlets, Commands, Volumes, NetNS | [§5 Execution & Role Matrix](#5-execution--role-matrix) | `internal/manifest`, `internal/quadlet`, `internal/backend`, `internal/deploy` (`exec.go`), `cmd/sublet` (`_rejoin-net`) | `manifest_test.go`, `quadlet_test.go`, `quadlet_hegel_test.go`, `test/podman` |
+| Privilege Boundaries, Egress, Telemetry, Doctor/Diagnose | [§6 Security & Diagnostics Contract](#6-security--diagnostics-contract) | `internal/hostsync`, `internal/egress`, `internal/probe`, `internal/doctor`, `internal/diagnose`, `internal/telemetry`, `stats/`, `packaging/` | `egress_test.go`, `doctor_test.go`, `diagnose_test.go`, `stats/...`, `test/isolation`, `test/packaging` |
+
+---
+
+## 2. Glossary (Ubiquitous Language)
+
+| Term | Exact Definition |
+| :--- | :--- |
+| **App** | Named deployment unit owning one `app_id` (`1..1000`), one 65k UID/GID slice (`offset = (app_id-1)*65536 + 1`), one port pair (`PortA`/`PortB` in `18002..20001`), and `/var/lib/sublet/apps/<app>/`. |
+| **Slot** | `blue` (`PortA`) or `green` (`PortB`). Exactly one slot is active at rest; only the active slot carries `[Install]` in its Quadlet unit. |
+| **Release** | Immutable snapshot under `apps/<app>/releases/<id>/` (`release.json` + `sublet.toml`) recording image, slot, manifest, and deployed secrets. Retained up to `DefaultReleaseRetention` (`3`). |
+| **Staged Secret** | Key→version entry written to `meta.toml` (`active_secrets`) by `sublet secret set`, not yet deployed to running units. |
+| **Deployed Secret** | Key→version entry recorded in `release.json` (`deployed_secrets`) and rendered into running Quadlet units. |
+| **Domain Claim** | Pre-commit reservation in `.alloc.state` (`pending_claims`) held while a deploy is in flight so two apps cannot claim the same hostname concurrently. |
+| **Displaced Unit** | Running bridge-networked container attached to an old `rootless-netns` after a Podman netns split (`REL-007`). |
+| **Commit Point** | The single durable write (`SaveMeta` for deploy/rollback/stop/rm; `EventPurgeBegin` for purge) after which the new state is authoritative across crashes and reboots. |
+
+---
+
+## 3. Lifecycle & Crash Windows
+
+### 3.1 App Status State Machine
+
+Statuses: `undeployed`, `running`, `maintenance`, `stopped`, `failed`, `purging`.
+
+- `purging` is a **one-way latch**: once persisted (`EventPurgeBegin`), every non-purge mutation must fail fast with `ErrAppPurging` until `FinalizeOrRecoverPurge` completes.
+- `active_slot` must be `blue` or `green`. Corrupt/unknown `active_slot` or `UIDOffset < 1` must **fail closed** on load/render (never silently default to `blue` or `0:0:65536`).
+
+### 3.2 Operation Commit Points & Failure Contract
+
+| Operation | Commit Point | On Pre-Commit Error | On Caller Cancel (`SIGINT` / SSH drop) | On `SIGKILL` / Reboot |
+| :--- | :--- | :--- | :--- | :--- |
+| **Deploy (blue/green)** | `SaveMeta` (after healthcheck `2xx` + Traefik router confirmation) | Candidate stopped/removed; live slot, workers, cron, route, and `meta.toml` untouched; domain claim released. | Cleanup & rollback run under `context.WithoutCancel` with bounded timeout so candidate does not stay running beside live slot. | Before `SaveMeta`: boot reconcile restores units & route from previous committed release. After `SaveMeta`: boot reconcile converges to new release and syncs domains. |
+| **Deploy (recreate)** | `SaveMeta` (after new web passes healthcheck + route confirmed) | If drain fails or post-drain step fails: when `auto_rollback = true`, restore previous units, restart previous web/workers/cron, and restore previous route; when `auto_rollback = false`, leave app in `failed` with route removed/maintenance. Never leave `meta.toml = running` with a stopped web slot. | Auto-rollback (including route restoration) runs under `context.WithoutCancel` with bounded timeout; route restoration must not be skipped if prior-slot healthcheck fails. | Boot reconcile converges to committed `meta.toml` release and clears stale units/routes. |
+| **Rollback** | `SaveMeta` | Same rollback/cleanup guarantees as the active strategy. | Same as deploy. | Boot reconcile converges to committed release. |
+| **Stop** | `SaveMeta` (`EventStop`) **before** or atomically paired with teardown | App remains in prior state if metadata cannot be persisted. | Teardown completes or boot reconcile enforces `stopped` on next boot. | If `EventStop` persisted, boot reconcile ensures units and route stay down. |
+| **Remove (plain `rm`)** | `SaveMeta` (`EventRemove`) **before** deleting Podman secrets | Secrets are never pruned before `meta.toml` records removal. | No live `meta.toml` can reference already-deleted secrets. | Boot reconcile never attempts to start units referencing pruned secrets. |
+| **Remove (`--purge-data`)** | `EventPurgeBegin` (`StatusPurging`) saved **before** teardown | Retrying `rm --purge-data` is idempotent across missing/corrupt `meta.toml` (`REL-010`). | Domains are never freed while `apps.d/<app>.yml` still exists. | `FinalizeOrRecoverPurge` finishes teardown and frees ID/ports/domains. |
+| **Boot Reconcile** | Converges runtime to committed `meta.toml` + active `release.json` | A failed prestart gate cancels only observed waiting start jobs for that app, by job ID. If the queue is unreadable, the gate still fails; it does not issue stops against running or unknown units. | N/A (systemd oneshot). | Idempotent; safe to re-run on every boot. After route reconciliation completes and `app.lock` is released, `ReconcileConverge` runs `SyncAppDomains` (outside `WithExistingApp`, with bounded busy handling) to converge `.alloc.state` and prune confirmed-dead pending claims while preserving unrelated live claims. |
+
+### 3.3 Healthcheck, Cutover & Network Displacement Rules
+
+- **Traefik cutover confirmation:** Only a direct `200 OK` with active matching router status confirms cutover. A complete `404 Not Found` retries until deadline while Traefik loads the new router. Redirects are not followed. Other non-200 responses, malformed API URLs, request timeouts (including while reading the body), and body-read errors **fail closed** without draining the old slot. An explicitly disabled API or a refused connection (`ECONNREFUSED`) falls back to `CutoverDelay`.
+- **OOM fast-fail:** `memory.events` (`oom_kill`, `oom_group_kill`) is cumulative per cgroup. Candidate readiness checks capture a baseline **before** candidate start and compare deltas (`kills > baseline`), never `> 0`.
+- **Network existence:** `NetworkExists` treats only genuine "not found" (clean exit code `1` with empty stderr) as absent; storage locks, timeouts, exit `125`, or Podman errors fail closed by returning an error rather than triggering network recreation under live containers.
+- **Displaced live web unit:** During blue/green deploy, if `app_<app>_net` is recreated or displaced, deploy owns the exceptional restart of the displaced live web slot on candidate failure **only** when the old web was displaced and displaced infrastructure actually rejoined; `_rejoin-net` must never restart a live sibling `web-*` unit when invoked by `web-*`, `cron-*`, or `worker-*` (`REL-013`).
+- **Release & metadata durability (post-rename `fsync` contract):**
+  - `StageRelease` must explicitly `fsync` the parent `apps/<app>/releases` directory after writing `releases/<id>` so the new release entry is durable before `SaveMeta` can point `active_release_id` to it.
+  - `atomicfile.Write` distinguishes a published `rename` from a durable commit (`ErrDirSync`). If directory `fsync` fails *after* `rename`, the new `meta.toml` is visible on disk but may not survive power loss: both `Deploy` and `Rollback` keep the Traefik route consistent with visible metadata, retain **both** the previous and new release snapshots, **both** releases' required secret versions, and domain reservations (never releasing `claimID`), and skip destructive cleanup (no old-slot drain, release pruning, or secret pruning).
+  - **Cross-process durability gates:** Before the allocator (`syncAppDomainsFromDiskLocked`, under `.alloc.lock -> app.lock`) drops or reassigns any hostname reservation, it must establish durability of `apps/<app>` via `SyncAppDir`; on failure, **both** old and new hostnames remain fenced. Before `_prune` (`collectAppRuntimeKeepSet`, inside `WithExistingApp` under `app.lock`) prunes an app's secrets or runs the global image sweep, it must establish durability via `tx.SyncAppDir()`; on failure, **no deletions run for the affected app and no global image sweep runs**.
+
+---
+
+## 4. State, Domains & Secrets
+
+### 4.1 Locking & Allocation
+
+- **Strict lock order:** `.alloc.lock` → `apps/.locks/<app>.lock`. Never acquire `.alloc.lock` inside an `AppTx` callback.
+- **ID / Port / UID bounds:** `app_id` ∈ `[1..1000]`, ports ∈ `[18002..20001]` (disjoint from control-plane `18000`, `17443`), `UIDMap`/`GIDMap` = `0:<offset>:65536` with `offset >= 1`.
+- **Purging & prune safety:** Image prune must protect images of apps in `StatusPurging` (under `WithAppLock`) until their containers are removed; unreadable app metadata or unreadable retained release snapshots on a purging app abort runtime image prune fail-closed with zero image deletions.
+
+### 4.2 Domain Claims & Reboot Fencing
+
+- `pending_claims` must not rely on bare `PID` + `kill(pid, 0)` alone across reboots or PID reuse. On Linux, `ClaimDomains` requires capturing both host `boot_id` (`/proc/sys/kernel/random/boot_id`) and PID `start_time` (`/proc/<pid>/stat` field 22 via `os.OpenRoot("/proc")`) and fails closed if either is unreadable.
+- **Unknown is not absent:** When evaluating a claimant in `isClaimAlive`, only a confirmed previous boot (`boot_id` mismatch), confirmed PID reuse (`start_time` mismatch), or confirmed absence (`os.ErrNotExist` / `ESRCH`) marks a claim dead. An unreadable claimant (`EACCES` or transient `/proc` I/O error) is *unknown* and therefore stays fenced (treated fail-closed as alive, not known dead).
+- A domain cannot be freed in `.alloc.state` while `apps.d/<app>.yml` still serves it, nor while `SyncAppDir` fails to establish durability of `meta.toml`.
+
+### 4.3 End-to-End Secret Lifecycle
+
+| Action | `meta.toml` (`active_secrets`) | `release.json` (`deployed_secrets`) | Running Units | Podman Secret Store |
+| :--- | :--- | :--- | :--- | :--- |
+| `secret set` | Updated immediately (staged) | Unchanged | Unchanged | New versioned secret created (`sublet.digest` verified) |
+| `deploy` | Copied into new release's `deployed_secrets` | Recorded on new snapshot | Rendered from new release's `deployed_secrets` | Secrets not referenced by any retained release or on-disk unit pruned after drain |
+| `reconcile` (boot) | Read-only | Authoritative source | Rendered from active release's `deployed_secrets` (ignores unstaged/unreleased `secret set`) | Unchanged |
+| `rollback` | *(See Open Decision #1)* | Target release's `deployed_secrets` | *(See Open Decision #1)* | Retained releases (`N = 3`) protect their `deployed_secrets` from prune |
+| `rm` | Cleared & saved **before** prune | Retained until `--purge-data` | Removed | Pruned only after `SaveMeta` succeeds |
+
+### 4.4 Build Stage Pinning & GC
+
+- `sublet-builder` stages in `/var/lib/sublet/oci-stage/<app>-<sha>` and cleans up immediately after runtime pull.
+- Stale stage GC must not delete a stage that is actively in use or whose pin directory cannot be read (fail closed on `ReadDir`/`Readlink` errors).
+
+### 4.5 Rely–Guarantee Actor Contracts
+
+Each concurrent actor states what it relies on (*Relies on*), what it preserves for others (*Guarantees*), and the failure mode when an observation is unreadable (**unknown is not absent**):
+
+| Actor | Relies on | Guarantees |
+| :--- | :--- | :--- |
+| **Deploy/rollback and `_rejoin-net`** | Network repair can run from a service hook while two web slots are staged. | Hooks never restart the serving web slot during staging. On failed blue/green rollback, deploy owns the exceptional restart **only** when the old web was displaced and displaced infrastructure actually rejoined (`REL-013`). |
+| **Allocator, domain claimants and purge** | `.alloc.lock` strictly precedes `app.lock`; an app-lock holder never acquires `.alloc.lock`. A claimant whose `/proc` identity is unreadable is *unknown*, not dead. | Conflicting and unknown claimants stay fenced; purge never frees a hostname while `apps.d/<app>.yml` still serves it; neither hostname is released while `SyncAppDir` cannot establish `meta.toml` durability; a busy retry retains its claim (`REL-010`). |
+| **Reconcile and `_prune`** | Durable `meta.toml` and release snapshots are authoritative; a resource may still be referenced by an on-disk unit. | Boot recovery restores deployed (not merely staged) secrets and repairs `.alloc.state` outside `app.lock`. `_prune` establishes `tx.SyncAppDir()` inside `app.lock` before deleting an app's secrets, preserves resources needed by releases, purging apps, or on-disk units, and fails closed (no deletions for the affected app, no global image sweep) when durability or the keep-set is unknown (`REL-009`). |
+| **State store and UID-map readers** | Publishing app metadata and derived `uidmap.json` takes separate writes. | Readers do not authorize an unmapped identity; boot reconciliation repairs missing derived entries before parity is declared (`REL-015`). |
+
+---
+
+## 5. Execution & Role Matrix
+
+### 5.1 Container Command, Mount, Network & Hook Semantics
+
+| Role / Operation | `ENTRYPOINT` / `CMD` Rule | Volumes Mounted | Network | `[Install]` at Rest | Bridge DNS Hooks (`_rejoin-net` / `_heal-dns`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Web (active slot)** | Shell form: `sh -c <cmd>`. Exec form: overrides entrypoint **and** clears image `CMD` (no image `CMD` appended). | `web.volumes` | Single-container: `pasta:--no-map-gw`. Multi-container: `app_<app>_net` (`isolate=strict`). | Yes (`default.target`) | Yes (when on `app_<app>_net`) |
+| **Web (inactive slot)** | Same as active web. | `web.volumes` | Same as active web. | **No** (removed after drain) | Yes (when on `app_<app>_net`) |
+| **Worker** | Same as web (shell or exec form, never appends image `CMD`). | `worker.volumes` | `app_<app>_net` | Yes | Yes |
+| **Cron** | Same as web (shell or exec form, never appends image `CMD`). | `cron.volumes` | `app_<app>_net` | Timer only (`.timer` enabled, `.container` oneshot) | Yes (must heal/rejoin before oneshot runs) |
+| **Addon** | Image `ENTRYPOINT` preserved; `command` sets `Exec=` (replaces `CMD`). | `addon.volumes` | `app_<app>_net` | Yes | Yes |
+| **`deploy.release`** | `--entrypoint ""` + explicit argv (shell or exec form). | *(See Open Decision #2)* | `app_<app>_net` (if multi-container) or `pasta:--no-map-gw` | N/A (one-off) | N/A |
+| **`sublet run`** | Clears image `ENTRYPOINT` (`--entrypoint ""`) so operator argv runs directly. | `web.volumes` | Same as app | N/A (one-off) | N/A |
+| **`sublet exec`** | `podman exec` into running container (no shell wrapper). | Existing container mounts | Existing container netns | N/A | N/A |
+
+### 5.2 Manifest Validation Invariants
+
+- **Volume ownership conflicts:** Two consumers mounting the same volume name with conflicting explicit `uid`/`gid` (or conflicting addon images for an addon-only volume) must **fail validation** rather than silently taking the first one.
+- **Image references:** *(See Open Decision #4 — whether to forbid local Podman transports like `dir:`, `oci-archive:`, `containers-storage:`, and other apps' `localhost/sublet-*` tags in `sublet.toml`.)*
+- **Security directives on all app units:** Every app container unit must include `NoNewPrivileges=true`, matching `UIDMap=0:<offset>:65536` and `GIDMap=0:<offset>:65536`, loopback-only `PublishPort=127.0.0.1:...` (web only), and never `Network=host` or `Privileged=true`.
+
+---
+
+## 6. Security & Diagnostics Contract
+
+### 6.1 Privilege, Filesystem & Network Boundaries
+
+| Component / Path | Owner & Mode | Required Boundary |
+| :--- | :--- | :--- |
+| `/var/lib/sublet/apps/` & `meta.toml` | `sublet-runtime:sublet-runtime`, dir `0750`, `meta.toml` `0600` | All access via `*os.Root`. |
+| Quadlet unit dir & unit files | `sublet-runtime:sublet-runtime`, dir `0750`, files `0640` (or `0600`) | Must not be world-readable (`0755`/`0644` leaks `[env]` to `sublet-builder`/`sublet-ingress`). |
+| `/var/lib/sublet/traefik/apps.d/*.yml` | `sublet-runtime:sublet-ingress`, `0640` | Atomic write via `*os.Root`. |
+| `sublet-stats` log tailer | `sublet-stats` (`CAP_DAC_READ_SEARCH` in mount ns) | Must open logs via `*os.Root` / `O_NOFOLLOW` so symlinks cannot escape `telemetry/`. |
+| `sublet-stats` HTTP server | Loopback `127.0.0.1:9090` (no auth) | Refuse non-loopback `--listen` by default (require explicit opt-in flag if ever supported). |
+| `inet sublet_egress` (`nftables`) | Root-applied (`sublet-nftables.service`) | Rule-order verified: no `accept` rule may precede the RFC1918/link-local/ULA `counter reject` rules except loopback (`127.0.0.0/8`, `::1`) and DNS `:53`. |
+
+### 6.2 Secret & Error Redaction
+
+- Never print raw secret values in CLI output, logs, `deploys.jsonl`, or MCP responses.
+- JSON log redaction in `sublet-stats` must cover compound secret-shaped keys (e.g., `*_PASSWORD`, `*_SECRET*`, `*_TOKEN`, `DATABASE_URL`) rather than only exact stripped tokens.
+- Command stderr persisted into `deploys.jsonl` / `sublet history` must be bounded and scrubbed/redacted before storage.
+
+### 6.3 Fail-Closed Diagnostics (`doctor` & `diagnose`)
+
+- **`sublet doctor` exit code:** Exit `0` **only** when all required security and readiness checks pass. Unreadable `storage.conf`, unreadable `egress.toml`, stopped `sublet-traefik.service`, or unreadable runtime storage ACLs are `fail` (not `warn`).
+- **`sublet doctor --host`:** Empty, unparseable, or zero-check remote output must **fail closed** (exit non-zero).
+- **`sublet doctor --probe`:** Must distinguish actual `nftables` rejection (e.g., reject counter delta or admin-prohibited verification) from host "no route" (`ENETUNREACH`) or unrelated sandbox `EPERM`.
+- **`sublet diagnose`:** Any hop whose check could not run (missing `/etc/subuid`, manifest parse error, unreachable Traefik API, failed `nft list`) must mark that hop `OK: false` and exit non-zero. Unrun checks never default to healthy.
+
+---
+
+## 7. Open Design Decisions (from `CODE_REVIEW.md`)
+
+Lock these in before implementing the corresponding fixes, then replace each item with its final rule in §§3–6:
+
+1. **Rollback + Secrets (Finding #7):** Should `sublet rollback` restore the target release's `deployed_secrets` (requiring `prune` to keep secrets for all `DefaultReleaseRetention = 3` releases) *and* update `meta.active_secrets` (or keep staged secrets separate)?
+   - *Recommended:* Keep secrets for all retained releases (`N = 3`); `rollback` deploys the target release's `deployed_secrets` (and does not overwrite unrelated staged `active_secrets`, or explicitly resets `active_secrets` to match—pick one).
+2. **`deploy.release` under Blue/Green & Mounts (Finding #24):**
+   - Should `deploy.release` mount **all** app-declared volumes (web + workers + cron, or addons too) instead of only `web.volumes`?
+   - Should blue/green keep running `deploy.release` while the old slot is live (documented as expand-and-contract requirement in user docs), or warn/gate when `deploy.release` is set with `strategy = "blue-green"`?
+3. **`sublet-stats` non-loopback `--listen` (Finding #20):** Hard-refuse non-loopback binds unconditionally, or allow behind an explicit `--allow-insecure-non-loopback` flag?
+4. **Manifest image references (Finding #13):** Reject Podman transport prefixes (`dir:`, `oci-archive:`, `containers-storage:`, etc.) and `localhost/sublet-*` references in `sublet.toml` (`build.image` and `addons.*.image`), requiring registry-style image references?

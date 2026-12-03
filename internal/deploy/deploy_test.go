@@ -11,7 +11,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/atomicfile"
@@ -986,7 +988,7 @@ func TestTraefikAPICutoverConfirmationAndFallback(t *testing.T) {
 	// Fallback path: if Traefik loopback API refuses connections, CutoverDelay fallback still succeeds cleanly.
 	eng.HTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if strings.Contains(req.URL.Path, "/api/http/routers/") {
-			return nil, errors.New("connection refused")
+			return nil, syscall.ECONNREFUSED
 		}
 		return httpResp(http.StatusOK), nil
 	})}
@@ -1778,5 +1780,200 @@ healthcheck = "/health"
 	}
 	if _, err := os.Stat(filepath.Join(unitDir, quadlet.WebUnitFile("bgcancel", state.SlotBlue))); err != nil {
 		t.Fatalf("expected live web-blue unit preserved after cancel: %v", err)
+	}
+}
+
+func TestTraefikRouterConfirmationExplicitCases(t *testing.T) {
+	cfg := traefik.RouteConfig{
+		App:          "demo",
+		Slot:         state.SlotBlue,
+		Domains:      []string{"demo.example.com"},
+		UpstreamPort: 18002,
+	}
+
+	t.Run("401_403_500_fail_closed", func(t *testing.T) {
+		for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError, http.StatusBadGateway} {
+			eng := &Engine{
+				TraefikAPIURL:         "http://127.0.0.1:18000",
+				CutoverConfirmTimeout: 50 * time.Millisecond,
+				CutoverDelay:          time.Millisecond,
+				HTTPClient:            &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return httpResp(status), nil })},
+			}
+			if err := eng.confirmTraefikRoute(t.Context(), cfg, false); err == nil {
+				t.Fatalf("expected HTTP %d from Traefik API to fail closed", status)
+			}
+		}
+	})
+
+	t.Run("malformed_url_and_timeout_fail_closed", func(t *testing.T) {
+		engBadURL := &Engine{
+			TraefikAPIURL:         "http://[::1",
+			CutoverConfirmTimeout: 50 * time.Millisecond,
+			CutoverDelay:          time.Millisecond,
+		}
+		if err := engBadURL.confirmTraefikRoute(t.Context(), cfg, false); err == nil {
+			t.Fatal("expected malformed Traefik API URL to fail closed")
+		}
+
+		engTimeout := &Engine{
+			TraefikAPIURL:         "http://127.0.0.1:18000",
+			CutoverConfirmTimeout: 50 * time.Millisecond,
+			CutoverDelay:          time.Millisecond,
+			HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, context.DeadlineExceeded
+			})},
+		}
+		if err := engTimeout.confirmTraefikRoute(t.Context(), cfg, false); err == nil {
+			t.Fatal("expected Traefik API request timeout to fail closed")
+		}
+	})
+
+	t.Run("404_retries_then_confirms_on_200", func(t *testing.T) {
+		var calls atomic.Int32
+		eng := &Engine{
+			TraefikAPIURL:         "http://127.0.0.1:18000",
+			PollInterval:          5 * time.Millisecond,
+			CutoverConfirmTimeout: 200 * time.Millisecond,
+			HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				if calls.Add(1) < 3 {
+					return httpResp(http.StatusNotFound), nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"service":"app-demo-blue","rule":"Host(` + "`demo.example.com`" + `)","status":"enabled"}`)),
+					Header:     make(http.Header),
+				}, nil
+			})},
+		}
+		if err := eng.confirmTraefikRoute(t.Context(), cfg, false); err != nil {
+			t.Fatalf("expected 404 -> 200 to confirm cutover, got: %v", err)
+		}
+		if calls.Load() != 3 {
+			t.Fatalf("expected 3 probes, got %d", calls.Load())
+		}
+	})
+
+	t.Run("connection_refused_falls_back_to_cutover_delay", func(t *testing.T) {
+		eng := &Engine{
+			TraefikAPIURL:         "http://127.0.0.1:18000",
+			CutoverConfirmTimeout: 50 * time.Millisecond,
+			CutoverDelay:          time.Millisecond,
+			HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, syscall.ECONNREFUSED
+			})},
+		}
+		if err := eng.confirmTraefikRoute(t.Context(), cfg, false); err != nil {
+			t.Fatalf("expected ECONNREFUSED to fall back to CutoverDelay, got: %v", err)
+		}
+	})
+}
+
+func TestTraefikCutoverKeepsOldSlotOnRedirectOrBodyTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"redirect", http.StatusFound},
+		{"body_timeout", http.StatusOK},
+		{"not_found_body_timeout", http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fr := &fakeRunner{}
+			apiCalls := 0
+			eng, _, _ := newTestEngine(t, fr, func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/health" {
+					return httpResp(http.StatusOK), nil
+				}
+				apiCalls++
+				if apiCalls == 1 {
+					resp := httpResp(tc.status)
+					if tc.status == http.StatusFound {
+						resp.Header.Set("Location", "/redirected")
+					} else {
+						resp.Body = io.NopCloser(iotest.ErrReader(context.DeadlineExceeded))
+					}
+					return resp, nil
+				}
+				// Following the redirect or retrying the timed-out read would wrongly authorize drain.
+				resp := httpResp(http.StatusOK)
+				resp.Body = io.NopCloser(strings.NewReader("{\"status\":\"enabled\",\"service\":\"app-demo-green\",\"rule\":\"Host(`demo.example.com`)\"}"))
+				return resp, nil
+			})
+			req := Request{ManifestRaw: []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n"), Image: "localhost/sublet-demo:v1", LocalImage: true}
+			prev, err := eng.Deploy(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			eng.TraefikAPIURL = "http://127.0.0.1:18000"
+			eng.CutoverSettleDelay = -1
+			req.Image = "localhost/sublet-demo:v2"
+			_, err = eng.Deploy(t.Context(), req)
+			if err == nil || apiCalls != 1 {
+				t.Fatalf("cutover err=%v, API requests=%d; want failure on the first response", err, apiCalls)
+			}
+			if tc.status != http.StatusFound && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected body timeout, got %v", err)
+			}
+			meta, err := eng.Store.LoadMeta("demo")
+			if err != nil || meta.ActiveReleaseID != prev.ReleaseID {
+				t.Fatalf("previous release not preserved: meta=%+v err=%v", meta, err)
+			}
+			if st := fr.UnitState(quadlet.WebServiceName("demo", prev.ActiveSlot)); st.Active != "active" {
+				t.Fatalf("previous slot drained: %+v", st)
+			}
+			if route, err := eng.Traefik.ReadRaw("demo"); err != nil || !strings.Contains(string(route), "app-demo-blue") {
+				t.Fatalf("previous route not restored: %s err=%v", route, err)
+			}
+		})
+	}
+}
+
+func TestCgroupOOMBaselineDelta(t *testing.T) {
+	var oomCount atomic.Uint64
+	oomCount.Store(2) // stale OOM count from an earlier deploy on the same slot
+
+	fr := &fakeRunner{
+		secrets: map[string]struct{}{},
+		respondTo: func(cmd backend.Cmd) (backend.Result, bool) {
+			if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "show") {
+				return backend.Result{
+					Stdout: "ActiveState=activating\nSubState=start\nResult=success\nExecMainStatus=0\nNRestarts=0\nControlGroup=/user.slice/app_oom_web-blue.service\n",
+				}, true
+			}
+			return backend.Result{}, false
+		},
+	}
+	var probes atomic.Int32
+	eng, _, _ := newTestEngine(t, fr, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		if probes.Add(1) >= 4 {
+			return httpResp(http.StatusOK), nil
+		}
+		return httpResp(http.StatusServiceUnavailable), nil
+	}))
+	eng.ReadCgroupOOMKills = func(string) (uint64, bool) {
+		return oomCount.Load(), true
+	}
+
+	sd := eng.Backend.Systemd()
+	svc := quadlet.WebServiceName("oom", state.SlotBlue)
+	baseline := eng.captureCgroupOOMBaseline(t.Context(), sd, svc)
+	if baseline != 2 {
+		t.Fatalf("captureCgroupOOMBaseline = %d, want 2", baseline)
+	}
+
+	// Unchanged stale OOM count (2 == baseline 2) must not trigger a false OOM kill.
+	if _, err := eng.waitCandidateReady(t.Context(), sd, svc, 18002, "/health", 200*time.Millisecond, baseline); err != nil {
+		t.Fatalf("stale OOM count triggered false failure: %v", err)
+	}
+
+	// Incrementing OOM count above baseline (3 > 2) must abort immediately as OOM-killed.
+	probes.Store(0)
+	oomCount.Store(3)
+	eng.HTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusServiceUnavailable), nil
+	})}
+	_, err := eng.waitCandidateReady(t.Context(), sd, svc, 18002, "/health", 200*time.Millisecond, baseline)
+	if err == nil || !strings.Contains(err.Error(), "OOM-killed") {
+		t.Fatalf("expected OOM-killed error when cgroup count rises above baseline, got: %v", err)
 	}
 }
