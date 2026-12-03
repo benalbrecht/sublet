@@ -467,14 +467,23 @@ func isSensitiveJSONKey(key string) bool {
 		}
 		b.WriteByte(c)
 	}
-	switch b.String() {
+	norm := b.String()
+	switch norm {
 	case "password", "passwd", "secret", "token", "authorization",
 		"apikey", "accesstoken", "refreshtoken", "idtoken",
-		"clientsecret", "privatekey", "cookie", "setcookie":
+		"clientsecret", "privatekey", "cookie", "setcookie",
+		"databaseurl", "dburl", "connectionstring", "dsn",
+		"credential", "credentials", "passphrase":
 		return true
-	default:
-		return false
 	}
+	for _, needle := range []string{"password", "passwd", "secret", "apikey", "privatekey", "passphrase"} {
+		if strings.Contains(norm, needle) {
+			return true
+		}
+	}
+	return strings.HasSuffix(norm, "token") ||
+		strings.HasSuffix(norm, "databaseurl") ||
+		strings.HasSuffix(norm, "dburl")
 }
 
 func redactJSONMap(m map[string]any) map[string]any {

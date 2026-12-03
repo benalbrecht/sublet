@@ -503,7 +503,7 @@ func (d *Doctor) checkBuilderStorage() CheckResult {
 	if err != nil {
 		return CheckResult{
 			Name:    "storage-builder",
-			Status:  StatusWarn,
+			Status:  StatusFail,
 			Message: fmt.Sprintf("cannot inspect %s: %v", p, err),
 			Hint:    "ensure sublet-builder uses native kernel overlayfs (no fuse-overlayfs)",
 		}
@@ -537,7 +537,7 @@ func (d *Doctor) checkRuntimeStorage() CheckResult {
 	if err != nil {
 		return CheckResult{
 			Name:    "storage-runtime",
-			Status:  StatusWarn,
+			Status:  StatusFail,
 			Message: fmt.Sprintf("cannot inspect %s: %v", p, err),
 			Hint:    "ensure sublet-runtime configures mount_program = \"/usr/bin/fuse-overlayfs\"",
 		}
@@ -677,7 +677,7 @@ func (d *Doctor) checkTraefik(ctx context.Context) CheckResult {
 	if err != nil || strings.TrimSpace(res.Stdout) != "active" {
 		return CheckResult{
 			Name:    "traefik",
-			Status:  StatusWarn,
+			Status:  StatusFail,
 			Message: "sublet-traefik.service is not active",
 			Hint:    "install sublet-traefik.deb or run `sudo systemctl enable --now sublet-traefik.service`",
 		}

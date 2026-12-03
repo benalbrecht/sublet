@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -318,12 +319,21 @@ func (s *Store) ReadDeploys(app string, limit int) ([]DeployEvent, error) {
 	return events, nil
 }
 
+var (
+	urlCredsRe     = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@:]+:[^/\s@]+)@`)
+	bearerTokenRe  = regexp.MustCompile(`(?i)\b(Bearer\s+)(\S+)`)
+	secretAssignRe = regexp.MustCompile(`(?i)\b([A-Z0-9_.-]*(?:PASSWORD|PASSWD|SECRET[A-Z0-9_]*|TOKEN|API_KEY|PRIVATE_KEY|DATABASE_URL))\s*([:=])\s*(\S+)`)
+)
+
 func sanitizeError(msg string) string {
 	if msg == "" {
 		return ""
 	}
 	msg = strings.ReplaceAll(msg, "\r", " ")
 	msg = strings.ReplaceAll(msg, "\n", " ")
+	msg = urlCredsRe.ReplaceAllString(msg, "${1}[REDACTED]@")
+	msg = bearerTokenRe.ReplaceAllString(msg, "${1}[REDACTED]")
+	msg = secretAssignRe.ReplaceAllString(msg, "${1}${2}[REDACTED]")
 	msg = strings.TrimSpace(msg)
 	if len(msg) > maxErrorLength {
 		return validate.TruncateUTF8(msg, maxErrorLength) + "..."

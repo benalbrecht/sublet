@@ -140,18 +140,22 @@ func runRemoteScopedDoctor(ctx context.Context, ssh sshRunner, target, baseDir, 
 		remoteArgs = append(remoteArgs, "--probe")
 	}
 	res, runErr := ssh.Run(ctx, target, nil, remoteArgs...)
-	var remoteRep doctor.Report
-	if strings.TrimSpace(res.Stdout) != "" && json.Unmarshal([]byte(res.Stdout), &remoteRep) == nil {
-		return remoteRep.Checks
+	trimmed := strings.TrimSpace(res.Stdout)
+	if trimmed != "" {
+		var remoteRep doctor.Report
+		if err := json.Unmarshal([]byte(trimmed), &remoteRep); err == nil && len(remoteRep.Checks) > 0 {
+			return remoteRep.Checks
+		}
 	}
+	detail := "empty or unparseable JSON report (or 0 checks returned)"
 	if runErr != nil {
-		return []doctor.CheckResult{{
-			Name:    "remote-doctor-" + scope,
-			Status:  doctor.StatusFail,
-			Message: fmt.Sprintf("remote sublet doctor (%s) failed on %s: %v", scope, target, runErr),
-		}}
+		detail = runErr.Error()
 	}
-	return nil
+	return []doctor.CheckResult{{
+		Name:    "remote-doctor-" + scope,
+		Status:  doctor.StatusFail,
+		Message: fmt.Sprintf("remote sublet doctor (%s) failed on %s: %s", scope, target, detail),
+	}}
 }
 
 func checkRemoteSSHAccount(ctx context.Context, ssh sshRunner, name, target string) (doctor.CheckResult, string) {

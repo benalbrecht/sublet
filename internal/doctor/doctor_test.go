@@ -201,7 +201,7 @@ func TestDoctorWarnsOnUnprivilegedNFTCheckAndDetectsMissingBinariesAndDirs(t *te
 	d := healthyDoctor()
 	d.Runner = &fakeDoctorRunner{
 		results: map[string]backend.Result{
-			"systemctl is-active sublet-traefik.service": {Stdout: "inactive\n"},
+			"systemctl is-active sublet-traefik.service": {Stdout: "active\n"},
 		},
 		errs: map[string]error{
 			"nft -n list table inet sublet_egress": errors.New("nft failed: operation not permitted"),
@@ -218,8 +218,24 @@ func TestDoctorWarnsOnUnprivilegedNFTCheckAndDetectsMissingBinariesAndDirs(t *te
 	if statuses["nftables-egress"] != StatusWarn {
 		t.Fatalf("expected nftables-egress=warn when unprivileged, got %s", statuses["nftables-egress"])
 	}
-	if statuses["traefik"] != StatusWarn {
-		t.Fatalf("expected traefik=warn when inactive, got %s", statuses["traefik"])
+
+	// Stopped sublet-traefik.service must now fail closed (StatusFail).
+	d.Runner = &fakeDoctorRunner{
+		results: map[string]backend.Result{
+			"systemctl is-active sublet-traefik.service": {Stdout: "inactive\n"},
+		},
+		errs: map[string]error{
+			"nft -n list table inet sublet_egress": errors.New("nft failed: operation not permitted"),
+		},
+	}
+	repStopped := d.Run(t.Context())
+	if repStopped.OK() {
+		t.Fatalf("expected inactive sublet-traefik.service to fail doctor, got %+v", repStopped.Checks)
+	}
+	for _, c := range repStopped.Checks {
+		if c.Name == "traefik" && c.Status != StatusFail {
+			t.Fatalf("expected traefik=fail when inactive, got %s", c.Status)
+		}
 	}
 
 	// Missing binaries & missing SGID / linger.

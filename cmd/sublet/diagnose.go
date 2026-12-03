@@ -44,6 +44,7 @@ func (cmd *diagnoseCmd) Execute(ctx context.Context, c *cli) error {
 			Backend:          eng.Backend,
 			Runner:           eng.Runner,
 			HTTPClient:       eng.HTTPClient,
+			TraefikAPIURL:    eng.TraefikAPIURL,
 			EgressConfigPath: eng.EgressConfigPath,
 			HealthURLFunc:    eng.HealthURLFunc,
 		}
@@ -97,6 +98,9 @@ func (c *cli) printDiagnoseReport(rep *diagnose.Report) {
 	fmt.Fprintf(c.stdout, "App: %s (id=%d status=%s slot=%s port=%d uid_offset=%d)\n",
 		rep.App, rep.State.ID, rep.State.DesiredStatus, rep.State.ActiveSlot, rep.State.ActivePort, rep.State.UIDOffset)
 	fmt.Fprintf(c.stdout, "%s %-14s %s\n", tag(rep.State.SubIDOK), "subuid", rep.State.SubIDMessage)
+	if !rep.ManifestCheck.OK {
+		fmt.Fprintf(c.stdout, "%s %-14s %s\n", tag(rep.ManifestCheck.OK), "manifest", rep.ManifestCheck.Message)
+	}
 	fmt.Fprintf(c.stdout, "%s %-14s %s\n", tag(rep.QuadletCheck.OK), "quadlet", rep.QuadletCheck.Message)
 	for _, u := range rep.Units {
 		fmt.Fprintf(c.stdout, "%s %-14s %s (%s/%s, result=%s, exit=%d, restarts=%d)\n",
@@ -113,6 +117,9 @@ func (c *cli) printDiagnoseReport(rep *diagnose.Report) {
 	fmt.Fprintf(c.stdout, "%s %-14s %s\n", tag(rep.Traefik.OK), "traefik", rep.Traefik.Message)
 	if rep.Egress != nil {
 		fmt.Fprintf(c.stdout, "%s %-14s %s (nft: %s)\n", tag(rep.Egress.OK), "egress", rep.Egress.Message, rep.Egress.NFTRejectStatus)
+		for _, drop := range rep.Egress.KernelDrops {
+			fmt.Fprintf(c.stdout, "       drop [%s]: %s\n", drop.Scope, drop.Line)
+		}
 	}
 	if len(rep.RecentLogs) > 0 {
 		fmt.Fprintf(c.stdout, "Recent logs (%d lines):\n", len(rep.RecentLogs))

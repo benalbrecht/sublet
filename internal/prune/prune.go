@@ -106,10 +106,13 @@ func pruneBuilderWithClock(ctx context.Context, b backend.Backend, runner backen
 	if removedStages != nil {
 		rep.RemovedStages = removedStages
 	}
+	var srcStageErr error
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if removedSrc, _ := SweepStaleSourceStages(filepath.Join(home, "src"), maxStageAge, nowFn()); len(removedSrc) > 0 {
+		removedSrc, sErr := SweepStaleSourceStages(filepath.Join(home, "src"), maxStageAge, nowFn())
+		if len(removedSrc) > 0 {
 			rep.RemovedTempFiles = append(rep.RemovedTempFiles, removedSrc...)
 		}
+		srcStageErr = sErr
 	}
 
 	env := b.Systemd().Env
@@ -166,7 +169,7 @@ func pruneBuilderWithClock(ctx context.Context, b backend.Backend, runner backen
 	rep.RemovedContainers = slices.Compact(rep.RemovedContainers)
 
 	rep.DurationMS = time.Since(started).Milliseconds()
-	if err := errors.Join(stageErr, pruneErr); err != nil {
+	if err := errors.Join(stageErr, srcStageErr, pruneErr); err != nil {
 		return nil, err
 	}
 	return rep, nil
@@ -568,7 +571,10 @@ func SweepStaleSourceStages(srcRoot string, maxAge time.Duration, now time.Time)
 	}
 	defer root.Close()
 
-	pinned := build.ActiveSourceStageTargets(srcRoot)
+	pinned, err := build.ActiveSourceStageTargets(srcRoot)
+	if err != nil {
+		return nil, fmt.Errorf("inspect active source stage pins: %w", err)
+	}
 	f, err := root.Open(".")
 	if err != nil {
 		return nil, err
@@ -627,11 +633,23 @@ func sweepStaleStages(ctx context.Context, stageRoot string, maxAge time.Duratio
 		if err := build.ValidateStageName(name); err != nil {
 			continue
 		}
+		alive, mErr := build.StageMarkerAlive(root, name)
+		if mErr != nil {
+			errs = append(errs, fmt.Errorf("inspect in-use marker for %q: %w", name, mErr))
+			continue
+		}
+		if alive {
+			continue
+		}
 		info, err := ent.Info()
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("stat oci-stage %q: %w", name, err))
+			}
 			continue
 		}
 		if now.Sub(info.ModTime()) >= maxAge {
+			_ = root.Remove(build.StageInUseMarker(name))
 			if err := removeStageWithRetry(ctx, root, name); err != nil {
 				errs = append(errs, fmt.Errorf("remove stale oci-stage %q: %w", name, err))
 			} else {

@@ -141,3 +141,62 @@ func TruncateUTF8(s string, maxBytes int) string {
 	}
 	return s[:cut]
 }
+
+var disallowedImageTransports = []string{
+	"dir:",
+	"oci:",
+	"oci-archive:",
+	"docker-archive:",
+	"docker-daemon:",
+	"containers-storage:",
+	"ostree:",
+	"sif:",
+	"tarball:",
+	"file:",
+}
+
+// ImageRef checks that an OCI image reference is safe and does not use a Podman/containers-image
+// transport prefix (such as dir:, oci-archive:, containers-storage:, or scheme://).
+func ImageRef(ref string) error {
+	if ref == "" || strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, " \t\\") || NoControlChars(ref) != nil {
+		return fmt.Errorf("invalid image reference %q", ref)
+	}
+	lower := strings.ToLower(ref)
+	if strings.Contains(lower, "://") {
+		return fmt.Errorf("invalid image reference %q: URL/transport schemes are not allowed", ref)
+	}
+	for _, prefix := range disallowedImageTransports {
+		if strings.HasPrefix(lower, prefix) {
+			return fmt.Errorf("invalid image reference %q: Podman transport prefix %q is not allowed", ref, prefix)
+		}
+	}
+	return nil
+}
+
+// ManifestImageRef validates an image reference declared in sublet.toml (build.image or addons.*.image).
+// In addition to rejecting Podman transport prefixes, it forbids internal localhost/sublet-* build tags.
+func ManifestImageRef(ref string) error {
+	if err := ImageRef(ref); err != nil {
+		return err
+	}
+	if strings.HasPrefix(strings.ToLower(ref), "localhost/sublet-") {
+		return fmt.Errorf("invalid image reference %q: internal localhost/sublet-* build tags are not allowed in sublet.toml", ref)
+	}
+	return nil
+}
+
+// ImageRefForApp validates an image reference passed to deploy for app, forbidding Podman transport
+// prefixes and cross-app localhost/sublet-* references.
+func ImageRefForApp(ref, app string) error {
+	if err := ImageRef(ref); err != nil {
+		return err
+	}
+	lower := strings.ToLower(ref)
+	if strings.HasPrefix(lower, "localhost/sublet-") {
+		wantPrefix := "localhost/sublet-" + strings.ToLower(app) + ":"
+		if !strings.HasPrefix(lower, wantPrefix) {
+			return fmt.Errorf("invalid image reference %q: cross-app localhost/sublet-* reference is not allowed for app %q", ref, app)
+		}
+	}
+	return nil
+}

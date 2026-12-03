@@ -435,6 +435,27 @@ volumes = ["shared:/mnt/data:uid=1000"]
 	}
 }
 
+func TestManifestRejectsDisallowedImageRefs(t *testing.T) {
+	badImages := []string{
+		"dir:/tmp/evil",
+		"oci-archive:/tmp/evil.tar",
+		"containers-storage:localhost/sublet-other:v1",
+		"docker://ghcr.io/org/app:v1",
+		"localhost/sublet-other:v1",
+		"localhost/sublet-demo:v1",
+	}
+	for _, img := range badImages {
+		raw := "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[build]\nimage = \"" + img + "\"\n[web]\nport = 8080\n"
+		if _, err := Parse([]byte(raw)); err == nil {
+			t.Errorf("expected build.image=%q to be rejected", img)
+		}
+		addonRaw := "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n[addons.db]\nimage = \"" + img + "\"\n"
+		if _, err := Parse([]byte(addonRaw)); err == nil {
+			t.Errorf("expected addons.db.image=%q to be rejected", img)
+		}
+	}
+}
+
 func TestParseTelemetryConfig(t *testing.T) {
 	m, err := Parse([]byte(`
 app = "obs"

@@ -76,6 +76,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if *cgInterval <= 0 {
 		return fmt.Errorf("--cgroup-poll must be positive, got %s", *cgInterval)
 	}
+	if !isLoopbackListenAddr(*listenAddr) {
+		return fmt.Errorf("--listen %q must be a loopback address (e.g. 127.0.0.1:9090 or [::1]:9090); sublet-stats has no built-in authentication", *listenAddr)
+	}
 
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
@@ -99,10 +102,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	tailer, err := ingest.NewTailer(initCtx, *telemetryDir, st)
 	if err != nil {
 		return fmt.Errorf("init tailer %q: %w", *telemetryDir, err)
-	}
-
-	if !isLoopbackListenAddr(*listenAddr) {
-		slog.Warn("sublet-stats listening on non-loopback address; HTTP UI/API has no built-in authentication", "listen", *listenAddr)
 	}
 
 	resolvedCgroup := resolveCgroupDir(*cgroupDir, *runtimeUID)

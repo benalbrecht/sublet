@@ -83,6 +83,9 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 	if img == "" {
 		return fmt.Errorf("either --host (remote build & deploy) or --image / [build].image (local deploy) is required")
 	}
+	if err := validate.ImageRefForApp(img, cmd.App); err != nil {
+		return err
+	}
 
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
@@ -316,6 +319,9 @@ func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
 	}
 
 	img := cmp.Or(cmd.Image, m.Build.Image)
+	if err := validate.ImageRefForApp(img, cmd.App); err != nil {
+		return err
+	}
 	if cmd.Stage != "" {
 		if !build.StageBelongsToApp(cmd.Stage, cmd.App) {
 			return fmt.Errorf("staged artifact %q is not scoped to app %q", cmd.Stage, cmd.App)

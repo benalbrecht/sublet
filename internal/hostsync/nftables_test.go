@@ -91,6 +91,54 @@ func TestSyncNFTablesWriteOnlyAndApply(t *testing.T) {
 	if len(runner.cmds) != 2 || strings.Join(runner.cmds[1].Args, " ") != "-f "+path {
 		t.Fatalf("expected syntax check + apply, got %+v", runner.cmds)
 	}
+
+	// Wrong-chain fixture must fail semantic check BEFORE writing policy file or invoking nft.
+	prevBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner.cmds = nil
+	wrongChain := `table inet sublet_egress {
+  chain decoy {
+    type filter hook output priority 0; policy accept;
+    meta skuid != { 1005, 1004 } accept
+    ip daddr 127.0.0.0/8 accept
+    ip6 daddr ::1 accept
+    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } counter reject
+    ip6 daddr { fc00::/7, fe80::/10 } counter reject
+  }
+}`
+	if err := hostsync.SyncNFTables(t.Context(), hostsync.NFTablesSyncOptions{
+		Path:         path,
+		WriteOnly:    false,
+		Runner:       runner,
+		LookupUID:    lookup,
+		LookNFT:      func() string { return "/usr/sbin/nft" },
+		RenderPolicy: func(_, _ uint32) string { return wrongChain },
+	}); err == nil {
+		t.Fatal("expected SyncNFTables to reject wrong-chain policy before write/apply")
+	}
+	if len(runner.cmds) != 0 {
+		t.Fatalf("expected zero nft invocations on semantic rejection, got %+v", runner.cmds)
+	}
+	afterBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterBytes) != string(prevBytes) {
+		t.Fatalf("previous policy file was modified despite pre-write semantic rejection")
+	}
+
+	// Early accept bypass (`oifname "lo" accept` before rejects) must be rejected.
+	earlyBypass := strings.Replace(
+		hostsync.RenderNFTablesPolicy(1005, 1004),
+		"ip daddr 127.0.0.0/8 accept",
+		"oifname \"lo\" accept\n    ip daddr 127.0.0.0/8 accept",
+		1,
+	)
+	if err := hostsync.VerifyPolicyText(earlyBypass, 1005, 1004, true); err == nil || !strings.Contains(err.Error(), "disallowed accept") {
+		t.Fatalf("expected early accept bypass to be rejected, got: %v", err)
+	}
 }
 
 func TestParseLiveRejectCounters(t *testing.T) {
