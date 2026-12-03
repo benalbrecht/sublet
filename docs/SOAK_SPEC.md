@@ -66,11 +66,11 @@ Fleet hosts are configured in gitignored `.soak/fleet.conf` (`<name> <ssh_target
 
 `soakctl` launches `soakctl run-loop` via `sudo systemd-run` with:
 - `--property="KillMode=mixed"` — `systemctl stop sublet-soak.service` delivers `SIGTERM` **only** to `soakctl run-loop`, never directly to `make`, `go test`, `soak.test`, or in-flight `sublet`/`podman` subprocesses.
-- `--property="TimeoutStopSec=150s"` — hard cgroup `SIGKILL` backstop (`120s` drain budget + `30s` escalation buffer).
+- `--property="TimeoutStopSec=270s"` — hard cgroup `SIGKILL` backstop (`240s` drain budget + `30s` escalation buffer).
 
 When `soakctl run-loop` receives `SIGTERM` / `SIGINT` during an active slice (`runSliceCommand`):
 1. Atomically writes `<soakDir>/.soak/drain` (`SOAK_DRAIN_FILE`) and logs the drain request.
-2. Waits up to `SOAK_DRAIN_TIMEOUT` (default `120s`) for `make test-soak` to exit cleanly.
+2. Waits up to `SOAK_DRAIN_TIMEOUT` (default `240s`) for `make test-soak` to exit cleanly.
 3. If the slice exits within the budget: records pass/fail counters in `last-run.env`, sets `STOP_REASON=stopped`, removes `.soak/drain`, emits Prometheus `sublet_soak_active=0`, and exits `0`.
 4. Only if the drain budget expires while the slice is still alive: escalates to `SIGTERM` on `-pgid`, followed by `SIGKILL` after `20s`.
 
@@ -80,7 +80,7 @@ When `soakctl run-loop` receives `SIGTERM` / `SIGINT` during an active slice (`r
 | :--- | :--- | :--- | :--- |
 | **`TestSoakChaosDuration`** | Test entry (`t.Skip`), outer batch loop, inner op step loop | ~15–45s | Completes current op, runs end-of-batch checks + `rm --purge-data` + zero-leak sweep, stops probers, runs offline availability check, skips `checkCoverageGates`, writes `history.jsonl` (`drained: true`). |
 | **`TestSoakHegelLifecycle`** | Test entry (`t.Skip`), outer round loop, top of `hegel.Test` callback | ~25–45s | Completes current stateful case + isolation/zero-leak teardown; subsequent cases in chunk return immediately (`completed = true`, no shrink), stops prober, skips `checkCoverageGates`, writes `history.jsonl` (`drained: true`). |
-| **`TestSoakScale`** | Test entry (`t.Skip`), between scale rounds | ~10–80s | Completes active 25-app round + parallel `rm --purge-data` + zero-leak sweep, writes `history.jsonl` (`drained: true`, `batches=rounds`). |
+| **`TestSoakScale`** | Test entry (`t.Skip`), between scale waves/phases, between rounds | ~25–65s | Completes active phase, skips remaining waves/restart, runs parallel `rm --purge-data` + zero-leak sweep, writes `history.jsonl` (`drained: true`, `batches=rounds`). |
 | **`TestSoakJepsenSmoke`** | Test entry (`t.Skip`) | ~40s (natural finish) | Skips if drain requested before start; otherwise finishes naturally. |
 
 In multi-test slices (e.g. `profile=default` or a custom `SOAK_RUN`), once `.soak/drain` is created during an earlier test, all subsequent tests in the same `go test` invocation see `soakDrainRequested()` at entry and `t.Skip` immediately.
