@@ -10,7 +10,7 @@ GOLANGCI_LINT ?= $(shell command -v golangci-lint 2>/dev/null || echo $(HOME)/go
 GOVULNCHECK ?= $(shell command -v govulncheck 2>/dev/null || echo $(HOME)/go/bin/govulncheck)
 CCCC ?= $(shell command -v cccc 2>/dev/null || echo $(HOME)/.cargo/bin/cccc)
 
-SUBLET_VM        ?= debian@192.168.0.102
+SUBLET_VM        ?= debian@192.168.0.60
 VM_DIR           ?= ~/sublet
 VM_SOAK_DIR      ?= ~/sublet-soak
 SOAK_UNIT        ?= sublet-soak

@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	defaultVM                 = "debian@192.168.0.102"
+	defaultVM                 = "debian@192.168.0.60"
 	defaultVMSoakDir          = "~/sublet-soak"
 	defaultSoakUnit           = "sublet-soak"
 	defaultFleetConf          = ".soak/fleet.conf"

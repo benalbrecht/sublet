@@ -32,7 +32,7 @@ flowchart TD
 
 ## 2. Fast Mac -> Debian 13 VM Workflow
 
-Configure `SUBLET_VM` (defaults to `debian@192.168.0.102`, override via `make vm-test SUBLET_VM=debian@<ip>`):
+Configure `SUBLET_VM` (defaults to `debian@192.168.0.60`, override via `make vm-test SUBLET_VM=debian@<ip>`):
 
 ```sh
 # Sync working tree and run build, vet, and all available test tiers on Linux

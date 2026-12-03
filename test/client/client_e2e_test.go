@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	defaultVMHost = "192.168.0.102"
+	defaultVMHost = "192.168.0.60"
 	testAppName   = "tclient-e2e"
 	testAppDomain = "tclient-e2e.sublet.test"
 )
