@@ -4,6 +4,7 @@ Sublet is a zero-daemon, SSH-first, rootless-first Podman PaaS engine (Traefik v
 
 ## Source of Truth
 
+- [`docs/SPEC.md`](./docs/SPEC.md) — Normative behavioral contract and system map (lifecycle, state/secrets, manifest/Quadlet semantics, security & diagnostics). Update in lockstep with behavioral changes.
 - [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md) — Architecture, privilege separation, security invariants, package layout, and roadmap.
 - [`TESTING.md`](./TESTING.md) — Three-tier testing strategy (Tier 1 pure-Go, Tier 2 Linux Podman/Quadlet/Traefik, Tier 3 isolation & recovery).
 
