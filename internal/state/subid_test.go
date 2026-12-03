@@ -1,60 +1,110 @@
-package state_test
+package state
 
 import (
+	"bytes"
+	"errors"
+	"os"
 	"strings"
 	"testing"
-
-	"github.com/benalbrecht/sublet/internal/state"
 )
 
-func TestSubIDOffsetPersistenceBackfillAndDriftDetection(t *testing.T) {
-	baseDir := t.TempDir()
-	store, err := state.Open(baseDir)
+func openTestStore(dir string) (*Store, error) {
+	s, err := Open(dir)
+	if err == nil {
+		s.SubIDProvider = func() (int, int, bool) { return 1000000, 1000000, true }
+	}
+	return s, err
+}
+
+func TestSubIDBaselineFirstWriterAndDrift(t *testing.T) {
+	for _, first := range []string{"claim", "ensure", "sync"} {
+		t.Run(first, func(t *testing.T) {
+			s, err := openTestStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			s.PortAvailable = func(int) bool { return true }
+			u, g := 123456, 234567
+			s.SubIDProvider = func() (int, int, bool) { return u, g, true }
+			if _, _, err := s.AllocSubIDStarts(); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("fresh baseline: %v", err)
+			}
+			offset := func(id int) int { return (id-1)*65536 + 1 }
+			ensure := func(app string) error {
+				return s.WithEnsuredApp(app, offset, func(*AppTx) error { return nil })
+			}
+			switch first {
+			case "claim":
+				_, err = s.ClaimDomains("demo", []string{"demo.example.com"})
+			case "ensure":
+				err = ensure("demo")
+			case "sync":
+				err = s.SyncEgressUIDMap()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ru, rg, err := s.AllocSubIDStarts(); err != nil || ru != u || rg != g {
+				t.Fatalf("baseline = %d:%d, %v", ru, rg, err)
+			}
+			if err := ensure("demo"); err != nil {
+				t.Fatal(err)
+			}
+			for _, starts := range [][2]int{{u + 1, g}, {u, g + 1}} {
+				u, g = starts[0], starts[1]
+				for _, app := range []string{"demo", "new"} {
+					err := s.WithEnsuredApp(app, offset, func(*AppTx) error {
+						t.Fatal("callback ran after drift")
+						return nil
+					})
+					if err == nil || !strings.Contains(err.Error(), "drifted") {
+						t.Fatalf("ensure %s: %v", app, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSubIDBaselineIsNeverReconstructed(t *testing.T) {
+	for _, raw := range []string{"", "next_id = 1", "subuid_start = 123", "subgid_start = 456"} {
+		t.Run("existing-app/"+raw, func(t *testing.T) {
+			s, err := openTestStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			if err := s.root.MkdirAll("apps/existing/volumes", 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if raw != "" {
+				if err := s.root.WriteFile(allocStateFile, []byte(raw), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.ClaimDomains("new", nil); err == nil {
+				t.Fatal("accepted missing/incomplete allocator baseline")
+			}
+			got, err := s.root.ReadFile(allocStateFile)
+			if raw == "" && !errors.Is(err, os.ErrNotExist) || raw != "" && (err != nil || !bytes.Equal(got, []byte(raw))) {
+				t.Fatalf("allocator file changed: %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestSubIDUnavailableOnFirstWrite(t *testing.T) {
+	s, err := openTestStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = store.Close() })
-	store.PortAvailable = func(int) bool { return true }
-
-	uidOffsetFn := func(id int) int { return (id-1)*65536 + 1 }
-
-	// 1. Simulate pre-existing upgraded host: allocate app before SubIDProvider is enabled.
-	if err := store.WithEnsuredApp("legacy", uidOffsetFn, func(_ *state.AppTx) error { return nil }); err != nil {
-		t.Fatal(err)
+	t.Cleanup(func() { _ = s.Close() })
+	s.SubIDProvider = func() (int, int, bool) { return 0, 0, false }
+	if _, err := s.ClaimDomains("demo", nil); err == nil {
+		t.Fatal("unexpected success without live sub-ID starts")
 	}
-	if _, _, recorded, err := store.AllocSubIDStarts(); err != nil || recorded {
-		t.Fatalf("expected unrecorded subid starts before provider enabled, got recorded=%v err=%v", recorded, err)
-	}
-
-	// 2. Enable SubIDProvider: existing-app deploy backfills .alloc.state instead of failing on 0 != live.
-	liveUID, liveGID := 1000000, 1000000
-	store.SubIDProvider = func() (int, int, bool) { return liveUID, liveGID, true }
-
-	if err := store.WithEnsuredApp("legacy", uidOffsetFn, func(_ *state.AppTx) error { return nil }); err != nil {
-		t.Fatalf("expected upgraded-host backfill to succeed, got %v", err)
-	}
-	gotU, gotG, recorded, err := store.AllocSubIDStarts()
-	if err != nil || !recorded || gotU != 1000000 || gotG != 1000000 {
-		t.Fatalf("AllocSubIDStarts = (%d, %d, %v, %v), want (1000000, 1000000, true, nil)", gotU, gotG, recorded, err)
-	}
-
-	// 3. Matching offsets on existing app pass cleanly.
-	if err := store.WithEnsuredApp("legacy", uidOffsetFn, func(_ *state.AppTx) error { return nil }); err != nil {
-		t.Fatalf("expected matching offsets to succeed, got %v", err)
-	}
-
-	// 4. Drifted /etc/subuid fails fast for BOTH existing and new apps.
-	liveUID = 2000000
-	if err := store.WithEnsuredApp("legacy", uidOffsetFn, func(_ *state.AppTx) error {
-		t.Fatal("callback must not run when /etc/subuid drifted")
-		return nil
-	}); err == nil || !strings.Contains(err.Error(), "drifted") {
-		t.Fatalf("expected subuid drift error on existing app, got %v", err)
-	}
-	if err := store.WithEnsuredApp("brandnew", uidOffsetFn, func(_ *state.AppTx) error {
-		t.Fatal("callback must not run when /etc/subuid drifted")
-		return nil
-	}); err == nil || !strings.Contains(err.Error(), "drifted") {
-		t.Fatalf("expected subuid drift error on new app, got %v", err)
+	if _, err := s.root.Stat(allocStateFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("first write left a baseline: %v", err)
 	}
 }

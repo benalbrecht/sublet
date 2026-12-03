@@ -753,7 +753,7 @@ func classifyPriorState(firstDeploy bool, app string, oldSlot state.Slot, meta *
 	if firstDeploy || prevUnits[quadlet.WebUnitFile(app, oldSlot)] == "" {
 		return priorNone
 	}
-	if meta.EffectiveStatus() == state.StatusStopped {
+	if meta.Status == state.StatusStopped {
 		return priorStopped
 	}
 	return priorRunning

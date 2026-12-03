@@ -121,17 +121,17 @@ func assertReconciledParity(t *testing.T, eng *Engine, cr *crashMatrixRunner, ap
 		t.Fatalf("ReadDomains(%q): %v", app, err)
 	}
 
-	switch meta.EffectiveStatus() {
+	switch meta.Status {
 	case state.StatusFailed, state.StatusStopped:
 		if routeExists {
-			t.Fatalf("status=%s but Traefik route still exists for %q", meta.EffectiveStatus(), app)
+			t.Fatalf("status=%s but Traefik route still exists for %q", meta.Status, app)
 		}
 		for file, content := range onDisk {
 			if strings.HasSuffix(file, ".container") && strings.Contains(content, "[Install]") {
-				t.Fatalf("status=%s but %s still has [Install] section:\n%s", meta.EffectiveStatus(), file, content)
+				t.Fatalf("status=%s but %s still has [Install] section:\n%s", meta.Status, file, content)
 			}
 		}
-		if len(cr.networks) > 0 && meta.EffectiveStatus() == state.StatusFailed {
+		if len(cr.networks) > 0 && meta.Status == state.StatusFailed {
 			if _, hasNet := onDisk[quadlet.NetworkUnitFile(app)]; !hasNet {
 				netName := "app_" + app + "_net"
 				if _, leaked := cr.networks[netName]; leaked {
@@ -210,7 +210,7 @@ func assertReconciledParity(t *testing.T, eng *Engine, cr *crashMatrixRunner, ap
 			}
 		}
 	case state.StatusMaintenance, state.StatusUndeployed, state.StatusPurging:
-		t.Fatalf("unexpected post-reconcile status %q for %q", meta.EffectiveStatus(), app)
+		t.Fatalf("unexpected post-reconcile status %q for %q", meta.Status, app)
 	}
 }
 
@@ -565,7 +565,7 @@ func TestCrashAtEveryCommitWindowBoundary(t *testing.T) {
 
 	// Must stay StatusFailed (never resurrect v1), strip [Install] from web & o11y, disable cron timer, remove route.
 	meta, err := eng.Store.LoadMeta("cw")
-	if err != nil || meta.EffectiveStatus() != state.StatusFailed {
+	if err != nil || meta.Status != state.StatusFailed {
 		t.Fatalf("expected StatusFailed preserved after boot reconcile, got meta=%+v err=%v", meta, err)
 	}
 	if _, ok := cr.disabledTimers[quadlet.CronTimerName("cw", "nightly")]; !ok {

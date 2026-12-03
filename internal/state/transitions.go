@@ -118,7 +118,7 @@ func Transition(from AppStatus, event LifecycleEvent, maintenance bool) (AppStat
 
 // CanTransition checks whether event is legal for m's current lifecycle status.
 func (m *Meta) CanTransition(event LifecycleEvent) error {
-	from := m.EffectiveStatus()
+	from := m.Status
 	if _, ok := lifecycleTransitions[transitionKey{from: from, event: event}]; !ok {
 		return transitionError(m.App, from, event)
 	}
@@ -127,7 +127,7 @@ func (m *Meta) CanTransition(event LifecycleEvent) error {
 
 // Apply validates and commits a lifecycle transition to m.Status and m.Maintenance atomically.
 func (m *Meta) Apply(event LifecycleEvent) error {
-	from := m.EffectiveStatus()
+	from := m.Status
 	rule, ok := lifecycleTransitions[transitionKey{from: from, event: event}]
 	if !ok {
 		return transitionError(m.App, from, event)

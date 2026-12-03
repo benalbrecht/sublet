@@ -13,7 +13,7 @@ import (
 )
 
 func TestDomainClaimsConcurrentNonBlockingAndStaleGC(t *testing.T) {
-	store, err := Open(t.TempDir())
+	store, err := openTestStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestDomainClaimsConcurrentNonBlockingAndStaleGC(t *testing.T) {
 
 func TestClaimDomainsDeadPIDWithHeldAppLockNotReclaimed(t *testing.T) {
 	t.Parallel()
-	store, err := Open(t.TempDir())
+	store, err := openTestStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +269,7 @@ func TestDomainCrashRecoveryAndFencing(t *testing.T) {
 	deadPID := 99999997
 
 	t.Run("crash_before_publishRoute_reclaims_candidate_only_domain", func(t *testing.T) {
-		store, err := Open(t.TempDir())
+		store, err := openTestStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -307,7 +307,7 @@ func TestDomainCrashRecoveryAndFencing(t *testing.T) {
 	})
 
 	t.Run("crash_after_publishRoute_before_SaveMeta_fails_closed", func(t *testing.T) {
-		store, err := Open(t.TempDir())
+		store, err := openTestStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -346,7 +346,7 @@ func TestDomainCrashRecoveryAndFencing(t *testing.T) {
 	})
 
 	t.Run("crash_after_SaveMeta_before_CommitDomains_repairs_and_rejects", func(t *testing.T) {
-		store, err := Open(t.TempDir())
+		store, err := openTestStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -383,7 +383,7 @@ func TestDomainCrashRecoveryAndFencing(t *testing.T) {
 	})
 
 	t.Run("dropped_domain_repaired_when_caller_requests_only_old_name", func(t *testing.T) {
-		store, err := Open(t.TempDir())
+		store, err := openTestStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -437,7 +437,7 @@ func TestDomainCrashRecoveryAndFencing(t *testing.T) {
 	})
 
 	t.Run("status_purging_fails_closed_until_route_removed", func(t *testing.T) {
-		store, err := Open(t.TempDir())
+		store, err := openTestStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -489,7 +489,7 @@ func TestDomainCrashRecoveryAndFencing(t *testing.T) {
 	})
 
 	t.Run("same_app_AB_commit_ordering_and_busy_lock_retains_claim", func(t *testing.T) {
-		store, err := Open(t.TempDir())
+		store, err := openTestStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -560,7 +560,7 @@ func TestDomainCrashRecoveryAndFencing(t *testing.T) {
 	})
 
 	t.Run("delayed_ClearAppDomains_after_redeploy_preserves_new_domains", func(t *testing.T) {
-		store, err := Open(t.TempDir())
+		store, err := openTestStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -600,7 +600,7 @@ func TestDomainCrashRecoveryAndFencing(t *testing.T) {
 	})
 
 	t.Run("delayed_CommitDomains_after_plain_rm_does_not_resurrect_domains", func(t *testing.T) {
-		store, err := Open(t.TempDir())
+		store, err := openTestStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -658,7 +658,7 @@ func TestDomainCrashRecoveryAndFencing(t *testing.T) {
 	})
 
 	t.Run("deploy_purge_redeploy_incarnation_reset_preserves_new_domains", func(t *testing.T) {
-		store, err := Open(t.TempDir())
+		store, err := openTestStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -727,7 +727,7 @@ func TestDomainCrashRecoveryAndFencing(t *testing.T) {
 	})
 
 	t.Run("orphaned_undeployed_owner_without_pending_claims_reclaimed_on_conflict", func(t *testing.T) {
-		store, err := Open(t.TempDir())
+		store, err := openTestStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -768,7 +768,7 @@ func TestDomainCrashRecoveryAndFencing(t *testing.T) {
 	})
 
 	t.Run("orphaned_missing_meta_owner_without_pending_claims_reclaimed_on_conflict", func(t *testing.T) {
-		store, err := Open(t.TempDir())
+		store, err := openTestStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -804,7 +804,7 @@ func TestDomainCrashRecoveryAndFencing(t *testing.T) {
 
 func TestDomainClaimReclaimAcrossRebootAndPIDReuse(t *testing.T) {
 	t.Run("reclaims_stale_claim_from_previous_boot_even_if_pid_is_alive", func(t *testing.T) {
-		store, err := Open(t.TempDir())
+		store, err := openTestStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -835,7 +835,7 @@ func TestDomainClaimReclaimAcrossRebootAndPIDReuse(t *testing.T) {
 	})
 
 	t.Run("reclaims_stale_claim_on_pid_reuse_same_boot", func(t *testing.T) {
-		store, err := Open(t.TempDir())
+		store, err := openTestStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -881,7 +881,7 @@ func TestDomainClaimReclaimAcrossRebootAndPIDReuse(t *testing.T) {
 	})
 
 	t.Run("claim_fails_closed_when_identity_unreadable", func(t *testing.T) {
-		store, err := Open(t.TempDir())
+		store, err := openTestStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -899,7 +899,7 @@ func TestDomainClaimReclaimAcrossRebootAndPIDReuse(t *testing.T) {
 	})
 
 	t.Run("unreadable_claimant_identity_stays_fenced_fail_closed", func(t *testing.T) {
-		store, err := Open(t.TempDir())
+		store, err := openTestStore(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}

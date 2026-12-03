@@ -9,7 +9,7 @@ import (
 )
 
 func TestReleaseSnapshotsAndRetention(t *testing.T) {
-	store, err := Open(t.TempDir())
+	store, err := openTestStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestReleaseSnapshotsAndRetention(t *testing.T) {
 
 func TestStageReleaseCrashOrphanInvisibleAndPruned(t *testing.T) {
 	baseDir := t.TempDir()
-	store, err := Open(baseDir)
+	store, err := openTestStore(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}

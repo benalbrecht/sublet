@@ -59,7 +59,7 @@ func QueryLiveStatus(ctx context.Context, sd backend.SystemdTarget, runner backe
 	}
 
 	for _, a := range apps {
-		desired := a.EffectiveStatus()
+		desired := a.Status
 		if desired == state.StatusUndeployed && a.ActiveImage == "" {
 			out[a.App] = LiveStatus{Active: "-", Display: "-"}
 			continue
@@ -141,7 +141,7 @@ func collectOnDiskAuxiliaryUnits(sd backend.SystemdTarget, app string) []string 
 }
 
 func reconcileAppLiveStatus(q appUnitQuery, parsed map[string]rawUnitProps) LiveStatus {
-	desired := q.meta.EffectiveStatus()
+	desired := q.meta.Status
 	raw, ok := parsed[q.primaryWeb]
 	var ls LiveStatus
 	if ok {

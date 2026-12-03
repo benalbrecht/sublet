@@ -18,6 +18,29 @@ type fakeBuildRunner struct {
 	onPush  func(stagePath string)
 }
 
+func TestPromoteSourcePreservesNonSymlinks(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "directory"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"file", "directory/contents"} {
+		path = filepath.Join(root, path)
+		if err := os.WriteFile(path, []byte("preserve"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, app := range []string{"file", "directory"} {
+		if err := PromoteSourceStage(root, app, ".stage-web-v1"); err == nil {
+			t.Errorf("promoted over %s", app)
+		}
+	}
+	for _, path := range []string{"file", "directory/contents"} {
+		if got, err := os.ReadFile(filepath.Join(root, path)); string(got) != "preserve" || err != nil {
+			t.Fatalf("%s changed: %q, %v", path, got, err)
+		}
+	}
+}
+
 func (f *fakeBuildRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, error) {
 	f.cmds = append(f.cmds, cmd)
 	if cmd.Name == "podman" && len(cmd.Args) >= 5 && cmd.Args[0] == "push" {

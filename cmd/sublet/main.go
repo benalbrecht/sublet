@@ -31,7 +31,6 @@ import (
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/sshclient"
 	"github.com/benalbrecht/sublet/internal/state"
-	"github.com/benalbrecht/sublet/internal/subid"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/traefik"
 )
@@ -92,6 +91,7 @@ type cli struct {
 	stdout           io.Writer
 	stderr           io.Writer
 	getenv           func(string) string
+	openStore        func(string) (*state.Store, error)
 	backendFactory   func() (backend.Backend, error)
 	runner           backend.Runner
 	passthrough      func(ctx context.Context, c backend.Cmd) error
@@ -110,10 +110,11 @@ type cli struct {
 
 func defaultCLI() *cli {
 	c := &cli{
-		stdin:  os.Stdin,
-		stdout: os.Stdout,
-		stderr: os.Stderr,
-		getenv: os.Getenv,
+		stdin:     os.Stdin,
+		stdout:    os.Stdout,
+		stderr:    os.Stderr,
+		getenv:    os.Getenv,
+		openStore: state.Open,
 		backendFactory: func() (backend.Backend, error) {
 			return currentRootlessBackend()
 		},
@@ -258,12 +259,9 @@ func currentRootlessBackend() (*backend.Rootless, error) {
 }
 
 func (c *cli) openEngine(baseDir string) (*deploy.Engine, func(), error) {
-	store, err := state.Open(baseDir)
+	store, err := c.openStore(baseDir)
 	if err != nil {
 		return nil, nil, err
-	}
-	store.SubIDProvider = func() (int, int, bool) {
-		return subid.LookupUserStarts("sublet-runtime")
 	}
 	tw, err := traefik.Open(filepath.Join(baseDir, "traefik", "apps.d"))
 	if err != nil {

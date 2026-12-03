@@ -17,6 +17,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/state/statetest"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/traefik"
 )
@@ -51,7 +52,7 @@ func firstText(t *testing.T, res *sdkmcp.CallToolResult) string {
 
 func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 	baseDir := t.TempDir()
-	store, err := state.Open(baseDir)
+	store, err := statetest.Open(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +230,7 @@ func (f funcRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, err
 
 func TestMCPRollbackRunReleaseHookAndPostCommitWarning(t *testing.T) {
 	baseDir := t.TempDir()
-	store, err := state.Open(baseDir)
+	store, err := statetest.Open(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +355,7 @@ func TestTruncateTailBytesAndHistoryClamp(t *testing.T) {
 	}
 
 	baseDir := t.TempDir()
-	store, err := state.Open(baseDir)
+	store, err := statetest.Open(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +387,7 @@ func TestTruncateTailBytesAndHistoryClamp(t *testing.T) {
 
 func TestMCPRejectsHostileAppNamesAndReleaseIDs(t *testing.T) {
 	baseDir := t.TempDir()
-	store, err := state.Open(baseDir)
+	store, err := statetest.Open(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}

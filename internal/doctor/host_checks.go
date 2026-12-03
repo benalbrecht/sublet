@@ -20,6 +20,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/subid"
+	"github.com/benalbrecht/sublet/internal/validate"
 )
 
 const (
@@ -416,9 +417,18 @@ func (d *Doctor) checkEgressGroupDrift(warns *[]string) {
 func (d *Doctor) checkAllocSubIDDrift(fails *[]string) {
 	allocPath := filepath.Join(d.BaseDir, "apps", ".alloc.state")
 	raw, err := d.ReadFile(allocPath)
+	if errors.Is(err, os.ErrNotExist) {
+		entries, listErr := d.ReadDir(filepath.Dir(allocPath))
+		if listErr == nil && slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
+			return entry.IsDir() && validate.AppName(entry.Name()) == nil
+		}) {
+			*fails = append(*fails, "missing "+allocPath+" with existing app directories")
+		}
+		return
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
-			return
+		if !errors.Is(err, os.ErrPermission) || d.CurrentUID() == 0 {
+			*fails = append(*fails, fmt.Sprintf("cannot read %s: %v", allocPath, err))
 		}
 		return
 	}
@@ -427,6 +437,7 @@ func (d *Doctor) checkAllocSubIDDrift(fails *[]string) {
 		SubGIDStart int `toml:"subgid_start"`
 	}
 	if err := toml.Unmarshal(raw, &st); err != nil || st.SubUIDStart <= 0 || st.SubGIDStart <= 0 {
+		*fails = append(*fails, fmt.Sprintf("invalid %s: positive subuid_start and subgid_start are required", allocPath))
 		return
 	}
 	uidRaw, err1 := d.ReadFile(subid.DefaultSubUIDPath)

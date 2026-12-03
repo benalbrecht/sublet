@@ -38,66 +38,40 @@ type allocState struct {
 	NextID        int                    `toml:"next_id"`
 	NextPort      int                    `toml:"next_port"`
 	UIDGen        uint64                 `toml:"uid_gen"`
-	SubUIDStart   int                    `toml:"subuid_start,omitempty"`
-	SubGIDStart   int                    `toml:"subgid_start,omitempty"`
+	SubUIDStart   int                    `toml:"subuid_start"`
+	SubGIDStart   int                    `toml:"subgid_start"`
 	Domains       map[string]string      `toml:"domains,omitempty"`
 	PendingClaims map[string]DomainClaim `toml:"pending_claims,omitempty"`
 }
 
-// AllocSubIDStarts returns the persisted subordinate UID/GID start offsets recorded
-// in apps/.alloc.state, or recorded=false when not yet captured.
-func (s *Store) AllocSubIDStarts() (uidStart, gidStart int, recorded bool, err error) {
-	st, err := s.loadAllocStateLocked()
-	if err != nil {
-		return 0, 0, false, err
-	}
-	if st.SubUIDStart <= 0 || st.SubGIDStart <= 0 {
-		return 0, 0, false, nil
-	}
-	return st.SubUIDStart, st.SubGIDStart, true, nil
+// AllocSubIDStarts reads the persisted baseline without creating or repairing it.
+func (s *Store) AllocSubIDStarts() (uidStart, gidStart int, err error) {
+	st, err := s.readAllocState()
+	return st.SubUIDStart, st.SubGIDStart, err
 }
 
-// VerifyAndBackfillSubIDStarts verifies that the host's subordinate UID/GID start
-// offsets for sublet-runtime have not drifted underneath existing volumes.
-// On upgraded hosts where apps/.alloc.state does not yet record start offsets, it
-// backfills them atomically under .alloc.lock.
-// Lock ordering: callers must NOT hold any per-app flock (apps/.locks/<app>.lock).
-func (s *Store) VerifyAndBackfillSubIDStarts() error {
-	if s.SubIDProvider == nil {
-		return nil
-	}
-	liveUID, liveGID, ok := s.SubIDProvider()
-	if !ok || liveUID <= 0 || liveGID <= 0 {
-		return nil
-	}
-	// Fast path: check persisted starts without acquiring .alloc.lock.
-	st, err := s.loadAllocStateLocked()
+// VerifySubIDStarts compares the immutable allocator baseline with the live host.
+func (s *Store) VerifySubIDStarts() error {
+	uid, gid, err := s.AllocSubIDStarts()
 	if err != nil {
 		return err
 	}
-	if st.SubUIDStart > 0 && st.SubGIDStart > 0 {
-		return checkSubIDDrift(st.SubUIDStart, st.SubGIDStart, liveUID, liveGID)
-	}
-
-	allocLock, err := s.acquireLock(filepath.Join("apps", ".alloc.lock"))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = allocLock.unlock() }()
-
-	st, err = s.loadAllocStateLocked()
-	if err != nil {
-		return err
-	}
-	if st.SubUIDStart > 0 && st.SubGIDStart > 0 {
-		return checkSubIDDrift(st.SubUIDStart, st.SubGIDStart, liveUID, liveGID)
-	}
-	st.SubUIDStart = liveUID
-	st.SubGIDStart = liveGID
-	return s.saveAllocStateLocked(st)
+	return s.verifySubIDStarts(uid, gid)
 }
 
-func checkSubIDDrift(recordedUID, recordedGID, liveUID, liveGID int) error {
+func (s *Store) liveSubIDStarts() (int, int, error) {
+	u, g, ok := s.SubIDProvider()
+	if !ok || u <= 0 || g <= 0 {
+		return 0, 0, errors.New("cannot determine live /etc/subuid and /etc/subgid starts for sublet-runtime")
+	}
+	return u, g, nil
+}
+
+func (s *Store) verifySubIDStarts(recordedUID, recordedGID int) error {
+	liveUID, liveGID, err := s.liveSubIDStarts()
+	if err != nil {
+		return err
+	}
 	if recordedUID == liveUID && recordedGID == liveGID {
 		return nil
 	}
@@ -107,28 +81,20 @@ func checkSubIDDrift(recordedUID, recordedGID, liveUID, liveGID int) error {
 	)
 }
 
-func (s *Store) loadAllocStateLocked() (allocState, error) {
-	st := allocState{
-		NextID:        1,
-		NextPort:      MinAppPort,
-		Domains:       map[string]string{},
-		PendingClaims: map[string]DomainClaim{},
-	}
+func (s *Store) readAllocState() (allocState, error) {
+	var st allocState
 	raw, err := s.root.ReadFile(allocStateFile)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return st, nil
-		}
 		return allocState{}, fmt.Errorf("read %s: %w", allocStateFile, err)
 	}
 	if err := toml.Unmarshal(raw, &st); err != nil {
 		return allocState{}, fmt.Errorf("decode %s: %w", allocStateFile, err)
 	}
-	if st.NextID < 1 || st.NextID > MaxAppID {
-		st.NextID = 1
+	if st.SubUIDStart <= 0 || st.SubGIDStart <= 0 {
+		return allocState{}, fmt.Errorf("invalid %s: positive subuid_start and subgid_start are required", allocStateFile)
 	}
-	if st.NextPort < MinAppPort || st.NextPort > MaxAppPort-1 || st.NextPort%2 != 0 {
-		st.NextPort = MinAppPort
+	if st.NextID < 1 || st.NextID > MaxAppID || st.NextPort < MinAppPort || st.NextPort >= MaxAppPort || st.NextPort%2 != 0 {
+		return allocState{}, fmt.Errorf("invalid allocation cursors in %s: next_id=%d next_port=%d", allocStateFile, st.NextID, st.NextPort)
 	}
 	if st.Domains == nil {
 		st.Domains = map[string]string{}
@@ -137,6 +103,29 @@ func (s *Store) loadAllocStateLocked() (allocState, error) {
 		st.PendingClaims = map[string]DomainClaim{}
 	}
 	return st, nil
+}
+
+// Callers hold .alloc.lock. Publish the baseline before creating the first app
+// directory, even when a secret operation or domain claim precedes first deploy.
+func (s *Store) loadAllocStateLocked() (allocState, error) {
+	st, err := s.readAllocState()
+	if !errors.Is(err, os.ErrNotExist) {
+		return st, err
+	}
+	apps, err := s.ListAppNames()
+	if err != nil {
+		return allocState{}, err
+	}
+	if len(apps) != 0 {
+		return allocState{}, fmt.Errorf("missing %s with existing app directories; refusing to initialize", allocStateFile)
+	}
+	uid, gid, err := s.liveSubIDStarts()
+	if err != nil {
+		return allocState{}, err
+	}
+	st = allocState{NextID: 1, NextPort: MinAppPort, SubUIDStart: uid, SubGIDStart: gid,
+		Domains: map[string]string{}, PendingClaims: map[string]DomainClaim{}}
+	return st, s.saveAllocStateLocked(st)
 }
 
 func (s *Store) saveAllocStateLocked(st allocState) error {

@@ -16,6 +16,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/benalbrecht/sublet/internal/atomicfile"
+	"github.com/benalbrecht/sublet/internal/subid"
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
@@ -97,20 +98,12 @@ type Meta struct {
 	ActiveReleaseID string            `toml:"active_release_id,omitempty"`
 	Releases        []string          `toml:"releases,omitempty"`
 	VolumeOwners    map[string]string `toml:"volume_owners,omitempty"`
-	Status          AppStatus         `toml:"status,omitempty"`
+	Status          AppStatus         `toml:"status"`
 	ActiveSecrets   map[string]string `toml:"active_secrets,omitempty"`
 	SecretUpdated   map[string]string `toml:"secret_updated,omitempty"`
 	Maintenance     bool              `toml:"maintenance,omitempty"`
 	CreatedAt       time.Time         `toml:"created_at"`
 	UpdatedAt       time.Time         `toml:"updated_at"`
-}
-
-// EffectiveStatus returns the app's operational status (defaulting an empty zero-value Meta to StatusUndeployed).
-func (m *Meta) EffectiveStatus() AppStatus {
-	if m.Status == "" {
-		return StatusUndeployed
-	}
-	return m.Status
 }
 
 // ActivePort returns the loopback port assigned to the currently active web slot.
@@ -141,8 +134,7 @@ type Store struct {
 	// PortAvailable optionally overrides the 127.0.0.1 TCP bind-probe used when allocating
 	// PortA/PortB under .alloc.lock. When nil, a live loopback listen probe is performed.
 	PortAvailable func(port int) bool
-	// SubIDProvider optionally returns the host's live (subuidStart, subgidStart) for
-	// sublet-runtime so Store can persist and verify start offsets against /etc/subuid drift.
+	// SubIDProvider returns the host's live subordinate ID starts for sublet-runtime.
 	SubIDProvider func() (uidStart, gidStart int, ok bool)
 	// PIDAlive optionally overrides the live-PID probe used to garbage-collect stale
 	// domain claims from crashed processes. When nil, syscall.Kill(pid, 0) == nil is used.
@@ -207,7 +199,9 @@ func Open(baseDir string) (*Store, error) {
 		_ = root.Close()
 		return nil, fmt.Errorf("close .alloc.lock: %w", err)
 	}
-	return &Store{baseDir: baseDir, root: root}, nil
+	return &Store{baseDir: baseDir, root: root, SubIDProvider: func() (int, int, bool) {
+		return subid.LookupUserStarts("sublet-runtime")
+	}}, nil
 }
 
 // Close releases the underlying *os.Root handle.
@@ -321,7 +315,7 @@ func (s *Store) WithExistingApp(app string, fn func(tx *AppTx) error) error {
 	if err != nil {
 		return wrapAppNotFound(app, err)
 	}
-	if meta.EffectiveStatus() == StatusPurging {
+	if meta.Status == StatusPurging {
 		return fmt.Errorf("app %q: %w", app, ErrAppPurging)
 	}
 	return fn(&AppTx{store: s, app: app, meta: meta})
@@ -358,9 +352,6 @@ func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func
 	if err := validate.AppName(app); err != nil {
 		return err
 	}
-	if err := s.VerifyAndBackfillSubIDStarts(); err != nil {
-		return err
-	}
 	for {
 		_, created, err := s.ensureApp(app, uidOffsetFn)
 		if err != nil {
@@ -380,7 +371,7 @@ func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func
 			}
 			return err
 		}
-		if meta.EffectiveStatus() == StatusPurging {
+		if meta.Status == StatusPurging {
 			_ = lock.unlock()
 			return fmt.Errorf("app %q: %w", app, ErrAppPurging)
 		}
@@ -391,8 +382,8 @@ func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func
 
 func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool, error) {
 	if meta, err := s.LoadMeta(app); err == nil {
-		if meta.UIDOffset < 1 || s.uidMapHasApp(app, meta.UIDOffset) {
-			return meta, false, nil
+		if s.uidMapHasApp(app, meta.UIDOffset) {
+			return meta, false, s.VerifySubIDStarts()
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, false, err
@@ -404,10 +395,17 @@ func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool
 	}
 	defer func() { _ = lock.unlock() }()
 
+	allocSt, err := s.loadAllocStateLocked()
+	if err != nil {
+		return nil, false, err
+	}
+	if err := s.verifySubIDStarts(allocSt.SubUIDStart, allocSt.SubGIDStart); err != nil {
+		return nil, false, err
+	}
 	// Re-check under the global lock in case a concurrent deploy allocated it first,
 	// or a prior allocation wrote meta.toml before failing to write uidmap.json.
 	if meta, err := s.LoadMeta(app); err == nil {
-		if meta.UIDOffset >= 1 && !s.uidMapHasApp(app, meta.UIDOffset) {
+		if !s.uidMapHasApp(app, meta.UIDOffset) {
 			if err := s.bumpAndWriteUIDMapLocked(); err != nil {
 				return nil, false, err
 			}
@@ -417,10 +415,6 @@ func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool
 		return nil, false, err
 	}
 
-	allocSt, err := s.loadAllocStateLocked()
-	if err != nil {
-		return nil, false, err
-	}
 	nextID, portA, portB, nextAllocSt, err := s.allocateIDAndPortsLocked(allocSt)
 	if err != nil {
 		return nil, false, err
@@ -590,6 +584,9 @@ func (s *Store) LoadMeta(app string) (*Meta, error) {
 	if m.UIDOffset < 1 {
 		return nil, fmt.Errorf("corrupt meta.toml for %q: invalid uid_offset %d (must be >= 1)", app, m.UIDOffset)
 	}
+	if !slices.Contains(AllStatuses(), m.Status) {
+		return nil, fmt.Errorf("corrupt meta.toml for %q: invalid status %q", app, m.Status)
+	}
 	if m.VolumeOwners == nil {
 		m.VolumeOwners = map[string]string{}
 	}
@@ -605,6 +602,9 @@ func (s *Store) LoadMeta(app string) (*Meta, error) {
 func (s *Store) saveMetaUnlocked(m *Meta) error {
 	if err := validate.AppName(m.App); err != nil {
 		return err
+	}
+	if !slices.Contains(AllStatuses(), m.Status) {
+		return fmt.Errorf("cannot save meta.toml for %q: invalid status %q", m.App, m.Status)
 	}
 	m.UpdatedAt = time.Now().UTC()
 	var buf bytes.Buffer
@@ -766,8 +766,8 @@ func (s *Store) FinalizePurge(app string) error {
 		}
 		return err
 	}
-	if meta.EffectiveStatus() != StatusPurging {
-		return fmt.Errorf("%w: cannot finalize purge for %q: status is %q", ErrNotPurging, app, meta.EffectiveStatus())
+	if meta.Status != StatusPurging {
+		return fmt.Errorf("%w: cannot finalize purge for %q: status is %q", ErrNotPurging, app, meta.Status)
 	}
 	return s.finalizePurgingAppLocked(app)
 }
@@ -847,8 +847,8 @@ func (s *Store) FinalizeOrRecoverPurge(app string) (bool, error) {
 
 	meta, err := s.LoadMeta(app)
 	if err == nil {
-		if meta.EffectiveStatus() != StatusPurging {
-			return false, fmt.Errorf("%w: cannot finalize purge for %q: status is %q", ErrNotPurging, app, meta.EffectiveStatus())
+		if meta.Status != StatusPurging {
+			return false, fmt.Errorf("%w: cannot finalize purge for %q: status is %q", ErrNotPurging, app, meta.Status)
 		}
 		if err := s.finalizePurgingAppLocked(app); err != nil {
 			return false, err

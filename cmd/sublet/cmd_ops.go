@@ -30,7 +30,7 @@ type statusCmd struct {
 }
 
 func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
-	store, err := state.Open(cmd.Dir)
+	store, err := c.openStore(cmd.Dir)
 	if err != nil {
 		return err
 	}
@@ -61,10 +61,10 @@ func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
 		liveStr := formatLiveStatus(live, a.App)
 		if hasAnyEgress {
 			fmt.Fprintf(c.stdout, "%-20s %-6d %-11s %-24s %-8s %-10d %-18s %s\n",
-				a.App, a.ID, a.EffectiveStatus(), liveStr, a.ActiveSlot, a.ActivePort(), cmp.Or(egressByApp[a.App], "-"), cmp.Or(a.ActiveImage, "-"))
+				a.App, a.ID, a.Status, liveStr, a.ActiveSlot, a.ActivePort(), cmp.Or(egressByApp[a.App], "-"), cmp.Or(a.ActiveImage, "-"))
 		} else {
 			fmt.Fprintf(c.stdout, "%-20s %-6d %-11s %-24s %-8s %-10d %s\n",
-				a.App, a.ID, a.EffectiveStatus(), liveStr, a.ActiveSlot, a.ActivePort(), cmp.Or(a.ActiveImage, "-"))
+				a.App, a.ID, a.Status, liveStr, a.ActiveSlot, a.ActivePort(), cmp.Or(a.ActiveImage, "-"))
 		}
 	}
 	return nil
@@ -218,7 +218,7 @@ func (cmd *logsCmd) Execute(_ context.Context, c *cli) error {
 
 	logName := cmd.Service
 	if logName == "" {
-		store, err := state.Open(cmd.Dir)
+		store, err := c.openStore(cmd.Dir)
 		if err != nil {
 			return err
 		}
@@ -227,7 +227,7 @@ func (cmd *logsCmd) Execute(_ context.Context, c *cli) error {
 		if err != nil {
 			return err
 		}
-		logName = "web-" + string(cmp.Or(meta.ActiveSlot, state.SlotBlue))
+		logName = "web-" + string(meta.ActiveSlot)
 	}
 
 	if cmd.Lines == 0 {

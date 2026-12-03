@@ -55,6 +55,9 @@ func (s *Store) ClaimDomains(app string, candidateDomains []string) (string, err
 	if err != nil {
 		return "", err
 	}
+	if err := s.verifySubIDStarts(st.SubUIDStart, st.SubGIDStart); err != nil {
+		return "", err
+	}
 
 	repaired, conflictErr := s.checkAndReconcileConflictsLocked(&st, app, normalized, true)
 	if conflictErr != nil {
@@ -219,7 +222,10 @@ func (s *Store) ClearAppDomains(app string) error {
 
 // CommittedDomains returns a copy of the current committed domain -> app map from .alloc.state.
 func (s *Store) CommittedDomains() (map[string]string, error) {
-	st, err := s.loadAllocStateLocked()
+	st, err := s.readAllocState()
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]string{}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +234,10 @@ func (s *Store) CommittedDomains() (map[string]string, error) {
 
 // PendingClaims returns a read-only copy of the current in-flight pending domain claims from .alloc.state.
 func (s *Store) PendingClaims() (map[string]DomainClaim, error) {
-	st, err := s.loadAllocStateLocked()
+	st, err := s.readAllocState()
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]DomainClaim{}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -420,7 +429,7 @@ func (s *Store) syncAppDomainsFromDiskLocked(st *allocState, targetApp string, c
 	}
 
 	// Undeployed, missing, or purging app: fail closed while a route file still exists.
-	if metaErr != nil || meta.EffectiveStatus() == StatusUndeployed || meta.EffectiveStatus() == StatusPurging {
+	if metaErr != nil || meta.Status == StatusUndeployed || meta.Status == StatusPurging {
 		if routeExists {
 			return nil, false, true, nil
 		}

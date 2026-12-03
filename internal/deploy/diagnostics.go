@@ -375,8 +375,8 @@ func (e *Engine) volumeOwnerHint(p *deployPlan) string {
 	if len(p.m.Web.ParsedVolumes) == 0 || e.Store == nil {
 		return ""
 	}
-	subUIDStart, subGIDStart, ok := e.lookupRuntimeSubIDStarts()
-	if !ok {
+	subUIDStart, subGIDStart, err := e.Store.AllocSubIDStarts()
+	if err != nil {
 		return ""
 	}
 	wantUID, uok := subid.HostID(subUIDStart, p.meta.UIDOffset, p.req.ImageUID)
@@ -408,18 +408,6 @@ func (e *Engine) volumeOwnerHint(p *deployPlan) string {
 		}
 	}
 	return strings.Join(hints, "; ")
-}
-
-func (e *Engine) lookupRuntimeSubIDStarts() (uidStart, gidStart int, ok bool) {
-	if e.Store != nil {
-		if u, g, recorded, err := e.Store.AllocSubIDStarts(); err == nil && recorded {
-			return u, g, true
-		}
-		if e.Store.SubIDProvider != nil {
-			return e.Store.SubIDProvider()
-		}
-	}
-	return 0, 0, false
 }
 
 func defaultStatOwner(path string) (uid, gid uint32, ok bool) {

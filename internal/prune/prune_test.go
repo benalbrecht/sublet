@@ -13,6 +13,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/state/statetest"
 )
 
 type fakePruneRunner struct {
@@ -115,7 +116,7 @@ func TestPruneBuilderKeepsLatestPerAppAndSweepsStaleStages(t *testing.T) {
 }
 
 func TestPruneRuntimeKeepsRollbackTagsGraceWindowAndPrunesOrphanedSecrets(t *testing.T) {
-	store, err := state.Open(t.TempDir())
+	store, err := statetest.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +377,7 @@ func TestPruneBuilderImagePruneRetryUsesFreshClock(t *testing.T) {
 
 func TestPruneRuntimeFailsClosedOnCorruptKeepSet(t *testing.T) {
 	baseDir := t.TempDir()
-	store, err := state.Open(baseDir)
+	store, err := statetest.Open(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,7 +442,7 @@ func TestPruneRuntimeFailsClosedOnCorruptKeepSet(t *testing.T) {
 }
 
 func TestPruneRuntimeSkipsPurgingApps(t *testing.T) {
-	store, err := state.Open(t.TempDir())
+	store, err := statetest.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -483,7 +484,7 @@ func TestPruneRuntimeSkipsPurgingApps(t *testing.T) {
 
 func TestPruneRuntimeFailsClosedOnMissingReleaseSnapshot(t *testing.T) {
 	baseDir := t.TempDir()
-	store, err := state.Open(baseDir)
+	store, err := statetest.Open(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -552,7 +553,7 @@ func TestPruneRuntimeFailsClosedOnMissingReleaseSnapshot(t *testing.T) {
 func TestPruneRuntimeProtectsActiveReleaseDeployedSecrets(t *testing.T) {
 	baseDir := t.TempDir()
 	homeDir := t.TempDir()
-	store, err := state.Open(baseDir)
+	store, err := statetest.Open(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -617,7 +618,7 @@ func TestPruneRuntimeProtectsActiveReleaseDeployedSecrets(t *testing.T) {
 
 func TestPruneRuntimeProtectsPurgingAppImages(t *testing.T) {
 	baseDir := t.TempDir()
-	store, err := state.Open(baseDir)
+	store, err := statetest.Open(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -657,7 +658,7 @@ func TestPruneRuntimeProtectsPurgingAppImages(t *testing.T) {
 
 func TestPruneRuntimeFailsClosedOnUnreadablePurgingRelease(t *testing.T) {
 	baseDir := t.TempDir()
-	store, err := state.Open(baseDir)
+	store, err := statetest.Open(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -709,7 +710,7 @@ func TestPruneRuntimeFailsClosedOnUnreadablePurgingRelease(t *testing.T) {
 
 func TestPruneRuntimeDurabilityGateTwoAppsAndRebootOutcomes(t *testing.T) {
 	baseDir := t.TempDir()
-	store, err := state.Open(baseDir)
+	store, err := statetest.Open(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -24,6 +24,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/state/statetest"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 )
 
@@ -93,9 +94,10 @@ func newTestCLI(t *testing.T) (*cli, string, *backendtest.Runner, *bytes.Buffer,
 	runner.BindSystemd(b.Systemd())
 
 	c := &cli{
-		stdin:  strings.NewReader(""),
-		stdout: &stdout,
-		stderr: &stderr,
+		openStore: statetest.Open,
+		stdin:     strings.NewReader(""),
+		stdout:    &stdout,
+		stderr:    &stderr,
 		getenv: func(k string) string {
 			if k == "SUBLET_DIR" {
 				return baseDir
@@ -188,7 +190,7 @@ func TestSecretLifecycleAndRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stCheck, err := state.Open(baseDir)
+	stCheck, err := statetest.Open(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
