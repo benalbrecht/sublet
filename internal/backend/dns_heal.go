@@ -316,8 +316,17 @@ func (r *Rootless) HealNetworkDNS(ctx context.Context) error {
 		return err
 	}
 
-	for _, pid := range snap.orphanedPids {
-		terminateProc(ops, pid)
+	if len(snap.orphanedPids) > 0 {
+		liveNS, hasLive := snap.liveNS, snap.hasLiveNetNS
+		if !hasLive {
+			liveNS, hasLive = resolveLiveRootlessNetNS(ops)
+		}
+		for _, pid := range snap.orphanedPids {
+			if hasLive && pidInNetNS(ops, pid, liveNS) {
+				continue
+			}
+			terminateProc(ops, pid)
+		}
 	}
 	if snap.hasLiveNetNS && len(snap.liveNetnsPids) > 1 && snap.hasPIDFile && slices.Contains(snap.liveNetnsPids, snap.pidFromFile) {
 		for _, pid := range snap.liveNetnsPids {
@@ -564,6 +573,54 @@ func terminateProc(ops dnsHealOps, pid int) {
 	_ = ops.signalProc(pid, syscall.SIGKILL)
 }
 
+func pidInNetNS(ops dnsHealOps, pid int, want netnsID) bool {
+	if pid <= 0 {
+		return false
+	}
+	nsPath := filepath.Join(ops.procRoot, strconv.Itoa(pid), "ns", "net")
+	ns, err := ops.statNetNS(nsPath)
+	return err == nil && ns.sameNS(want)
+}
+
+func readAardvarkPID(root *os.Root) (int, bool) {
+	raw, err := root.ReadFile("aardvark.pid")
+	if err != nil {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
+func cleanAardvarkDirWithoutLiveNetNS(root *os.Root, aardvarkDir string, ops dnsHealOps) error {
+	// Snapshot candidate filenames BEFORE re-checking rootless-netns so a concurrent
+	// container start that mounts rootless-netns and writes new per-network files or
+	// aardvark.pid never has its files wiped.
+	entries, err := os.ReadDir(aardvarkDir)
+	if err != nil {
+		return err
+	}
+	var names []string
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		names = append(names, ent.Name())
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	if _, hasLive := resolveLiveRootlessNetNS(ops); hasLive {
+		return nil
+	}
+	for _, name := range names {
+		_ = root.Remove(name)
+	}
+	return nil
+}
+
 func cleanAardvarkDir(ctx context.Context, aardvarkDir string, snap dnsSnapshot, ops dnsHealOps) error {
 	root, err := os.OpenRoot(aardvarkDir)
 	if err != nil {
@@ -578,17 +635,7 @@ func cleanAardvarkDir(ctx context.Context, aardvarkDir string, snap dnsSnapshot,
 		// No live rootless-netns active: clear aardvark.pid and stale network files so the
 		// next fresh rootless-netns starts cleanly (any pinned older aardvark-dns keeps its
 		// in-memory config because it only reloads on SIGHUP).
-		entries, err := os.ReadDir(aardvarkDir)
-		if err != nil {
-			return err
-		}
-		for _, ent := range entries {
-			if ent.IsDir() {
-				continue
-			}
-			_ = root.Remove(ent.Name())
-		}
-		return nil
+		return cleanAardvarkDirWithoutLiveNetNS(root, aardvarkDir, ops)
 	}
 
 	// If a healthy aardvark-dns already matches aardvark.pid inside liveNS, take the
@@ -598,6 +645,12 @@ func cleanAardvarkDir(ctx context.Context, aardvarkDir string, snap dnsSnapshot,
 	}
 
 	if snap.hasPIDFile {
+		// Re-read aardvark.pid and verify directly against liveNS before unlinking so a
+		// freshly spawned aardvark-dns that wrote aardvark.pid concurrently is never
+		// unlinked (which would cause netavark to spawn a duplicate aardvark-dns).
+		if curPID, ok := readAardvarkPID(root); ok && pidInNetNS(ops, curPID, snap.liveNS) {
+			return nil
+		}
 		if err := root.Remove("aardvark.pid"); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
