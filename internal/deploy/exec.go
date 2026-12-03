@@ -51,13 +51,20 @@ func (e *Engine) ExecCommand(app, svc string, interactive bool, cmdArgs []string
 	return e.Backend.ExecContainerCmd(unitBase, interactive, cmdArgs), nil
 }
 
+// RunOptions configures one-off `sublet run` execution.
+type RunOptions struct {
+	Interactive bool
+	Entrypoint  manifest.Entrypoint
+}
+
 // RunCommand builds an isolated one-off container command in the app's exact
 // 65k UID slice, network, env, versioned secrets, and volumes.
-func (e *Engine) RunCommand(app string, interactive bool, cmdArgs []string) (backend.Cmd, error) {
+// Image ENTRYPOINT is preserved by default unless opts.Entrypoint is explicitly set.
+func (e *Engine) RunCommand(app string, opts RunOptions, cmdArgs []string) (backend.Cmd, error) {
 	if err := validate.AppName(app); err != nil {
 		return backend.Cmd{}, err
 	}
-	if len(cmdArgs) == 0 {
+	if len(cmdArgs) == 0 && (!opts.Entrypoint.IsSet() || opts.Entrypoint.IsCleared()) {
 		return backend.Cmd{}, fmt.Errorf("run requires a command after --")
 	}
 	meta, err := e.Store.LoadMeta(app)
@@ -92,6 +99,8 @@ func (e *Engine) RunCommand(app string, interactive bool, cmdArgs []string) (bac
 	}
 	return e.Backend.OneOffRunCmd(backend.OneOffRunSpec{
 		App:            m.App,
+		EntrypointSet:  opts.Entrypoint.IsSet(),
+		Entrypoint:     opts.Entrypoint.Args(),
 		MultiContainer: m.IsMultiContainer() || hasDeployedNet,
 		UIDOffset:      meta.UIDOffset,
 		Image:          meta.ActiveImage,
@@ -99,6 +108,6 @@ func (e *Engine) RunCommand(app string, interactive bool, cmdArgs []string) (bac
 		Env:            m.Env,
 		Secrets:        meta.ActiveSecrets,
 		Volumes:        vols,
-		Interactive:    interactive,
+		Interactive:    opts.Interactive,
 	}), nil
 }

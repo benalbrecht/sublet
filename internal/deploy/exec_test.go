@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/state"
 )
 
@@ -66,7 +67,7 @@ image = "docker.io/library/redis:7-alpine"
 		t.Fatalf("ExecCommand addon = %q", got)
 	}
 
-	runCmd, err := eng.RunCommand("opsapp", true, []string{"npm", "run", "seed"})
+	runCmd, err := eng.RunCommand("opsapp", RunOptions{Interactive: true}, []string{"npm", "run", "seed"})
 	if err != nil {
 		t.Fatalf("RunCommand: %v", err)
 	}
@@ -85,11 +86,32 @@ image = "docker.io/library/redis:7-alpine"
 			t.Errorf("RunCommand missing %q:\n%s", needle, joined)
 		}
 	}
+	if strings.Contains(joined, "--entrypoint") {
+		t.Errorf("default RunCommand must preserve image ENTRYPOINT (no --entrypoint):\n%s", joined)
+	}
 	if strings.Contains(joined, "production") {
 		t.Errorf("DescribeCmd leaked raw [env] value:\n%s", joined)
 	}
 	if !strings.Contains(strings.Join(runCmd.Args, " "), "-e NODE_ENV=production") {
 		t.Errorf("raw RunCommand args missing NODE_ENV=production: %v", runCmd.Args)
+	}
+
+	// Explicit --entrypoint "" clears image ENTRYPOINT; explicit --entrypoint /bin/sh overrides it.
+	clearEP, _ := manifest.ParseEntrypointString("")
+	clearedCmd, err := eng.RunCommand("opsapp", RunOptions{Entrypoint: clearEP}, []string{"sh", "-c", "id"})
+	if err != nil {
+		t.Fatalf("RunCommand clear entrypoint: %v", err)
+	}
+	if !strings.Contains(DescribeCmd(clearedCmd), "--entrypoint  ") {
+		t.Errorf("expected --entrypoint \"\" in cleared RunCommand: %q", DescribeCmd(clearedCmd))
+	}
+	overrideEP, _ := manifest.ParseEntrypointString("/bin/sh")
+	overrideCmd, err := eng.RunCommand("opsapp", RunOptions{Entrypoint: overrideEP}, nil)
+	if err != nil {
+		t.Fatalf("RunCommand override entrypoint without extra cmd: %v", err)
+	}
+	if !strings.Contains(DescribeCmd(overrideCmd), "--entrypoint /bin/sh") {
+		t.Errorf("expected --entrypoint /bin/sh in override RunCommand: %q", DescribeCmd(overrideCmd))
 	}
 
 	// Error cases for ExecCommand and RunCommand.
@@ -102,10 +124,10 @@ image = "docker.io/library/redis:7-alpine"
 	if _, err := eng.ExecCommand("opsapp", "bogus", false, []string{"sh"}); err == nil {
 		t.Error("expected invalid service error")
 	}
-	if _, err := eng.RunCommand("opsapp", false, nil); err == nil {
+	if _, err := eng.RunCommand("opsapp", RunOptions{}, nil); err == nil {
 		t.Error("expected RunCommand empty cmd error")
 	}
-	if _, err := eng.RunCommand("missing", false, []string{"sh"}); err == nil {
+	if _, err := eng.RunCommand("missing", RunOptions{}, []string{"sh"}); err == nil {
 		t.Error("expected RunCommand missing app error")
 	}
 }

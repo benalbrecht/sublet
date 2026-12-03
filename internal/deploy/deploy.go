@@ -150,6 +150,7 @@ type deployPlan struct {
 	candidateOOMBaseline    uint64            // cgroup memory.events oom_kill baseline captured before starting candidate
 	warnStage               string
 	warnErrs                []error
+	warnings                []string
 }
 
 func (p *deployPlan) willRejoinDisplacedWeb() bool {
@@ -410,6 +411,7 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 		ActivePort: plan.targetPort,
 		ReleaseID:  plan.meta.ActiveReleaseID,
 		Strategy:   plan.strat,
+		Warnings:   plan.warnings,
 	}
 	if warnErr != nil {
 		ev.Result = "warn"
@@ -845,7 +847,17 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 		e.cleanupBlueGreenCandidate(ctx, p, "")
 		return "volumes", err
 	}
-	if !p.req.SkipReleaseHook && !p.m.Deploy.Release.IsZero() {
+	if !p.req.SkipReleaseHook && hasReleaseHook(p.m) {
+		if len(p.m.EffectiveReleaseVolumes()) > 0 {
+			warn := "deploy.release ran under strategy=blue-green with mounted volumes; future live deploys will run it alongside the serving slot — ensure migrations are expand-and-contract or use strategy=recreate"
+			if p.prior == priorRunning {
+				warn = "deploy.release ran under strategy=blue-green with mounted volumes while the previous slot was live; ensure migrations are expand-and-contract or use strategy=recreate"
+			}
+			p.warnings = append(p.warnings, warn)
+			if e.Logger != nil {
+				e.Logger.Warn("deploy.release running under blue-green with mounted volumes", "app", p.m.App, "prior_running", p.prior == priorRunning)
+			}
+		}
 		relStart := time.Now()
 		if err := e.runReleaseHook(ctx, p.m, p.meta, p.req.Image, p.volDir, p.egressSpec != nil); err != nil {
 			ev.ReleaseHookMS = time.Since(relStart).Milliseconds()
@@ -915,7 +927,7 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 
 	// Run deploy.release inside the exclusive recreate window BEFORE mutating the
 	// live web unit file on disk so a failing release hook never touches it.
-	if !p.req.SkipReleaseHook && !p.m.Deploy.Release.IsZero() {
+	if !p.req.SkipReleaseHook && hasReleaseHook(p.m) {
 		p.releaseHookRan = true
 		relStart := time.Now()
 		if err := e.runReleaseHook(ctx, p.m, p.meta, p.req.Image, p.volDir, p.egressSpec != nil); err != nil {
@@ -1607,6 +1619,10 @@ func (e *Engine) loadEgressSpec(app string) (*egress.AppSidecarSpec, error) {
 	return cfg.SpecForApp(app), nil
 }
 
+func hasReleaseHook(m *manifest.Manifest) bool {
+	return !m.Deploy.Release.IsZero() || (m.Deploy.ReleaseEntrypoint.IsSet() && !m.Deploy.ReleaseEntrypoint.IsCleared())
+}
+
 func (e *Engine) runReleaseHook(ctx context.Context, m *manifest.Manifest, meta *state.Meta, image, volDir string, hasEgress bool) error {
 	timeout := m.DeployTimeoutDuration()
 	hookCtx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("deploy.release timed out after %s", timeout))
@@ -1616,33 +1632,40 @@ func (e *Engine) runReleaseHook(ctx context.Context, m *manifest.Manifest, meta 
 	_, _ = rand.Read(nonce[:])
 	ctrName := fmt.Sprintf("app_%s_release_%s", m.App, hex.EncodeToString(nonce[:]))
 
-	vols := make([]backend.VolumeBind, 0, len(m.Web.ParsedVolumes))
-	for _, v := range m.Web.ParsedVolumes {
+	// Always ensure the one-off release container is removed under context.WithoutCancel
+	// on exit, failure, timeout, or caller cancellation.
+	defer func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cleanCancel()
+		_, _ = e.Runner.Run(cleanCtx, e.Backend.ForceRemoveContainerCmd(ctrName))
+	}()
+
+	releaseVols := m.EffectiveReleaseVolumes()
+	vols := make([]backend.VolumeBind, 0, len(releaseVols))
+	for _, v := range releaseVols {
 		vols = append(vols, backend.VolumeBind{
 			HostPath:      filepath.Join(volDir, v.Name),
 			ContainerPath: v.Target,
 		})
 	}
 	cmd := e.Backend.OneOffRunCmd(backend.OneOffRunSpec{
-		App:             m.App,
-		ContainerName:   ctrName,
-		SystemdUnit:     ctrName,
-		ClearEntrypoint: true,
-		MultiContainer:  m.IsMultiContainer() || hasEgress,
-		UIDOffset:       meta.UIDOffset,
-		Image:           image,
-		CmdArgs:         m.Deploy.Release.ExecArgv(),
-		Env:             m.Env,
-		Secrets:         meta.ActiveSecrets,
-		Volumes:         vols,
-		MemLimit:        m.Resources.Memory,
-		CPUQuota:        m.Resources.CPU,
+		App:            m.App,
+		ContainerName:  ctrName,
+		SystemdUnit:    ctrName,
+		EntrypointSet:  m.Deploy.ReleaseEntrypoint.IsSet(),
+		Entrypoint:     m.Deploy.ReleaseEntrypoint.Args(),
+		MultiContainer: m.IsMultiContainer() || hasEgress,
+		UIDOffset:      meta.UIDOffset,
+		Image:          image,
+		CmdArgs:        m.Deploy.Release.Args(),
+		Env:            m.Env,
+		Secrets:        meta.ActiveSecrets,
+		Volumes:        vols,
+		MemLimit:       m.Resources.Memory,
+		CPUQuota:       m.Resources.CPU,
 	})
 	if _, err := e.Runner.Run(hookCtx, cmd); err != nil {
 		if hookCtx.Err() != nil {
-			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			defer cleanCancel()
-			_, _ = e.Runner.Run(cleanCtx, e.Backend.ForceRemoveContainerCmd(ctrName))
 			return fmt.Errorf("deploy.release failed: %w", context.Cause(hookCtx))
 		}
 		return fmt.Errorf("deploy.release failed: %w", err)

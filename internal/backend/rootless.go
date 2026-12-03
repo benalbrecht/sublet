@@ -3,6 +3,7 @@ package backend
 import (
 	"cmp"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -377,8 +378,16 @@ func (r *Rootless) OneOffRunCmd(spec OneOffRunSpec) Cmd {
 	if spec.ContainerName != "" {
 		podmanArgs = append(podmanArgs, "--name", spec.ContainerName)
 	}
-	if spec.ClearEntrypoint {
-		podmanArgs = append(podmanArgs, "--entrypoint", "")
+	if spec.EntrypointSet {
+		switch len(spec.Entrypoint) {
+		case 0:
+			podmanArgs = append(podmanArgs, "--entrypoint", "")
+		case 1:
+			podmanArgs = append(podmanArgs, "--entrypoint", spec.Entrypoint[0])
+		default:
+			epJSON, _ := json.Marshal(spec.Entrypoint)
+			podmanArgs = append(podmanArgs, "--entrypoint", string(epJSON))
+		}
 	}
 	if spec.Interactive {
 		podmanArgs = append(podmanArgs, "-it")

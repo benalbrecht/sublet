@@ -141,20 +141,21 @@ type VolumeBind struct {
 // OneOffRunSpec configures an isolated one-off container execution (used for both
 // `deploy.release` hooks and `sublet run` commands).
 type OneOffRunSpec struct {
-	App             string
-	ContainerName   string // optional --name <name>
-	SystemdUnit     string // when non-empty, wraps execution in a transient systemd-run unit
-	ClearEntrypoint bool   // passes --entrypoint "" so ENTRYPOINT images don't swallow `sh -c`
-	MultiContainer  bool
-	UIDOffset       int
-	Image           string
-	CmdArgs         []string
-	Env             map[string]string
-	Secrets         map[string]string // env key -> versioned podman secret name
-	Volumes         []VolumeBind
-	Interactive     bool
-	MemLimit        string
-	CPUQuota        string
+	App            string
+	ContainerName  string   // optional --name <name>
+	SystemdUnit    string   // when non-empty, wraps execution in a transient systemd-run unit
+	EntrypointSet  bool     // when true, emits --entrypoint (empty Entrypoint slice clears via "")
+	Entrypoint     []string // optional ENTRYPOINT override (multi-arg encoded as JSON array)
+	MultiContainer bool
+	UIDOffset      int
+	Image          string
+	CmdArgs        []string
+	Env            map[string]string
+	Secrets        map[string]string // env key -> versioned podman secret name
+	Volumes        []VolumeBind
+	Interactive    bool
+	MemLimit       string
+	CPUQuota       string
 }
 
 // NetNSStatus describes the current state of rootless Podman's shared network namespace.

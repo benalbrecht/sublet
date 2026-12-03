@@ -65,7 +65,7 @@ type manifestOpts struct {
 	WithO11y        bool
 	WithAddonImg    string // non-empty adds [addons.cache] running `/app addon`
 	FailHealth      bool
-	ReleaseHook     string // "", "/app release-ok", "/app release-fail"
+	ReleaseHook     string // "", "release-ok", "release-fail"
 	DeployTimeout   string // overrides default deploy_timeout ("20s" or "3s" when FailHealth)
 	ResourcesMemory string // non-empty renders [resources] memory = ...
 	BootDelay       string // non-empty sets BOOT_DELAY env var
@@ -132,10 +132,10 @@ func renderManifest(o manifestOpts) string {
 		fmt.Fprintf(&b, "volumes = [\"data:/data\"]\n")
 	}
 	if o.WithWorker {
-		fmt.Fprintf(&b, "\n[workers.bg]\ncommand = [\"/app\", \"worker\"]\n")
+		fmt.Fprintf(&b, "\n[workers.bg]\ncommand = [\"worker\"]\n")
 	}
 	if o.WithCron {
-		fmt.Fprintf(&b, "\n[cron.tick]\non_calendar = \"daily\"\ncommand = [\"/app\", \"release-ok\"]\n")
+		fmt.Fprintf(&b, "\n[cron.tick]\nschedule = \"0 0 * * *\"\ncommand = [\"release-ok\"]\n")
 	}
 	if o.WithAddonImg != "" {
 		fmt.Fprintf(&b, "\n[addons.cache]\nimage = %q\ncommand = \"addon\"\n", o.WithAddonImg)
@@ -527,7 +527,7 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 
 	rel := ""
 	if fault == "release" {
-		rel = "/app release-fail"
+		rel = "release-fail"
 	}
 	addonImg := ""
 	if withAddon {
@@ -1494,9 +1494,9 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 	ver := fmt.Sprintf("v%d", seq)
 	rel := ""
 	if fault == "release" {
-		rel = "/app release-fail"
+		rel = "release-fail"
 	} else if rng.IntN(4) == 0 {
-		rel = "/app release-ok"
+		rel = "release-ok"
 	}
 	withVol := app == "soak-a" || rng.IntN(2) == 0
 	withWorker := rng.IntN(3) == 0

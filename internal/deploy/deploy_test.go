@@ -843,7 +843,7 @@ func TestReleaseHookEntrypointOverrideAndTimeoutCleanup(t *testing.T) {
 		return fr.Run(ctx, cmd)
 	})
 
-	m := []byte("app = \"hookto\"\ndomains = [\"hookto.example.com\"]\n[deploy]\nrelease = \"sleep 999\"\ndeploy_timeout = \"30ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	m := []byte("app = \"hookto\"\ndomains = [\"hookto.example.com\"]\n[deploy]\nrelease = \"sleep 999\"\nrelease_entrypoint = \"\"\ndeploy_timeout = \"30ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
 	_, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-hookto:v1", LocalImage: true})
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected deploy.release timeout error, got: %v", err)
@@ -1122,14 +1122,14 @@ alias      = "auth.example.com"
 port       = 443
 allow_apps = ["client", "keycloak"]
 `)
-	runCmd, err := eng.RunCommand("keycloak", false, []string{"echo", "hi"})
+	runCmd, err := eng.RunCommand("keycloak", RunOptions{}, []string{"echo", "hi"})
 	if err != nil {
 		t.Fatalf("RunCommand(keycloak): %v", err)
 	}
 	if slices.Contains(runCmd.Args, "app_keycloak_net") {
 		t.Fatalf("RunCommand used undeployed egress network from live egress.toml: %v", runCmd.Args)
 	}
-	clRunCmd, err := eng.RunCommand("client", false, []string{"echo", "hi"})
+	clRunCmd, err := eng.RunCommand("client", RunOptions{}, []string{"echo", "hi"})
 	if err != nil {
 		t.Fatalf("RunCommand(client): %v", err)
 	}
@@ -2046,5 +2046,113 @@ healthcheck = "/healthz"
 		!strings.Contains(rbUnknownActive.Warnings[0], "unknown") ||
 		strings.Contains(rbUnknownActive.Warnings[0], "staged keys applied") {
 		t.Fatalf("expected unknown-active-release warning without false staged-keys claim, got %v", rbUnknownActive.Warnings)
+	}
+}
+
+func TestReleaseHookBlueGreenVolumeWarningAndVolumeOverride(t *testing.T) {
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	var hookArgs []string
+	var rmCtrs []string
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, _, _ := newTestEngine(t, fr, rt)
+	eng.Runner = runnerFunc(func(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
+		if cmd.Name == "systemd-run" && slices.Contains(cmd.Args, "podman") && slices.Contains(cmd.Args, "run") {
+			hookArgs = slices.Clone(cmd.Args)
+		}
+		if cmd.Name == "podman" && len(cmd.Args) >= 3 && cmd.Args[0] == "rm" && cmd.Args[1] == "-f" {
+			rmCtrs = append(rmCtrs, cmd.Args[len(cmd.Args)-1])
+		}
+		return fr.Run(ctx, cmd)
+	})
+
+	// 1. Blue-green with deploy.release and mounted web.volumes emits a concise warning and cleans up container on exit.
+	res, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: []byte(`
+app = "bgrel"
+domains = ["bgrel.example.com"]
+[deploy]
+strategy = "blue-green"
+release = "migrate"
+[web]
+port = 3000
+healthcheck = "/healthz"
+volumes = ["data:/data"]
+`),
+		Image:      "localhost/sublet-bgrel:v1",
+		LocalImage: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy bgrel v1: %v", err)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "blue-green") || !strings.Contains(res.Warnings[0], "mounted volumes") || strings.Contains(res.Warnings[0], "while the previous slot was live") {
+		t.Fatalf("expected first-deploy blue-green volume warning without live-slot claim, got: %v", res.Warnings)
+	}
+	if !slices.ContainsFunc(rmCtrs, func(s string) bool { return strings.HasPrefix(s, "app_bgrel_release_") }) {
+		t.Fatalf("expected release container force-removed on normal exit, got %v", rmCtrs)
+	}
+	if !strings.Contains(strings.Join(hookArgs, " "), "/volumes/data:/data") {
+		t.Fatalf("expected default web volume mounted on release hook, got: %v", hookArgs)
+	}
+	if strings.Contains(strings.Join(hookArgs, " "), "--entrypoint") {
+		t.Fatalf("expected release hook to preserve image ENTRYPOINT by default, got: %v", hookArgs)
+	}
+
+	// 2. Explicit release_volumes = [] mounts zero volumes and emits no blue-green volume warning.
+	hookArgs = nil
+	resNoVol, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: []byte(`
+app = "bgrel"
+domains = ["bgrel.example.com"]
+[deploy]
+strategy = "blue-green"
+release = "migrate"
+release_volumes = []
+[web]
+port = 3000
+healthcheck = "/healthz"
+volumes = ["data:/data"]
+`),
+		Image:      "localhost/sublet-bgrel:v2",
+		LocalImage: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy bgrel v2: %v", err)
+	}
+	if len(resNoVol.Warnings) != 0 {
+		t.Fatalf("expected no warning when release_volumes=[], got %v", resNoVol.Warnings)
+	}
+	if strings.Contains(strings.Join(hookArgs, " "), "-v ") {
+		t.Fatalf("expected zero volume mounts with release_volumes=[], got %v", hookArgs)
+	}
+
+	// 3. Explicit release_volumes = ["mig:/mig"] overrides web.volumes.
+	hookArgs = nil
+	resOverride, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: []byte(`
+app = "bgrel"
+domains = ["bgrel.example.com"]
+[deploy]
+strategy = "blue-green"
+release = "migrate"
+release_volumes = ["mig:/mig"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+volumes = ["data:/data"]
+`),
+		Image:      "localhost/sublet-bgrel:v3",
+		LocalImage: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy bgrel v3: %v", err)
+	}
+	if len(resOverride.Warnings) != 1 || !strings.Contains(resOverride.Warnings[0], "while the previous slot was live") {
+		t.Fatalf("expected live-slot blue-green warning on redeploy with explicit release_volumes, got %v", resOverride.Warnings)
+	}
+	joinedOverride := strings.Join(hookArgs, " ")
+	if !strings.Contains(joinedOverride, "/volumes/mig:/mig") || strings.Contains(joinedOverride, "/volumes/data:/data") {
+		t.Fatalf("expected only mig:/mig mounted on release hook, got: %v", hookArgs)
 	}
 }

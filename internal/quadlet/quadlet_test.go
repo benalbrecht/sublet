@@ -84,11 +84,15 @@ command = "/app/server --port 8080"
 		"Network=pasta:--no-map-gw",
 		`Environment="GREETING=hello world 100%%"`,
 		`Environment="QUOTED=a\"b\\c"`,
-		`Entrypoint=["/bin/sh","-c","/app/server --port 8080"]`,
+		"Environment=PORT=8080",
+		"Exec=/app/server --port 8080",
 	} {
 		if !strings.Contains(soloWeb, needle) {
 			t.Errorf("single-container web unit missing %q:\n%s", needle, soloWeb)
 		}
+	}
+	if strings.Contains(soloWeb, "Entrypoint=") {
+		t.Errorf("command-only web unit must not emit Entrypoint=:\n%s", soloWeb)
 	}
 
 	// 2. Multi-container app renders network (with explicit NetworkName=), web, addon, worker, cron.
@@ -289,7 +293,7 @@ image = "docker.io/library/redis:7-alpine"
 
 func TestSystemdWriterRejectsTrailingBackslash(t *testing.T) {
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: "/home/sublet-runtime"})
-	m, err := manifest.Parse([]byte("app = \"ok\"\ndomains = [\"ok.example.com\"]\n[web]\nport = 3000\n[addons.redis]\nimage = \"docker.io/library/redis:7-alpine\"\ncommand = \"run \\\\\"\n"))
+	m, err := manifest.Parse([]byte("app = \"ok\"\ndomains = [\"ok.example.com\"]\n[web]\nport = 3000\n[cron.tick]\non_calendar = \"daily \\\\\"\ncommand = \"tick\"\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -659,11 +663,13 @@ func TestRenderAppAdversarialContainerPathAddonAndCron(t *testing.T) {
 		Domains: []string{"adv.example.com"},
 		Web:     manifest.WebConfig{Port: 3000, Healthcheck: "/"},
 		Addons: map[string]manifest.AddonConfig{
-			"cache": {Image: "redis:7", Command: `redis-server \`},
+			"cache": {Image: "redis:7", Command: manifest.Command{Argv: []string{"redis-server", `\`}}},
 		},
 	}
-	if _, err := RenderApp(RenderOptions{Manifest: badAddon, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPort: 18002}); err == nil {
-		t.Fatal("expected trailing backslash in addon command to be rejected")
+	// Note: formatQuadletExec quotes `\` as `"\\"` so it cannot inject an INI line continuation;
+	// verify backslash-only raw OnCalendar still rejects trailing backslash.
+	if _, err := RenderApp(RenderOptions{Manifest: badAddon, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPort: 18002}); err != nil {
+		t.Fatalf("expected quoted backslash arg in addon Exec= to render safely, got: %v", err)
 	}
 
 	badCron := &manifest.Manifest{
@@ -671,7 +677,7 @@ func TestRenderAppAdversarialContainerPathAddonAndCron(t *testing.T) {
 		Domains: []string{"adv.example.com"},
 		Web:     manifest.WebConfig{Port: 3000, Healthcheck: "/"},
 		Cron: map[string]manifest.CronConfig{
-			"job": {OnCalendar: "*-*-* 00:00:00\\", Command: manifest.Command{Shell: "echo ok"}},
+			"job": {OnCalendar: "*-*-* 00:00:00\\", Command: manifest.Command{Argv: []string{"echo", "ok"}}},
 		},
 	}
 	if _, err := RenderApp(RenderOptions{Manifest: badCron, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPort: 18002}); err == nil {
@@ -684,7 +690,7 @@ func TestRenderAppAdversarialContainerPathAddonAndCron(t *testing.T) {
 		Domains: []string{"adv.example.com"},
 		Web:     manifest.WebConfig{Port: 3000, Healthcheck: "/"},
 		Addons: map[string]manifest.AddonConfig{
-			"cache": {Image: "redis:7", Command: "redis-server --appendfilename %H.aof"},
+			"cache": {Image: "redis:7", Command: manifest.Command{Argv: []string{"redis-server", "--appendfilename", "%H.aof"}}},
 		},
 	}
 	units, err := RenderApp(RenderOptions{Manifest: pctAddon, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPort: 18002})
@@ -723,5 +729,105 @@ func TestRenderRejectsZeroUIDOffset(t *testing.T) {
 	meta := &state.Meta{App: "zero", ID: 1, UIDOffset: 0, ActiveSlot: state.SlotBlue}
 	if _, err := RenderApp(RenderOptions{Manifest: m, Meta: meta, Backend: b, Image: "localhost/sublet-zero:v1", Slot: state.SlotBlue, HostPort: 18002}); err == nil || !strings.Contains(err.Error(), "uid_offset") {
 		t.Fatalf("expected RenderApp to reject UIDOffset=0, got: %v", err)
+	}
+}
+
+func TestQuadletComposeEntrypointPortAndCronHooks(t *testing.T) {
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+	meta := &state.Meta{
+		App:           "comp",
+		ID:            1,
+		UIDOffset:     1,
+		PortA:         18002,
+		PortB:         18003,
+		ActiveSlot:    state.SlotBlue,
+		ActiveSecrets: map[string]string{},
+	}
+
+	m, err := manifest.Parse([]byte(`
+app = "comp"
+domains = ["comp.example.com"]
+[web]
+port = 4000
+entrypoint = ""
+command = ["/app", "serve"]
+[workers.bg]
+entrypoint = ["/app", "ep-worker"]
+command = "--fast"
+[cron.tick]
+schedule = "*/5 * * * *"
+command = "tick --once"
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	units, err := RenderApp(RenderOptions{
+		Manifest: m,
+		Meta:     meta,
+		Backend:  b,
+		Image:    "localhost/sublet-comp:v1",
+		Slot:     state.SlotBlue,
+		HostPort: 18002,
+	})
+	if err != nil {
+		t.Fatalf("RenderApp: %v", err)
+	}
+
+	web := units[WebUnitFile("comp", state.SlotBlue)]
+	if !strings.Contains(web, "\nEntrypoint=[]\n") || !strings.Contains(web, "\nExec=/app serve\n") {
+		t.Fatalf("web unit expected cleared Entrypoint=[] and Exec=:\n%s", web)
+	}
+	if !strings.Contains(web, "\nEnvironment=PORT=4000\n") {
+		t.Fatalf("web unit missing auto-injected PORT=4000:\n%s", web)
+	}
+
+	worker := units[WorkerUnitFile("comp", "bg")]
+	if !strings.Contains(worker, `Entrypoint=["/app","ep-worker"]`) || !strings.Contains(worker, "\nExec=--fast\n") {
+		t.Fatalf("worker unit expected Entrypoint= and Exec=:\n%s", worker)
+	}
+	if strings.Contains(worker, "Environment=PORT=") {
+		t.Fatalf("worker unit must not auto-inject PORT:\n%s", worker)
+	}
+
+	cron := units[CronUnitFile("comp", "tick")]
+	if strings.Contains(cron, "Entrypoint=") || !strings.Contains(cron, "\nExec=tick --once\n") {
+		t.Fatalf("cron unit expected Exec= only (no Entrypoint=):\n%s", cron)
+	}
+	for _, hook := range []string{
+		"ExecStartPre=-/usr/bin/sublet _rejoin-net --phase pre --app comp --exclude %n",
+		"ExecStartPre=-/usr/bin/sublet _heal-dns",
+		"ExecStartPost=-/usr/bin/sublet _rejoin-net --phase post --app comp --exclude %n",
+	} {
+		if !strings.Contains(cron, hook) {
+			t.Errorf("cron unit missing bridge DNS hook %q:\n%s", hook, cron)
+		}
+	}
+
+	// Explicit PORT in [env] overrides auto-injection.
+	mEnvPort, err := manifest.Parse([]byte("app = \"comp\"\ndomains = [\"comp.example.com\"]\n[env]\nPORT = \"9999\"\n[web]\nport = 4000\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	envUnits, err := RenderApp(RenderOptions{Manifest: mEnvPort, Meta: meta, Backend: b, Image: "localhost/sublet-comp:v1", Slot: state.SlotBlue, HostPort: 18002})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(envUnits[WebUnitFile("comp", state.SlotBlue)], "Environment=PORT=9999") || strings.Contains(envUnits[WebUnitFile("comp", state.SlotBlue)], "Environment=PORT=4000") {
+		t.Fatalf("explicit [env] PORT should suppress auto-injection:\n%s", envUnits[WebUnitFile("comp", state.SlotBlue)])
+	}
+
+	// Explicit PORT in ActiveSecrets suppresses Environment=PORT=.
+	secMeta := *meta
+	secMeta.ActiveSecrets = map[string]string{"PORT": "comp_PORT_1234567890abcdef"}
+	mNoEnv, err := manifest.Parse([]byte("app = \"comp\"\ndomains = [\"comp.example.com\"]\n[web]\nport = 4000\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secUnits, err := RenderApp(RenderOptions{Manifest: mNoEnv, Meta: &secMeta, Backend: b, Image: "localhost/sublet-comp:v1", Slot: state.SlotBlue, HostPort: 18002})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(secUnits[WebUnitFile("comp", state.SlotBlue)], "Environment=PORT=") {
+		t.Fatalf("secret PORT should suppress Environment=PORT= auto-injection:\n%s", secUnits[WebUnitFile("comp", state.SlotBlue)])
 	}
 }

@@ -97,7 +97,7 @@ command = "npm run worker"
 volumes = ["uploads:/app/uploads"]
 
 [cron.cleanup]
-on_calendar = "*-*-* 03:00:00"
+schedule = "0 3 * * *"               # 5-field cron (or systemd `on_calendar` escape hatch)
 command = "npm run cleanup"
 
 [addons.redis]
