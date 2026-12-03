@@ -21,7 +21,7 @@ const (
 	defaultMaxDiskPct         = 85
 	defaultHegelCases         = 3
 	defaultHegelSteps         = 10
-	defaultDrainTimeout       = 120 * time.Second
+	defaultDrainTimeout       = 240 * time.Second
 	minGoTimeout              = 45 * time.Minute
 	goTimeoutBuffer           = 30 * time.Minute
 	hardTimeoutBuffer         = 5 * time.Minute

@@ -162,7 +162,7 @@ systemd_args=(
 	--property="User=${soak_user}"
 	--property="WorkingDirectory=${soak_dir}"
 	--property="After=${after_units}"
-	--property="TimeoutStopSec=150s"
+	--property="TimeoutStopSec=270s"
 	--property="KillMode=mixed"
 	--setenv="PATH=${PATH}"
 	--setenv="SOAK_UNIT=${soak_unit}"

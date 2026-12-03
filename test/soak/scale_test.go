@@ -120,42 +120,46 @@ func runScaleRound(
 	verifyScaleAddons(ctx, env, round, addonApps, hasO11y)
 	env.checkCrossAppInvariants(ctx, round, apps)
 
-	// 2. Rolling wave 2: blue-green redeploy half the apps to v2 to verify zero stale routes under N-app load.
-	wave2Start := time.Now()
-	half := max(nApps/2, 1)
-	runBoundedPool(ctx, workers, half, func(i int) {
-		app := apps[i]
-		ver := fmt.Sprintf("r%d-scv2-%02d", round, i+1)
-		opts := manifestOpts{
-			App:          app,
-			Version:      ver,
-			Strategy:     "blue-green",
-			AutoRollback: true,
+	if !soakDrainRequested() {
+		// 2. Rolling wave 2: blue-green redeploy half the apps to v2 to verify zero stale routes under N-app load.
+		wave2Start := time.Now()
+		half := max(nApps/2, 1)
+		runBoundedPool(ctx, workers, half, func(i int) {
+			app := apps[i]
+			ver := fmt.Sprintf("r%d-scv2-%02d", round, i+1)
+			opts := manifestOpts{
+				App:          app,
+				Version:      ver,
+				Strategy:     "blue-green",
+				AutoRollback: true,
+			}
+			if addonApps[app] {
+				opts.WithAddonImg = env.fixtures.imageV1
+				opts.WithO11y = hasO11y
+			}
+			raw := renderManifest(opts)
+			env.metrics.OpsTotal.Add(1)
+			env.metrics.Deploys.Add(1)
+			if _, stderr, dErr := env.runAs(ctx, "sublet-runtime", raw,
+				env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV2, "--git-sha", ver); dErr != nil {
+				env.recordFailure(round, "scale_deploy_v2", "deploy v2 for %s failed: %v (%s)", app, dErr, stderr)
+			}
+		})
+		for i := range half {
+			expectedBody[apps[i]] = fmt.Sprintf("r%d-scv2-%02d:%s", round, i+1, secretHash(""))
 		}
-		if addonApps[app] {
-			opts.WithAddonImg = env.fixtures.imageV1
-			opts.WithO11y = hasO11y
-		}
-		raw := renderManifest(opts)
-		env.metrics.OpsTotal.Add(1)
-		env.metrics.Deploys.Add(1)
-		if _, stderr, dErr := env.runAs(ctx, "sublet-runtime", raw,
-			env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV2, "--git-sha", ver); dErr != nil {
-			env.recordFailure(round, "scale_deploy_v2", "deploy v2 for %s failed: %v (%s)", app, dErr, stderr)
-		}
-	})
-	for i := range half {
-		expectedBody[apps[i]] = fmt.Sprintf("r%d-scv2-%02d:%s", round, i+1, secretHash(""))
+		t.Logf("Scale round %d wave 2: blue-green redeployed %d apps to v2 in %s", round, half, time.Since(wave2Start).Round(time.Millisecond))
+		verifyAllScaleBodies(ctx, env, round, apps, expectedBody, 15*time.Second)
+		env.checkCrossAppInvariants(ctx, round, apps)
+
+		// 3. Measure `sublet status` latency with N live units + verify zero drift + sublet-stats RSS at peak load.
+		checkScaleStatusAndRSS(ctx, t, env, round, apps)
 	}
-	t.Logf("Scale round %d wave 2: blue-green redeployed %d apps to v2 in %s", round, half, time.Since(wave2Start).Round(time.Millisecond))
-	verifyAllScaleBodies(ctx, env, round, apps, expectedBody, 15*time.Second)
-	env.checkCrossAppInvariants(ctx, round, apps)
 
-	// 3. Measure `sublet status` latency with N live units + verify zero drift + sublet-stats RSS at peak load.
-	checkScaleStatusAndRSS(ctx, t, env, round, apps)
-
-	// 4. Restart user@<runtime_uid>.service with all N Quadlets active and verify 100% convergence.
-	checkScaleUserManagerRestart(ctx, t, env, round, apps, addonApps, expectedBody, hasO11y)
+	if !soakDrainRequested() {
+		// 4. Restart user@<runtime_uid>.service with all N Quadlets active and verify 100% convergence.
+		checkScaleUserManagerRestart(ctx, t, env, round, apps, addonApps, expectedBody, hasO11y)
+	}
 
 	// 5. Full parallel `rm --purge-data` teardown + zero-leak sweep across all N apps.
 	rmStart := time.Now()

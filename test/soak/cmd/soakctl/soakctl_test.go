@@ -381,7 +381,7 @@ func TestBuildRemoteStartScriptMixedKillModeAndScaleDuration(t *testing.T) {
 		`after_units="sublet-traefik.service sublet-stats.service sublet-egress.service sublet-nftables.service"`,
 		`user@${runtime_uid}.service`,
 		`--property="KillMode=mixed"`,
-		`--property="TimeoutStopSec=150s"`,
+		`--property="TimeoutStopSec=270s"`,
 		`--setenv="SOAK_SCALE_DURATION=${soak_scale_duration}"`,
 		`soak_scale_duration='2h'`,
 	} {
