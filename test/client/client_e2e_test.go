@@ -396,7 +396,8 @@ echo "sync-ok"
 	}
 
 	// 2. Deploy v2 via SUBLET_HOST env var with a '!' negation .dockerignore rule
-	//    (verifies sshclient skips rsync --exclude-from on negation rules while podman build honors them)
+	//    (verifies sshclient evaluates Docker last-match-wins .dockerignore locally via
+	//    rsync --files-from=- --from0 so ignored files are never uploaded to sublet-builder)
 	//    and confirm blue -> green cutover over real SSH.
 	writeFile("included.txt", "marker-v2\n")
 	writeFile(".dockerignore", "*\n!app\n!Dockerfile\n!included.txt\n")
@@ -409,6 +410,18 @@ echo "sync-ok"
 	}
 	if !strings.Contains(stdout, "Deployed "+testAppName) {
 		t.Fatalf("unexpected deploy v2 stdout: %q", stdout)
+	}
+	syncCheckV2 := vm.runSSH(t, "sublet-builder", "sh", "-c", fmt.Sprintf(`
+set -eu
+test -f "src/%s/Dockerfile"
+test -f "src/%s/included.txt"
+test ! -e "src/%s/.git"
+test ! -e "src/%s/ignored_by_git.txt"
+test ! -e "src/%s/ignored_by_docker.txt"
+echo "sync-v2-ok"
+`, testAppName, testAppName, testAppName, testAppName, testAppName))
+	if strings.TrimSpace(syncCheckV2) != "sync-v2-ok" {
+		t.Fatalf("unexpected remote sync v2 check output: %q", syncCheckV2)
 	}
 
 	waitForHTTPSBody(t, httpClient, "https://"+testAppDomain+"/", "v2:marker-v2")

@@ -2,8 +2,10 @@ package sshclient
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,11 +13,17 @@ import (
 )
 
 type recordingRunner struct {
-	cmds []backend.Cmd
+	cmds   []backend.Cmd
+	stdins [][]byte
 }
 
 func (r *recordingRunner) Run(_ context.Context, cmd backend.Cmd) (backend.Result, error) {
 	r.cmds = append(r.cmds, cmd)
+	var data []byte
+	if cmd.Stdin != nil {
+		data, _ = io.ReadAll(cmd.Stdin)
+	}
+	r.stdins = append(r.stdins, data)
 	return backend.Result{Stdout: "ok\n"}, nil
 }
 
@@ -83,15 +91,61 @@ func TestSyncSourceAndRun(t *testing.T) {
 		}
 	}
 
-	// .dockerignore containing '!' negation rules must NOT be passed to rsync --exclude-from
-	// (otherwise "*\n!Dockerfile" excludes everything before podman build sees it).
-	_ = os.WriteFile(filepath.Join(localDir, ".dockerignore"), []byte("*\n!Dockerfile\n!cmd/\n"), 0o644)
+	// .dockerignore containing '!' negation rules must be evaluated locally and passed
+	// via `rsync --files-from=- --from0` (never --exclude-from), honoring last-match-wins
+	// while still excluding .git/.
+	_ = os.MkdirAll(filepath.Join(localDir, ".git"), 0o755)
+	_ = os.WriteFile(filepath.Join(localDir, ".git", "config"), []byte("git"), 0o644)
+	_ = os.MkdirAll(filepath.Join(localDir, "cmd", "app"), 0o755)
+	_ = os.WriteFile(filepath.Join(localDir, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(localDir, "cmd", "app", "main.go"), []byte("package main\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(localDir, "cmd", "app", "secret.txt"), []byte("nope\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(localDir, "ignored.bin"), []byte("big\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(localDir, ".dockerignore"), []byte("*\n!Dockerfile\n!cmd/\ncmd/app/secret.txt\n"), 0o644)
 	rr.cmds = nil
+	rr.stdins = nil
 	if _, err := c.SyncSource(t.Context(), "sublet-builder@192.168.0.102", localDir, "src/myapp"); err != nil {
 		t.Fatalf("SyncSource with negation .dockerignore failed: %v", err)
 	}
-	if strings.Contains(strings.Join(rr.cmds[1].Args, " "), "--exclude-from") {
+	rsyncArgs := strings.Join(rr.cmds[1].Args, " ")
+	if strings.Contains(rsyncArgs, "--exclude-from") {
 		t.Errorf("rsync must skip --exclude-from when .dockerignore has '!' negation rules: %v", rr.cmds[1].Args)
+	}
+	if !strings.Contains(rsyncArgs, "--files-from=- --from0") {
+		t.Errorf("expected --files-from=- --from0 for negated .dockerignore, got: %s", rsyncArgs)
+	}
+	gotFiles := strings.Split(strings.TrimSuffix(string(rr.stdins[1]), "\x00"), "\x00")
+	wantFiles := []string{"Dockerfile", "cmd/app/main.go"}
+	if !slices.Equal(gotFiles, wantFiles) {
+		t.Fatalf("rsync --files-from list = %v, want %v", gotFiles, wantFiles)
+	}
+}
+
+func TestDockerignoreLastMatchWinsAndDoubleStar(t *testing.T) {
+	m, err := parseDockerignore([]byte(`
+# ignore all logs except keep.log, and ignore build/ except build/keep.txt
+**/*.log
+!keep.log
+build/
+!build/keep.txt
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path     string
+		excluded bool
+	}{
+		{"a.log", true},
+		{"nested/b.log", true},
+		{"keep.log", false},
+		{"build/out.bin", true},
+		{"build/keep.txt", false},
+		{"src/main.go", false},
+	} {
+		if got := m.Matches(tc.path); got != tc.excluded {
+			t.Errorf("Matches(%q) = %v, want %v", tc.path, got, tc.excluded)
+		}
 	}
 }
 
