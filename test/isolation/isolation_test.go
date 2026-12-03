@@ -20,6 +20,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/hostsync"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/subid"
 )
 
 func disjointUIDOffset(offset int) int {
@@ -100,11 +101,13 @@ func buildProbeImage(t *testing.T, subletBin, app, tag string) (image, stageName
 	dir := worldReadableTempDir(t, "sublet-iso-src-*")
 	const mainGo = `package main
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -132,6 +135,56 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println("READ:", string(b))
+		os.Exit(0)
+	}
+	if len(os.Args) >= 3 && os.Args[1] == "dns" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		addrs, err := net.DefaultResolver.LookupHost(ctx, os.Args[2])
+		if err != nil || len(addrs) == 0 {
+			fmt.Println("DNS_ERR:", err)
+			os.Exit(1)
+		}
+		fmt.Println("RESOLVED:", strings.Join(addrs, ","))
+		os.Exit(0)
+	}
+	if len(os.Args) >= 2 && os.Args[1] == "dns53" {
+		raw, err := os.ReadFile("/etc/resolv.conf")
+		if err != nil {
+			fmt.Println("DNS53_ERR:", err)
+			os.Exit(1)
+		}
+		var ns string
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 && fields[0] == "nameserver" {
+				ns = fields[1]
+				break
+			}
+		}
+		if ns == "" {
+			fmt.Println("DNS53_ERR: no nameserver in /etc/resolv.conf")
+			os.Exit(1)
+		}
+		c, err := net.DialTimeout("udp", net.JoinHostPort(ns, "53"), 2*time.Second)
+		if err != nil {
+			fmt.Println("DNS53_ERR:", err)
+			os.Exit(1)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		query := []byte{0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01}
+		if _, err := c.Write(query); err != nil {
+			fmt.Println("DNS53_ERR:", err)
+			os.Exit(1)
+		}
+		buf := make([]byte, 512)
+		n, err := c.Read(buf)
+		if err != nil || n < 12 || buf[0] != 0x12 || buf[1] != 0x34 {
+			fmt.Println("DNS53_ERR:", err, n)
+			os.Exit(1)
+		}
+		fmt.Println("DNS53_OK:", ns)
 		os.Exit(0)
 	}
 	_ = os.WriteFile("/vault/secret.txt", []byte("top-secret-iso-a"), 0o600)
@@ -291,7 +344,8 @@ command = ["worker"]
 `
 	_ = runAs(t, "sublet-runtime", manifestD, subletBin, "_server", "deploy", "--app", appD, "--local", "--image", sharedProbeImg)
 
-	// Verify all four deployed apps received strictly distinct UID slices.
+	// Verify all four deployed apps received strictly distinct UID slices AND that their
+	// live systemd-managed containers actually run with the rendered UIDMap/GIDMap.
 	seenOffsets := map[int]string{}
 	offsets := map[string]int{}
 	for _, app := range allApps {
@@ -301,6 +355,36 @@ command = ["worker"]
 		}
 		seenOffsets[off] = app
 		offsets[app] = off
+
+		ctr := fmt.Sprintf("systemd-app_%s_web-blue", app)
+		for _, mapFile := range []string{"/proc/self/uid_map", "/proc/self/gid_map"} {
+			out := runAs(t, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+				`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman exec %s /probe read %s`, ctr, mapFile,
+			))
+			fields := strings.Fields(strings.TrimPrefix(strings.TrimSpace(out), "READ:"))
+			if len(fields) < 3 || fields[0] != "0" || fields[1] != strconv.Itoa(off) || fields[2] != strconv.Itoa(backend.UIDSliceSize) {
+				t.Fatalf("live container %s %s = %q, want mapping 0 %d %d", ctr, mapFile, strings.TrimSpace(out), off, backend.UIDSliceSize)
+			}
+		}
+	}
+
+	// Verify iso-a's live container wrote /vault/secret.txt under its own host subuid/subgid slice.
+	subUIDStart, subGIDStart, okSub := subid.LookupUserStarts("sublet-runtime")
+	if !okSub {
+		t.Fatal("could not resolve /etc/subuid and /etc/subgid starts for sublet-runtime")
+	}
+	wantHostUID, okUID := subid.HostID(subUIDStart, offsets[appA], 0)
+	wantHostGID, okGID := subid.HostID(subGIDStart, offsets[appA], 0)
+	if !okUID || !okGID {
+		t.Fatalf("failed to compute host UID/GID for %s offset=%d", appA, offsets[appA])
+	}
+	statOut, err := exec.CommandContext(t.Context(), "sudo", "-n", "stat", "-c", "%u:%g", filepath.Join("/var/lib/sublet/apps", appA, "volumes/vault/secret.txt")).CombinedOutput()
+	if err != nil {
+		t.Fatalf("stat %s volume file: %v (%s)", appA, err, statOut)
+	}
+	wantOwner := fmt.Sprintf("%d:%d", wantHostUID, wantHostGID)
+	if strings.TrimSpace(string(statOut)) != wantOwner {
+		t.Fatalf("%s volume file owner = %q, want %q", appA, strings.TrimSpace(string(statOut)), wantOwner)
 	}
 
 	// Positive control: host can reach iso-a's published 127.0.0.1:<ActivePort>/healthz.
@@ -372,6 +456,25 @@ command = ["worker"]
 	for _, ctr := range []string{"systemd-app_iso-b_web-blue", "systemd-app_iso-d_web-blue"} {
 		execBlocked(ctr, "169.254.1.2:22", "host gateway 169.254.1.2:22")
 		execBlocked(ctr, "192.168.0.1:80", "RFC1918 LAN 192.168.0.1:80")
+		execBlocked(ctr, "10.0.0.1:80", "RFC1918 10/8 10.0.0.1:80")
+		execBlocked(ctr, "172.16.0.1:80", "RFC1918 172.16/12 172.16.0.1:80")
+		execBlocked(ctr, "[fe80::1]:80", "IPv6 link-local [fe80::1]:80")
+		execBlocked(ctr, "[fd00::1]:80", "IPv6 ULA [fd00::1]:80")
+	}
+
+	// Positive DNS controls: same-app bridge DNS (iso-c web -> worker) and port-53 DNS egress.
+	sameAppDNS := runAs(t, "sublet-runtime", "", "bash", "-c",
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman exec systemd-app_iso-c_web-blue /probe dns systemd-app_iso-c_worker-bg`)
+	if !strings.Contains(sameAppDNS, "RESOLVED:") {
+		t.Fatalf("expected same-app bridge DNS to resolve worker, got:\n%s", sameAppDNS)
+	}
+	for _, ctr := range []string{"systemd-app_iso-b_web-blue", "systemd-app_iso-d_web-blue"} {
+		dns53Out := runAs(t, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman exec %s /probe dns53`, ctr,
+		))
+		if !strings.Contains(dns53Out, "DNS53_OK:") {
+			t.Fatalf("expected port-53 DNS to succeed from %s, got:\n%s", ctr, dns53Out)
+		}
 	}
 
 	afterNFT := readLiveNFTables(t)

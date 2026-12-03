@@ -16,11 +16,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/benalbrecht/sublet/internal/subid"
 )
 
 func worldReadableTempDir(t *testing.T, prefix string) string {
@@ -239,14 +242,36 @@ healthcheck = "/healthz"
 		t.Fatalf("never observed v2 response across %d requests after cutover", reqTotal.Load())
 	}
 
-	// Reboot safety: only web-green Quadlet remains on disk.
-	unitList := runAs(t, "sublet-runtime", "", "ls", "/var/lib/sublet/runtime/.config/containers/systemd")
+	// Reboot safety: only web-green Quadlet remains on disk and carries [Install].
+	unitDir := "/var/lib/sublet/runtime/.config/containers/systemd"
+	unitList := runAs(t, "sublet-runtime", "", "ls", unitDir)
 	if strings.Contains(unitList, "app_"+app+"_web-blue.container") {
 		t.Fatalf("old blue slot unit left behind:\n%s", unitList)
 	}
 	if !strings.Contains(unitList, "app_"+app+"_web-green.container") {
 		t.Fatalf("active green slot unit missing:\n%s", unitList)
 	}
+	greenUnit := runAs(t, "sublet-runtime", "", "cat", filepath.Join(unitDir, "app_"+app+"_web-green.container"))
+	if !strings.Contains(greenUnit, "[Install]") || !strings.Contains(greenUnit, "WantedBy=default.target") {
+		t.Fatalf("active green slot unit missing [Install] WantedBy=default.target:\n%s", greenUnit)
+	}
+}
+
+func readAppUIDOffset(t *testing.T, app string) int {
+	t.Helper()
+	raw := runAs(t, "sublet-runtime", "", "cat", filepath.Join("/var/lib/sublet/apps", app, "meta.toml"))
+	for line := range strings.SplitSeq(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(line, "uid_offset"); ok {
+			if _, val, ok := strings.Cut(rest, "="); ok {
+				if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 {
+					return n
+				}
+			}
+		}
+	}
+	t.Fatalf("could not parse uid_offset from meta.toml for %s:\n%s", app, raw)
+	return 0
 }
 
 func TestNonRootVolumeOwnershipAcrossRedeploy(t *testing.T) {
@@ -319,6 +344,26 @@ volumes = ["data:/data"]
 	}
 	if got != "written-by-v1" {
 		t.Fatalf("persisted volume marker = %q, want %q", got, "written-by-v1")
+	}
+
+	// Verify host-side ownership of the non-root volume file matches subuidStart+(uid_offset-1)+1000.
+	uidOffset := readAppUIDOffset(t, app)
+	subUIDStart, subGIDStart, ok := subid.LookupUserStarts("sublet-runtime")
+	if !ok {
+		t.Fatal("could not resolve /etc/subuid and /etc/subgid starts for sublet-runtime")
+	}
+	wantHostUID, okUID := subid.HostID(subUIDStart, uidOffset, 1000)
+	wantHostGID, okGID := subid.HostID(subGIDStart, uidOffset, 1000)
+	if !okUID || !okGID {
+		t.Fatalf("failed to compute host UID/GID for offset=%d", uidOffset)
+	}
+	statOut, err := exec.CommandContext(t.Context(), "sudo", "-n", "stat", "-c", "%u:%g", filepath.Join("/var/lib/sublet/apps", app, "volumes/data/marker.txt")).CombinedOutput()
+	if err != nil {
+		t.Fatalf("stat host volume marker: %v (%s)", err, statOut)
+	}
+	wantOwner := fmt.Sprintf("%d:%d", wantHostUID, wantHostGID)
+	if strings.TrimSpace(string(statOut)) != wantOwner {
+		t.Fatalf("host volume marker owner = %q, want %q (subuid=%d subgid=%d offset=%d)", strings.TrimSpace(string(statOut)), wantOwner, subUIDStart, subGIDStart, uidOffset)
 	}
 
 	// Explicitly verify `sublet rm --purge-data` cleanly deletes UID-shifted 0700 volumes.
@@ -473,11 +518,20 @@ func main() {
 	runAs(t, "sublet-runtime", "", subletBin, "rollback", app)
 	waitStatusBody(http.StatusOK, "v1")
 
-	// Stop -> 404 (route removed); Start -> 200 v1.
+	// Stop -> 404 (route removed) and [Install] stripped; Start -> 200 v1 and [Install] restored.
+	unitPath := filepath.Join("/var/lib/sublet/runtime/.config/containers/systemd", "app_"+app+"_web-blue.container")
 	runAs(t, "sublet-runtime", "", subletBin, "stop", app)
 	waitStatusBody(http.StatusNotFound, "")
+	stoppedUnit := runAs(t, "sublet-runtime", "", "cat", unitPath)
+	if strings.Contains(stoppedUnit, "[Install]") {
+		t.Fatalf("stopped web unit must not contain [Install]:\n%s", stoppedUnit)
+	}
 	runAs(t, "sublet-runtime", "", subletBin, "start", app)
 	waitStatusBody(http.StatusOK, "v1")
+	startedUnit := runAs(t, "sublet-runtime", "", "cat", unitPath)
+	if !strings.Contains(startedUnit, "[Install]") {
+		t.Fatalf("restarted web unit missing [Install]:\n%s", startedUnit)
+	}
 }
 
 func TestComposeEntrypointAndCommandArgv(t *testing.T) {
