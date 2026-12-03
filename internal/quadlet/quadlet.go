@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/benalbrecht/sublet/internal/atomicfile"
@@ -615,8 +616,9 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 	}
 	w.kv("PublishPort", fmt.Sprintf("127.0.0.1:%d:%d", opts.HostPort, m.Web.Port))
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("web-%s.log", opts.Slot))
-	writeHardeningAndCommon(&w, appEnvWithTelemetry(opts), opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, opts.VolumeDir)
-	writeCommand(&w, m.Web.Command)
+	webEnv := webEnvWithPort(appEnvWithTelemetry(opts), m.Web.Port, opts.Meta.ActiveSecrets)
+	writeHardeningAndCommon(&w, webEnv, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, opts.VolumeDir)
+	writeEntrypointAndCommand(&w, m.Web.Entrypoint, m.Web.Command)
 
 	w.section("Service")
 	writeBridgeDNSStartupHooks(&w, m.App, m.IsMultiContainer() || opts.HasEgress())
@@ -653,9 +655,7 @@ func renderAddon(m *manifest.Manifest, name string, addon manifest.AddonConfig, 
 	w.kv("NetworkAlias", name)
 	writeLogOpts(&w, logDir, logMaxSize, fmt.Sprintf("addon-%s.log", name))
 	writeHardeningAndCommon(&w, addon.Env, nil, addon.ParsedVolumes, volumeDir)
-	if addon.Command != "" {
-		w.kv("Exec", addon.Command)
-	}
+	writeEntrypointAndCommand(&w, addon.Entrypoint, addon.Command)
 
 	w.section("Service")
 	writeBridgeDNSStartupHooks(&w, m.App, true)
@@ -712,7 +712,7 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 	}
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("worker-%s.log", name))
 	writeHardeningAndCommon(&w, appEnvWithTelemetry(opts), opts.Meta.ActiveSecrets, wk.ParsedVolumes, opts.VolumeDir)
-	writeCommand(&w, wk.Command)
+	writeEntrypointAndCommand(&w, wk.Entrypoint, wk.Command)
 
 	w.section("Service")
 	writeBridgeDNSStartupHooks(&w, m.App, true)
@@ -769,10 +769,11 @@ func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig,
 	}
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("cron-%s.log", name))
 	writeHardeningAndCommon(&w, appEnvWithTelemetry(opts), opts.Meta.ActiveSecrets, c.ParsedVolumes, opts.VolumeDir)
-	writeCommand(&w, c.Command)
+	writeEntrypointAndCommand(&w, c.Entrypoint, c.Command)
 
 	w.section("Service")
 	w.kv("Type", "oneshot")
+	writeBridgeDNSStartupHooks(&w, m.App, true)
 	if opts.LogDir != "" {
 		w.kv("UMask", "0027")
 	}
@@ -824,18 +825,53 @@ func writeHardeningAndCommon(w *systemdWriter, env, secrets map[string]string, v
 	}
 }
 
-func writeCommand(w *systemdWriter, cmd manifest.Command) {
-	if cmd.IsZero() {
-		return
+func webEnvWithPort(env map[string]string, port int, activeSecrets map[string]string) map[string]string {
+	if _, ok := env["PORT"]; ok {
+		return env
 	}
-	raw, err := json.Marshal(cmd.ExecArgv())
-	if err != nil {
-		if w.err == nil {
-			w.err = fmt.Errorf("encode command entrypoint: %w", err)
+	if _, ok := activeSecrets["PORT"]; ok {
+		return env
+	}
+	out := maps.Clone(env)
+	if out == nil {
+		out = make(map[string]string, 1)
+	}
+	out["PORT"] = strconv.Itoa(port)
+	return out
+}
+
+func writeEntrypointAndCommand(w *systemdWriter, ep manifest.Entrypoint, cmd manifest.Command) {
+	if ep.IsSet() {
+		if ep.IsCleared() {
+			// Podman Quadlet drops blank `Entrypoint=` and `Entrypoint=""`; `Entrypoint=[]`
+			// emits `--entrypoint []` which clears the image ENTRYPOINT.
+			w.kv("Entrypoint", "[]")
+		} else {
+			raw, err := json.Marshal(ep.Args())
+			if err != nil {
+				if w.err == nil {
+					w.err = fmt.Errorf("encode entrypoint: %w", err)
+				}
+				return
+			}
+			w.kv("Entrypoint", string(raw))
 		}
-		return
 	}
-	w.kv("Entrypoint", string(raw))
+	if !cmd.IsZero() {
+		w.kv("Exec", formatQuadletExec(cmd.Args()))
+	}
+}
+
+func formatQuadletExec(args []string) string {
+	parts := make([]string, len(args))
+	for i, a := range args {
+		if a == "" || needsSystemdQuote(a) {
+			parts[i] = quoteSystemd(a)
+		} else {
+			parts[i] = a
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 func writeResources(w *systemdWriter, res manifest.ResourceConfig) {

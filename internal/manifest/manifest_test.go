@@ -3,6 +3,7 @@ package manifest
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -233,48 +234,204 @@ func TestParseMemoryLimitNormalization(t *testing.T) {
 	}
 }
 
-func TestCommandShellAndExecForms(t *testing.T) {
+func TestCommandAndEntrypointComposeSemantics(t *testing.T) {
 	m, err := Parse([]byte(`
 app = "cmdapp"
 domains = ["cmd.example.com"]
 [deploy]
 release = ["/app", "migrate", "--strict"]
+release_entrypoint = ""
+release_volumes = ["mig:/mig"]
 [web]
 port = 8080
-command = "node server.js && echo done"
+command = "node 'server main.js' --flag"
+entrypoint = "/usr/bin/env"
+volumes = ["data:/data"]
 [workers.bg]
 command = ["/app", "worker"]
+[workers.ep_only]
+entrypoint = ["/app", "serve-bg"]
 [cron.tick]
-on_calendar = "hourly"
-command = "echo tick"
+schedule = "0 * * * *"
+command = "echo \"hello world\""
+[addons.cache]
+image = "docker.io/library/redis:7-alpine"
+command = "redis-server --appendonly yes"
+entrypoint = []
 `))
 	if err != nil {
 		t.Fatalf("Parse failed: %v", err)
 	}
-	if got := m.Deploy.Release.ExecArgv(); len(got) != 3 || got[0] != "/app" || got[1] != "migrate" || got[2] != "--strict" {
+	if got := m.Deploy.Release.Args(); len(got) != 3 || got[0] != "/app" || got[1] != "migrate" || got[2] != "--strict" {
 		t.Fatalf("unexpected release argv: %v", got)
 	}
-	if got := m.Web.Command.ExecArgv(); len(got) != 3 || got[0] != "/bin/sh" || got[1] != "-c" || got[2] != "node server.js && echo done" {
-		t.Fatalf("unexpected web shell argv: %v", got)
+	if !m.Deploy.ReleaseEntrypoint.IsCleared() {
+		t.Fatalf("expected release_entrypoint cleared, got %+v", m.Deploy.ReleaseEntrypoint)
 	}
-	if got := m.Workers["bg"].Command.ExecArgv(); len(got) != 2 || got[0] != "/app" || got[1] != "worker" {
+	if vols := m.EffectiveReleaseVolumes(); len(vols) != 1 || vols[0].Name != "mig" {
+		t.Fatalf("expected release_volumes override [mig], got %+v", vols)
+	}
+	if got := m.Web.Command.Args(); len(got) != 3 || got[0] != "node" || got[1] != "server main.js" || got[2] != "--flag" {
+		t.Fatalf("unexpected web word-split argv: %v", got)
+	}
+	if !m.Web.Entrypoint.IsSet() || m.Web.Entrypoint.IsCleared() || len(m.Web.Entrypoint.Args()) != 1 || m.Web.Entrypoint.Args()[0] != "/usr/bin/env" {
+		t.Fatalf("unexpected web entrypoint: %+v", m.Web.Entrypoint)
+	}
+	if got := m.Workers["bg"].Command.Args(); len(got) != 2 || got[0] != "/app" || got[1] != "worker" {
 		t.Fatalf("unexpected worker argv: %v", got)
 	}
-	if got := m.Cron["tick"].Command.ExecArgv(); len(got) != 3 || got[0] != "/bin/sh" || got[2] != "echo tick" {
-		t.Fatalf("unexpected cron shell argv: %v", got)
+	if m.Workers["bg"].Entrypoint.IsSet() {
+		t.Fatalf("expected omitted worker entrypoint to remain unset, got %+v", m.Workers["bg"].Entrypoint)
+	}
+	if got := m.Workers["ep_only"].Entrypoint.Args(); len(got) != 2 || got[0] != "/app" || got[1] != "serve-bg" {
+		t.Fatalf("unexpected ep_only worker entrypoint: %v", got)
+	}
+	if got := m.Cron["tick"].Command.Args(); len(got) != 2 || got[0] != "echo" || got[1] != "hello world" {
+		t.Fatalf("unexpected cron word-split argv: %v", got)
+	}
+	if got := m.Addons["cache"].Command.Args(); len(got) != 3 || got[0] != "redis-server" || got[1] != "--appendonly" || got[2] != "yes" {
+		t.Fatalf("unexpected addon command argv: %v", got)
+	}
+	if !m.Addons["cache"].Entrypoint.IsCleared() {
+		t.Fatalf("expected addon entrypoint=[] to clear, got %+v", m.Addons["cache"].Entrypoint)
 	}
 
-	// Reject empty array, non-string array element, empty executable, and control characters.
+	// Empty release_volumes = [] explicitly mounts zero volumes rather than falling back to web.volumes.
+	mEmptyRelVols, err := Parse([]byte(`
+app = "cmdapp"
+domains = ["cmd.example.com"]
+[deploy]
+release = "migrate"
+release_volumes = []
+[web]
+port = 8080
+volumes = ["data:/data"]
+`))
+	if err != nil {
+		t.Fatalf("Parse empty release_volumes: %v", err)
+	}
+	if got := mEmptyRelVols.EffectiveReleaseVolumes(); len(got) != 0 {
+		t.Fatalf("expected explicit release_volumes=[] to mount 0 volumes, got %+v", got)
+	}
+
+	// Reject empty array, non-string array element, empty executable, unterminated quotes, and control characters.
 	badManifests := []string{
 		"app = \"x\"\ndomains = [\"x.example.com\"]\n[deploy]\nrelease = []\n[web]\nport = 8080\n",
 		"app = \"x\"\ndomains = [\"x.example.com\"]\n[deploy]\nrelease = [123]\n[web]\nport = 8080\n",
 		"app = \"x\"\ndomains = [\"x.example.com\"]\n[deploy]\nrelease = [\"\", \"arg\"]\n[web]\nport = 8080\n",
 		"app = \"x\"\ndomains = [\"x.example.com\"]\n[workers.w]\ncommand = [\"/app\", \"bad\\nline\"]\n[web]\nport = 8080\n",
+		"app = \"x\"\ndomains = [\"x.example.com\"]\n[web]\nport = 8080\ncommand = \"echo 'unterminated\"\n",
+		"app = \"x\"\ndomains = [\"x.example.com\"]\n[web]\nport = 8080\nentrypoint = \"echo \\\"unterminated\"\n",
+		"app = \"x\"\ndomains = [\"x.example.com\"]\n[workers.w]\nentrypoint = \"\"\n[web]\nport = 8080\n",
 	}
 	for i, raw := range badManifests {
 		if _, err := Parse([]byte(raw)); err == nil {
 			t.Errorf("case %d unexpectedly succeeded:\n%s", i, raw)
 		}
+	}
+}
+
+func TestSplitCommandArgs(t *testing.T) {
+	cases := []struct {
+		name    string
+		in      string
+		want    []string
+		wantErr bool
+	}{
+		{name: "empty", in: "   \t ", want: nil},
+		{name: "simple", in: "node server.js --port 3000", want: []string{"node", "server.js", "--port", "3000"}},
+		{name: "hash literal", in: "echo #not-a-comment", want: []string{"echo", "#not-a-comment"}},
+		{name: "dollar literal", in: `sh -c "echo $PORT"`, want: []string{"sh", "-c", "echo $PORT"}},
+		{name: "empty quoted tokens", in: `cmd "" '' arg`, want: []string{"cmd", "", "", "arg"}},
+		{name: "unquoted backslash", in: `echo foo\ bar a\b`, want: []string{"echo", "foo bar", "ab"}},
+		{name: "posix double-quote escapes", in: "grep -E \"a\\b\" \"a\\\"b\\\\c\\$d\\`e\"", want: []string{"grep", "-E", `a\b`, "a\"b\\c$d`e"}},
+		{name: "single quote literal", in: `echo 'a\b "c" $PORT'`, want: []string{"echo", `a\b "c" $PORT`}},
+		{name: "adjacent concat", in: `--flag="hello world" 'a'"b"c`, want: []string{"--flag=hello world", "abc"}},
+		{name: "unterminated single", in: "echo 'oops", wantErr: true},
+		{name: "unterminated double", in: `echo "oops`, wantErr: true},
+		{name: "trailing backslash", in: `echo oops\`, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := SplitCommandArgs(tc.in)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got %#v", tc.in, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("SplitCommandArgs(%q): %v", tc.in, err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("SplitCommandArgs(%q) = %#v, want %#v", tc.in, got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("SplitCommandArgs(%q)[%d] = %q, want %q", tc.in, i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestVolumeOwnershipConflictValidation(t *testing.T) {
+	// Conflicting uid between web and worker must fail validation.
+	if _, err := Parse([]byte(`
+app = "volc"
+domains = ["volc.example.com"]
+[web]
+port = 8080
+volumes = ["shared:/data:uid=1000,gid=1000"]
+[workers.bg]
+command = "work"
+volumes = ["shared:/data:uid=2000,gid=1000"]
+`)); err == nil || !strings.Contains(err.Error(), "conflicting uid") {
+		t.Fatalf("expected conflicting uid error, got: %v", err)
+	}
+
+	// Conflicting gid between web and deploy.release_volumes must fail validation.
+	if _, err := Parse([]byte(`
+app = "volc"
+domains = ["volc.example.com"]
+[deploy]
+release = "migrate"
+release_volumes = ["shared:/data:gid=2000"]
+[web]
+port = 8080
+volumes = ["shared:/data:gid=1000"]
+`)); err == nil || !strings.Contains(err.Error(), "conflicting gid") {
+		t.Fatalf("expected conflicting gid error, got: %v", err)
+	}
+
+	// Conflicting addon images for an addon-only volume must fail validation.
+	if _, err := Parse([]byte(`
+app = "volc"
+domains = ["volc.example.com"]
+[web]
+port = 8080
+[addons.a]
+image = "docker.io/library/redis:7-alpine"
+volumes = ["cache:/data"]
+[addons.b]
+image = "docker.io/library/postgres:16-alpine"
+volumes = ["cache:/data"]
+`)); err == nil || !strings.Contains(err.Error(), "conflicting addon images") {
+		t.Fatalf("expected conflicting addon images error, got: %v", err)
+	}
+
+	// Matching explicit uid/gid across consumers must succeed.
+	if _, err := Parse([]byte(`
+app = "volc"
+domains = ["volc.example.com"]
+[web]
+port = 8080
+volumes = ["shared:/data:uid=1000,gid=1000"]
+[workers.bg]
+command = "work"
+volumes = ["shared:/mnt/data:uid=1000"]
+`)); err != nil {
+		t.Fatalf("expected matching uid/gid to succeed, got: %v", err)
 	}
 }
 

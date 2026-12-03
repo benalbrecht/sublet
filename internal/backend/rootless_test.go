@@ -234,19 +234,19 @@ func TestOneOffExecAndForceRemoveCmds(t *testing.T) {
 		}
 	}
 
-	// Systemd-wrapped release hook (`deploy.release`) on a multi-container app.
+	// Systemd-wrapped release hook (`deploy.release`) on a multi-container app with cleared entrypoint.
 	hook := b.OneOffRunCmd(OneOffRunSpec{
-		App:             "api",
-		ContainerName:   "app_api_release_1234",
-		SystemdUnit:     "app_api_release_1234",
-		ClearEntrypoint: true,
-		MultiContainer:  true,
-		UIDOffset:       65537,
-		Image:           "localhost/sublet-api:v2",
-		MemLimit:        "512M",
-		CPUQuota:        "100%",
-		Env:             map[string]string{"API_KEY": "super-secret-val"},
-		CmdArgs:         []string{"sh", "-c", "./migrate"},
+		App:            "api",
+		ContainerName:  "app_api_release_1234",
+		SystemdUnit:    "app_api_release_1234",
+		EntrypointSet:  true,
+		MultiContainer: true,
+		UIDOffset:      65537,
+		Image:          "localhost/sublet-api:v2",
+		MemLimit:       "512M",
+		CPUQuota:       "100%",
+		Env:            map[string]string{"API_KEY": "super-secret-val"},
+		CmdArgs:        []string{"sh", "-c", "./migrate"},
 	})
 	if hook.Name != "systemd-run" {
 		t.Fatalf("hook Name = %q, want systemd-run", hook.Name)

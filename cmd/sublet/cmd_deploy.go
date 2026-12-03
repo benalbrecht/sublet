@@ -103,13 +103,21 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
 			r := wErr.Result
+			c.printWarnings(r.Warnings)
 			fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, %dms)\n", r.App, r.Strategy, r.ActiveSlot, r.ActivePort, r.Event.DurationMS)
 			return wErr
 		}
 		return err
 	}
+	c.printWarnings(res.Warnings)
 	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, %dms)\n", res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.DurationMS)
 	return nil
+}
+
+func (c *cli) printWarnings(warnings []string) {
+	for _, w := range warnings {
+		fmt.Fprintf(c.stderr, "warning: %s\n", w)
+	}
 }
 
 type remoteDeployOptions struct {
@@ -234,6 +242,7 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 	if err != nil {
 		var dres deploy.Result
 		if trimmed := strings.TrimSpace(srvOut.Stdout); trimmed != "" && json.Unmarshal([]byte(trimmed), &dres) == nil && dres.App != "" && dres.Warning != "" {
+			c.printWarnings(dres.Warnings)
 			fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, total=%dms rsync=%dms build=%dms transfer=%dms)\n",
 				dres.App, dres.Strategy, dres.ActiveSlot, dres.ActivePort,
 				dres.Event.DurationMS, dres.Event.RsyncMS, dres.Event.BuildMS, dres.Event.StageTransferMS)
@@ -249,6 +258,7 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 	if err := json.Unmarshal([]byte(strings.TrimSpace(srvOut.Stdout)), &dres); err != nil {
 		return fmt.Errorf("decode remote _server deploy response: %w (output: %s)", err, srvOut.Stdout)
 	}
+	c.printWarnings(dres.Warnings)
 	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, total=%dms rsync=%dms build=%dms transfer=%dms)\n",
 		dres.App, dres.Strategy, dres.ActiveSlot, dres.ActivePort,
 		dres.Event.DurationMS, dres.Event.RsyncMS, dres.Event.BuildMS, dres.Event.StageTransferMS)
@@ -382,18 +392,14 @@ func (cmd *rollbackCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
 			r := wErr.Result
-			for _, w := range r.Warnings {
-				fmt.Fprintf(c.stderr, "warning: %s\n", w)
-			}
+			c.printWarnings(r.Warnings)
 			fmt.Fprintf(c.stdout, "Rolled back %s (%s -> slot=%s port=%d image=%s, %dms)\n",
 				r.App, r.Strategy, r.ActiveSlot, r.ActivePort, r.Event.Image, r.Event.DurationMS)
 			return wErr
 		}
 		return err
 	}
-	for _, w := range res.Warnings {
-		fmt.Fprintf(c.stderr, "warning: %s\n", w)
-	}
+	c.printWarnings(res.Warnings)
 	fmt.Fprintf(c.stdout, "Rolled back %s (%s -> slot=%s port=%d image=%s, %dms)\n",
 		res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.Image, res.Event.DurationMS)
 	return nil

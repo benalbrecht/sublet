@@ -96,7 +96,7 @@ Statuses: `undeployed`, `running`, `maintenance`, `stopped`, `failed`, `purging`
 | `rollback` | Read-only (code/manifest-only: current `active_secrets` applied, never rewound); warns naming keys differing from active or target release | Copied from current `active_secrets` onto the new rolled-back snapshot (so reboot preserves them) | Rendered with target image/manifest + current `active_secrets` | Prune protects `active_secrets`, the active release's `deployed_secrets`, and on-disk units (no historical secret retention for older releases) |
 | `rm` | Cleared & saved **before** prune | Retained until `--purge-data` | Removed | Pruned only after `SaveMeta` succeeds |
 
-- **Operator visibility:** `sublet secret ls <app>` classifies every active or deployed key as `deployed`, `staged`, `staged (updated)`, or `staged (removed)` without exposing values; `sublet status` surfaces the pending secret count whenever `active_secrets` differs from the active release's `deployed_secrets`.
+- **Operator visibility:** `sublet secret ls <app>` classifies every active or deployed key as `deployed`, `staged`, `staged (updated)`, or `staged (removed)` without exposing values (and fails closed if the active release snapshot cannot be read); `sublet status` surfaces the pending secret count whenever `active_secrets` differs from the active release's `deployed_secrets`, and prints `unknown` in `SECRETS` (MCP: `pending_secrets_unknown: true`) if the active release cannot be read.
 
 ### 4.4 Build Stage Pinning & GC
 
@@ -121,21 +121,26 @@ Each concurrent actor states what it relies on (*Relies on*), what it preserves 
 
 ### 5.1 Container Command, Mount, Network & Hook Semantics
 
+All workload roles (`web`, `workers`, `cron`, `addons`, and `deploy.release`) follow **unified Docker/Compose `command` + `entrypoint` semantics**:
+- `command` (string word-split using POSIX quoting with **no** implicit `/bin/sh -c`, or `[]string`) replaces image `CMD` (Quadlet `Exec=`) and preserves image `ENTRYPOINT`.
+- Optional `entrypoint` (`string` or `[]string`; `""` or `[]` clears) overrides image `ENTRYPOINT` (Quadlet `Entrypoint=`, emitted only when explicitly set) and clears image `CMD` unless `command` is also provided.
+- Web units automatically inject `Environment=PORT=<web.port>` unless `PORT` is already explicitly defined in `[env]` or `active_secrets`.
+
 | Role / Operation | `ENTRYPOINT` / `CMD` Rule | Volumes Mounted | Network | `[Install]` at Rest | Bridge DNS Hooks (`_rejoin-net` / `_heal-dns`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Web (active slot)** | Shell form: `sh -c <cmd>`. Exec form: overrides entrypoint **and** clears image `CMD` (no image `CMD` appended). | `web.volumes` | Single-container: `pasta:--no-map-gw`. Multi-container: `app_<app>_net` (`isolate=strict`). | Yes (`default.target`) | Yes (when on `app_<app>_net`) |
+| **Web (active slot)** | Compose semantics (`command` -> `Exec=`; optional `entrypoint` -> `Entrypoint=`). Auto-injects `PORT=<web.port>` unless set in `[env]`/secrets. | `web.volumes` | Single-container: `pasta:--no-map-gw`. Multi-container: `app_<app>_net` (`isolate=strict`). | Yes (`default.target`) | Yes (when on `app_<app>_net`) |
 | **Web (inactive slot)** | Same as active web. | `web.volumes` | Same as active web. | **No** (removed after drain) | Yes (when on `app_<app>_net`) |
-| **Worker** | Same as web (shell or exec form, never appends image `CMD`). | `worker.volumes` | `app_<app>_net` | Yes | Yes |
-| **Cron** | Same as web (shell or exec form, never appends image `CMD`). | `cron.volumes` | `app_<app>_net` | Timer only (`.timer` enabled, `.container` oneshot) | Yes (must heal/rejoin before oneshot runs) |
-| **Addon** | Image `ENTRYPOINT` preserved; `command` sets `Exec=` (replaces `CMD`). | `addon.volumes` | `app_<app>_net` | Yes | Yes |
-| **`deploy.release`** | `--entrypoint ""` + explicit argv (shell or exec form). | *(See Open Decision #1)* | `app_<app>_net` (if multi-container) or `pasta:--no-map-gw` | N/A (one-off) | N/A |
-| **`sublet run`** | Clears image `ENTRYPOINT` (`--entrypoint ""`) so operator argv runs directly. | `web.volumes` | Same as app | N/A (one-off) | N/A |
+| **Worker** | Compose semantics (`command` -> `Exec=`; optional `entrypoint` -> `Entrypoint=`). | `worker.volumes` | `app_<app>_net` | Yes | Yes |
+| **Cron** | Compose semantics (`command` -> `Exec=`; optional `entrypoint` -> `Entrypoint=`). | `cron.volumes` | `app_<app>_net` | Timer only (`.timer` enabled, `.container` oneshot) | Yes (heals/rejoins before & after oneshot runs) |
+| **Addon** | Compose semantics (`command` -> `Exec=`; optional `entrypoint` -> `Entrypoint=`). | `addon.volumes` | `app_<app>_net` | Yes | Yes |
+| **`deploy.release`** | Compose semantics (`deploy.release` as `CMD`, optional `deploy.release_entrypoint` as `ENTRYPOINT`). Runs after network/egress/addons are up and before candidate web starts; warns under `strategy = "blue-green"` when volumes are mounted; always removed under `context.WithoutCancel` on exit or cancel. | `deploy.release_volumes` if set (including `[]`), else `web.volumes` | `app_<app>_net` (if multi-container) or `pasta:--no-map-gw` | N/A (one-off) | N/A |
+| **`sublet run`** | Preserves image `ENTRYPOINT` by default; optional `--entrypoint <cmd>` overrides (`--entrypoint ""` clears). | `web.volumes` | Same as app | N/A (one-off) | N/A |
 | **`sublet exec`** | `podman exec` into running container (no shell wrapper). | Existing container mounts | Existing container netns | N/A | N/A |
 
 ### 5.2 Manifest Validation Invariants
 
-- **Volume ownership conflicts:** Two consumers mounting the same volume name with conflicting explicit `uid`/`gid` (or conflicting addon images for an addon-only volume) must **fail validation** rather than silently taking the first one.
-- **Image references:** *(See Open Decision #3 — whether to forbid local Podman transports like `dir:`, `oci-archive:`, `containers-storage:`, and other apps' `localhost/sublet-*` tags in `sublet.toml`.)*
+- **Volume ownership conflicts:** Two consumers (`web`, `deploy.release_volumes`, `workers.*`, `cron.*`, `addons.*`) mounting the same volume name with conflicting explicit `uid`/`gid` (or conflicting addon images for an addon-only volume) must **fail validation** rather than silently taking the first one.
+- **Image references:** *(See Open Decision #2 — whether to forbid local Podman transports like `dir:`, `oci-archive:`, `containers-storage:`, and other apps' `localhost/sublet-*` tags in `sublet.toml`.)*
 - **Security directives on all app units:** Every app container unit must include `NoNewPrivileges=true`, matching `UIDMap=0:<offset>:65536` and `GIDMap=0:<offset>:65536`, loopback-only `PublishPort=127.0.0.1:...` (web only), and never `Network=host` or `Privileged=true`.
 
 ---
@@ -172,8 +177,5 @@ Each concurrent actor states what it relies on (*Relies on*), what it preserves 
 
 Lock these in before implementing the corresponding fixes, then replace each item with its final rule in §§3–6:
 
-1. **`deploy.release` under Blue/Green & Mounts (Finding #24):**
-   - Should `deploy.release` mount **all** app-declared volumes (web + workers + cron, or addons too) instead of only `web.volumes`?
-   - Should blue/green keep running `deploy.release` while the old slot is live (documented as expand-and-contract requirement in user docs), or warn/gate when `deploy.release` is set with `strategy = "blue-green"`?
-2. **`sublet-stats` non-loopback `--listen` (Finding #20):** Hard-refuse non-loopback binds unconditionally, or allow behind an explicit `--allow-insecure-non-loopback` flag?
-3. **Manifest image references (Finding #13):** Reject Podman transport prefixes (`dir:`, `oci-archive:`, `containers-storage:`, etc.) and `localhost/sublet-*` references in `sublet.toml` (`build.image` and `addons.*.image`), requiring registry-style image references?
+1. **`sublet-stats` non-loopback `--listen` (Finding #20):** Hard-refuse non-loopback binds unconditionally, or allow behind an explicit `--allow-insecure-non-loopback` flag?
+2. **Manifest image references (Finding #13):** Reject Podman transport prefixes (`dir:`, `oci-archive:`, `containers-storage:`, etc.) and `localhost/sublet-*` references in `sublet.toml` (`build.image` and `addons.*.image`), requiring registry-style image references?

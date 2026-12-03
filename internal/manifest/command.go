@@ -4,76 +4,221 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
-// Command represents a container command in either shell form (TOML string)
-// or exec/argv form (TOML string array), matching Dockerfile/Compose conventions:
-//   - String ("npm run worker && ..."): runs via ["/bin/sh", "-c", "<string>"]
-//   - Array  (["/app", "worker"]):      runs directly without /bin/sh (works on FROM scratch / distroless)
+// Command represents a container CMD override in Compose/Docker semantics:
+//   - String ("/app/server --port 8080"): word-split into argv (no implicit /bin/sh -c)
+//   - Array  (["/app", "worker"]):        exact argv slice
+//
+// Command replaces image CMD (Quadlet Exec=) and preserves image ENTRYPOINT unless
+// an explicit Entrypoint override is also provided.
 type Command struct {
-	Shell string
+	Argv []string
+}
+
+// Entrypoint represents an optional container ENTRYPOINT override in Compose/Docker semantics:
+//   - Omitted (Set=false):               preserves image ENTRYPOINT
+//   - Empty string "" or empty array []: clears image ENTRYPOINT (Set=true, Clear=true)
+//   - Non-empty string or array:         replaces image ENTRYPOINT with the parsed argv
+type Entrypoint struct {
+	Set   bool
+	Clear bool
 	Argv  []string
 }
 
-// UnmarshalTOML decodes either a TOML string (shell form) or an array of strings (exec form).
+// UnmarshalTOML decodes either a TOML string (word-split into argv) or a non-empty array of strings.
 func (c *Command) UnmarshalTOML(v any) error {
 	switch raw := v.(type) {
 	case string:
-		s := strings.TrimSpace(raw)
-		if err := validate.NoControlChars(s); err != nil {
+		if err := validate.NoControlChars(raw); err != nil {
 			return fmt.Errorf("invalid command: %w", err)
 		}
-		c.Shell = s
-		c.Argv = nil
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			c.Argv = nil
+			return nil
+		}
+		argv, err := SplitCommandArgs(s)
+		if err != nil {
+			return fmt.Errorf("invalid command: %w", err)
+		}
+		c.Argv = argv
 		return nil
 	case []any:
-		if len(raw) == 0 {
-			return fmt.Errorf("command array must not be empty")
+		argv, err := parseStringArgv("command", raw, false)
+		if err != nil {
+			return err
 		}
-		argv := make([]string, len(raw))
-		for i, elem := range raw {
-			s, ok := elem.(string)
-			if !ok {
-				return fmt.Errorf("command array element %d must be a string (got %T)", i, elem)
-			}
-			if err := validate.NoControlChars(s); err != nil {
-				return fmt.Errorf("command array element %d: %w", i, err)
-			}
-			argv[i] = s
-		}
-		if strings.TrimSpace(argv[0]) == "" {
-			return fmt.Errorf("command array executable (element 0) must not be empty")
-		}
-		c.Shell = ""
 		c.Argv = argv
 		return nil
 	default:
-		return fmt.Errorf("command must be a string (shell form) or array of strings (exec form), got %T", v)
+		return fmt.Errorf("command must be a string or array of strings, got %T", v)
 	}
 }
 
 // IsZero reports whether the command is unset.
 func (c Command) IsZero() bool {
-	return c.Shell == "" && len(c.Argv) == 0
+	return len(c.Argv) == 0
 }
 
-// ExecArgv returns the full argv slice to execute directly (overriding image ENTRYPOINT).
-func (c Command) ExecArgv() []string {
-	if len(c.Argv) > 0 {
-		return slices.Clone(c.Argv)
-	}
-	if c.Shell != "" {
-		return []string{"/bin/sh", "-c", c.Shell}
-	}
-	return nil
+// Args returns a copy of the parsed command argv slice.
+func (c Command) Args() []string {
+	return slices.Clone(c.Argv)
 }
 
 // String returns a human-readable summary of the command.
 func (c Command) String() string {
-	if len(c.Argv) > 0 {
-		return strings.Join(c.Argv, " ")
+	return strings.Join(c.Argv, " ")
+}
+
+// UnmarshalTOML decodes an optional entrypoint as a string ("" clears, non-empty word-splits)
+// or array of strings ([] clears, non-empty sets exact argv).
+func (e *Entrypoint) UnmarshalTOML(v any) error {
+	switch raw := v.(type) {
+	case string:
+		ep, err := ParseEntrypointString(raw)
+		if err != nil {
+			return err
+		}
+		*e = ep
+		return nil
+	case []any:
+		if len(raw) == 0 {
+			*e = Entrypoint{Set: true, Clear: true}
+			return nil
+		}
+		argv, err := parseStringArgv("entrypoint", raw, false)
+		if err != nil {
+			return err
+		}
+		*e = Entrypoint{Set: true, Argv: argv}
+		return nil
+	default:
+		return fmt.Errorf("entrypoint must be a string or array of strings, got %T", v)
 	}
-	return c.Shell
+}
+
+// ParseEntrypointString parses an explicit entrypoint flag/TOML string value.
+// An empty or whitespace-only string clears the image ENTRYPOINT.
+func ParseEntrypointString(raw string) (Entrypoint, error) {
+	if err := validate.NoControlChars(raw); err != nil {
+		return Entrypoint{}, fmt.Errorf("invalid entrypoint: %w", err)
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return Entrypoint{Set: true, Clear: true}, nil
+	}
+	argv, err := SplitCommandArgs(s)
+	if err != nil {
+		return Entrypoint{}, fmt.Errorf("invalid entrypoint: %w", err)
+	}
+	return Entrypoint{Set: true, Argv: argv}, nil
+}
+
+// IsSet reports whether entrypoint was explicitly configured (including cleared via "").
+func (e Entrypoint) IsSet() bool { return e.Set }
+
+// IsCleared reports whether entrypoint was explicitly cleared via "" or [].
+func (e Entrypoint) IsCleared() bool { return e.Set && e.Clear }
+
+// Args returns a copy of the parsed entrypoint argv slice (nil when unset or cleared).
+func (e Entrypoint) Args() []string { return slices.Clone(e.Argv) }
+
+func parseStringArgv(field string, raw []any, allowEmpty bool) ([]string, error) {
+	if len(raw) == 0 {
+		if allowEmpty {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%s array must not be empty", field)
+	}
+	argv := make([]string, len(raw))
+	for i, elem := range raw {
+		s, ok := elem.(string)
+		if !ok {
+			return nil, fmt.Errorf("%s array element %d must be a string (got %T)", field, i, elem)
+		}
+		if err := validate.NoControlChars(s); err != nil {
+			return nil, fmt.Errorf("%s array element %d: %w", field, i, err)
+		}
+		argv[i] = s
+	}
+	if strings.TrimSpace(argv[0]) == "" {
+		return nil, fmt.Errorf("%s array executable (element 0) must not be empty", field)
+	}
+	return argv, nil
+}
+
+// SplitCommandArgs splits a Compose-style command string into argv tokens using
+// POSIX shell quoting rules ('...', "...", and backslash escapes) without invoking a shell.
+func SplitCommandArgs(s string) ([]string, error) {
+	var (
+		args     []string
+		cur      strings.Builder
+		hasToken bool
+		inSingle bool
+		inDouble bool
+		escaped  bool
+	)
+	flush := func() {
+		if hasToken {
+			args = append(args, cur.String())
+			cur.Reset()
+			hasToken = false
+		}
+	}
+	for _, r := range s {
+		switch {
+		case escaped:
+			// POSIX double-quote rule: backslash only escapes $, `, ", and \ inside "...".
+			if inDouble && r != '"' && r != '\\' && r != '$' && r != '`' {
+				cur.WriteByte('\\')
+			}
+			cur.WriteRune(r)
+			hasToken = true
+			escaped = false
+		case inSingle:
+			if r == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteRune(r)
+			}
+		case inDouble:
+			switch r {
+			case '"':
+				inDouble = false
+			case '\\':
+				escaped = true
+			default:
+				cur.WriteRune(r)
+			}
+		case r == '\\':
+			escaped = true
+			hasToken = true
+		case r == '\'':
+			inSingle = true
+			hasToken = true
+		case r == '"':
+			inDouble = true
+			hasToken = true
+		case unicode.IsSpace(r):
+			flush()
+		default:
+			cur.WriteRune(r)
+			hasToken = true
+		}
+	}
+	if escaped {
+		return nil, fmt.Errorf("unterminated backslash escape")
+	}
+	if inSingle {
+		return nil, fmt.Errorf("unterminated single quote")
+	}
+	if inDouble {
+		return nil, fmt.Errorf("unterminated double quote")
+	}
+	flush()
+	return args, nil
 }

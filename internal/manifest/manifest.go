@@ -53,11 +53,14 @@ type BuildConfig struct {
 }
 
 type DeployConfig struct {
-	Release       Command  `toml:"release"`
-	Strategy      Strategy `toml:"strategy"`
-	AutoRollback  *bool    `toml:"auto_rollback"`
-	DeployTimeout string   `toml:"deploy_timeout"`
-	DrainTimeout  string   `toml:"drain_timeout"`
+	Release              Command       `toml:"release"`
+	ReleaseEntrypoint    Entrypoint    `toml:"release_entrypoint"`
+	ReleaseVolumes       []string      `toml:"release_volumes"`
+	ParsedReleaseVolumes []VolumeMount `toml:"-"`
+	Strategy             Strategy      `toml:"strategy"`
+	AutoRollback         *bool         `toml:"auto_rollback"`
+	DeployTimeout        string        `toml:"deploy_timeout"`
+	DrainTimeout         string        `toml:"drain_timeout"`
 }
 
 type ResourceConfig struct {
@@ -69,12 +72,14 @@ type WebConfig struct {
 	Port          int           `toml:"port"`
 	Healthcheck   string        `toml:"healthcheck"`
 	Strategy      Strategy      `toml:"strategy"`
+	Entrypoint    Entrypoint    `toml:"entrypoint"`
 	Command       Command       `toml:"command"`
 	Volumes       []string      `toml:"volumes"`
 	ParsedVolumes []VolumeMount `toml:"-"`
 }
 
 type WorkerConfig struct {
+	Entrypoint    Entrypoint    `toml:"entrypoint"`
 	Command       Command       `toml:"command"`
 	Volumes       []string      `toml:"volumes"`
 	ParsedVolumes []VolumeMount `toml:"-"`
@@ -83,6 +88,7 @@ type WorkerConfig struct {
 type CronConfig struct {
 	OnCalendar    string        `toml:"on_calendar"`
 	Schedule      string        `toml:"schedule"`
+	Entrypoint    Entrypoint    `toml:"entrypoint"`
 	Command       Command       `toml:"command"`
 	Volumes       []string      `toml:"volumes"`
 	ParsedVolumes []VolumeMount `toml:"-"`
@@ -90,7 +96,8 @@ type CronConfig struct {
 
 type AddonConfig struct {
 	Image         string            `toml:"image"`
-	Command       string            `toml:"command"`
+	Entrypoint    Entrypoint        `toml:"entrypoint"`
+	Command       Command           `toml:"command"`
 	Env           map[string]string `toml:"env"`
 	Volumes       []string          `toml:"volumes"`
 	ParsedVolumes []VolumeMount     `toml:"-"`
@@ -176,6 +183,9 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 	if err := m.validateAddons(); err != nil {
 		return err
 	}
+	if err := m.validateVolumeConflicts(); err != nil {
+		return err
+	}
 	if err := m.validateTelemetry(); err != nil {
 		return err
 	}
@@ -250,6 +260,13 @@ func (m *Manifest) validateDeploy() error {
 	if m.Deploy.AutoRollback != nil && !*m.Deploy.AutoRollback && strat == StrategyBlueGreen {
 		return fmt.Errorf("deploy.auto_rollback=false is only applicable to %q strategy (blue-green never stops the live slot before cutover)", StrategyRecreate)
 	}
+	if len(m.Deploy.ReleaseVolumes) > 0 {
+		vols, err := parseVolumes(m.Deploy.ReleaseVolumes)
+		if err != nil {
+			return fmt.Errorf("deploy.release_volumes: %w", err)
+		}
+		m.Deploy.ParsedReleaseVolumes = vols
+	}
 	return nil
 }
 
@@ -296,8 +313,8 @@ func (m *Manifest) validateWorkers() error {
 			return fmt.Errorf("workers.%s: %w", name, err)
 		}
 		w := m.Workers[name]
-		if w.Command.IsZero() {
-			return fmt.Errorf("workers.%s.command: required", name)
+		if w.Command.IsZero() && (!w.Entrypoint.IsSet() || w.Entrypoint.IsCleared()) {
+			return fmt.Errorf("workers.%s.command: required (or set a non-empty entrypoint)", name)
 		}
 		vols, err := parseVolumes(w.Volumes)
 		if err != nil {
@@ -335,8 +352,8 @@ func (m *Manifest) validateCron() error {
 		} else if err := validate.NoControlChars(c.OnCalendar); err != nil {
 			return fmt.Errorf("cron.%s.on_calendar: %w", name, err)
 		}
-		if c.Command.IsZero() {
-			return fmt.Errorf("cron.%s.command: required", name)
+		if c.Command.IsZero() && (!c.Entrypoint.IsSet() || c.Entrypoint.IsCleared()) {
+			return fmt.Errorf("cron.%s.command: required (or set a non-empty entrypoint)", name)
 		}
 		vols, err := parseVolumes(c.Volumes)
 		if err != nil {
@@ -359,11 +376,6 @@ func (m *Manifest) validateAddons() error {
 		}
 		if err := validateImageRef("addons."+name+".image", a.Image); err != nil {
 			return err
-		}
-		if a.Command != "" {
-			if err := validate.NoControlChars(a.Command); err != nil {
-				return fmt.Errorf("addons.%s.command: %w", name, err)
-			}
 		}
 		if err := validateEnvMap("addons."+name+".env", a.Env); err != nil {
 			return err
@@ -605,7 +617,84 @@ func (m *Manifest) DrainTimeoutDuration() time.Duration {
 	return d
 }
 
-// AllUniqueVolumes returns all distinct host volume mounts referenced across web, workers, cron, and addons.
+// EffectiveReleaseVolumes returns the volumes mounted into deploy.release containers:
+// deploy.release_volumes if explicitly specified (including an empty list), otherwise web.volumes.
+func (m *Manifest) EffectiveReleaseVolumes() []VolumeMount {
+	if m.Deploy.ReleaseVolumes != nil {
+		return m.Deploy.ParsedReleaseVolumes
+	}
+	return m.Web.ParsedVolumes
+}
+
+func (m *Manifest) validateVolumeConflicts() error {
+	type volOwner struct {
+		uid         *int
+		uidConsumer string
+		gid         *int
+		gidConsumer string
+		usedByApp   bool
+		addonImage  string
+		addonName   string
+	}
+	owners := make(map[string]*volOwner)
+	record := func(consumer string, vms []VolumeMount, isAddon bool, addonImage string) error {
+		for _, vm := range vms {
+			o := owners[vm.Name]
+			if o == nil {
+				o = &volOwner{}
+				owners[vm.Name] = o
+			}
+			if vm.UID != nil {
+				if o.uid != nil && *o.uid != *vm.UID {
+					return fmt.Errorf("volume %q: conflicting uid %d (%s) vs %d (%s)", vm.Name, *o.uid, o.uidConsumer, *vm.UID, consumer)
+				}
+				o.uid = vm.UID
+				o.uidConsumer = consumer
+			}
+			if vm.GID != nil {
+				if o.gid != nil && *o.gid != *vm.GID {
+					return fmt.Errorf("volume %q: conflicting gid %d (%s) vs %d (%s)", vm.Name, *o.gid, o.gidConsumer, *vm.GID, consumer)
+				}
+				o.gid = vm.GID
+				o.gidConsumer = consumer
+			}
+			if !isAddon {
+				o.usedByApp = true
+			} else if !o.usedByApp {
+				if o.addonImage != "" && o.addonImage != addonImage {
+					return fmt.Errorf("volume %q: conflicting addon images %q (%s) vs %q (%s)", vm.Name, o.addonImage, o.addonName, addonImage, consumer)
+				}
+				o.addonImage = addonImage
+				o.addonName = consumer
+			}
+		}
+		return nil
+	}
+	if err := record("web", m.Web.ParsedVolumes, false, ""); err != nil {
+		return err
+	}
+	if err := record("deploy.release_volumes", m.Deploy.ParsedReleaseVolumes, false, ""); err != nil {
+		return err
+	}
+	for _, k := range slices.Sorted(maps.Keys(m.Workers)) {
+		if err := record("workers."+k, m.Workers[k].ParsedVolumes, false, ""); err != nil {
+			return err
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(m.Cron)) {
+		if err := record("cron."+k, m.Cron[k].ParsedVolumes, false, ""); err != nil {
+			return err
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(m.Addons)) {
+		if err := record("addons."+k, m.Addons[k].ParsedVolumes, true, m.Addons[k].Image); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// AllUniqueVolumes returns all distinct host volume mounts referenced across web, deploy.release_volumes, workers, cron, and addons.
 func (m *Manifest) AllUniqueVolumes() []VolumeMount {
 	byName := make(map[string]VolumeMount)
 	collect := func(vms []VolumeMount) {
@@ -625,6 +714,7 @@ func (m *Manifest) AllUniqueVolumes() []VolumeMount {
 		}
 	}
 	collect(m.Web.ParsedVolumes)
+	collect(m.Deploy.ParsedReleaseVolumes)
 	for _, k := range slices.Sorted(maps.Keys(m.Workers)) {
 		collect(m.Workers[k].ParsedVolumes)
 	}
@@ -641,12 +731,15 @@ func (m *Manifest) AllUniqueVolumes() []VolumeMount {
 	return out
 }
 
-// AddonOnlyVolumeImages maps volume names used exclusively by addons (never web/workers/cron)
+// AddonOnlyVolumeImages maps volume names used exclusively by addons (never web/deploy.release_volumes/workers/cron)
 // to their owning addon's image so addon volumes resolve ownership against their addon image
 // rather than inheriting the web image's UID/GID.
 func (m *Manifest) AddonOnlyVolumeImages() map[string]string {
 	appVols := make(map[string]struct{})
 	for _, vm := range m.Web.ParsedVolumes {
+		appVols[vm.Name] = struct{}{}
+	}
+	for _, vm := range m.Deploy.ParsedReleaseVolumes {
 		appVols[vm.Name] = struct{}{}
 	}
 	for _, wk := range m.Workers {

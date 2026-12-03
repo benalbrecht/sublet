@@ -271,7 +271,7 @@ domains = ["iso-c.sublet.test"]
 port = 3000
 healthcheck = "/healthz"
 [workers.bg]
-command = ["/probe", "worker"]
+command = ["worker"]
 `
 	_ = runAs(t, "sublet-runtime", manifestC, subletBin, "_server", "deploy", "--app", appC, "--local", "--image", builtImg)
 
@@ -282,7 +282,7 @@ domains = ["iso-d.sublet.test"]
 port = 3000
 healthcheck = "/healthz"
 [workers.bg]
-command = ["/probe", "worker"]
+command = ["worker"]
 `
 	_ = runAs(t, "sublet-runtime", manifestD, subletBin, "_server", "deploy", "--app", appD, "--local", "--image", builtImg)
 

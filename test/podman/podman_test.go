@@ -479,3 +479,80 @@ func main() {
 	runAs(t, "sublet-runtime", "", subletBin, "start", app)
 	waitStatusBody(http.StatusOK, "v1")
 }
+
+func TestComposeEntrypointAndCommandArgv(t *testing.T) {
+	subletBin := buildSubletBinary(t)
+	const app = "t2argv"
+	const host = "t2argv.sublet.test"
+	cleanupApp(subletBin, app, "v1")
+	t.Cleanup(func() { cleanupApp(subletBin, app, "v1") })
+
+	// Fixture image defines BOTH ENTRYPOINT and CMD, and serves os.Args joined by "|" on GET /
+	// while listening on the auto-injected PORT env var.
+	srcDir := buildScratchGoFixture(t, `package main
+import (
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+)
+func main() {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "9999"
+	}
+	argv := strings.Join(os.Args, "|")
+	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+	http.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, argv) })
+	_ = http.ListenAndServe(":"+port, nil)
+}
+`, "FROM scratch\nCOPY app /ep\nCOPY app /cmd\nENTRYPOINT [\"/ep\", \"img-ep\"]\nCMD [\"img-cmd\"]\n")
+
+	img, stage := buildAndStage(t, subletBin, app, "v1", srcDir)
+	t.Cleanup(func() {
+		runAsBestEffort("sublet-builder", subletBin, "_build", "--cleanup", stage)
+	})
+
+	client := traefikClient(host)
+	waitArgv := func(want string) {
+		t.Helper()
+		var last string
+		for range 30 {
+			resp, err := client.Get("https://" + host + "/")
+			if err == nil {
+				b, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK && string(b) == want {
+					return
+				}
+				last = fmt.Sprintf("status=%d body=%q", resp.StatusCode, string(b))
+			} else {
+				last = err.Error()
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for argv %q (last: %s)", want, last)
+	}
+
+	deployCase := func(name, webBlock, wantArgv string, pullStage bool) {
+		t.Helper()
+		manifest := fmt.Sprintf("app = %q\ndomains = [%q]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n%s\n", app, host, webBlock)
+		args := []string{subletBin, "_server", "deploy", "--app", app, "--image", img, "--local", "--git-sha", "v1"}
+		if pullStage {
+			args = []string{subletBin, "_server", "deploy", "--app", app, "--stage", stage, "--image", img, "--git-sha", "v1"}
+		}
+		runAs(t, "sublet-runtime", manifest, args...)
+		t.Logf("case %s: expecting argv %q", name, wantArgv)
+		waitArgv(wantArgv)
+	}
+
+	// 1. Omitted entrypoint + explicit command: preserves image ENTRYPOINT, replaces CMD.
+	deployCase("omitted-entrypoint-with-command", `command = ["/cmd", "arg1"]`, "/ep|img-ep|/cmd|arg1", true)
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stage)
+
+	// 2. Explicit entrypoint = "" with the SAME command constant: clears ENTRYPOINT, runs command directly.
+	deployCase("cleared-entrypoint-with-same-command", "entrypoint = \"\"\ncommand = [\"/cmd\", \"arg1\"]", "/cmd|arg1", false)
+
+	// 3. Entrypoint-only (no command): overrides ENTRYPOINT and clears image CMD (img-cmd NOT appended).
+	deployCase("entrypoint-only", `entrypoint = ["/cmd", "custom-ep"]`, "/cmd|custom-ep", false)
+}

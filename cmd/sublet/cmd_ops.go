@@ -12,6 +12,7 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/egress"
+	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/mcp"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
@@ -406,21 +407,30 @@ func (cmd *execCmd) Execute(ctx context.Context, c *cli) error {
 type runCmd struct {
 	Dir         string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Interactive bool     `name:"it" help:"Allocate interactive TTY (-it)."`
-	Args        []string `arg:"" optional:"" passthrough:"" name:"args" help:"<app> -- <cmd...>"`
+	Entrypoint  *string  `name:"entrypoint" help:"Override container ENTRYPOINT (pass --entrypoint \"\" to clear)."`
+	Args        []string `arg:"" optional:"" passthrough:"" name:"args" help:"<app> [-- <cmd...>]."`
 }
 
 func (cmd *runCmd) Execute(ctx context.Context, c *cli) error {
+	var ep manifest.Entrypoint
+	if cmd.Entrypoint != nil {
+		var err error
+		ep, err = manifest.ParseEntrypointString(*cmd.Entrypoint)
+		if err != nil {
+			return err
+		}
+	}
 	rest := cmd.Args
-	if len(rest) < 2 {
-		return fmt.Errorf("usage: sublet run [--it] <app> -- <cmd...>")
+	if len(rest) < 1 {
+		return fmt.Errorf("usage: sublet run [--it] [--entrypoint <cmd>] <app> -- <cmd...>")
 	}
 	app := rest[0]
 	cmdArgs := rest[1:]
-	if cmdArgs[0] == "--" {
+	if len(cmdArgs) > 0 && cmdArgs[0] == "--" {
 		cmdArgs = cmdArgs[1:]
 	}
-	if len(cmdArgs) == 0 {
-		return fmt.Errorf("usage: sublet run [--it] <app> -- <cmd...>")
+	if len(cmdArgs) == 0 && (!ep.IsSet() || ep.IsCleared()) {
+		return fmt.Errorf("usage: sublet run [--it] [--entrypoint <cmd>] <app> -- <cmd...>")
 	}
 
 	eng, cleanup, err := c.openEngine(cmd.Dir)
@@ -429,7 +439,10 @@ func (cmd *runCmd) Execute(ctx context.Context, c *cli) error {
 	}
 	defer cleanup()
 
-	cmdSpec, err := eng.RunCommand(app, cmd.Interactive, cmdArgs)
+	cmdSpec, err := eng.RunCommand(app, deploy.RunOptions{
+		Interactive: cmd.Interactive,
+		Entrypoint:  ep,
+	}, cmdArgs)
 	if err != nil {
 		return err
 	}
