@@ -1978,3 +1978,73 @@ func TestCgroupOOMBaselineDelta(t *testing.T) {
 		t.Fatalf("expected OOM-killed error when cgroup count rises above baseline, got: %v", err)
 	}
 }
+
+func TestRollbackSecretWarnings(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	manifestRaw := []byte(`
+app = "rbwarn"
+domains = ["rbwarn.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+`)
+
+	// Deploy v1 and v2 with identical secrets -> rollback emits zero warnings.
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "ghcr.io/org/rbwarn:v1"}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "ghcr.io/org/rbwarn:v2"}); err != nil {
+		t.Fatalf("deploy v2: %v", err)
+	}
+	rbClean, err := eng.Rollback(t.Context(), "rbwarn", "", RollbackOptions{})
+	if err != nil {
+		t.Fatalf("clean rollback: %v", err)
+	}
+	if len(rbClean.Warnings) != 0 {
+		t.Fatalf("expected no warnings when secrets match active and target release, got %v", rbClean.Warnings)
+	}
+
+	// Rotate secret between v2 and v3 (deployed, nothing staged) -> rolling back to v2 warns
+	// that current active_secrets differs from target release's deployed_secrets.
+	if err := eng.Store.WithExistingApp("rbwarn", func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		meta.ActiveSecrets = map[string]string{"TOKEN": "rbwarn_TOKEN_2222222222222222"}
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "ghcr.io/org/rbwarn:v3"}); err != nil {
+		t.Fatalf("deploy v3: %v", err)
+	}
+	rbDiffTarget, err := eng.Rollback(t.Context(), "rbwarn", "", RollbackOptions{})
+	if err != nil {
+		t.Fatalf("rollback with target secret diff: %v", err)
+	}
+	if len(rbDiffTarget.Warnings) != 1 || !strings.Contains(rbDiffTarget.Warnings[0], "TOKEN") {
+		t.Fatalf("expected warning naming TOKEN when active_secrets differs from target release, got %v", rbDiffTarget.Warnings)
+	}
+
+	// Unreadable active release snapshot must report unknown staged status rather than
+	// falsely reporting already-deployed active_secrets as newly staged.
+	metaBefore, err := eng.Store.LoadMeta("rbwarn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeRelJSON := filepath.Join(eng.Store.BaseDir(), "apps", "rbwarn", "releases", metaBefore.ActiveReleaseID, "release.json")
+	if err := os.Remove(activeRelJSON); err != nil {
+		t.Fatalf("remove active release.json: %v", err)
+	}
+	rbUnknownActive, err := eng.Rollback(t.Context(), "rbwarn", "", RollbackOptions{})
+	if err != nil {
+		t.Fatalf("rollback with unreadable active release: %v", err)
+	}
+	if len(rbUnknownActive.Warnings) != 1 ||
+		!strings.Contains(rbUnknownActive.Warnings[0], "could not be read") ||
+		!strings.Contains(rbUnknownActive.Warnings[0], "unknown") ||
+		strings.Contains(rbUnknownActive.Warnings[0], "staged keys applied") {
+		t.Fatalf("expected unknown-active-release warning without false staged-keys claim, got %v", rbUnknownActive.Warnings)
+	}
+}

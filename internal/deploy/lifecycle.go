@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
+	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/validate"
@@ -106,6 +108,7 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 		if !slices.Equal(m.Domains, preManifest.Domains) {
 			return fmt.Errorf("rollback %q: target release domains changed concurrently; retry rollback", app)
 		}
+		secretWarn := rollbackSecretWarning(tx, snap)
 		out, depErr = e.deployLocked(ctx, tx, m, Request{
 			ManifestRaw:     raw,
 			Manifest:        m,
@@ -118,6 +121,12 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 			GitSHA:          snap.GitSHA,
 			EventName:       telemetry.EventRollback,
 		})
+		if secretWarn != "" && out != nil {
+			out.Warnings = append(out.Warnings, secretWarn)
+			if e.Logger != nil {
+				e.Logger.Warn("rollback applied current active_secrets", "app", app, "target_release", snap.ID, "warning", secretWarn)
+			}
+		}
 		if depErr == nil {
 			didCommit = true
 			return nil
@@ -142,6 +151,51 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 		e.OnDomainsChanged(ctx, app, authDomains)
 	}
 	return out, depErr
+}
+
+// rollbackSecretWarning returns an explicit advisory warning naming changed/staged secret
+// keys whenever meta.ActiveSecrets differs from the currently active release's or target
+// release's deployed_secrets. Rollback is code/manifest-only and never rewinds secrets.
+// If the active release snapshot cannot be read, it reports that status as unknown rather
+// than treating deployed_secrets as empty.
+func rollbackSecretWarning(tx *state.AppTx, target *state.ReleaseSnapshot) string {
+	meta := tx.Meta()
+	var activeDeployed map[string]string
+	activeKnown := true
+	if meta.ActiveReleaseID != "" {
+		activeSnap, _, err := tx.LoadRelease(meta.ActiveReleaseID)
+		if err != nil {
+			activeKnown = false
+		} else {
+			activeDeployed = activeSnap.DeployedSecrets
+		}
+	}
+	diffVsTarget := secrets.DiffKeys(meta.ActiveSecrets, target.DeployedSecrets)
+	if !activeKnown {
+		if len(diffVsTarget) > 0 {
+			return fmt.Sprintf("rollback is code/manifest-only and applied current active_secrets (not rewound); active release %s could not be read (staged secret status unknown); keys differing from target release %s: %s",
+				meta.ActiveReleaseID, target.ID, strings.Join(diffVsTarget, ", "))
+		}
+		return fmt.Sprintf("rollback is code/manifest-only and applied current active_secrets (not rewound); active release %s could not be read (staged secret status unknown)",
+			meta.ActiveReleaseID)
+	}
+	stagedVsActive := secrets.DiffKeys(meta.ActiveSecrets, activeDeployed)
+	switch {
+	case len(stagedVsActive) == 0 && len(diffVsTarget) == 0:
+		return ""
+	case slices.Equal(stagedVsActive, diffVsTarget):
+		return fmt.Sprintf("rollback is code/manifest-only and applied current active_secrets (not rewound); secret keys differing from active and target release %s: %s",
+			target.ID, strings.Join(stagedVsActive, ", "))
+	case len(stagedVsActive) > 0 && len(diffVsTarget) > 0:
+		return fmt.Sprintf("rollback is code/manifest-only and applied current active_secrets (not rewound); staged keys vs active release: %s; keys differing from target release %s: %s",
+			strings.Join(stagedVsActive, ", "), target.ID, strings.Join(diffVsTarget, ", "))
+	case len(stagedVsActive) > 0:
+		return fmt.Sprintf("rollback is code/manifest-only and applied current active_secrets (not rewound); staged keys applied: %s",
+			strings.Join(stagedVsActive, ", "))
+	default:
+		return fmt.Sprintf("rollback is code/manifest-only and applied current active_secrets (not rewound); keys differing from target release %s: %s",
+			target.ID, strings.Join(diffVsTarget, ", "))
+	}
 }
 
 // SetMaintenance toggles 503 maintenance mode in Traefik without stopping running containers.

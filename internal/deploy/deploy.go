@@ -60,8 +60,9 @@ type Result struct {
 	ReleaseID    string
 	Strategy     manifest.Strategy
 	Event        telemetry.DeployEvent
-	Warning      string `json:"Warning,omitempty"`
-	WarningStage string `json:"WarningStage,omitempty"`
+	Warning      string   `json:"Warning,omitempty"`
+	WarningStage string   `json:"WarningStage,omitempty"`
+	Warnings     []string `json:"Warnings,omitempty"`
 }
 
 // Engine reconciles Quadlets, Traefik routes, secrets, and systemd lifecycle for deploys.

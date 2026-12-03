@@ -91,23 +91,26 @@ func (cmd *secretLsCmd) Execute(_ context.Context, c *cli) error {
 	}
 	defer store.Close()
 
-	b, err := c.backendFactory()
-	if err != nil {
-		return err
-	}
-	mgr := secrets.NewManager(b, c.runner)
 	meta, err := store.LoadMeta(cmd.App)
 	if err != nil {
 		return err
 	}
-	items := mgr.List(meta)
+	var deployed map[string]string
+	if meta.ActiveReleaseID != "" {
+		snap, _, relErr := store.LoadRelease(cmd.App, meta.ActiveReleaseID)
+		if relErr != nil {
+			return fmt.Errorf("load active release %q: %w", meta.ActiveReleaseID, relErr)
+		}
+		deployed = snap.DeployedSecrets
+	}
+	items := secrets.StatusList(meta, deployed)
 	if len(items) == 0 {
 		fmt.Fprintln(c.stdout, "No secrets configured.")
 		return nil
 	}
-	fmt.Fprintf(c.stdout, "%-24s %s\n", "KEY", "UPDATED")
+	fmt.Fprintf(c.stdout, "%-24s %-18s %s\n", "KEY", "STATE", "UPDATED")
 	for _, it := range items {
-		fmt.Fprintf(c.stdout, "%-24s %s\n", it.Key, cmp.Or(it.UpdatedAt, "-"))
+		fmt.Fprintf(c.stdout, "%-24s %-18s %s\n", it.Key, it.State, cmp.Or(it.UpdatedAt, "-"))
 	}
 	return nil
 }

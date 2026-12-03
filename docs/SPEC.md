@@ -90,11 +90,13 @@ Statuses: `undeployed`, `running`, `maintenance`, `stopped`, `failed`, `purging`
 
 | Action | `meta.toml` (`active_secrets`) | `release.json` (`deployed_secrets`) | Running Units | Podman Secret Store |
 | :--- | :--- | :--- | :--- | :--- |
-| `secret set` | Updated immediately (staged) | Unchanged | Unchanged | New versioned secret created (`sublet.digest` verified) |
-| `deploy` | Copied into new release's `deployed_secrets` | Recorded on new snapshot | Rendered from new release's `deployed_secrets` | Secrets not referenced by any retained release or on-disk unit pruned after drain |
-| `reconcile` (boot) | Read-only | Authoritative source | Rendered from active release's `deployed_secrets` (ignores unstaged/unreleased `secret set`) | Unchanged |
-| `rollback` | *(See Open Decision #1)* | Target release's `deployed_secrets` | *(See Open Decision #1)* | Retained releases (`N = 3`) protect their `deployed_secrets` from prune |
+| `secret set` / `unset` | Updated immediately (staged) | Unchanged | Unchanged | New versioned secret created (`sublet.digest` verified); unset waits for deploy + prune |
+| `deploy` | Copied into new release's `deployed_secrets` | Recorded on new snapshot | Rendered from new release's `deployed_secrets` | Secrets not referenced by `active_secrets`, the active release's `deployed_secrets`, or on-disk units pruned after drain |
+| `reconcile` (boot) | Read-only | Authoritative source | Rendered from active release's `deployed_secrets` (including rolled-back releases; never activates subsequently staged secrets) | Unchanged |
+| `rollback` | Read-only (code/manifest-only: current `active_secrets` applied, never rewound); warns naming keys differing from active or target release | Copied from current `active_secrets` onto the new rolled-back snapshot (so reboot preserves them) | Rendered with target image/manifest + current `active_secrets` | Prune protects `active_secrets`, the active release's `deployed_secrets`, and on-disk units (no historical secret retention for older releases) |
 | `rm` | Cleared & saved **before** prune | Retained until `--purge-data` | Removed | Pruned only after `SaveMeta` succeeds |
+
+- **Operator visibility:** `sublet secret ls <app>` classifies every active or deployed key as `deployed`, `staged`, `staged (updated)`, or `staged (removed)` without exposing values; `sublet status` surfaces the pending secret count whenever `active_secrets` differs from the active release's `deployed_secrets`.
 
 ### 4.4 Build Stage Pinning & GC
 
@@ -110,7 +112,7 @@ Each concurrent actor states what it relies on (*Relies on*), what it preserves 
 | :--- | :--- | :--- |
 | **Deploy/rollback and `_rejoin-net`** | Network repair can run from a service hook while two web slots are staged. | Hooks never restart the serving web slot during staging. On failed blue/green rollback, deploy owns the exceptional restart **only** when the old web was displaced and displaced infrastructure actually rejoined (`REL-013`). |
 | **Allocator, domain claimants and purge** | `.alloc.lock` strictly precedes `app.lock`; an app-lock holder never acquires `.alloc.lock`. A claimant whose `/proc` identity is unreadable is *unknown*, not dead. | Conflicting and unknown claimants stay fenced; purge never frees a hostname while `apps.d/<app>.yml` still serves it; neither hostname is released while `SyncAppDir` cannot establish `meta.toml` durability; a busy retry retains its claim (`REL-010`). |
-| **Reconcile and `_prune`** | Durable `meta.toml` and release snapshots are authoritative; a resource may still be referenced by an on-disk unit. | Boot recovery restores deployed (not merely staged) secrets and repairs `.alloc.state` outside `app.lock`. `_prune` establishes `tx.SyncAppDir()` inside `app.lock` before deleting an app's secrets, preserves resources needed by releases, purging apps, or on-disk units, and fails closed (no deletions for the affected app, no global image sweep) when durability or the keep-set is unknown (`REL-009`). |
+| **Reconcile and `_prune`** | Durable `meta.toml` and release snapshots are authoritative; a resource may still be referenced by an on-disk unit. | Boot recovery restores the active release's `deployed_secrets` (including after a code-only rollback, never activating subsequently staged secrets) and repairs `.alloc.state` outside `app.lock`. `_prune` establishes `tx.SyncAppDir()` inside `app.lock` before deleting an app's secrets, preserves secrets referenced by `active_secrets`, the active release's `deployed_secrets`, or on-disk units (and images needed by retained releases or purging apps), and fails closed (no deletions for the affected app, no global image sweep) when durability or the keep-set is unknown (`REL-009`). |
 | **State store and UID-map readers** | Publishing app metadata and derived `uidmap.json` takes separate writes. | Readers do not authorize an unmapped identity; boot reconciliation repairs missing derived entries before parity is declared (`REL-015`). |
 
 ---
@@ -126,14 +128,14 @@ Each concurrent actor states what it relies on (*Relies on*), what it preserves 
 | **Worker** | Same as web (shell or exec form, never appends image `CMD`). | `worker.volumes` | `app_<app>_net` | Yes | Yes |
 | **Cron** | Same as web (shell or exec form, never appends image `CMD`). | `cron.volumes` | `app_<app>_net` | Timer only (`.timer` enabled, `.container` oneshot) | Yes (must heal/rejoin before oneshot runs) |
 | **Addon** | Image `ENTRYPOINT` preserved; `command` sets `Exec=` (replaces `CMD`). | `addon.volumes` | `app_<app>_net` | Yes | Yes |
-| **`deploy.release`** | `--entrypoint ""` + explicit argv (shell or exec form). | *(See Open Decision #2)* | `app_<app>_net` (if multi-container) or `pasta:--no-map-gw` | N/A (one-off) | N/A |
+| **`deploy.release`** | `--entrypoint ""` + explicit argv (shell or exec form). | *(See Open Decision #1)* | `app_<app>_net` (if multi-container) or `pasta:--no-map-gw` | N/A (one-off) | N/A |
 | **`sublet run`** | Clears image `ENTRYPOINT` (`--entrypoint ""`) so operator argv runs directly. | `web.volumes` | Same as app | N/A (one-off) | N/A |
 | **`sublet exec`** | `podman exec` into running container (no shell wrapper). | Existing container mounts | Existing container netns | N/A | N/A |
 
 ### 5.2 Manifest Validation Invariants
 
 - **Volume ownership conflicts:** Two consumers mounting the same volume name with conflicting explicit `uid`/`gid` (or conflicting addon images for an addon-only volume) must **fail validation** rather than silently taking the first one.
-- **Image references:** *(See Open Decision #4 — whether to forbid local Podman transports like `dir:`, `oci-archive:`, `containers-storage:`, and other apps' `localhost/sublet-*` tags in `sublet.toml`.)*
+- **Image references:** *(See Open Decision #3 — whether to forbid local Podman transports like `dir:`, `oci-archive:`, `containers-storage:`, and other apps' `localhost/sublet-*` tags in `sublet.toml`.)*
 - **Security directives on all app units:** Every app container unit must include `NoNewPrivileges=true`, matching `UIDMap=0:<offset>:65536` and `GIDMap=0:<offset>:65536`, loopback-only `PublishPort=127.0.0.1:...` (web only), and never `Network=host` or `Privileged=true`.
 
 ---
@@ -170,10 +172,8 @@ Each concurrent actor states what it relies on (*Relies on*), what it preserves 
 
 Lock these in before implementing the corresponding fixes, then replace each item with its final rule in §§3–6:
 
-1. **Rollback + Secrets (Finding #7):** Should `sublet rollback` restore the target release's `deployed_secrets` (requiring `prune` to keep secrets for all `DefaultReleaseRetention = 3` releases) *and* update `meta.active_secrets` (or keep staged secrets separate)?
-   - *Recommended:* Keep secrets for all retained releases (`N = 3`); `rollback` deploys the target release's `deployed_secrets` (and does not overwrite unrelated staged `active_secrets`, or explicitly resets `active_secrets` to match—pick one).
-2. **`deploy.release` under Blue/Green & Mounts (Finding #24):**
+1. **`deploy.release` under Blue/Green & Mounts (Finding #24):**
    - Should `deploy.release` mount **all** app-declared volumes (web + workers + cron, or addons too) instead of only `web.volumes`?
    - Should blue/green keep running `deploy.release` while the old slot is live (documented as expand-and-contract requirement in user docs), or warn/gate when `deploy.release` is set with `strategy = "blue-green"`?
-3. **`sublet-stats` non-loopback `--listen` (Finding #20):** Hard-refuse non-loopback binds unconditionally, or allow behind an explicit `--allow-insecure-non-loopback` flag?
-4. **Manifest image references (Finding #13):** Reject Podman transport prefixes (`dir:`, `oci-archive:`, `containers-storage:`, etc.) and `localhost/sublet-*` references in `sublet.toml` (`build.image` and `addons.*.image`), requiring registry-style image references?
+2. **`sublet-stats` non-loopback `--listen` (Finding #20):** Hard-refuse non-loopback binds unconditionally, or allow behind an explicit `--allow-insecure-non-loopback` flag?
+3. **Manifest image references (Finding #13):** Reject Podman transport prefixes (`dir:`, `oci-archive:`, `containers-storage:`, etc.) and `localhost/sublet-*` references in `sublet.toml` (`build.image` and `addons.*.image`), requiring registry-style image references?

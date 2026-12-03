@@ -13,6 +13,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/mcp"
+	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/validate"
@@ -51,23 +52,71 @@ func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
 	}
 
 	egressByApp, hasAnyEgress := loadStatusEgressMap(c, apps)
+	pendingByApp, hasAnyPending := loadStatusPendingSecrets(store, apps)
 
-	if hasAnyEgress {
-		fmt.Fprintf(c.stdout, "%-20s %-6s %-11s %-24s %-8s %-10s %-18s %s\n", "APP", "ID", "DESIRED", "LIVE", "SLOT", "PORT", "EGRESS", "IMAGE")
-	} else {
-		fmt.Fprintf(c.stdout, "%-20s %-6s %-11s %-24s %-8s %-10s %s\n", "APP", "ID", "DESIRED", "LIVE", "SLOT", "PORT", "IMAGE")
-	}
+	printStatusRow(c, hasAnyEgress, hasAnyPending, "APP", "ID", "DESIRED", "LIVE", "SLOT", "PORT", "EGRESS", "SECRETS", "IMAGE")
 	for _, a := range apps {
 		liveStr := formatLiveStatus(live, a.App)
-		if hasAnyEgress {
-			fmt.Fprintf(c.stdout, "%-20s %-6d %-11s %-24s %-8s %-10d %-18s %s\n",
-				a.App, a.ID, a.Status, liveStr, a.ActiveSlot, a.ActivePort(), cmp.Or(egressByApp[a.App], "-"), cmp.Or(a.ActiveImage, "-"))
-		} else {
-			fmt.Fprintf(c.stdout, "%-20s %-6d %-11s %-24s %-8s %-10d %s\n",
-				a.App, a.ID, a.Status, liveStr, a.ActiveSlot, a.ActivePort(), cmp.Or(a.ActiveImage, "-"))
+		secretsStr := "-"
+		switch s := pendingByApp[a.App]; {
+		case s.unknown:
+			secretsStr = "unknown"
+		case s.count > 0:
+			secretsStr = fmt.Sprintf("%d pending", s.count)
 		}
+		printStatusRow(c, hasAnyEgress, hasAnyPending,
+			a.App,
+			fmt.Sprintf("%d", a.ID),
+			string(a.Status),
+			liveStr,
+			string(a.ActiveSlot),
+			fmt.Sprintf("%d", a.ActivePort()),
+			cmp.Or(egressByApp[a.App], "-"),
+			secretsStr,
+			cmp.Or(a.ActiveImage, "-"),
+		)
 	}
 	return nil
+}
+
+type statusSecretSummary struct {
+	count   int
+	unknown bool
+}
+
+func printStatusRow(c *cli, showEgress, showSecrets bool, app, id, desired, live, slot, port, eg, sec, img string) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%-20s %-6s %-11s %-24s %-8s %-10s", app, id, desired, live, slot, port)
+	if showEgress {
+		fmt.Fprintf(&b, " %-18s", eg)
+	}
+	if showSecrets {
+		fmt.Fprintf(&b, " %-12s", sec)
+	}
+	fmt.Fprintf(&b, " %s\n", img)
+	_, _ = c.stdout.Write([]byte(b.String()))
+}
+
+func loadStatusPendingSecrets(store *state.Store, apps []*state.Meta) (map[string]statusSecretSummary, bool) {
+	pending := make(map[string]statusSecretSummary, len(apps))
+	hasAny := false
+	for _, a := range apps {
+		var deployed map[string]string
+		if a.ActiveReleaseID != "" {
+			snap, _, err := store.LoadRelease(a.App, a.ActiveReleaseID)
+			if err != nil {
+				pending[a.App] = statusSecretSummary{unknown: true}
+				hasAny = true
+				continue
+			}
+			deployed = snap.DeployedSecrets
+		}
+		if n := len(secrets.DiffKeys(a.ActiveSecrets, deployed)); n > 0 {
+			pending[a.App] = statusSecretSummary{count: n}
+			hasAny = true
+		}
+	}
+	return pending, hasAny
 }
 
 func loadStatusEgressMap(c *cli, apps []*state.Meta) (map[string]string, bool) {

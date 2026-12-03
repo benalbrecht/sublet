@@ -137,3 +137,56 @@ func TestVersionedSecretsLifecycleAndStrictDigestVerification(t *testing.T) {
 		t.Fatalf("expected redacted error, got %v", err)
 	}
 }
+
+func TestStatusListAndDiffKeys(t *testing.T) {
+	meta := &state.Meta{
+		App: "myapp",
+		ActiveSecrets: map[string]string{
+			"KEEP":    "myapp_KEEP_1111111111111111",
+			"UPDATED": "myapp_UPDATED_2222222222222222",
+			"ADDED":   "myapp_ADDED_3333333333333333",
+		},
+		SecretUpdated: map[string]string{
+			"KEEP":    "2026-01-01T00:00:00Z",
+			"UPDATED": "2026-01-02T00:00:00Z",
+			"ADDED":   "2026-01-03T00:00:00Z",
+		},
+	}
+	deployed := map[string]string{
+		"KEEP":    "myapp_KEEP_1111111111111111",
+		"UPDATED": "myapp_UPDATED_1111111111111111",
+		"REMOVED": "myapp_REMOVED_4444444444444444",
+	}
+
+	got := StatusList(meta, deployed)
+	want := []KeyStatus{
+		{Key: "ADDED", SecretName: "myapp_ADDED_3333333333333333", UpdatedAt: "2026-01-03T00:00:00Z", State: StateStaged},
+		{Key: "KEEP", SecretName: "myapp_KEEP_1111111111111111", UpdatedAt: "2026-01-01T00:00:00Z", State: StateDeployed},
+		{Key: "REMOVED", SecretName: "", UpdatedAt: "", State: StateStagedRemoved},
+		{Key: "UPDATED", SecretName: "myapp_UPDATED_2222222222222222", UpdatedAt: "2026-01-02T00:00:00Z", State: StateStagedUpdated},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("StatusList:\ngot  %+v\nwant %+v", got, want)
+	}
+
+	diff := DiffKeys(meta.ActiveSecrets, deployed)
+	wantDiff := []string{"ADDED", "REMOVED", "UPDATED"}
+	if !slices.Equal(diff, wantDiff) {
+		t.Fatalf("DiffKeys = %v, want %v", diff, wantDiff)
+	}
+
+	// Undeployed app (nil deployedSecrets): every active key is staged.
+	undeployed := StatusList(&state.Meta{
+		App:           "myapp",
+		ActiveSecrets: map[string]string{"A": "myapp_A_1"},
+	}, nil)
+	if len(undeployed) != 1 || undeployed[0].State != StateStaged {
+		t.Fatalf("expected single staged key for undeployed app, got %+v", undeployed)
+	}
+
+	// All secrets unset while still deployed: still surfaces staged (removed).
+	allRemoved := StatusList(&state.Meta{App: "myapp"}, map[string]string{"OLD": "myapp_OLD_1"})
+	if len(allRemoved) != 1 || allRemoved[0].Key != "OLD" || allRemoved[0].State != StateStagedRemoved {
+		t.Fatalf("expected staged (removed) key when all secrets unset, got %+v", allRemoved)
+	}
+}
