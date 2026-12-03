@@ -276,20 +276,361 @@ func TestFollowAppLogsStreamsAppendsAndRotation(t *testing.T) {
 	if _, err := f.WriteString("line\n"); err != nil {
 		t.Fatal(err)
 	}
-	_ = f.Close()
 	waitFor("appended-line\n")
+	if _, err := f.WriteString("before-rotate\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
 
-	// Simulate log rotation via rename + fresh file.
+	// Rename immediately so the last line may still be sitting on the unlinked descriptor.
 	if err := os.Rename(logPath, logPath+".1"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(logPath, []byte("after-rotate\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
+	waitFor("before-rotate\n")
 	waitFor("after-rotate\n")
 
 	cancel()
 	if err := <-errCh; err != nil {
 		t.Fatalf("FollowAppLogs returned error on cancel: %v", err)
+	}
+}
+
+func waitLog(t *testing.T, buf *lockedBuf, substr string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), substr) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %q in follow output:\n%s", substr, buf.String())
+}
+
+func appendLog(t *testing.T, path, body string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := f.WriteString(body); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type webFollowHarness struct {
+	store  *Store
+	blue   string
+	green  string
+	out    lockedBuf
+	cancel context.CancelFunc
+	errCh  chan error
+	mu     sync.Mutex
+	slot   string
+}
+
+func startWebFollow(t *testing.T, initial string) *webFollowHarness {
+	t.Helper()
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	blue, err := store.EnsureAppLogFile("myapp", "web-blue.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blue, []byte(initial), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	h := &webFollowHarness{
+		store: store,
+		blue:  blue,
+		green: filepath.Join(dir, "apps", "myapp", "web-green.log"),
+		errCh: make(chan error, 1),
+		slot:  "blue",
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	h.cancel = cancel
+	t.Cleanup(cancel)
+	go func() {
+		h.errCh <- store.FollowWebLogs(ctx, WebLogFollow{
+			App:          "myapp",
+			InitialLines: 10,
+			PollInterval: 10 * time.Millisecond,
+			IdleTimeout:  50 * time.Millisecond,
+			ResolveSlot: func() (string, error) {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				return h.slot, nil
+			},
+		}, &h.out)
+	}()
+	waitLog(t, &h.out, initial)
+	return h
+}
+
+func (h *webFollowHarness) setSlot(slot string) {
+	h.mu.Lock()
+	h.slot = slot
+	h.mu.Unlock()
+}
+
+func TestFollowAppLogsWaitsForMissingFile(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var out lockedBuf
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- store.FollowAppLogs(ctx, "myapp", "worker-bg", 100, 10*time.Millisecond, &out)
+	}()
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("follow returned before the log file existed: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	path, err := store.EnsureAppLogFile("myapp", "worker-bg.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("appeared\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	waitLog(t, &out, "appeared\n")
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("FollowAppLogs returned error on cancel: %v", err)
+	}
+}
+
+func TestFollowWebLogsOverlapAndCutover(t *testing.T) {
+	h := startWebFollow(t, "live\n")
+	if strings.Contains(h.out.String(), "[blue]") || strings.Contains(h.out.String(), "[green]") {
+		t.Fatalf("steady-state history should be unprefixed:\n%s", h.out.String())
+	}
+
+	appendLog(t, h.green, "candidate\n")
+	waitLog(t, &h.out, "[green] candidate\n")
+	appendLog(t, h.blue, "drain\n")
+	waitLog(t, &h.out, "[blue] drain\n")
+
+	h.setSlot("green")
+	time.Sleep(180 * time.Millisecond)
+	before := len(h.out.String())
+	appendLog(t, h.green, "steady\n")
+	waitLog(t, &h.out, "steady\n")
+	suffix := h.out.String()[before:]
+	if strings.Contains(suffix, "[green]") || !strings.Contains(suffix, "steady\n") {
+		t.Fatalf("active slot after idle should be unprefixed, suffix=%q\nfull:\n%s", suffix, h.out.String())
+	}
+}
+
+func TestFollowWebLogsFailedCandidateDropsAfterIdle(t *testing.T) {
+	h := startWebFollow(t, "live\n")
+	appendLog(t, h.green, "boot\ncrash\n")
+	waitLog(t, &h.out, "[green] boot\n")
+	waitLog(t, &h.out, "[green] crash\n")
+
+	time.Sleep(180 * time.Millisecond)
+	before := len(h.out.String())
+	appendLog(t, h.blue, "recovered\n")
+	waitLog(t, &h.out, "recovered\n")
+	suffix := h.out.String()[before:]
+	if strings.Contains(suffix, "[blue]") || !strings.Contains(suffix, "recovered\n") {
+		t.Fatalf("active slot should stay unprefixed after the failed candidate goes idle, suffix=%q\nfull:\n%s", suffix, h.out.String())
+	}
+}
+
+func TestFollowWebLogsKeepsQuietActiveSlot(t *testing.T) {
+	h := startWebFollow(t, "live\n")
+	appendLog(t, h.blue, "hel")
+	time.Sleep(40 * time.Millisecond)
+	time.Sleep(180 * time.Millisecond)
+	appendLog(t, h.blue, "lo\n")
+	waitLog(t, &h.out, "hello\n")
+	if strings.Contains(h.out.String(), "\nlo\n") {
+		t.Fatalf("quiet active slot dropped a partial line:\n%s", h.out.String())
+	}
+}
+
+func TestFollowWebLogsIgnoresPreexistingInactiveHistoryAndRebaselines(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	blue, err := store.EnsureAppLogFile("myapp", "web-blue.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	green, err := store.EnsureAppLogFile("myapp", "web-green.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blue, []byte("blue-live\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(green, []byte("stale-prev-release\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	slot := "blue"
+	var out lockedBuf
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- store.FollowWebLogs(ctx, WebLogFollow{
+			App:          "myapp",
+			InitialLines: 10,
+			PollInterval: 10 * time.Millisecond,
+			IdleTimeout:  50 * time.Millisecond,
+			ResolveSlot: func() (string, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return slot, nil
+			},
+		}, &out)
+	}()
+
+	waitLog(t, &out, "blue-live\n")
+	appendLog(t, green, "cand-1\n")
+	waitLog(t, &out, "[green] cand-1\n")
+	if strings.Contains(out.String(), "stale-prev-release") {
+		t.Fatalf("preexisting inactive log was replayed:\n%s", out.String())
+	}
+
+	// Cut over to green and let blue go idle and re-baseline.
+	mu.Lock()
+	slot = "green"
+	mu.Unlock()
+	time.Sleep(180 * time.Millisecond)
+
+	// Second deploy writes to blue again: must join at new baseline without replaying blue-live.
+	before := len(out.String())
+	appendLog(t, blue, "cand-2\n")
+	waitLog(t, &out, "[blue] cand-2\n")
+	if strings.Contains(out.String()[before:], "blue-live") {
+		t.Fatalf("second deploy replayed old blue history:\n%s", out.String())
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("FollowWebLogs returned error on cancel: %v", err)
+	}
+}
+
+func TestFollowWebLogsInactiveTruncatedToZeroThenRewritten(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	blue, err := store.EnsureAppLogFile("myapp", "web-blue.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	green, err := store.EnsureAppLogFile("myapp", "web-green.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blue, []byte("live\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(green, []byte("old-release-payload\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	var out lockedBuf
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- store.FollowWebLogs(ctx, WebLogFollow{
+			App:          "myapp",
+			InitialLines: 10,
+			PollInterval: 10 * time.Millisecond,
+			IdleTimeout:  50 * time.Millisecond,
+			ResolveSlot:  func() (string, error) { return "blue", nil },
+		}, &out)
+	}()
+
+	waitLog(t, &out, "live\n")
+	// Truncate inactive slot to 0 and let at least one poll observe size 0.
+	if err := os.Truncate(green, 0); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	// Write a payload longer than the previous markSize so stale markSize would skip its prefix.
+	appendLog(t, green, "fresh-candidate-longer-than-before\n")
+	waitLog(t, &out, "[green] fresh-candidate-longer-than-before\n")
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("FollowWebLogs returned error on cancel: %v", err)
+	}
+}
+
+func TestFollowWebLogsWaitsForMissingActiveSlot(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	var out lockedBuf
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- store.FollowWebLogs(ctx, WebLogFollow{
+			App:          "myapp",
+			InitialLines: 10,
+			PollInterval: 10 * time.Millisecond,
+			IdleTimeout:  50 * time.Millisecond,
+			ResolveSlot:  func() (string, error) { return "blue", nil },
+		}, &out)
+	}()
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("FollowWebLogs exited before active log existed: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	blue, err := store.EnsureAppLogFile("myapp", "web-blue.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendLog(t, blue, "booted\n")
+	waitLog(t, &out, "booted\n")
+	if strings.Contains(out.String(), "[blue]") {
+		t.Fatalf("single active slot should be unprefixed:\n%s", out.String())
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("FollowWebLogs returned error on cancel: %v", err)
 	}
 }

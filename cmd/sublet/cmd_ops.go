@@ -348,9 +348,9 @@ func confirmPurgeData(c *cli, baseDir, app string) error {
 
 type logsCmd struct {
 	Dir     string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
-	Service string `name:"service" help:"Target role or log name (web, worker:<name>, cron:<name>, addon:<name>, or raw log name like web-blue)."`
+	Service string `name:"service" help:"Target role or log name (web, worker:<name>, cron:<name>, addon:<name>, or raw log name like web-blue). web follows both slots during a blue/green overlap."`
 	Lines   int    `name:"lines" default:"100" help:"Number of trailing log lines to print."`
-	Follow  bool   `name:"follow" short:"f" help:"Stream appended log lines until interrupted."`
+	Follow  bool   `name:"follow" short:"f" help:"Stream appended log lines until interrupted. Waits if the log file does not exist yet."`
 	App     string `arg:"" name:"app" help:"App name."`
 }
 
@@ -360,6 +360,9 @@ func (cmd *logsCmd) Execute(ctx context.Context, c *cli) error {
 	}
 	if err := validate.AppName(cmd.App); err != nil {
 		return err
+	}
+	if cmd.Follow {
+		return cmd.followLogs(ctx, c)
 	}
 
 	logName, err := resolveLogTarget(c, cmd.Dir, cmd.App, cmd.Service)
@@ -373,9 +376,6 @@ func (cmd *logsCmd) Execute(ctx context.Context, c *cli) error {
 	}
 	defer tel.Close()
 
-	if cmd.Follow {
-		return tel.FollowAppLogs(ctx, cmd.App, logName, cmd.Lines, 0, c.stdout)
-	}
 	if cmd.Lines == 0 {
 		return nil
 	}
@@ -388,6 +388,79 @@ func (cmd *logsCmd) Execute(ctx context.Context, c *cli) error {
 		fmt.Fprintln(c.stdout, line)
 	}
 	return nil
+}
+
+func (cmd *logsCmd) followLogs(ctx context.Context, c *cli) error {
+	store, err := c.openStore(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	meta, err := store.LoadMeta(cmd.App)
+	if err != nil {
+		_ = store.Close()
+		return err
+	}
+	followWeb := followWebService(cmd.Service)
+	if !followWeb {
+		_ = store.Close()
+	} else {
+		defer store.Close()
+		if !meta.ActiveSlot.Valid() {
+			return fmt.Errorf("app %q has no active web slot", cmd.App)
+		}
+	}
+
+	tel, err := telemetry.Open(filepath.Join(cmd.Dir, "telemetry"))
+	if err != nil {
+		return err
+	}
+	defer tel.Close()
+
+	if followWeb {
+		return tel.FollowWebLogs(ctx, telemetry.WebLogFollow{
+			App:          cmd.App,
+			InitialLines: cmd.Lines,
+			ResolveSlot:  watchActiveSlot(store, cmd.App),
+		}, c.stdout)
+	}
+	logName, err := resolveLogTarget(c, cmd.Dir, cmd.App, cmd.Service)
+	if err != nil {
+		return err
+	}
+	return tel.FollowAppLogs(ctx, cmd.App, logName, cmd.Lines, 0, c.stdout)
+}
+
+func followWebService(service string) bool {
+	service = strings.TrimSpace(service)
+	return service == "" || service == "web"
+}
+
+// watchActiveSlot re-reads the active web slot only when meta.toml's identity changes.
+func watchActiveSlot(store *state.Store, app string) func() (string, error) {
+	var mark os.FileInfo
+	var slot string
+	return func() (string, error) {
+		fi, err := store.StatMeta(app)
+		if err != nil {
+			if slot != "" && errors.Is(err, os.ErrNotExist) {
+				return slot, nil
+			}
+			return "", err
+		}
+		if mark != nil && os.SameFile(mark, fi) && fi.Size() == mark.Size() && fi.ModTime().Equal(mark.ModTime()) {
+			return slot, nil
+		}
+		meta, err := store.LoadMeta(app)
+		if err != nil {
+			if slot != "" && errors.Is(err, os.ErrNotExist) {
+				return slot, nil
+			}
+			return "", err
+		}
+		mark = fi
+		slot = string(meta.ActiveSlot)
+		return slot, nil
+	}
 }
 
 func resolveLogTarget(c *cli, baseDir, app, service string) (string, error) {

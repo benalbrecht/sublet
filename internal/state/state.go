@@ -565,6 +565,19 @@ func pickNextPortPair(nextPort int, usedPorts map[int]struct{}, portAvail func(i
 	return 0, fmt.Errorf("no free loopback port pair available in %d..%d", MinAppPort, MaxAppPort)
 }
 
+// StatMeta stats apps/<app>/meta.toml through *os.Root.
+// Callers that poll the active slot can skip LoadMeta when the file identity is unchanged.
+func (s *Store) StatMeta(app string) (os.FileInfo, error) {
+	if err := validate.AppName(app); err != nil {
+		return nil, err
+	}
+	fi, err := s.root.Stat(filepath.Join("apps", app, "meta.toml"))
+	if err != nil {
+		return nil, fmt.Errorf("stat meta.toml for %q: %w", app, err)
+	}
+	return fi, nil
+}
+
 // LoadMeta reads apps/<app>/meta.toml through *os.Root.
 func (s *Store) LoadMeta(app string) (*Meta, error) {
 	if err := validate.AppName(app); err != nil {
