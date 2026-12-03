@@ -804,22 +804,39 @@ func (e *Engine) checkO11yReady() error {
 	return nil
 }
 
+const rollbackCleanupTimeout = 2 * time.Minute
+
+func detachRollbackCtx(ctx context.Context, extra time.Duration) (context.Context, context.CancelFunc) {
+	timeout := max(rollbackCleanupTimeout, extra+time.Minute)
+	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
+}
+
 func (e *Engine) rollbackPreStart(ctx context.Context, p *deployPlan) {
-	_ = e.restoreUnitSnapshot(ctx, p)
+	cleanCtx, cancel := detachRollbackCtx(ctx, 0)
+	defer cancel()
+	_ = e.restoreUnitSnapshot(cleanCtx, p)
+}
+
+func (e *Engine) cleanupBlueGreenCandidate(ctx context.Context, p *deployPlan, targetWebFile string) {
+	cleanCtx, cancel := detachRollbackCtx(ctx, 0)
+	defer cancel()
+	if targetWebFile != "" {
+		_, _ = e.stopUnitFilesOrdered(cleanCtx, p.sd, []string{targetWebFile}, defaultCmdTimeout)
+	}
+	e.restoreDeferredChowns(cleanCtx, p)
+	_ = e.restoreUnitSnapshot(cleanCtx, p)
 }
 
 func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
 	if err := e.applyDeferredChowns(ctx, p); err != nil {
-		e.restoreDeferredChowns(ctx, p)
-		e.rollbackPreStart(ctx, p)
+		e.cleanupBlueGreenCandidate(ctx, p, "")
 		return "volumes", err
 	}
 	if !p.req.SkipReleaseHook && !p.m.Deploy.Release.IsZero() {
 		relStart := time.Now()
 		if err := e.runReleaseHook(ctx, p.m, p.meta, p.req.Image, p.volDir, p.egressSpec != nil); err != nil {
 			ev.ReleaseHookMS = time.Since(relStart).Milliseconds()
-			e.restoreDeferredChowns(ctx, p)
-			e.rollbackPreStart(ctx, p)
+			e.cleanupBlueGreenCandidate(ctx, p, "")
 			return "release_hook", err
 		}
 		ev.ReleaseHookMS = time.Since(relStart).Milliseconds()
@@ -832,9 +849,7 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 	p.candidateStartAt = time.Now()
 	if err := e.resetAndStart(ctx, p.sd, "restart", targetSvc); err != nil {
 		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("start %s", targetSvc), err)
-		_, _ = e.stopUnitFilesOrdered(ctx, p.sd, []string{targetWebFile}, defaultCmdTimeout)
-		e.restoreDeferredChowns(ctx, p)
-		_ = e.restoreUnitSnapshot(ctx, p)
+		e.cleanupBlueGreenCandidate(ctx, p, targetWebFile)
 		return "start", wrapped
 	}
 
@@ -848,9 +863,7 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 			slotNote = "previous slot restarted for rootless-netns-split-brain-recovery"
 		}
 		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("healthcheck failed for %s (%s)", targetSvc, slotNote), err)
-		_, _ = e.stopUnitFilesOrdered(ctx, p.sd, []string{targetWebFile}, defaultCmdTimeout)
-		e.restoreDeferredChowns(ctx, p)
-		_ = e.restoreUnitSnapshot(ctx, p)
+		e.cleanupBlueGreenCandidate(ctx, p, targetWebFile)
 		return "healthcheck", wrapped
 	}
 	return "", nil
@@ -875,11 +888,7 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 		toStop := recreatePreHookUnits(p.prevUnits)
 		if _, err := e.stopUnitFilesOrdered(ctx, p.sd, toStop, p.m.DrainTimeoutDuration()+15*time.Second); err != nil {
 			ev.DrainMS = time.Since(drainStart).Milliseconds()
-			if len(p.prevRoute) > 0 {
-				_ = e.Traefik.WriteRaw(p.m.App, p.prevRoute)
-			}
-			e.rollbackPreStart(ctx, p)
-			return "drain", fmt.Errorf("stop live units before recreate: %w", err)
+			return "drain", e.handleRecreateFailure(ctx, tx, p, fmt.Errorf("stop live units before recreate: %w", err))
 		}
 		ev.DrainMS = time.Since(drainStart).Milliseconds()
 	}
@@ -937,26 +946,30 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 }
 
 func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *deployPlan, cause error) error {
+	_, prevTimeout := prevHealthcheckConfig(tx, p.m)
+	cleanCtx, cancel := detachRollbackCtx(ctx, prevTimeout)
+	defer cancel()
+
 	switch {
 	case p.prior == priorNone:
 		_ = e.Traefik.RemoveApp(p.m.App)
-		_ = e.restoreUnitSnapshot(ctx, p)
+		_ = e.restoreUnitSnapshot(cleanCtx, p)
 		return cause
 
 	case p.m.EffectiveAutoRollback():
-		return e.autoRollbackRecreate(ctx, tx, p, cause)
+		return e.autoRollbackRecreate(cleanCtx, tx, p, cause)
 
 	default:
 		// auto_rollback = false: restore any deferred volume chowns so meta.VolumeOwners stays
 		// consistent for a future `sublet rollback`, and persist StatusFailed BEFORE teardownRuntime
 		// so a crash mid-teardown cannot cause boot reconciliation to resurrect the old release.
-		e.restoreDeferredChowns(ctx, p)
+		e.restoreDeferredChowns(cleanCtx, p)
 		applyErr := p.meta.Apply(state.EventRecreateFailNoRollback)
 		var saveErr error
 		if applyErr == nil {
 			saveErr = tx.SaveMeta(p.meta)
 		}
-		tdErr := e.teardownRuntime(ctx, p.sd, p.m.App, true)
+		tdErr := e.teardownRuntime(cleanCtx, p.sd, p.m.App, true)
 		if extra := errors.Join(applyErr, saveErr, tdErr); extra != nil {
 			return fmt.Errorf("%w (auto_rollback=false teardown/state failed: %w)", cause, extra)
 		}
@@ -964,11 +977,24 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 	}
 }
 
+func (e *Engine) restorePrevRoute(p *deployPlan) error {
+	if len(p.prevRoute) == 0 {
+		return nil
+	}
+	if err := e.Traefik.WriteRaw(p.m.App, p.prevRoute); err != nil {
+		return fmt.Errorf("restore traefik route: %w", err)
+	}
+	return nil
+}
+
 func (e *Engine) autoRollbackRecreate(ctx context.Context, tx *state.AppTx, p *deployPlan, cause error) error {
 	webFile := quadlet.WebUnitFile(p.m.App, p.targetSlot)
 	_, _ = e.stopUnitFilesOrdered(ctx, p.sd, []string{webFile}, defaultCmdTimeout)
 	e.restoreDeferredChowns(ctx, p)
 	if err := e.restoreUnitSnapshot(ctx, p); err != nil {
+		if p.prior == priorRunning {
+			err = errors.Join(err, e.restorePrevRoute(p))
+		}
 		return fmt.Errorf("%w (auto-rollback restore units failed: %w)", cause, err)
 	}
 	if p.prior == priorRunning {
@@ -987,20 +1013,18 @@ func (e *Engine) autoRollbackRecreate(ctx context.Context, tx *state.AppTx, p *d
 func (e *Engine) restartPriorRecreateUnits(ctx context.Context, tx *state.AppTx, p *deployPlan, cause error) error {
 	svc := quadlet.WebServiceName(p.m.App, p.targetSlot)
 	if err := e.resetAndStart(ctx, p.sd, "restart", svc); err != nil {
-		return fmt.Errorf("%w (auto-rollback start previous slot failed: %w)", cause, err)
+		return fmt.Errorf("%w (auto-rollback start previous slot failed: %w)", cause, errors.Join(err, e.restorePrevRoute(p)))
 	}
 	prevHealthPath, prevTimeout := prevHealthcheckConfig(tx, p.m)
 	if _, err := e.waitCandidateReady(ctx, p.sd, svc, p.targetPort, prevHealthPath, prevTimeout); err != nil {
-		return fmt.Errorf("%w (auto-rollback previous slot healthcheck failed: %w)", cause, err)
+		return fmt.Errorf("%w (auto-rollback previous slot healthcheck failed: %w)", cause, errors.Join(err, e.restorePrevRoute(p)))
 	}
 	prevWorkers, prevCrons := workerAndCronNamesFromUnits(p.prevUnits)
 	if err := e.startWorkersAndCron(ctx, p.sd, p.m.App, prevWorkers, prevCrons, "restart"); err != nil {
-		return fmt.Errorf("%w (auto-rollback restore workers/cron failed: %w)", cause, err)
+		return fmt.Errorf("%w (auto-rollback restore workers/cron failed: %w)", cause, errors.Join(err, e.restorePrevRoute(p)))
 	}
-	if len(p.prevRoute) > 0 {
-		if err := e.Traefik.WriteRaw(p.m.App, p.prevRoute); err != nil {
-			return fmt.Errorf("%w (auto-rollback restore traefik route failed: %w)", cause, err)
-		}
+	if err := e.restorePrevRoute(p); err != nil {
+		return fmt.Errorf("%w (auto-rollback %w)", cause, err)
 	}
 	return nil
 }

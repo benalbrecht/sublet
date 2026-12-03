@@ -1522,3 +1522,261 @@ func TestConcurrentRollbackAndDeploySameDomainsFenced(t *testing.T) {
 		t.Fatalf("expected v3 preserved after fenced rollback, got %q", meta.ActiveImage)
 	}
 }
+
+type ctxStrictRunner struct {
+	inner *fakeRunner
+}
+
+func (r *ctxStrictRunner) Run(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return backend.Result{}, err
+	}
+	return r.inner.Run(ctx, cmd)
+}
+
+func TestRecreateDrainFailureRestoresPriorWebAndRouteOrMarksFailed(t *testing.T) {
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, unitDir, traefikDir := newTestEngine(t, fr, rt)
+
+	mV1 := []byte(`
+app = "recdrain"
+domains = ["old.example.com"]
+[deploy]
+strategy = "recreate"
+deploy_timeout = "50ms"
+[web]
+port = 8080
+healthcheck = "/health"
+[workers.bg]
+command = ["/app/worker"]
+[cron.tick]
+schedule = "@hourly"
+command = ["/app/tick"]
+`)
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mV1, Image: "localhost/sublet-recdrain:v1", LocalImage: true}); err != nil {
+		t.Fatalf("initial deploy: %v", err)
+	}
+
+	workerSvc := quadlet.WorkerServiceName("recdrain", "bg")
+	webSvc := quadlet.WebServiceName("recdrain", state.SlotBlue)
+	cronTimer := quadlet.CronTimerName("recdrain", "tick")
+
+	// 1. auto_rollback = true: worker stop fails after web was already stopped.
+	// Previous web, worker, cron timer, and previous route (old.example.com) must all be restored.
+	var failWorkerStop atomic.Bool
+	failWorkerStop.Store(true)
+	fr.failWhen = func(cmd backend.Cmd) error {
+		d := DescribeCmd(cmd)
+		if failWorkerStop.Load() && strings.Contains(d, "stop "+workerSvc) {
+			return errors.New("simulated hung worker stop")
+		}
+		return nil
+	}
+	fr.mu.Lock()
+	fr.cmds = nil
+	fr.mu.Unlock()
+
+	mV2 := []byte(`
+app = "recdrain"
+domains = ["new.example.com"]
+[deploy]
+strategy = "recreate"
+deploy_timeout = "50ms"
+[web]
+port = 8080
+healthcheck = "/health"
+[workers.bg]
+command = ["/app/worker"]
+[cron.tick]
+schedule = "@hourly"
+command = ["/app/tick"]
+`)
+	_, err := eng.Deploy(t.Context(), Request{ManifestRaw: mV2, Image: "localhost/sublet-recdrain:v2", LocalImage: true})
+	if err == nil || !strings.Contains(err.Error(), "stop live units before recreate") || !strings.Contains(err.Error(), "auto-rolled back") {
+		t.Fatalf("expected recreate drain auto-rollback error, got: %v", err)
+	}
+
+	fr.mu.Lock()
+	cmds := slices.Clone(fr.cmds)
+	fr.mu.Unlock()
+	if !slices.ContainsFunc(cmds, func(s string) bool { return strings.Contains(s, "restart "+webSvc) }) {
+		t.Fatalf("expected previous web unit restarted after drain failure; cmds=%v", cmds)
+	}
+	if !slices.ContainsFunc(cmds, func(s string) bool { return strings.Contains(s, "restart "+workerSvc) }) {
+		t.Fatalf("expected previous worker unit restarted after drain failure; cmds=%v", cmds)
+	}
+	if !slices.ContainsFunc(cmds, func(s string) bool { return strings.Contains(s, "enable --now "+cronTimer) }) {
+		t.Fatalf("expected previous cron timer re-enabled after drain failure; cmds=%v", cmds)
+	}
+	routeRaw, err := os.ReadFile(filepath.Join(traefikDir, "recdrain.yml"))
+	if err != nil || !strings.Contains(string(routeRaw), "old.example.com") || strings.Contains(string(routeRaw), "new.example.com") {
+		t.Fatalf("expected previous route restored (old.example.com), got err=%v:\n%s", err, routeRaw)
+	}
+	meta, err := eng.Store.LoadMeta("recdrain")
+	if err != nil || meta.EffectiveStatus() != state.StatusRunning || meta.ActiveImage != "localhost/sublet-recdrain:v1" {
+		t.Fatalf("unexpected meta after drain auto-rollback: (%+v, %v)", meta, err)
+	}
+
+	// 2. auto_rollback = false: drain failure must mark app failed and remove route (never running with stopped web).
+	var failWorkerOnce atomic.Bool
+	failWorkerOnce.Store(true)
+	fr.failWhen = func(cmd backend.Cmd) error {
+		d := DescribeCmd(cmd)
+		if strings.Contains(d, "stop "+workerSvc) && failWorkerOnce.CompareAndSwap(true, false) {
+			return errors.New("simulated hung worker stop")
+		}
+		return nil
+	}
+	mV2NoRollback := []byte(`
+app = "recdrain"
+domains = ["new.example.com"]
+[deploy]
+strategy = "recreate"
+auto_rollback = false
+deploy_timeout = "50ms"
+[web]
+port = 8080
+healthcheck = "/health"
+[workers.bg]
+command = ["/app/worker"]
+[cron.tick]
+schedule = "@hourly"
+command = ["/app/tick"]
+`)
+	_, err = eng.Deploy(t.Context(), Request{ManifestRaw: mV2NoRollback, Image: "localhost/sublet-recdrain:v2", LocalImage: true})
+	if err == nil || !strings.Contains(err.Error(), "auto_rollback=false") {
+		t.Fatalf("expected auto_rollback=false error on drain failure, got: %v", err)
+	}
+	meta, err = eng.Store.LoadMeta("recdrain")
+	if err != nil || meta.EffectiveStatus() != state.StatusFailed {
+		t.Fatalf("expected status=failed after auto_rollback=false drain failure, got (%+v, %v)", meta, err)
+	}
+	if _, err := os.Stat(filepath.Join(traefikDir, "recdrain.yml")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected traefik route removed after auto_rollback=false drain failure, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(unitDir, quadlet.WebUnitFile("recdrain", state.SlotBlue))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected web unit removed after auto_rollback=false drain failure, stat err=%v", err)
+	}
+}
+
+func TestRecreateAutoRollbackRestoresRouteOnCancelAndPriorHealthFailure(t *testing.T) {
+	var failAllHealth atomic.Bool
+	var cancelDeploy context.CancelFunc
+	var cancelOnce sync.Once
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		if failAllHealth.Load() {
+			cancelOnce.Do(func() {
+				if cancelDeploy != nil {
+					cancelDeploy()
+				}
+			})
+			return httpResp(http.StatusServiceUnavailable), nil
+		}
+		return httpResp(http.StatusOK), nil
+	})
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, _, traefikDir := newTestEngine(t, fr, rt)
+	eng.Runner = &ctxStrictRunner{inner: fr}
+
+	mV1 := []byte(`
+app = "reccancel"
+domains = ["old.example.com"]
+[deploy]
+strategy = "recreate"
+deploy_timeout = "40ms"
+[web]
+port = 8080
+healthcheck = "/health"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mV1, Image: "localhost/sublet-reccancel:v1", LocalImage: true}); err != nil {
+		t.Fatalf("initial deploy: %v", err)
+	}
+
+	// Cancel caller context during v2 healthcheck AND fail prior-slot healthcheck during auto-rollback.
+	// Auto-rollback must still run under WithoutCancel and restore old.example.com route.
+	failAllHealth.Store(true)
+	deployCtx, cancel := context.WithCancel(t.Context())
+	cancelDeploy = cancel
+	defer cancel()
+
+	mV2 := []byte(`
+app = "reccancel"
+domains = ["new.example.com"]
+[deploy]
+strategy = "recreate"
+deploy_timeout = "40ms"
+[web]
+port = 8080
+healthcheck = "/health"
+`)
+	_, err := eng.Deploy(deployCtx, Request{ManifestRaw: mV2, Image: "localhost/sublet-reccancel:v2", LocalImage: true})
+	if err == nil || !strings.Contains(err.Error(), "previous slot healthcheck failed") {
+		t.Fatalf("expected prior slot healthcheck failure during auto-rollback, got: %v", err)
+	}
+	routeRaw, err := os.ReadFile(filepath.Join(traefikDir, "reccancel.yml"))
+	if err != nil || !strings.Contains(string(routeRaw), "old.example.com") || strings.Contains(string(routeRaw), "new.example.com") {
+		t.Fatalf("expected previous route restored even when prior healthcheck & caller ctx failed, got err=%v:\n%s", err, routeRaw)
+	}
+}
+
+func TestBlueGreenCanceledHealthcheckStopsCandidateUnderWithoutCancel(t *testing.T) {
+	var cancelDeploy context.CancelFunc
+	var cancelOnce sync.Once
+	var failGreen atomic.Bool
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		if failGreen.Load() {
+			cancelOnce.Do(func() {
+				if cancelDeploy != nil {
+					cancelDeploy()
+				}
+			})
+			return httpResp(http.StatusServiceUnavailable), nil
+		}
+		return httpResp(http.StatusOK), nil
+	})
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, unitDir, _ := newTestEngine(t, fr, rt)
+	eng.Runner = &ctxStrictRunner{inner: fr}
+
+	m := []byte(`
+app = "bgcancel"
+domains = ["bg.example.com"]
+[deploy]
+deploy_timeout = "100ms"
+[web]
+port = 8080
+healthcheck = "/health"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-bgcancel:v1", LocalImage: true}); err != nil {
+		t.Fatalf("initial deploy: %v", err)
+	}
+
+	fr.mu.Lock()
+	fr.cmds = nil
+	fr.mu.Unlock()
+	failGreen.Store(true)
+	deployCtx, cancel := context.WithCancel(t.Context())
+	cancelDeploy = cancel
+	defer cancel()
+
+	if _, err := eng.Deploy(deployCtx, Request{ManifestRaw: m, Image: "localhost/sublet-bgcancel:v2", LocalImage: true}); err == nil {
+		t.Fatal("expected canceled blue/green deploy to fail")
+	}
+
+	fr.mu.Lock()
+	cmds := slices.Clone(fr.cmds)
+	fr.mu.Unlock()
+	greenSvc := quadlet.WebServiceName("bgcancel", state.SlotGreen)
+	if !slices.ContainsFunc(cmds, func(s string) bool { return strings.Contains(s, "stop "+greenSvc) }) {
+		t.Fatalf("expected candidate web-green stopped under WithoutCancel; cmds=%v", cmds)
+	}
+	if _, err := os.Stat(filepath.Join(unitDir, quadlet.WebUnitFile("bgcancel", state.SlotGreen))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected candidate web-green unit removed after cancel, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(unitDir, quadlet.WebUnitFile("bgcancel", state.SlotBlue))); err != nil {
+		t.Fatalf("expected live web-blue unit preserved after cancel: %v", err)
+	}
+}
