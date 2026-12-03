@@ -147,11 +147,21 @@ soakctl_bin="${soak_dir}/.soak/soakctl"
 
 sudo systemctl reset-failed "${soak_unit}.service" 2>/dev/null || true
 
+# Order sublet-soak.service after Sublet services and the runtime user manager so host
+# shutdown/reboot stops and drains sublet-soak.service BEFORE tearing down Traefik, stats,
+# egress, nftables, or user@<runtime-uid>.service. (After= is ordering-only, so nemesis
+# restarts of those units during soak do not stop sublet-soak.service.)
+after_units="sublet-traefik.service sublet-stats.service sublet-egress.service sublet-nftables.service"
+if runtime_uid="$(id -u sublet-runtime 2>/dev/null)" && [[ -n "$runtime_uid" ]]; then
+	after_units="${after_units} user@${runtime_uid}.service"
+fi
+
 systemd_args=(
 	--unit="$soak_unit"
 	--description="Sublet soak (profile=${soak_profile} loop=${soak_loop} sha=${git_sha})"
 	--property="User=${soak_user}"
 	--property="WorkingDirectory=${soak_dir}"
+	--property="After=${after_units}"
 	--property="TimeoutStopSec=150s"
 	--property="KillMode=mixed"
 	--setenv="PATH=${PATH}"

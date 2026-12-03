@@ -61,11 +61,53 @@ type podmanImageJSON struct {
 	Created int64    `json:"Created"`
 }
 
+// podmanTimestamp unmarshals both Unix epoch seconds (int64, emitted by
+// `podman images --format json` and older Podman releases) and RFC3339/RFC3339Nano
+// strings (emitted by `podman ps --format json` in Podman 5.x).
+type podmanTimestamp struct {
+	Time time.Time
+}
+
+func (t *podmanTimestamp) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		t.Time = time.Time{}
+		return nil
+	}
+	if strings.HasPrefix(trimmed, `"`) {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		if s == "" {
+			t.Time = time.Time{}
+			return nil
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			parsed, err = time.Parse(time.RFC3339, s)
+			if err != nil {
+				return fmt.Errorf("parse podman timestamp %q: %w", s, err)
+			}
+		}
+		t.Time = parsed
+		return nil
+	}
+	var sec int64
+	if err := json.Unmarshal(data, &sec); err != nil {
+		return err
+	}
+	if sec > 0 {
+		t.Time = time.Unix(sec, 0).UTC()
+	}
+	return nil
+}
+
 type podmanExternalContainerJSON struct {
-	ID      string   `json:"Id"`
-	Command []string `json:"Command"`
-	State   string   `json:"State"`
-	Created int64    `json:"Created"`
+	ID      string          `json:"Id"`
+	Command []string        `json:"Command"`
+	State   string          `json:"State"`
+	Created podmanTimestamp `json:"Created"`
 }
 
 // Builder sweeps orphaned `/var/lib/sublet/oci-stage/*` directories older than maxStageAge,
@@ -119,7 +161,8 @@ func pruneBuilderWithClock(ctx context.Context, b backend.Backend, runner backen
 
 	// Reap orphaned external Buildah working containers left by SIGKILLed `podman build`
 	// processes before pruning images, respecting maxStageAge so active builds are untouched.
-	rep.RemovedContainers = sweepOrphanedBuildContainers(ctx, runner, env, maxStageAge, nowFn())
+	var ctrSweepErr error
+	rep.RemovedContainers, ctrSweepErr = sweepOrphanedBuildContainers(ctx, runner, env, maxStageAge, nowFn())
 
 	images, repaired, err := listSubletImagesWithRepair(ctx, b, runner)
 	if len(repaired) > 0 {
@@ -169,43 +212,47 @@ func pruneBuilderWithClock(ctx context.Context, b backend.Backend, runner backen
 	rep.RemovedContainers = slices.Compact(rep.RemovedContainers)
 
 	rep.DurationMS = time.Since(started).Milliseconds()
-	if err := errors.Join(stageErr, srcStageErr, pruneErr); err != nil {
+	if err := errors.Join(stageErr, srcStageErr, ctrSweepErr, pruneErr); err != nil {
 		return nil, err
 	}
 	return rep, nil
 }
 
-func sweepOrphanedBuildContainers(ctx context.Context, runner backend.Runner, env []string, maxAge time.Duration, now time.Time) []string {
+func isOrphanedBuildContainer(ent podmanExternalContainerJSON) bool {
+	if ent.ID == "" || !strings.EqualFold(ent.State, "storage") {
+		return false
+	}
+	if len(ent.Command) > 0 && ent.Command[0] != "buildah" && ent.Command[0] != "storage" {
+		return false
+	}
+	return !ent.Created.Time.IsZero()
+}
+
+func sweepOrphanedBuildContainers(ctx context.Context, runner backend.Runner, env []string, maxAge time.Duration, now time.Time) ([]string, error) {
 	res, err := runner.Run(ctx, backend.Cmd{
 		Name: "podman",
 		Args: []string{"ps", "-a", "--external", "--format", "json"},
 		Env:  env,
 	})
 	if err != nil {
-		return nil
+		return nil, nil //nolint:nilerr // best-effort pre-sweep; corrupted storage is repaired by listSubletImagesWithRepair
 	}
 	raw := strings.TrimSpace(res.Stdout)
 	if raw == "" || raw == "null" {
-		return nil
+		return nil, nil
 	}
 	var entries []podmanExternalContainerJSON
 	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
-		return nil
+		return nil, fmt.Errorf("parse external containers json: %w", err)
 	}
 	var removed []string
 	for _, ent := range entries {
-		if ent.ID == "" || !strings.EqualFold(ent.State, "storage") {
+		if !isOrphanedBuildContainer(ent) {
 			continue
 		}
-		if len(ent.Command) == 0 || ent.Command[0] != "buildah" {
-			continue
-		}
-		if ent.Created <= 0 {
-			continue
-		}
-		// Podman reports Created at 1-second resolution; when maxAge < 1s (e.g. --max-stage-age 1ms),
+		// Podman may report Created at 1-second resolution; when maxAge < 1s (e.g. --max-stage-age 1ms),
 		// any storage container created at or before now.Unix() is eligible.
-		eligible := now.Sub(time.Unix(ent.Created, 0)) >= maxAge || (maxAge < time.Second && ent.Created <= now.Unix())
+		eligible := now.Sub(ent.Created.Time) >= maxAge || (maxAge < time.Second && ent.Created.Time.Unix() <= now.Unix())
 		if !eligible {
 			continue
 		}
@@ -218,7 +265,7 @@ func sweepOrphanedBuildContainers(ctx context.Context, runner backend.Runner, en
 		}
 	}
 	slices.Sort(removed)
-	return removed
+	return removed, nil
 }
 
 func extractCorruptedImageIDs(errText string) []string {
@@ -313,7 +360,11 @@ func pruneBuilderImagesWithRepair(ctx context.Context, runner backend.Runner, en
 		}
 		if !retriedContainers && (strings.Contains(errText, "external container") || strings.Contains(errText, "in use by a container")) {
 			retriedContainers = true
-			if ctrs := sweepOrphanedBuildContainers(ctx, runner, env, maxAge, nowFn()); len(ctrs) > 0 {
+			ctrs, sweepErr := sweepOrphanedBuildContainers(ctx, runner, env, maxAge, nowFn())
+			if sweepErr != nil {
+				return repaired, removedCtrs, fmt.Errorf("builder image prune: %w", errors.Join(err, sweepErr))
+			}
+			if len(ctrs) > 0 {
 				removedCtrs = append(removedCtrs, ctrs...)
 				continue
 			}

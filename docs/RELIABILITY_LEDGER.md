@@ -16,6 +16,7 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| [`REL-016`](#rel-016--builder-prune-silently-fails-to-parse-podman-5-rfc3339-external-container-json) | `verifying` | `prune` | Builder prune silently fails to parse Podman 5 RFC3339 external container JSON | `1cbc536` | pending |
 | [`REL-015`](#rel-015--sigkill-mid-allocation-leaves-uidmapjson-missing-app-across-boot-reconcile) | `verifying` | `state/deploy` | `SIGKILL` mid-allocation leaves `uidmap.json` missing app across boot reconcile | `b117a66` | `92f6fa3` |
 | [`REL-014`](#rel-014--boot-reconcile-leaves-uncommitted-candidate-web-slot-quadlet-for-stoppedfailed-apps) | `verifying` | `deploy` | Boot reconcile leaves uncommitted candidate web slot Quadlet for `stopped`/`failed` apps | `b117a66` | `92f6fa3` |
 | [`REL-013`](#rel-013--_rejoin-net-restarts-live-sibling-web-slot-during-blue-green-deploy) | `verifying` | `cmd/deploy` | `_rejoin-net` restarts live sibling web slot during blue-green deploy | `8106bae` | `aade7a9`, pending |
@@ -55,6 +56,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 | `nemesis_secret_dangling_tmp` | `REL-008` | Orphaned `.meta.toml.tmp.*` left after `SIGKILL` during `secret set`. |
 | `fault_oom_diag` | `REL-003` | OOM-killed candidate not reporting `Result=oom-kill` (Ubuntu journal wording / cgroup v2 `memory.events`). |
 | `leak_oci_stage`, `leak_container` | `REL-004` | Uncleaned `/var/lib/sublet/oci-stage/*` or `systemd-app_*` container after `SIGKILL`. |
+| `nemesis_build_prune_recover` | `REL-016` | `_prune --role builder` failing `podman image prune -f` (`image is in use by a container: consider listing external containers`) after `SIGKILL _build`. |
 | `status_live_drift` | `REL-002`, `REL-007`, `REL-009` | `sublet status` reporting `!` live drift (`addon=active` on stopped app, or `failed`/`deactivating` after crash). |
 | `maint_err`, `volume_durability_state` | `REL-002` | App left in `failed` state with no active web unit after recreate rollback gap. |
 | `isolation_egress_missing_sock` | `REL-006` | `sublet-egress.service` active while `/run/sublet-egress/sni/sni.sock` is missing. |
@@ -210,6 +212,17 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 - **Regression Guard:** `TestSaveMetaSweepsOrphanedTempFiles`.
 - **Invariant:** Locked `atomicfile` writers must sweep stale `.*.tmp.*` leftovers on subsequent successful commits.
 
+#### `REL-016` — Builder prune silently fails to parse Podman 5 RFC3339 external container JSON
+- **Status:** `verifying` · **Subsystem:** `prune`
+- **Symptoms:** `nemesis_build_prune_recover` (1x / 1 run).
+  - `_prune builder after SIGKILL _build failed: exit status 1 (sublet: builder image prune: podman [image prune -f] failed: exit status 125 (stderr: Error: image used by 5e99768d9c3b7f013fce447ac3fc9d53b51a269c109567029f51e06b49523767: image is in use by a container: consider listing external containers and force-removing image))`
+- **Representative Evidence:**
+  - `20261203-092112-sublet-soak-1-chaos` (`debian-13`, `1cbc536`, seed `1796289670945610175`, batch `221`, `10:54:49Z`).
+- **Root Cause:** `podmanExternalContainerJSON.Created` in `internal/prune/prune.go` was typed as `int64`, matching `podman images --format json`, whereas `podman ps -a --external --format json` in Podman 5.x emits `Created` as an RFC3339/RFC3339Nano string. Because `sweepOrphanedBuildContainers` silently returned `nil` on `json.Unmarshal` error, both the pre-sweep and the retry sweep inside `pruneBuilderImagesWithRepair` removed 0 external Buildah containers whenever any container was present.
+- **Fix:** pending (`internal/prune/prune.go`: unmarshal both RFC3339/RFC3339Nano strings and Unix `int64` timestamps via `podmanTimestamp`, match `storage` containers with `buildah`/`storage`/empty command, and surface JSON unmarshal errors instead of returning `nil`).
+- **Regression Guards:** `TestPruneBuilderSweepsPodman5RFC3339ExternalContainers`, `TestPruneBuilderSurfacesExternalContainerJSONError`.
+- **Invariant:** `sweepOrphanedBuildContainers` must parse Podman 5 RFC3339 timestamps (as well as legacy integer epoch seconds) and surface parse errors rather than silently skipping external Buildah container cleanup.
+
 #### `REL-004` — Leaked `oci-stage` directories & orphaned containers after `SIGKILL`
 - **Status:** `verified` · **Subsystem:** `backend/prune/deploy`
 - **Symptoms:** `leak_oci_stage` (5x / 1 run), `leak_container` (1x / 1 run).
@@ -298,6 +311,8 @@ Summary of cumulative soak history from `.soak/history.jsonl` (**87 runs · 49.1
 | `8106bae` | `2026-12-02 10:31–12:37` | 6.10 h | 7 (5p / 2f) | Both 2h Debian runs (`chaos`, `hegel`) 100% green; Ubuntu `chaos` exposed `REL-013` (`_rejoin-net` restarting live sibling web slot). |
 | `aade7a9`..`b117a66` | `2026-12-02 13:03–16:20` | 1.72 h | 7 (5p / 2f) | Hardening Phases 1–4 + `REL-013` fix; killed `b117a66` chaos slice uncovered `REL-014` (`reboot_safety_multi_slot`) and `REL-015` (`cross_app_uidmap_mismatch`). |
 | `33d42f0` | `2026-12-02 17:09–19:24` | 6.26 h | 7 (6p / 1f) | Both 2h Debian runs (`chaos`, `hegel`) + full Ubuntu `scale`/`hegel`/`chaos` cycle green; Ubuntu `hegel` exposed transient `activating` worker settle race; Debian `chaos` slice 2 reproduced `REL-014`. |
+| `0108cb1` | `2026-12-02 20:06–2026-12-03 08:50` | 30.44 h | 26 (22p / 4f) | 30h+ multi-VM soak; 3× Ubuntu short-chaos `coverage_zero_hit` (`REL-005`, fixed by shuffle-bag in `1cbc536`) and 1× Debian `chaos` `REL-013` vector 2 (fixed in `1cbc536`). |
+| `1cbc536` | `2026-12-03 09:21–14:31` | 13.49 h | 18 (16p / 2f) | `sublet-soak-2` (3/3) and `sublet-soak-3` (13/13) 100% green; `sublet-soak-1` slice 1 exposed `REL-016` (Podman 5 RFC3339 external container JSON); slice 2 hit a host-shutdown ordering race while draining (fixed by `After=` ordering in `soakctl`). |
 
 ---
 

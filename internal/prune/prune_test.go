@@ -376,6 +376,63 @@ func TestPruneBuilderImagePruneRetryUsesFreshClock(t *testing.T) {
 	}
 }
 
+func TestPruneBuilderSweepsPodman5RFC3339ExternalContainers(t *testing.T) {
+	stageRoot := t.TempDir()
+	now := time.Date(2026, 12, 3, 10, 54, 49, 800_000_000, time.UTC)
+	const (
+		oldCtrID     = "5e99768d9c3b7f013fce447ac3fc9d53b51a269c109567029f51e06b49523767"
+		storageCtrID = "6f00879e0d4c80124edf558bd4ed0e64c62b370d210678130062f17c50634878"
+		freshCtrID   = "701198af1e5d91235fe0669ce5fe1f75d73c481e321789241173028d61745989"
+	)
+
+	fr := &fakePruneRunner{
+		psStdouts: []string{
+			`[
+				{"Id":"` + freshCtrID + `","Command":["buildah"],"State":"storage","Created":"2026-12-03T10:54:55.123456789Z"}
+			]`,
+			`[
+				{"Id":"` + oldCtrID + `","Command":["buildah"],"State":"storage","Created":"2026-12-03T10:54:49.404123456Z"},
+				{"Id":"` + storageCtrID + `","Command":["storage"],"State":"storage","Created":"2026-12-03T10:54:48Z"},
+				{"Id":"` + freshCtrID + `","Command":["buildah"],"State":"storage","Created":"2026-12-03T10:54:55.123456789Z"}
+			]`,
+		},
+		imagesStdout: `[]`,
+		imagePruneErrs: []error{
+			errors.New(`podman [image prune -f] failed: exit status 125 (stderr: Error: image used by ` + oldCtrID + `: image is in use by a container: consider listing external containers and force-removing image)`),
+		},
+	}
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+
+	rep, err := pruneBuilderAt(t.Context(), b, fr, stageRoot, time.Millisecond, now)
+	if err != nil {
+		t.Fatalf("pruneBuilderAt failed: %v", err)
+	}
+	wantRemoved := []string{oldCtrID, storageCtrID}
+	slices.Sort(wantRemoved)
+	if !slices.Equal(rep.RemovedContainers, wantRemoved) {
+		t.Fatalf("RemovedContainers = %v, want %v (fresh container must be untouched)", rep.RemovedContainers, wantRemoved)
+	}
+	if !fr.prunedDangle {
+		t.Fatal("expected podman image prune -f to succeed after reaping RFC3339 external containers")
+	}
+}
+
+func TestPruneBuilderSurfacesExternalContainerJSONError(t *testing.T) {
+	stageRoot := t.TempDir()
+	now := time.Date(2026, 12, 3, 10, 54, 49, 0, time.UTC)
+
+	fr := &fakePruneRunner{
+		psStdout:     `[{"Id":"abc","Command":["buildah"],"State":"storage","Created":"not-a-timestamp"}]`,
+		imagesStdout: `[]`,
+	}
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+
+	_, err := pruneBuilderAt(t.Context(), b, fr, stageRoot, time.Hour, now)
+	if err == nil || !strings.Contains(err.Error(), "parse external containers json") {
+		t.Fatalf("expected external container JSON parse error, got: %v", err)
+	}
+}
+
 func TestPruneRuntimeFailsClosedOnCorruptKeepSet(t *testing.T) {
 	baseDir := t.TempDir()
 	store, err := statetest.Open(baseDir)
