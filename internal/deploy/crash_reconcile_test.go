@@ -41,10 +41,53 @@ func newCrashMatrixRunner() *crashMatrixRunner {
 	}
 }
 
+// isSideEffectCmd reports whether cmd mutates runtime state rather than performing
+// read-only polling/diagnostics. Counting only side-effecting commands keeps crash-matrix
+// step ordinals deterministic across wall-clock healthcheck polling jitter.
+func isSideEffectCmd(cmd backend.Cmd) bool {
+	switch cmd.Name {
+	case "journalctl":
+		return false
+	case "systemctl":
+		for _, a := range cmd.Args {
+			switch a {
+			case "show", "is-active", "list-units", "list-jobs", "cat", "status":
+				return false
+			}
+		}
+		return true
+	case "podman":
+		if len(cmd.Args) == 0 {
+			return true
+		}
+		switch cmd.Args[0] {
+		case "inspect", "ps", "images":
+			return false
+		case "network":
+			if len(cmd.Args) >= 2 && (cmd.Args[1] == "ls" || cmd.Args[1] == "exists" || cmd.Args[1] == "inspect") {
+				return false
+			}
+		case "secret":
+			if len(cmd.Args) >= 2 && (cmd.Args[1] == "ls" || cmd.Args[1] == "exists" || cmd.Args[1] == "inspect") {
+				return false
+			}
+		case "image":
+			if len(cmd.Args) >= 2 && (cmd.Args[1] == "exists" || cmd.Args[1] == "inspect") {
+				return false
+			}
+		}
+		return true
+	default:
+		return true
+	}
+}
+
 func (r *crashMatrixRunner) Run(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
-	r.step++
-	if r.crashAt > 0 && r.step == r.crashAt {
-		panic(errSimulatedCrash)
+	if isSideEffectCmd(cmd) {
+		r.step++
+		if r.crashAt > 0 && r.step == r.crashAt {
+			panic(errSimulatedCrash)
+		}
 	}
 	if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "network" {
 		switch cmd.Args[1] {
@@ -292,7 +335,7 @@ metrics_path = "/metrics"
 				_, _ = eng.Deploy(t.Context(), Request{ManifestRaw: v2Single, Image: "localhost/sublet-mx:v2", LocalImage: true})
 			})
 			if !crashed {
-				continue
+				t.Fatalf("step %d/%d did not trigger simulated crash (reached %d steps)", k, totalSteps, cr.step)
 			}
 			cr.simulateReboot()
 			if err := eng.ReconcilePrestart(t.Context(), "mx"); err != nil {
@@ -323,7 +366,7 @@ metrics_path = "/metrics"
 				_, _ = eng.Deploy(t.Context(), Request{ManifestRaw: recreateFailManifest, Image: "localhost/sublet-mx:v2", LocalImage: true})
 			})
 			if !crashed {
-				continue
+				t.Fatalf("step %d/%d did not trigger simulated crash (reached %d steps)", k, totalSteps, cr.step)
 			}
 			cr.simulateReboot()
 			h = true // allow v1 healthcheck to succeed if pre-failure crash kept v1 committed
@@ -387,7 +430,7 @@ metrics_path = "/metrics"
 				_, _ = eng.Deploy(t.Context(), Request{ManifestRaw: recreateAutoRBManifest, Image: "localhost/sublet-mx:v2", LocalImage: true})
 			})
 			if !crashed {
-				continue
+				t.Fatalf("step %d/%d did not trigger simulated crash (reached %d steps)", k, totalSteps, cr.step)
 			}
 			cr.simulateReboot()
 			if err := eng.ReconcilePrestart(t.Context(), "mx"); err != nil {
@@ -425,7 +468,7 @@ metrics_path = "/metrics"
 				_, _ = eng.Rollback(t.Context(), "mx", "", RollbackOptions{})
 			})
 			if !crashed {
-				continue
+				t.Fatalf("step %d/%d did not trigger simulated crash (reached %d steps)", k, totalSteps, cr.step)
 			}
 			cr.simulateReboot()
 			if err := eng.ReconcilePrestart(t.Context(), "mx"); err != nil {
