@@ -16,18 +16,19 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| [`REL-016`](#rel-016--builder-prune-silently-fails-to-parse-podman-5-rfc3339-external-container-json) | `verifying` | `prune` | Builder prune silently fails to parse Podman 5 RFC3339 external container JSON | `1cbc536` | pending |
-| [`REL-015`](#rel-015--sigkill-mid-allocation-leaves-uidmapjson-missing-app-across-boot-reconcile) | `verifying` | `state/deploy` | `SIGKILL` mid-allocation leaves `uidmap.json` missing app across boot reconcile | `b117a66` | `92f6fa3` |
-| [`REL-014`](#rel-014--boot-reconcile-leaves-uncommitted-candidate-web-slot-quadlet-for-stoppedfailed-apps) | `verifying` | `deploy` | Boot reconcile leaves uncommitted candidate web slot Quadlet for `stopped`/`failed` apps | `b117a66` | `92f6fa3` |
-| [`REL-013`](#rel-013--_rejoin-net-restarts-live-sibling-web-slot-during-blue-green-deploy) | `verifying` | `cmd/deploy` | `_rejoin-net` restarts live sibling web slot during blue-green deploy | `8106bae` | `aade7a9`, pending |
-| [`REL-012`](#rel-012--o11y-uds-otlp-503--so_peercred-subuid-resolution-mismatch) | `verifying` | `o11y/stats/soak` | O11y UDS OTLP 503 & `SO_PEERCRED` subuid resolution mismatch | `0c98219` | `0c98219`, `e79280a` |
+| [`REL-017`](#rel-017--_heal-dns-toctou-during-concurrent-bridge-container-startup-wipes-aardvark-dns-files) | `verifying` | `backend` | `_heal-dns` TOCTOU during concurrent bridge container startup wipes `aardvark-dns` files | `1e78a46` | pending |
+| [`REL-016`](#rel-016--builder-prune-silently-fails-to-parse-podman-5-rfc3339-external-container-json) | `verifying` | `prune` | Builder prune silently fails to parse Podman 5 RFC3339 external container JSON | `1cbc536` | `1e78a46` |
+| [`REL-015`](#rel-015--sigkill-mid-allocation-leaves-uidmapjson-missing-app-across-boot-reconcile) | `verified` | `state/deploy` | `SIGKILL` mid-allocation leaves `uidmap.json` missing app across boot reconcile | `b117a66` | `92f6fa3` |
+| [`REL-014`](#rel-014--boot-reconcile-leaves-uncommitted-candidate-web-slot-quadlet-for-stoppedfailed-apps) | `verified` | `deploy` | Boot reconcile leaves uncommitted candidate web slot Quadlet for `stopped`/`failed` apps | `b117a66` | `92f6fa3` |
+| [`REL-013`](#rel-013--_rejoin-net-restarts-live-sibling-web-slot-during-blue-green-deploy) | `verifying` | `cmd/deploy` | `_rejoin-net` restarts live sibling web slot during blue-green deploy | `8106bae` | `aade7a9`, `1cbc536` |
+| [`REL-012`](#rel-012--o11y-uds-otlp-503--so_peercred-subuid-resolution-mismatch) | `verified` | `o11y/stats/soak` | O11y UDS OTLP 503 & `SO_PEERCRED` subuid resolution mismatch | `0c98219` | `0c98219`, `e79280a` |
 | [`REL-011`](#rel-011--rapid-sublet-nftablesservice-restarts-hit-systemd-start-limit) | `verifying` | `packaging/soak` | Rapid `sublet-nftables.service` restarts hit systemd start-limit | `5c73e5e` | `3a9088d` |
-| [`REL-010`](#rel-010--crash-mid-rm---purge-data-leaves-unrecoverable-missing-metatoml) | `verifying` | `state/deploy` | Crash mid-`rm --purge-data` leaves unrecoverable missing `meta.toml` | `5c73e5e` | `3a9088d` |
+| [`REL-010`](#rel-010--crash-mid-rm---purge-data-leaves-unrecoverable-missing-metatoml) | `verified` | `state/deploy` | Crash mid-`rm --purge-data` leaves unrecoverable missing `meta.toml` | `5c73e5e` | `3a9088d` |
 | [`REL-009`](#rel-009--bootcrash-reconciliation-gaps-secrets-timers-stale-workers--empty-inspect) | `verified` | `deploy/prune/quadlet` | Boot/crash reconciliation gaps: active secrets, timer dir, stale workers & empty inspect | `9c51bff` | `0ab8b9a`, `340bc8f`, `4e2e2e6`, `b047515`, `3a9088d` |
 | [`REL-008`](#rel-008--dangling-metatomltmp-files-after-sigkill-during-secret-set) | `verified` | `state/traefik` | Dangling `.meta.toml.tmp.*` files after `SIGKILL` during `secret set` | `e0142b9` | `746523c` |
-| [`REL-007`](#rel-007--rootless-netns-split-brain-aardvark-dns-orphans--_rejoin-net-ref-count0-teardown) | `verifying` | `backend/quadlet/cmd` | Rootless-netns split-brain, `aardvark-dns` orphans & `_rejoin-net` ref-count=0 teardown | `f959d9f` | `187fcbd`, `7855680`, `9c51bff`, `175df10`, `213a633`, `826144a`, `8106bae` |
+| [`REL-007`](#rel-007--rootless-netns-split-brain-aardvark-dns-orphans--_rejoin-net-ref-count0-teardown) | `verified` | `backend/quadlet/cmd` | Rootless-netns split-brain, `aardvark-dns` orphans & `_rejoin-net` ref-count=0 teardown | `f959d9f` | `187fcbd`, `7855680`, `9c51bff`, `175df10`, `213a633`, `826144a`, `8106bae` |
 | [`REL-006`](#rel-006--egress-snisock-missing-while-sublet-egressservice-is-active) | `verified` | `egress/packaging` | Egress `sni.sock` missing while `sublet-egress.service` is active | `f959d9f` | `187fcbd` / fleet `.deb` roll |
-| [`REL-005`](#rel-005--soak-harness-calibration-sigstop-wrapper-pid--zero-hit-rollback-coverage) | `verified` | `test/soak` | Soak harness calibration: `SIGSTOP` wrapper PID & zero-hit rollback coverage | `baf27e1` | `e0142b9`, `ded8622` |
+| [`REL-005`](#rel-005--soak-harness-calibration-sigstop-wrapper-pid--zero-hit-rollback-coverage) | `verified` | `test/soak` | Soak harness calibration: `SIGSTOP` wrapper PID & zero-hit rollback coverage | `baf27e1` | `e0142b9`, `ded8622`, `1cbc536` |
 | [`REL-004`](#rel-004--leaked-oci-stage-dirs--orphaned-containers-after-sigkill) | `verified` | `backend/prune/deploy` | Leaked `oci-stage` directories & orphaned containers after `SIGKILL` | `baf27e1` | `a6a9ba8`, `2254264` |
 | [`REL-003`](#rel-003--oom-kill-diagnostics-missed-on-ubuntu--cgroup-v2--stale-container-logs) | `verified` | `deploy/backend` | OOM-kill diagnostics missed on Ubuntu / cgroup v2 & stale container logs | `baf27e1` | `a6a9ba8`, `187fcbd`, `2254264` |
 | [`REL-002`](#rel-002--stopped-app-failed-deploy-leaves-addon-active--recreate-rollback-healthcheck-gap) | `verified` | `deploy` | Stopped-app failed deploy leaves addon active & recreate rollback healthcheck gap | `72cc20f` | `a6a9ba8`, `187fcbd` |
@@ -42,6 +43,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 | Bundle Category | Related Incident(s) | Notes |
 | :--- | :--- | :--- |
 | `addon_dns_err` | `REL-007` | Private-network DNS (`lookup cache: i/o timeout`) from orphaned `aardvark-dns` / `rootless-netns` split-brain. |
+| `scale_addon_dns` | `REL-017` | Private-network DNS (`lookup cache on 10.89.1.1:53: server misbehaving`) after `user@<uid>.service` restart at scale when concurrent `_heal-dns` wipes newly written `aardvark-dns` files. |
 | `scale_doctor` | `REL-007` | `sublet doctor --probe` failing `runtime-dns` after `user@<uid>.service` restart at scale. |
 | `worker_unit_inactive` | `REL-007`, `REL-009` | Worker caught in `deactivating` / `activating (start-pre)` after `_rejoin-net` cascade or stale reconcile. |
 | `fault_crash_diagnose_err` | `REL-007` | Post-`GET /crash` `sublet diagnose` failing because web/addon entered `failed` during `_rejoin-net`. |
@@ -70,8 +72,21 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ### Rootless Podman Networking, NetNS & `aardvark-dns`
 
+#### `REL-017` — `_heal-dns` TOCTOU during concurrent bridge container startup wipes `aardvark-dns` files
+- **Status:** `verifying` (fixed locally; awaiting commit & fleet roll) · **Subsystem:** `backend`
+- **Symptoms:** `scale_addon_dns` (1x / 1 run, 1/299 addon checks).
+  - `addon check failed for soak-sc-10: status=502 body="dial tcp: lookup cache on 10.89.1.1:53: server misbehaving"`
+- **Representative Evidence:**
+  - `20261203-162935-sublet-soak-3-scale` (`ubuntu-26.04`, `1e78a46`, seed `1796315375291195530`, batch `20`, `16:59:44Z`) — 39s after `systemctl restart user@1002.service` with 25 apps (10 bridge containers starting in parallel at `16:59:20`–`16:59:22`), two `aardvark-dns` scopes started 1s apart (`run-p1092059` at `16:59:21`, `run-p1092154` at `16:59:22`), `soak-sc-10` `/otlp-emit` (`o11y`) and `sublet doctor --probe` passed, while `soak-sc-10` `/addon` (`cache`) failed for 15s with `server misbehaving`.
+- **Root Cause:** Every bridge-networked container runs `ExecStartPre=-/usr/bin/sublet _heal-dns`. Under parallel startup after `user@<uid>.service` restart, `HealNetworkDNS` (`internal/backend/dns_heal.go`) had two TOCTOU races against concurrent `podman`/`netavark` startups:
+  1. In `cleanAardvarkDir`, the `!snap.hasLiveNetNS` branch called `os.ReadDir(aardvarkDir)` *after* `inspectNetworkDNS` observed `!hasLiveNetNS` and unconditionally deleted every file — wiping `aardvark.pid` and `app_soak-sc-10_net` (written milliseconds earlier by `soak-sc-10_addon-cache`'s `netavark`) before `soak-sc-10_o11y` and `web-green` later recreated `app_soak-sc-10_net` without `cache`.
+  2. `HealNetworkDNS` also terminated `orphanedPids` and unlinked `aardvark.pid` based on the earlier snapshot without re-checking `resolveLiveRootlessNetNS` or verifying `/proc/<pid>/ns/net` on the current `aardvark.pid`, allowing a concurrent `netavark` startup to spawn a duplicate `aardvark-dns`.
+- **Fix:** pending (`internal/backend/dns_heal.go`: snapshot `aardvark-dns/` filenames *before* re-checking `resolveLiveRootlessNetNS` in `cleanAardvarkDirWithoutLiveNetNS`, re-check `resolveLiveRootlessNetNS` before killing `orphanedPids`, and re-read `aardvark.pid` and verify `/proc/<pid>/ns/net` against `liveNS` before unlinking `aardvark.pid`).
+- **Regression Guards:** `TestHealNetworkDNS_ConcurrentNetNSCreationPreservesNewFiles`, `TestHealNetworkDNS_ConcurrentAardvarkPIDReplacementPreservesPIDFile`.
+- **Invariant:** `HealNetworkDNS` must never delete `aardvark-dns` per-network files or `aardvark.pid` (or kill an `aardvark-dns` process) if a live `rootless-netns` or live `aardvark.pid` appears concurrently during startup.
+
 #### `REL-013` — `_rejoin-net` restarts live sibling web slot during blue-green deploy
-- **Status:** `verifying` (rolled on `aade7a9`; second vector fixed locally) · **Subsystem:** `cmd/deploy`
+- **Status:** `verifying` (rolled on `1cbc536`) · **Subsystem:** `cmd/deploy`
 - **Symptoms:** `http_5xx`, `http_slow_status`, `availability_window_violation` during a healthy blue-green deploy on a live app.
   - `unexpected HTTP 502 on live blue-green app soak-a`
   - `unexpected HTTP 502 on live blue-green app soak-c`
@@ -85,13 +100,13 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
   2. (`0108cb1`) `stageAndVerifyCandidate` restarted displaced `addon-*`/`egress`/`o11y` units before starting `web-<newSlot>`, and `_rejoin-net` still healed `web-*` when invoked by `addon-*`/`egress`/`o11y`.
 - **Fix:**
   - `aade7a9` — serialize per-app `_rejoin-net` `pre`/`post` invocations via `flock` (`<app>.lock`), skip `web-*` when invoked by `web-*`/`cron-*`/`worker-*`, and emit structured repair-only logs (`netns_ino`, `ref_count`, `units`).
-  - Follow-up (`cmd/sublet/cmd_internal.go`, `internal/deploy/deploy.go`) — skip `web-*` in `_rejoin-net` (`pre` and `post`) whenever both `app_<app>_web-blue.container` and `app_<app>_web-green.container` are staged on disk (`bothWebSlotsStaged`), so restarting displaced `addon-*`/`egress`/`o11y` during blue-green staging never disrupts live `web-<oldSlot>` (while standalone `addon`/`egress`/`o11y` crashes outside a deploy keep automatic `web-*` healing).
+  - `1cbc536` (`cmd/sublet/cmd_internal.go`, `internal/deploy/deploy.go`) — skip `web-*` in `_rejoin-net` (`pre` and `post`) whenever both `app_<app>_web-blue.container` and `app_<app>_web-green.container` are staged on disk (`bothWebSlotsStaged`), so restarting displaced `addon-*`/`egress`/`o11y` during blue-green staging never disrupts live `web-<oldSlot>` (while standalone `addon`/`egress`/`o11y` crashes outside a deploy keep automatic `web-*` healing).
   - **Double-fault rollback trade-off:** If a `REL-007` split occurs *and* `stageAndVerifyCandidate` restarts a displaced `addon`/`egress`/`o11y` into the live `rootless-netns` *and* the blue-green candidate then fails healthcheck, Podman cannot move `web-<oldSlot>` across namespaces without restarting it or re-attach the infra unit to the unmounted old namespace. Leaving `web-<oldSlot>` untouched would avoid a brief rollback restart but leave the app permanently unable to reach its addon/egress/o11y (`lookup <addon>: i/o timeout`) until manual intervention. `restoreUnitSnapshot` therefore explicitly restarts displaced `web-<oldSlot>` on failed blue-green rollback *only* when both `displacedOldWeb` and `restartedDisplacedInfra` are true (normal failed blue-green deploys leave `web-<oldSlot>` completely untouched) and records `rejoined_displaced_web: true` on `DeployEvent` (`deploys.jsonl`). The soak harness defers live availability failures strictly during in-flight blue-green deploys and excuses app-scoped transient anomalies *only* when `deploys.jsonl` confirms `rejoined_displaced_web: true` on that failed blue-green deploy (flushing all other anomalies as immediate failures, and never excusing sibling apps or `http_body_mismatch`).
 - **Regression Guards:** `TestInternalRejoinNetRoleExclusionsAndLogging`, `TestInternalRejoinNetSkipsWebDuringBlueGreenStaging`, `TestInternalRejoinNetConcurrentSerialization`, `TestInternalRejoinNetSIGKILLMidPreRecovery`, `TestBlueGreenRollbackHealsDisplacedWebAfterInfraRestart`, `TestAvailabilityWindowsBlueGreenRollbackNetNSRejoin`, `TestBlueGreenProbeGateDeferAndResolve`.
 - **Invariant:** `_rejoin-net` must serialize per-app state transitions via `flock`, must never stop or restart `app_<app>_web-*.service` when invoked by `web-*`/`cron-*`/`worker-*` or while both web slots are staged on disk for a blue-green deploy, and failed blue-green rollbacks must restart a displaced surviving `web-<oldSlot>` if (and only if) a displaced `addon`/`egress`/`o11y` was moved to the live `rootless-netns` during staging.
 
 #### `REL-007` — Rootless-netns split-brain, `aardvark-dns` orphans & `_rejoin-net` ref-count=0 teardown
-- **Status:** `verifying` (rolled on `8106bae`) · **Subsystem:** `backend/quadlet/cmd/doctor`
+- **Status:** `verified` (rolled on `8106bae`; 58+ soak hours with zero recurrences) · **Subsystem:** `backend/quadlet/cmd/doctor`
 - **Symptoms:** `addon_dns_err` (74x / 6 runs), `worker_unit_inactive` (19x / 1 run), `fault_crash_diagnose_err` (6x / 3 runs), `scale_doctor` (3x / 3 runs), plus cascading `http_5xx`, `http_slow_status`, `status_live_drift`, `nemesis_pause_body`, `cross_app_direct_err`, `volume_durability_err`, and `isolation_pos_ctrl`.
   - `GET http://127.0.0.1:18759/addon for soak-a-v2 returned status=502 body="dial tcp: lookup cache: i/o timeout", want 200 ADDON_OK`
   - `app soak-h declared worker unit app_soak-h_worker-bg.service is "deactivating", want active`
@@ -110,7 +125,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
   - `213a633` — detect and rejoin intra-app `rootless-netns` split-brain via `_rejoin-net`.
   - `826144a` — harden netns `ctime` fallback, exclude self (`--exclude %n`) in `_rejoin-net`, close prune retry gap.
   - `8106bae` — add `ExecStartPre` evacuation (`--phase pre`) when `!hasLiveNetNS` and guard `ExecStartPost` restarts with `hasLiveNetNS && refCount > len(displaced)` so `ref-count` can never hit `0`.
-- **Regression Guards:** `TestHealNetworkDNS_PinnedOldVethsPreservedAndStaleNetPruned`, `TestResolveLiveRootlessNetNS_IgnoresUnmountedTmpfsStub`, `TestHealPodmanPause`, `TestDisplacedAppUnits`, `TestInternalRejoinNetExcludesSelf`, `TestNetNSRejoinStatus`, `TestInternalRejoinNetPhasesAndRefCountGuard`.
+- **Regression Guards:** `TestHealNetworkDNS_PinnedOldVethsPreservedAndStaleNetPruned`, `TestResolveLiveRootlessNetNS_IgnoresUnmountedTmpfsStub`, `TestHealPodmanPause`, `TestDisplacedAppUnits`, `TestNetNSRejoinStatus`, `TestInternalRejoinNetPhasesAndRefCountGuard`.
 - **Invariant:** Never `systemctl --user restart` displaced siblings unless `hasLiveNetNS && refCount > len(displaced)`; when `!hasLiveNetNS`, synchronously evacuate displaced siblings in `ExecStartPre` and `start --no-block` them in `ExecStartPost`.
 
 ---
@@ -118,7 +133,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ### Egress Firewall, Isolation & O11y Sidecar
 
 #### `REL-012` — O11y UDS OTLP 503 & `SO_PEERCRED` subuid resolution mismatch
-- **Status:** `verifying` (rolled on `8106bae`) · **Subsystem:** `o11y/stats/packaging/soak`
+- **Status:** `verified` (rolled on `8106bae`; 59+ soak hours across `scale` and `chaos` with zero recurrences) · **Subsystem:** `o11y/stats/packaging/soak`
 - **Symptoms:** `scale_o11y_emit` (20x / 2 runs), `isolation_o11y_sopeercred` (1x / 1 run).
   - `o11y /otlp-emit failed for soak-sc-05: status=502 body="otlp status=503"`
   - `unauthorized UID slice was not denied on /run/sublet-o11y/otlp.sock (err=<nil>): UDS_OK: HTTP/1.0 405 Method Not Allowed`
@@ -154,7 +169,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ### Deploy Lifecycle, Purge, State Locking & Reconciliation
 
 #### `REL-015` — `SIGKILL` mid-allocation leaves `uidmap.json` missing app across boot reconcile
-- **Status:** `verifying` (fixed in `92f6fa3`) · **Subsystem:** `state/deploy`
+- **Status:** `verified` (fixed in `92f6fa3`; 43+ soak hours across `0108cb1`/`1cbc536` with zero recurrences) · **Subsystem:** `state/deploy`
 - **Symptoms:** `cross_app_uidmap_mismatch` (1x / 1 run, unrecorded killed slice).
   - `uidmap.json for active app soak-a-v2 has present=false uid_offset=0, want 1`
 - **Representative Evidence:**
@@ -165,7 +180,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 - **Invariant:** Boot/restart reconciliation (`ReconcileConverge`) must heal `meta.toml` ↔ `uidmap.json` drift (via `Store.SyncEgressUIDMap()` outside any per-app lock) so a crash during initial allocation never leaves `uidmap.json` out of sync.
 
 #### `REL-014` — Boot reconcile leaves uncommitted candidate web slot Quadlet for `stopped`/`failed` apps
-- **Status:** `verifying` (fixed in `92f6fa3`) · **Subsystem:** `deploy`
+- **Status:** `verified` (fixed in `92f6fa3`; 43+ soak hours across `0108cb1`/`1cbc536` with zero recurrences) · **Subsystem:** `deploy`
 - **Symptoms:** `reboot_safety_multi_slot` (5x / 2 runs), `slot_unit_mismatch` (1x / 1 run), both in unrecorded killed slices.
   - `app soak-a has 2 web quadlet units on disk: [app_soak-a_web-blue.container app_soak-a_web-green.container]`
 - **Representative Evidence:**
@@ -177,7 +192,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 - **Invariant:** After boot/crash reconciliation, no app—including `stopped` or `failed` apps—may retain more than one web slot Quadlet on disk; uncommitted candidate slots must be pruned.
 
 #### `REL-010` — Crash mid-`rm --purge-data` leaves unrecoverable missing `meta.toml`
-- **Status:** `verifying` (rolled on `8106bae`) · **Subsystem:** `state/deploy`
+- **Status:** `verified` (fixed in `3a9088d`; 59+ soak hours with zero recurrences) · **Subsystem:** `state/deploy`
 - **Symptoms:** `nemesis_rm_recover` (2x / 2 runs).
   - `idempotent rm --purge-data soak-a-v2 after SIGKILL failed: exit status 1 (sublet: statat apps/soak-a-v2/meta.toml: no such file or directory)`
 - **Representative Evidence:**
@@ -213,13 +228,13 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 - **Invariant:** Locked `atomicfile` writers must sweep stale `.*.tmp.*` leftovers on subsequent successful commits.
 
 #### `REL-016` — Builder prune silently fails to parse Podman 5 RFC3339 external container JSON
-- **Status:** `verifying` · **Subsystem:** `prune`
+- **Status:** `verifying` (rolled on `1e78a46`; first 2h Debian chaos slice passed) · **Subsystem:** `prune`
 - **Symptoms:** `nemesis_build_prune_recover` (1x / 1 run).
   - `_prune builder after SIGKILL _build failed: exit status 1 (sublet: builder image prune: podman [image prune -f] failed: exit status 125 (stderr: Error: image used by 5e99768d9c3b7f013fce447ac3fc9d53b51a269c109567029f51e06b49523767: image is in use by a container: consider listing external containers and force-removing image))`
 - **Representative Evidence:**
   - `20261203-092112-sublet-soak-1-chaos` (`debian-13`, `1cbc536`, seed `1796289670945610175`, batch `221`, `10:54:49Z`).
 - **Root Cause:** `podmanExternalContainerJSON.Created` in `internal/prune/prune.go` was typed as `int64`, matching `podman images --format json`, whereas `podman ps -a --external --format json` in Podman 5.x emits `Created` as an RFC3339/RFC3339Nano string. Because `sweepOrphanedBuildContainers` silently returned `nil` on `json.Unmarshal` error, both the pre-sweep and the retry sweep inside `pruneBuilderImagesWithRepair` removed 0 external Buildah containers whenever any container was present.
-- **Fix:** pending (`internal/prune/prune.go`: unmarshal both RFC3339/RFC3339Nano strings and Unix `int64` timestamps via `podmanTimestamp`, match `storage` containers with `buildah`/`storage`/empty command, and surface JSON unmarshal errors instead of returning `nil`).
+- **Fix:** `1e78a46` (`internal/prune/prune.go`: unmarshal both RFC3339/RFC3339Nano strings and Unix `int64` timestamps via `podmanTimestamp`, match `storage` containers with `buildah`/`storage`/empty command, and surface JSON unmarshal errors instead of returning `nil`).
 - **Regression Guards:** `TestPruneBuilderSweepsPodman5RFC3339ExternalContainers`, `TestPruneBuilderSurfacesExternalContainerJSONError`.
 - **Invariant:** `sweepOrphanedBuildContainers` must parse Podman 5 RFC3339 timestamps (as well as legacy integer epoch seconds) and surface parse errors rather than silently skipping external Buildah container cleanup.
 
@@ -286,19 +301,21 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 #### `REL-005` — Soak harness calibration: `SIGSTOP` wrapper PID & zero-hit rollback coverage
 - **Status:** `verified` · **Subsystem:** `test/soak`
-- **Symptoms:** `coverage_zero_hit` (2x / 2 runs), stalled `SIGSTOP` pause nemesis.
+- **Symptoms:** `coverage_zero_hit` (5x / 5 runs), stalled `SIGSTOP` pause nemesis.
   - `enabled soak feature(s) recorded 0 executions: rollbacks`
 - **Representative Evidence:**
   - `20261201-152047-hegel` (`baf27e1`, seed `1796138446966600745`).
   - `20261201-182408-debian-hegel` (`debian-13`, `92d416a`, seed `1796149446638622430`).
-- **Root Cause:** Short Hegel runs with low step counts occasionally drew 0 rollbacks; and `SIGSTOP` pause nemesis initially resumed only the child `sublet` PID while leaving its `sudo` wrapper stopped.
-- **Fixes:** `e0142b9` (raise default `SOAK_HEGEL_STEPS` to 10 + log Phase 5A nemesis counts) → `ded8622` (resume both `sudo` wrapper and lock-holder PID on `SIGCONT`).
+  - `20261202-224353-sublet-soak-3-chaos` (`ubuntu-26.04`, `0108cb1`, seed `1796251432569128049`; 3× on `0108cb1` in 15m `scale`-profile chaos slices).
+- **Root Cause:** Short Hegel runs with low step counts and 15m `scale`-profile chaos runs using independent uniform random draws occasionally recorded 0 executions of a rare op/nemesis; and `SIGSTOP` pause nemesis initially resumed only the child `sublet` PID while leaving its `sudo` wrapper stopped.
+- **Fixes:** `e0142b9` (raise default `SOAK_HEGEL_STEPS` to 10 + log Phase 5A nemesis counts) → `ded8622` (resume both `sudo` wrapper and lock-holder PID on `SIGCONT`) → `1cbc536` (replace independent random nemesis sampling with seeded shuffle-bag in `test/soak/shuffle_bag.go`).
+- **Regression Guards:** `TestShuffleBagCompleteCoveragePerCycle`, `TestShuffleBagDeterministicFromSeed`.
 
 ---
 
 ## 4. Fleet Verification Milestones
 
-Summary of cumulative soak history from `.soak/history.jsonl` (**87 runs · 49.15 h · 92,856 ops · 3,565,255 live HTTP probes · 0 body errors · 0 WS drops** as of `2026-12-02`):
+Summary of cumulative soak history from `.soak/history.jsonl` (**142 runs · 101.08 h · 187,660 ops · 6,876,603 live HTTP probes · 0 body errors · 90 WS drops** — all 90 WS drops occurred during the `1cbc536` host-shutdown ordering race fixed in `1e78a46` — as of `2026-12-03`):
 
 | SHA | Window (UTC) | Hours | Runs (P/F) | Key Reliability Changes / Findings |
 | :--- | :--- | ---: | :--- | :--- |
@@ -311,8 +328,10 @@ Summary of cumulative soak history from `.soak/history.jsonl` (**87 runs · 49.1
 | `8106bae` | `2026-12-02 10:31–12:37` | 6.10 h | 7 (5p / 2f) | Both 2h Debian runs (`chaos`, `hegel`) 100% green; Ubuntu `chaos` exposed `REL-013` (`_rejoin-net` restarting live sibling web slot). |
 | `aade7a9`..`b117a66` | `2026-12-02 13:03–16:20` | 1.72 h | 7 (5p / 2f) | Hardening Phases 1–4 + `REL-013` fix; killed `b117a66` chaos slice uncovered `REL-014` (`reboot_safety_multi_slot`) and `REL-015` (`cross_app_uidmap_mismatch`). |
 | `33d42f0` | `2026-12-02 17:09–19:24` | 6.26 h | 7 (6p / 1f) | Both 2h Debian runs (`chaos`, `hegel`) + full Ubuntu `scale`/`hegel`/`chaos` cycle green; Ubuntu `hegel` exposed transient `activating` worker settle race; Debian `chaos` slice 2 reproduced `REL-014`. |
+| `a30df36` | `2026-12-02 19:57–20:31` | 1.59 h | 3 (3p / 0f) | Fleet-wide 100% green (`chaos`, `hegel`, `scale`) validating graceful drain on roll and timed scale loop before `92f6fa3`/`0108cb1`. |
 | `0108cb1` | `2026-12-02 20:06–2026-12-03 08:50` | 30.44 h | 26 (22p / 4f) | 30h+ multi-VM soak; 3× Ubuntu short-chaos `coverage_zero_hit` (`REL-005`, fixed by shuffle-bag in `1cbc536`) and 1× Debian `chaos` `REL-013` vector 2 (fixed in `1cbc536`). |
-| `1cbc536` | `2026-12-03 09:21–14:31` | 13.49 h | 18 (16p / 2f) | `sublet-soak-2` (3/3) and `sublet-soak-3` (13/13) 100% green; `sublet-soak-1` slice 1 exposed `REL-016` (Podman 5 RFC3339 external container JSON); slice 2 hit a host-shutdown ordering race while draining (fixed by `After=` ordering in `soakctl`). |
+| `1cbc536` | `2026-12-03 09:21–14:31` | 13.49 h | 18 (16p / 2f) | `sublet-soak-2` (3/3) and `sublet-soak-3` (13/13) 100% green; `sublet-soak-1` slice 1 exposed `REL-016` (Podman 5 RFC3339 external container JSON, fixed in `1e78a46`); slice 2 hit a host-shutdown ordering race while draining (fixed by `After=` ordering in `soakctl` in `1e78a46`). |
+| `1e78a46` | `2026-12-03 15:16–17:41` | 6.40 h | 8 (7p / 1f) | First 2h Debian `chaos` (`sublet-soak-1`) and `hegel` (`sublet-soak-2`) slices 100% green (`REL-016`/`REL-013` clean); `sublet-soak-3` 5/6 green, 1× `scale_addon_dns` (`REL-017`, `_heal-dns` TOCTOU during parallel boot). |
 
 ---
 

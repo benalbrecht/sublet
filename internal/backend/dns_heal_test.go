@@ -833,3 +833,96 @@ func TestNetNSRejoinStatus(t *testing.T) {
 		t.Fatalf("with live netns + ref-count=3: got %+v, want {Live:true RefCount:3 Inode:%d}", st, live.ino)
 	}
 }
+
+func TestHealNetworkDNS_ConcurrentNetNSCreationPreservesNewFiles(t *testing.T) {
+	t.Parallel()
+	live := netnsID{dev: 4, ino: 4026532099}
+	// Start with liveNS=nil (unmounted), pause.pid present, and a freshly spawned
+	// aardvark-dns (pid 7101) in liveNS whose netns mount appears right after the
+	// initial inspectNetworkDNS call (simulating concurrent podman/netavark startup).
+	b, aardvarkDir, killed, nsMap := setupFakeDNSRuntime(t, 1002, nil, "7101", []string{"app_soak-sc-10_net"}, []fakeProcSpec{
+		{pid: 7101, uid: 1002, comm: "aardvark-dns", ns: live},
+	})
+	pausePIDPath := filepath.Join(b.dnsOps.runtimeDir, "libpod", "tmp", "pause.pid")
+	if err := os.MkdirAll(filepath.Dir(pausePIDPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pausePIDPath, []byte("4242\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	relNetNS := strings.TrimPrefix(filepath.Join(b.dnsOps.runtimeDir, "containers", "networks", "rootless-netns", "rootless-netns"), "/")
+	liveNSPath := filepath.Join(b.dnsOps.procRoot, "4242", "root", relNetNS)
+
+	origStat := b.dnsOps.statNetNS
+	var rootlessLookups int
+	b.dnsOps.statNetNS = func(path string) (netnsID, error) {
+		if path == liveNSPath {
+			rootlessLookups++
+			if rootlessLookups == 1 {
+				// First lookup during inspectNetworkDNS observes !hasLiveNetNS.
+				return netnsID{}, os.ErrNotExist
+			}
+			// Subsequent lookups observe the newly mounted rootless-netns.
+			return live, nil
+		}
+		return origStat(path)
+	}
+	_ = nsMap
+
+	if err := b.HealNetworkDNS(t.Context()); err != nil {
+		t.Fatalf("HealNetworkDNS failed: %v", err)
+	}
+	if len(*killed) != 0 {
+		t.Fatalf("expected newly spawned aardvark-dns in liveNS not to be killed, got killed=%v", *killed)
+	}
+	if _, err := os.Stat(filepath.Join(aardvarkDir, "aardvark.pid")); err != nil {
+		t.Fatalf("expected aardvark.pid preserved when rootless-netns appeared concurrently: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(aardvarkDir, "app_soak-sc-10_net")); err != nil {
+		t.Fatalf("expected app_soak-sc-10_net preserved when rootless-netns appeared concurrently: %v", err)
+	}
+}
+
+func TestHealNetworkDNS_ConcurrentAardvarkPIDReplacementPreservesPIDFile(t *testing.T) {
+	t.Parallel()
+	live := netnsID{dev: 4, ino: 4026532001}
+	stale := netnsID{dev: 4, ino: 4026531999}
+	b, aardvarkDir, killed, nsMap := setupFakeDNSRuntime(t, 1002, &live, "6001", []string{"app_soak-sc-10_net"}, []fakeProcSpec{
+		{pid: 6001, uid: 1002, comm: "aardvark-dns", ns: stale},
+	})
+
+	// Simulate a concurrent netavark spawning a new live aardvark-dns (pid 6009)
+	// and updating aardvark.pid while HealNetworkDNS is terminating orphan 6001.
+	origSignal := b.dnsOps.signalProc
+	b.dnsOps.signalProc = func(pid int, sig syscall.Signal) error {
+		if pid == 6001 && sig == syscall.SIGTERM {
+			nsMap[filepath.Join(b.dnsOps.procRoot, "6009", "ns", "net")] = live
+			if err := os.WriteFile(filepath.Join(aardvarkDir, "aardvark.pid"), []byte("6009\n"), 0o600); err != nil {
+				t.Errorf("write replacement aardvark.pid: %v", err)
+			}
+		}
+		return origSignal(pid, sig)
+	}
+	probeCalled := false
+	b.dnsOps.liveNetNSIPs = func(_ context.Context, _ uint64) (map[netip.Addr]struct{}, bool) {
+		probeCalled = true
+		return nil, false
+	}
+
+	if err := b.HealNetworkDNS(t.Context()); err != nil {
+		t.Fatalf("HealNetworkDNS failed: %v", err)
+	}
+	if !slices.Equal(*killed, []int{6001}) {
+		t.Fatalf("expected stale orphan [6001] killed, got %v", *killed)
+	}
+	raw, err := os.ReadFile(filepath.Join(aardvarkDir, "aardvark.pid"))
+	if err != nil {
+		t.Fatalf("expected live replacement aardvark.pid preserved: %v", err)
+	}
+	if strings.TrimSpace(string(raw)) != "6009" {
+		t.Fatalf("aardvark.pid = %q, want 6009", strings.TrimSpace(string(raw)))
+	}
+	if probeCalled {
+		t.Fatal("expected fast path without liveNetNSIPs probe once live replacement aardvark.pid was confirmed")
+	}
+}
