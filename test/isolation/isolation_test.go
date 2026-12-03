@@ -219,6 +219,7 @@ func TestCrossAppVolumeLoopbackAndLANEgressIsolation(t *testing.T) {
 		tag  = "v1"
 	)
 	imgA := fmt.Sprintf("localhost/sublet-%s:%s", appA, tag)
+	sharedProbeImg := "localhost/iso-probe:" + tag
 	allApps := []string{appA, appB, appC, appD}
 
 	cleanup := func() {
@@ -226,7 +227,7 @@ func TestCrossAppVolumeLoopbackAndLANEgressIsolation(t *testing.T) {
 			runAsBestEffort("sublet-runtime", subletBin, "rm", "--purge-data", app)
 			_ = exec.Command("sudo", "-n", "rm", "-rf", filepath.Join("/var/lib/sublet/telemetry/apps", app)).Run()
 		}
-		runAsBestEffort("sublet-runtime", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", imgA))
+		runAsBestEffort("sublet-runtime", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s %s", imgA, sharedProbeImg))
 		runAsBestEffort("sublet-builder", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", imgA))
 	}
 	cleanup()
@@ -254,6 +255,10 @@ volumes = ["vault:/vault"]
 		t.Fatalf("unexpected active port %d", dres.ActivePort)
 	}
 
+	// Tag the probe fixture outside localhost/sublet-* so iso-b/c/d can deploy it without
+	// violating the cross-app localhost/sublet-* image boundary.
+	runAs(t, "sublet-runtime", "", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman tag %s %s", builtImg, sharedProbeImg))
+
 	// Deploy a real second single-container app (iso-b) and a multi-container isolate=strict pair (iso-c, iso-d).
 	manifestB := `
 app = "iso-b"
@@ -262,7 +267,7 @@ domains = ["iso-b.sublet.test"]
 port = 3000
 healthcheck = "/healthz"
 `
-	_ = runAs(t, "sublet-runtime", manifestB, subletBin, "_server", "deploy", "--app", appB, "--local", "--image", builtImg)
+	_ = runAs(t, "sublet-runtime", manifestB, subletBin, "_server", "deploy", "--app", appB, "--local", "--image", sharedProbeImg)
 
 	manifestC := `
 app = "iso-c"
@@ -273,7 +278,7 @@ healthcheck = "/healthz"
 [workers.bg]
 command = ["worker"]
 `
-	_ = runAs(t, "sublet-runtime", manifestC, subletBin, "_server", "deploy", "--app", appC, "--local", "--image", builtImg)
+	_ = runAs(t, "sublet-runtime", manifestC, subletBin, "_server", "deploy", "--app", appC, "--local", "--image", sharedProbeImg)
 
 	manifestD := `
 app = "iso-d"
@@ -284,7 +289,7 @@ healthcheck = "/healthz"
 [workers.bg]
 command = ["worker"]
 `
-	_ = runAs(t, "sublet-runtime", manifestD, subletBin, "_server", "deploy", "--app", appD, "--local", "--image", builtImg)
+	_ = runAs(t, "sublet-runtime", manifestD, subletBin, "_server", "deploy", "--app", appD, "--local", "--image", sharedProbeImg)
 
 	// Verify all four deployed apps received strictly distinct UID slices.
 	seenOffsets := map[int]string{}

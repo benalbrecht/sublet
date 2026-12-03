@@ -558,11 +558,8 @@ func ParseCPUQuota(raw string) (string, error) {
 }
 
 func validateImageRef(field, img string) error {
-	if err := validate.NoControlChars(img); err != nil {
+	if err := validate.ManifestImageRef(img); err != nil {
 		return fmt.Errorf("%s: %w", field, err)
-	}
-	if strings.HasPrefix(img, "-") || strings.ContainsAny(img, " \t\\") {
-		return fmt.Errorf("%s %q: invalid image reference", field, img)
 	}
 	return nil
 }

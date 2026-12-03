@@ -368,9 +368,9 @@ func TestCheckStoragePOSIXACL(t *testing.T) {
 	d.HasDefaultACL = func(string) (bool, error) {
 		return false, os.ErrPermission
 	}
-	gotWarn := d.checkStoragePOSIXACL()
-	if gotWarn.Status != StatusWarn || !strings.Contains(gotWarn.Message, "cannot inspect POSIX default ACLs") {
-		t.Fatalf("expected StatusWarn on getxattr permission error, got %+v", gotWarn)
+	gotFail := d.checkStoragePOSIXACL()
+	if gotFail.Status != StatusFail || !strings.Contains(gotFail.Message, "cannot inspect POSIX default ACLs") {
+		t.Fatalf("expected StatusFail on getxattr permission error, got %+v", gotFail)
 	}
 }
 

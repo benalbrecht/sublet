@@ -102,9 +102,17 @@ func (t *Tailer) readPending() pendingBatch {
 		partials: make(map[string]*K8sAssembler),
 	}
 
+	root, err := os.OpenRoot(t.TelemetryDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("open telemetry root failed", "dir", t.TelemetryDir, "err", err)
+		}
+		return batch
+	}
+	defer func() { _ = root.Close() }()
+
 	// 1. Traefik JSON access log.
-	accessPath := filepath.Join(t.TelemetryDir, "traefik", "access.log")
-	if lines, off, ok := t.readBoundedLines(accessPath); ok {
+	if lines, off, ok := t.readBoundedLines(root, filepath.Join("traefik", "access.log")); ok {
 		for _, line := range lines {
 			if row, valid := ParseTraefikAccessLine(line, t.Hasher); valid {
 				batch.httpRows = append(batch.httpRows, row)
@@ -114,8 +122,7 @@ func (t *Tailer) readPending() pendingBatch {
 	}
 
 	// 2. Canonical deploy wide events.
-	deploysPath := filepath.Join(t.TelemetryDir, "deploys.jsonl")
-	if lines, off, ok := t.readBoundedLines(deploysPath); ok {
+	if lines, off, ok := t.readBoundedLines(root, "deploys.jsonl"); ok {
 		for _, line := range lines {
 			if row, valid := ParseDeployLine(line); valid {
 				batch.deployRows = append(batch.deployRows, row)
@@ -125,42 +132,55 @@ func (t *Tailer) readPending() pendingBatch {
 	}
 
 	// 3. Per-app k8s-file container logs (telemetry/apps/<app>/<role>.log).
-	t.readPendingAppLogs(&batch)
+	t.readPendingAppLogs(root, &batch)
 	return batch
 }
 
-func (t *Tailer) readPendingAppLogs(batch *pendingBatch) {
-	appsRoot := filepath.Join(t.TelemetryDir, "apps")
-	appDirs, err := os.ReadDir(appsRoot)
+func (t *Tailer) readPendingAppLogs(root *os.Root, batch *pendingBatch) {
+	dirFile, err := root.Open("apps")
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			slog.Warn("read telemetry apps dir failed", "dir", appsRoot, "err", err)
+			slog.Warn("read telemetry apps dir failed", "dir", filepath.Join(t.TelemetryDir, "apps"), "err", err)
 		}
 		return
 	}
+	appDirs, err := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if err != nil {
+		slog.Warn("read telemetry apps dir failed", "dir", filepath.Join(t.TelemetryDir, "apps"), "err", err)
+		return
+	}
 	for _, appEnt := range appDirs {
-		if !appEnt.IsDir() {
+		if !appEnt.IsDir() || appEnt.Type()&os.ModeSymlink != 0 {
 			continue
 		}
-		t.readAppLogDir(appsRoot, appEnt.Name(), batch)
+		t.readAppLogDir(root, appEnt.Name(), batch)
 	}
 }
 
-func (t *Tailer) readAppLogDir(appsRoot, appName string, batch *pendingBatch) {
-	logFiles, err := os.ReadDir(filepath.Join(appsRoot, appName))
+func (t *Tailer) readAppLogDir(root *os.Root, appName string, batch *pendingBatch) {
+	relAppDir := filepath.Join("apps", appName)
+	dirFile, err := root.Open(relAppDir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			slog.Warn("read telemetry app log dir failed", "app", appName, "err", err)
 		}
 		return
 	}
+	logFiles, err := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if err != nil {
+		slog.Warn("read telemetry app log dir failed", "app", appName, "err", err)
+		return
+	}
 	for _, lf := range logFiles {
-		if lf.IsDir() || !strings.HasSuffix(lf.Name(), ".log") {
+		if lf.IsDir() || lf.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(lf.Name(), ".log") {
 			continue
 		}
 		role := strings.TrimSuffix(lf.Name(), ".log")
-		fullPath := filepath.Join(appsRoot, appName, lf.Name())
-		lines, off, ok := t.readBoundedLines(fullPath)
+		relPath := filepath.Join(relAppDir, lf.Name())
+		fullPath := filepath.Join(t.TelemetryDir, relPath)
+		lines, off, ok := t.readBoundedLines(root, relPath)
 		if !ok {
 			continue
 		}
@@ -174,15 +194,20 @@ func (t *Tailer) readAppLogDir(appsRoot, appName string, batch *pendingBatch) {
 }
 
 // readBoundedLines reads up to maxTailBytesPerFileRun bytes of newline-terminated lines from
-// path, transparently draining rotated predecessor <path>.1 across multiple polls whenever
+// relPath strictly inside root (with O_NOFOLLOW so symlinks cannot escape telemetry/),
+// transparently draining rotated predecessor <relPath>.1 across multiple polls whenever
 // logrotate swaps the inode before all bytes of the old inode were read.
 // Does NOT mutate t.offsets or persist to DuckDB.
-func (t *Tailer) readBoundedLines(path string) ([]string, store.TailOffset, bool) {
-	fi, err := os.Stat(path)
+func (t *Tailer) readBoundedLines(root *os.Root, relPath string) ([]string, store.TailOffset, bool) {
+	fullPath := filepath.Join(t.TelemetryDir, relPath)
+	fi, err := root.Lstat(relPath)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			slog.Warn("stat telemetry file failed", "path", path, "err", err)
+			slog.Warn("stat telemetry file failed", "path", fullPath, "err", err)
 		}
+		return nil, store.TailOffset{}, false
+	}
+	if !fi.Mode().IsRegular() {
 		return nil, store.TailOffset{}, false
 	}
 	stat, ok := fi.Sys().(*syscall.Stat_t)
@@ -192,11 +217,11 @@ func (t *Tailer) readBoundedLines(path string) ([]string, store.TailOffset, bool
 	curInode := stat.Ino
 	curSize := fi.Size()
 
-	prev := t.offsets[path]
+	prev := t.offsets[fullPath]
 
-	// Rotation detected: drain unread tail of <path>.1 while its inode still matches prev.Inode.
+	// Rotation detected: drain unread tail of <relPath>.1 while its inode still matches prev.Inode.
 	if prev.Inode != 0 && prev.Inode != curInode {
-		return readRotatedLines(path, prev, curInode, curSize)
+		return readRotatedLines(root, relPath, fullPath, prev, curInode, curSize)
 	}
 
 	offset := prev.Offset
@@ -208,10 +233,10 @@ func (t *Tailer) readBoundedLines(path string) ([]string, store.TailOffset, bool
 		return nil, store.TailOffset{}, false
 	}
 
-	lines, newOffset, _, err := readFileChunk(path, offset, maxTailBytesPerFileRun)
+	lines, newOffset, _, err := readFileChunk(root, relPath, offset, maxTailBytesPerFileRun)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			slog.Warn("read telemetry file failed", "path", path, "err", err)
+			slog.Warn("read telemetry file failed", "path", fullPath, "err", err)
 		}
 		return nil, store.TailOffset{}, false
 	}
@@ -219,61 +244,61 @@ func (t *Tailer) readBoundedLines(path string) ([]string, store.TailOffset, bool
 	if newOffset == prev.Offset && curInode == prev.Inode {
 		return nil, store.TailOffset{}, false
 	}
-	return lines, store.TailOffset{Path: path, Inode: curInode, Offset: newOffset}, true
+	return lines, store.TailOffset{Path: fullPath, Inode: curInode, Offset: newOffset}, true
 }
 
-func readRotatedLines(path string, prev store.TailOffset, curInode uint64, curSize int64) ([]string, store.TailOffset, bool) {
+func readRotatedLines(root *os.Root, relPath, fullPath string, prev store.TailOffset, curInode uint64, curSize int64) ([]string, store.TailOffset, bool) {
 	var lines []string
 	budget := int64(maxTailBytesPerFileRun)
 
-	if rotLines, newRotOffset, rotBytesRead, ok := drainRotatedPredecessor(path+".1", prev, budget); ok {
+	if rotLines, newRotOffset, rotBytesRead, ok := drainRotatedPredecessor(root, relPath+".1", prev, budget); ok {
 		lines = append(lines, rotLines...)
 		if rotBytesRead >= budget {
-			// Still hitting the per-run byte cap on <path>.1: keep cursor on prev.Inode
+			// Still hitting the per-run byte cap on <relPath>.1: keep cursor on prev.Inode
 			// so the next poll drains the remainder without skipping or duplicating.
 			return lines, store.TailOffset{
-				Path:   path,
+				Path:   fullPath,
 				Inode:  prev.Inode,
 				Offset: newRotOffset,
 			}, true
 		}
-		// Finished draining <path>.1 (reached EOF or an immutable trailing partial line
+		// Finished draining <relPath>.1 (reached EOF or an immutable trailing partial line
 		// without '\n'): transition to the new inode at offset 0 with remaining budget.
 		budget -= rotBytesRead
 	}
 
 	var newCurOffset int64
 	if curSize > 0 && budget > 0 {
-		if curLines, off, _, readErr := readFileChunk(path, 0, budget); readErr == nil {
+		if curLines, off, _, readErr := readFileChunk(root, relPath, 0, budget); readErr == nil {
 			lines = append(lines, curLines...)
 			newCurOffset = off
 		}
 	}
 	return lines, store.TailOffset{
-		Path:   path,
+		Path:   fullPath,
 		Inode:  curInode,
 		Offset: newCurOffset,
 	}, true
 }
 
-func drainRotatedPredecessor(rotatedPath string, prev store.TailOffset, budget int64) (lines []string, newOffset, bytesRead int64, ok bool) {
-	rotFI, err := os.Stat(rotatedPath)
-	if err != nil {
+func drainRotatedPredecessor(root *os.Root, rotatedRelPath string, prev store.TailOffset, budget int64) (lines []string, newOffset, bytesRead int64, ok bool) {
+	rotFI, err := root.Lstat(rotatedRelPath)
+	if err != nil || !rotFI.Mode().IsRegular() {
 		return nil, 0, 0, false
 	}
 	rotStat, statOK := rotFI.Sys().(*syscall.Stat_t)
 	if !statOK || rotStat.Ino != prev.Inode || rotFI.Size() <= prev.Offset {
 		return nil, 0, 0, false
 	}
-	lines, newOffset, bytesRead, err = readFileChunk(rotatedPath, prev.Offset, budget)
+	lines, newOffset, bytesRead, err = readFileChunk(root, rotatedRelPath, prev.Offset, budget)
 	if err != nil {
 		return nil, 0, 0, false
 	}
 	return lines, newOffset, bytesRead, true
 }
 
-func readFileChunk(path string, offset, maxBytes int64) (lines []string, newOffset, bytesRead int64, err error) {
-	f, err := os.Open(path)
+func readFileChunk(root *os.Root, relPath string, offset, maxBytes int64) (lines []string, newOffset, bytesRead int64, err error) {
+	f, err := root.OpenFile(relPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, offset, 0, err
 	}

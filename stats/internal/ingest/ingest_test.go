@@ -520,3 +520,51 @@ func TestPropertyCRIChunkingAndRecursiveRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestTailerBlocksSymlinkEscapeAndRedactsCompoundSecretKeys(t *testing.T) {
+	// 1. Compound secret JSON keys must be redacted while non-secret keys remain intact.
+	line := `2026-11-29T17:50:00Z stdout F {"event":"cfg","DB_PASSWORD":"pw1","STRIPE_SECRET_KEY":"sk1","API_TOKEN":"tk1","DATABASE_URL":"postgres://u:p@h/db","token_count":42}`
+	row, ok := ParseK8sLogLine("demo", "web-blue", line)
+	if !ok {
+		t.Fatal("ParseK8sLogLine returned false")
+	}
+	for _, secret := range []string{"pw1", "sk1", "tk1", "postgres://u:p@h/db"} {
+		if strings.Contains(row.Attrs, secret) {
+			t.Errorf("compound secret %q leaked into Attrs: %s", secret, row.Attrs)
+		}
+	}
+	if !strings.Contains(row.Attrs, `"token_count":42`) {
+		t.Errorf("non-secret key token_count was unexpectedly redacted: %s", row.Attrs)
+	}
+
+	// 2. Symlink inside telemetry/apps/<app>/ pointing outside telemetry/ must NOT be followed.
+	outside := filepath.Join(t.TempDir(), "host-secret.log")
+	if err := os.WriteFile(outside, []byte("2026-11-29T17:50:00Z stdout F leaked-outside-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	telDir := t.TempDir()
+	appDir := filepath.Join(telDir, "apps", "demo")
+	if err := os.MkdirAll(appDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(appDir, "web-blue.log")); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(t.Context(), ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	tailer, err := NewTailer(t.Context(), telDir, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, err := tailer.PollOnce(t.Context())
+	if err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if changed {
+		t.Fatal("expected Tailer to ignore symlink escaping telemetry/")
+	}
+}

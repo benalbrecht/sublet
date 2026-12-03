@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/hostsync"
 	"github.com/benalbrecht/sublet/internal/traefik"
 )
 
@@ -28,8 +29,9 @@ const (
 var errCrossUserUnavailable = errors.New("cross-user probe requires root")
 
 // ProbeEgressBlocked executes a connected UDP probe from the current unprivileged UID
-// (never root uid 0) and verifies that nftables rejects packets to target with a fast
-// kernel ICMP admin-prohibited error (EHOSTUNREACH/EACCES/EPERM/ENETUNREACH).
+// (never root uid 0) and verifies that nftables rejects packets to target on send/recv.
+// Dial-time ENETUNREACH (no host route) and EPERM (sandbox/AppArmor) are rejected rather
+// than mistaken for an nftables output-hook reject.
 func ProbeEgressBlocked(ctx context.Context, target string) error {
 	target = cmp.Or(strings.TrimSpace(target), DefaultEgressProbeTarget)
 	if os.Geteuid() == 0 {
@@ -41,10 +43,9 @@ func ProbeEgressBlocked(ctx context.Context, target string) error {
 	var d net.Dialer
 	conn, err := d.DialContext(dialCtx, "udp4", target)
 	if err != nil {
-		if isFastEgressReject(err) {
-			return nil
-		}
-		return fmt.Errorf("egress probe dial %s failed unexpectedly: %w", target, err)
+		// UDP connect() does not traverse nftables hook output; ENETUNREACH means no host
+		// route and EPERM means a sandbox/AppArmor policy blocked socket connect.
+		return fmt.Errorf("egress probe dial %s failed before packet send (not an nftables reject): %w", target, err)
 	}
 	defer func() { _ = conn.Close() }()
 
@@ -53,7 +54,7 @@ func ProbeEgressBlocked(ctx context.Context, target string) error {
 		if isFastEgressReject(err) {
 			return nil
 		}
-		return fmt.Errorf("egress probe write %s failed unexpectedly: %w", target, err)
+		return fmt.Errorf("egress probe write %s failed without nftables reject: %w", target, err)
 	}
 	var buf [1]byte
 	if _, err := conn.Read(buf[:]); err != nil {
@@ -66,15 +67,19 @@ func ProbeEgressBlocked(ctx context.Context, target string) error {
 }
 
 func isFastEgressReject(err error) bool {
-	if errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.EACCES) ||
-		errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENETUNREACH) {
+	// Never treat ENETUNREACH ("network is unreachable" / missing route) as an nftables reject.
+	if errors.Is(err, syscall.ENETUNREACH) {
+		return false
+	}
+	// On Linux hook output, `reject with icmp type admin-prohibited` returns NF_DROP (EPERM)
+	// synchronously on send/write or EHOSTUNREACH/EACCES via ICMP error queue on read.
+	if errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
 		return true
 	}
 	lower := strings.ToLower(err.Error())
 	return strings.Contains(lower, "no route to host") ||
 		strings.Contains(lower, "permission denied") ||
-		strings.Contains(lower, "operation not permitted") ||
-		strings.Contains(lower, "network is unreachable")
+		strings.Contains(lower, "operation not permitted")
 }
 
 func (d *Doctor) runBuilderProbes(ctx context.Context) []CheckResult {
@@ -417,6 +422,7 @@ func (d *Doctor) probeLiveEgressBlock(ctx context.Context) CheckResult {
 		}
 	}
 
+	beforePackets, haveBefore := d.readLiveNFTRejectPackets(ctx)
 	subletBin := cmp.Or(d.SubletBin, "/usr/bin/sublet")
 	res, err := d.runAsUser(ctx, d.RuntimeUser, subletBin, "_egress-probe")
 	if errors.Is(err, errCrossUserUnavailable) {
@@ -435,11 +441,37 @@ func (d *Doctor) probeLiveEgressBlock(ctx context.Context) CheckResult {
 			Hint:    "run `sudo systemctl restart sublet-nftables.service` and check `sudo nft list table inet sublet_egress`",
 		}
 	}
+	if haveBefore {
+		if afterPackets, haveAfter := d.readLiveNFTRejectPackets(ctx); haveAfter && afterPackets <= beforePackets {
+			return CheckResult{
+				Name:    "probe-egress-block",
+				Status:  StatusFail,
+				Message: fmt.Sprintf("live egress probe exited without incrementing inet sublet_egress reject counters (packets=%d -> %d; likely blocked by sandbox/routing rather than nftables)", beforePackets, afterPackets),
+				Hint:    "verify `sudo nft list table inet sublet_egress` and ensure the probe packet reaches netfilter output",
+			}
+		}
+	}
 	return CheckResult{
 		Name:    "probe-egress-block",
 		Status:  StatusOK,
 		Message: "live egress probe from sublet-runtime to 169.254.1.2 rejected by nftables",
 	}
+}
+
+func (d *Doctor) readLiveNFTRejectPackets(ctx context.Context) (uint64, bool) {
+	if d.CurrentUID() != 0 {
+		return 0, false
+	}
+	nftBin := "nft"
+	if _, err := d.LookPath("nft"); err != nil {
+		nftBin = "/usr/sbin/nft"
+	}
+	res, err := d.Runner.Run(ctx, backend.Cmd{Name: nftBin, Args: []string{"-n", "list", "table", "inet", "sublet_egress"}})
+	if err != nil {
+		return 0, false
+	}
+	pkts, _, found := hostsync.ParseLiveRejectCounters(res.Stdout)
+	return pkts, found
 }
 
 func classifyEgressProbeErr(err error) CheckResult {

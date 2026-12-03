@@ -179,4 +179,25 @@ func TestEnsureAppLogFileAndValidation(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RecordDeploy with long multi-byte UTF-8 error failed: %v", err)
 	}
+
+	// Secret-shaped values in error/stderr must be scrubbed before persisting to deploys.jsonl.
+	if err := store.RecordDeploy(DeployEvent{
+		App:    "myapp",
+		Result: "error",
+		Error:  "dial postgres://appuser:supersecret@db:5432/prod failed; Authorization: Bearer eyJtopsecret DB_PASSWORD=hunter2 API_TOKEN=tok123",
+	}); err != nil {
+		t.Fatalf("RecordDeploy secret scrub: %v", err)
+	}
+	evs, err := store.ReadDeploys("myapp", 1)
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("ReadDeploys = (%v, %v)", evs, err)
+	}
+	for _, leaked := range []string{"supersecret", "eyJtopsecret", "hunter2", "tok123"} {
+		if strings.Contains(evs[0].Error, leaked) {
+			t.Fatalf("persisted deploy error leaked secret %q: %q", leaked, evs[0].Error)
+		}
+	}
+	if !strings.Contains(evs[0].Error, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] markers in scrubbed error: %q", evs[0].Error)
+	}
 }

@@ -47,6 +47,7 @@ type Diagnoser struct {
 	StatOwner        func(path string) (uid, gid uint32, ok bool)
 	StatMode         func(path string) (fs.FileMode, error)
 	ReadUIDMap       func() ([]byte, error)
+	CurrentUID       func() int
 }
 
 // Report captures the structured hop-by-hop diagnostic output for one app.
@@ -54,6 +55,7 @@ type Report struct {
 	App           string                  `json:"app"`
 	OK            bool                    `json:"ok"`
 	State         StateHop                `json:"state"`
+	ManifestCheck HopStatus               `json:"manifest_check"`
 	Units         []UnitHop               `json:"units"`
 	QuadletCheck  HopStatus               `json:"quadlet_check"`
 	Volumes       []VolumeHop             `json:"volumes,omitempty"`
@@ -126,15 +128,23 @@ type TraefikHop struct {
 	Message       string   `json:"message"`
 }
 
+// KernelDrop is a single kernel `sublet-egress-drop:` log line with verified scope attribution
+// ("app" when UID=<host_uid> falls inside the app's 65k subuid slice, otherwise "host-wide").
+type KernelDrop struct {
+	Scope string `json:"scope"`
+	Line  string `json:"line"`
+}
+
 // EgressHop reports sublet-egress daemon, uidmap.json, sidecar, and nftables counter state.
 type EgressHop struct {
-	ServiceActive   bool     `json:"service_active"`
-	UIDMapPresent   bool     `json:"uidmap_present"`
-	SidecarState    string   `json:"sidecar_state,omitempty"`
-	AuthorizedSvcs  []string `json:"authorized_services,omitempty"`
-	NFTRejectStatus string   `json:"nft_reject_status"`
-	OK              bool     `json:"ok"`
-	Message         string   `json:"message"`
+	ServiceActive   bool         `json:"service_active"`
+	UIDMapPresent   bool         `json:"uidmap_present"`
+	SidecarState    string       `json:"sidecar_state,omitempty"`
+	AuthorizedSvcs  []string     `json:"authorized_services,omitempty"`
+	NFTRejectStatus string       `json:"nft_reject_status"`
+	KernelDrops     []KernelDrop `json:"kernel_drops,omitempty"`
+	OK              bool         `json:"ok"`
+	Message         string       `json:"message"`
 }
 
 // Run executes all diagnostic hops for app and returns a structured, secret-free Report.
@@ -151,18 +161,32 @@ func (d *Diagnoser) Run(ctx context.Context, app string) (*Report, error) {
 	}
 
 	var m *manifest.Manifest
-	if raw, mErr := d.Store.LoadManifest(app); mErr == nil {
-		m, _ = manifest.Parse(raw)
+	manifestCheck := HopStatus{OK: true, Message: "no active release manifest"}
+	if meta.ActiveReleaseID != "" || meta.ActiveImage != "" {
+		raw, mErr := d.Store.LoadManifest(app)
+		if mErr != nil {
+			manifestCheck = HopStatus{OK: false, Message: fmt.Sprintf("load active manifest: %v", mErr)}
+		} else if parsed, pErr := manifest.Parse(raw); pErr != nil {
+			manifestCheck = HopStatus{OK: false, Message: fmt.Sprintf("parse active manifest: %v", pErr)}
+		} else {
+			m = parsed
+			manifestCheck = HopStatus{OK: true, Message: "active release manifest valid"}
+		}
 	}
 
 	rep := &Report{
-		App:   app,
-		State: d.checkState(meta),
+		App:           app,
+		State:         d.checkState(meta),
+		ManifestCheck: manifestCheck,
 	}
 
 	sd := d.Backend.Systemd()
-	onDiskUnits, _ := quadlet.ReadAllTargetUnits(sd, app)
-	rep.QuadletCheck = d.checkQuadlets(ctx, onDiskUnits)
+	onDiskUnits, uErr := quadlet.ReadAllTargetUnits(sd, app)
+	if uErr != nil {
+		rep.QuadletCheck = HopStatus{OK: false, Message: fmt.Sprintf("read Quadlet units: %v", uErr)}
+	} else {
+		rep.QuadletCheck = d.checkQuadlets(ctx, onDiskUnits)
+	}
 	rep.Units = d.checkUnits(ctx, sd, meta, m, onDiskUnits)
 	rep.Volumes = d.checkVolumes(ctx, meta, m)
 	rep.Loopback = d.checkLoopback(ctx, meta, m)
@@ -185,7 +209,7 @@ func (d *Diagnoser) Run(ctx context.Context, app string) (*Report, error) {
 }
 
 func computeOverallOK(rep *Report) bool {
-	if !rep.State.SubIDOK || !rep.QuadletCheck.OK || !rep.Loopback.OK || !rep.Traefik.OK {
+	if !rep.State.SubIDOK || !rep.ManifestCheck.OK || !rep.QuadletCheck.OK || !rep.Loopback.OK || !rep.Traefik.OK {
 		return false
 	}
 	for _, u := range rep.Units {
@@ -282,7 +306,17 @@ func (d *Diagnoser) checkUnits(ctx context.Context, sd backend.SystemdTarget, me
 	}
 	if desiredRunning {
 		if _, hasNet := onDisk[quadlet.NetworkUnitFile(meta.App)]; hasNet {
-			if exists, err := d.Backend.NetworkExists(ctx, meta.App); err == nil && !exists {
+			exists, err := d.Backend.NetworkExists(ctx, meta.App)
+			if err != nil {
+				out = append(out, UnitHop{
+					Unit:        quadlet.NetworkServiceName(meta.App),
+					Role:        "network",
+					LoadState:   "unknown",
+					ActiveState: "unknown",
+					SubState:    err.Error(),
+					OK:          false,
+				})
+			} else if !exists {
 				out = append(out, UnitHop{
 					Unit:        quadlet.NetworkServiceName(meta.App),
 					Role:        "network",
@@ -430,12 +464,21 @@ func (d *Diagnoser) checkVolumes(ctx context.Context, meta *state.Meta, m *manif
 			ActualOwner: fmt.Sprintf("%d:%d", gotU, gotG),
 			OK:          true,
 		}
-		if haveSubID {
+		if !haveSubID {
+			vh.OK = false
+			vh.Hint = "cannot verify volume ownership: subuid/subgid baseline unreadable"
+		} else {
 			wantCtrUID, wantCtrGID, resolved := d.resolveExpectedVolumeOwner(ctx, vm, imgUID, imgGID, addonVolImage, inspectedAddons)
-			if resolved {
+			if !resolved {
+				vh.OK = false
+				vh.Hint = "cannot verify volume ownership: failed to resolve expected container UID/GID"
+			} else {
 				expU, uok := subid.HostID(subUID, meta.UIDOffset, wantCtrUID)
 				expG, gok := subid.HostID(subGID, meta.UIDOffset, wantCtrGID)
-				if uok && gok {
+				if !uok || !gok {
+					vh.OK = false
+					vh.Hint = "cannot verify volume ownership: host UID/GID slice out of range"
+				} else {
 					vh.ExpectedOwner = fmt.Sprintf("%d:%d", expU, expG)
 					if gotU != expU || gotG != expG {
 						vh.OK = false
@@ -595,12 +638,14 @@ func (d *Diagnoser) queryTraefikRouter(ctx context.Context, apiURL string, meta 
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		th.Message = "route file present (invalid Traefik API URL)"
+		th.OK = false
+		th.Message = fmt.Sprintf("invalid Traefik API URL %q: %v", apiURL, err)
 		return th
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		th.Message = fmt.Sprintf("route file present (Traefik loopback API unreachable: %v)", err)
+		th.OK = false
+		th.Message = fmt.Sprintf("Traefik loopback API unreachable: %v", err)
 		return th
 	}
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
@@ -643,7 +688,13 @@ func (d *Diagnoser) checkEgress(ctx context.Context, sd backend.SystemdTarget, m
 	cfgPath := cmp.Or(d.EgressConfigPath, egress.DefaultConfigPath)
 	cfg, err := egress.LoadConfig(cfgPath)
 	if err != nil {
-		return nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return &EgressHop{
+			OK:      false,
+			Message: fmt.Sprintf("cannot load %s: %v", cfgPath, err),
+		}
 	}
 	spec := cfg.SpecForApp(meta.App)
 	if spec == nil || len(spec.Services) == 0 {
@@ -654,7 +705,10 @@ func (d *Diagnoser) checkEgress(ctx context.Context, sd backend.SystemdTarget, m
 	for _, s := range spec.Services {
 		eh.AuthorizedSvcs = append(eh.AuthorizedSvcs, s.Name)
 	}
-	if d.Runner != nil {
+	if d.Runner == nil {
+		eh.OK = false
+		eh.SidecarState = "unknown"
+	} else {
 		res, sErr := d.Runner.Run(ctx, backend.Cmd{Name: "systemctl", Args: []string{"is-active", "sublet-egress.service"}})
 		eh.ServiceActive = sErr == nil && strings.TrimSpace(res.Stdout) == "active"
 		if !eh.ServiceActive {
@@ -684,7 +738,12 @@ func (d *Diagnoser) checkEgress(ctx context.Context, sd backend.SystemdTarget, m
 		eh.OK = false
 	}
 
-	eh.NFTRejectStatus = d.queryNFTRejectCounters(ctx)
+	nftStatus, nftFailed := d.queryNFTRejectCounters(ctx)
+	eh.NFTRejectStatus = nftStatus
+	if nftFailed {
+		eh.OK = false
+	}
+	eh.KernelDrops = d.queryKernelEgressDrops(ctx, meta)
 	if eh.OK {
 		eh.Message = fmt.Sprintf("egress active (%d service(s), sidecar=%s)", len(eh.AuthorizedSvcs), eh.SidecarState)
 	} else {
@@ -693,23 +752,92 @@ func (d *Diagnoser) checkEgress(ctx context.Context, sd backend.SystemdTarget, m
 	return eh
 }
 
-func (d *Diagnoser) queryNFTRejectCounters(ctx context.Context) string {
+func (d *Diagnoser) currentUID() int {
+	if d.CurrentUID != nil {
+		return d.CurrentUID()
+	}
+	return os.Geteuid()
+}
+
+// queryNFTRejectCounters inspects host-wide `inet sublet_egress` reject counters.
+// When invoked unprivileged (UID != 0), permission errors are surfaced visibly as
+// "unavailable (requires root)" without failing a healthy app's app-scoped checks.
+// When invoked privileged (UID == 0), a failing `nft` call fails closed (failed=true).
+func (d *Diagnoser) queryNFTRejectCounters(ctx context.Context) (status string, failed bool) {
 	if d.Runner == nil {
-		return "unavailable"
+		return "unavailable", d.currentUID() == 0
 	}
 	res, err := d.Runner.Run(ctx, backend.Cmd{Name: "nft", Args: []string{"list", "table", "inet", "sublet_egress"}})
 	if err != nil {
 		lower := strings.ToLower(err.Error())
-		if errors.Is(err, os.ErrPermission) || strings.Contains(lower, "permission") || strings.Contains(lower, "operation not permitted") {
-			return "unavailable (requires root)"
+		if d.currentUID() != 0 && (errors.Is(err, os.ErrPermission) || strings.Contains(lower, "permission") || strings.Contains(lower, "operation not permitted")) {
+			return "unavailable (requires root)", false
 		}
-		return "unavailable"
+		if d.currentUID() == 0 {
+			return fmt.Sprintf("error (%v)", err), true
+		}
+		return "unavailable (requires root)", false
 	}
 	pkts, bytes, found := hostsync.ParseLiveRejectCounters(res.Stdout)
 	if !found {
-		return "active (no reject counters)"
+		return "active (no reject counters)", false
 	}
-	return fmt.Sprintf("%d packet(s) / %d byte(s) rejected", pkts, bytes)
+	return fmt.Sprintf("%d packet(s) / %d byte(s) rejected (host-wide)", pkts, bytes), false
+}
+
+func (d *Diagnoser) queryKernelEgressDrops(ctx context.Context, meta *state.Meta) []KernelDrop {
+	if d.currentUID() != 0 || d.Runner == nil {
+		return nil
+	}
+	res, err := d.Runner.Run(ctx, backend.Cmd{
+		Name: "journalctl",
+		Args: []string{"-k", "--no-pager", "-n", "20", "-g", "sublet-egress-drop:"},
+	})
+	if err != nil && strings.TrimSpace(res.Stdout) == "" {
+		return nil
+	}
+	subUIDStart, _, _ := d.lookupSubIDStarts()
+	var drops []KernelDrop
+	for line := range strings.SplitSeq(res.Stdout, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if scope, matched := AttributeKernelRejectLine(trimmed, subUIDStart, meta.UIDOffset); matched {
+			drops = append(drops, KernelDrop{Scope: scope, Line: trimmed})
+		}
+	}
+	return drops
+}
+
+// AttributeKernelRejectLine classifies a kernel `sublet-egress-drop:` log line as
+// "app" only when `UID=<host_uid>` is present and falls inside the app's 65k subuid
+// slice [subUIDStart+uidOffset-1, +65536). Lines without `UID=`, without a known
+// subuid baseline, or with a UID outside this app's slice are labeled "host-wide".
+func AttributeKernelRejectLine(line string, subUIDStart, uidOffset int) (scope string, matched bool) {
+	if !strings.Contains(line, "sublet-egress-drop:") {
+		return "", false
+	}
+	for field := range strings.FieldsSeq(line) {
+		if rawUID, ok := strings.CutPrefix(field, "UID="); ok {
+			uid, err := strconv.ParseUint(rawUID, 10, 32)
+			if err != nil {
+				return "host-wide", true
+			}
+			if subUIDStart <= 0 || uidOffset < 1 {
+				return "host-wide", true
+			}
+			sliceStart, ok := subid.HostID(subUIDStart, uidOffset, 0)
+			if !ok {
+				return "host-wide", true
+			}
+			if uint32(uid) >= sliceStart && uint32(uid) < sliceStart+backend.UIDSliceSize {
+				return "app", true
+			}
+			return "host-wide", true
+		}
+	}
+	return "host-wide", true
 }
 
 func defaultStatOwner(path string) (uid, gid uint32, ok bool) {

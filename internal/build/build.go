@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
@@ -74,21 +75,26 @@ func PromoteSourceStage(srcRoot, app, stageBase string) error {
 
 // ActiveSourceStageTargets returns the set of `.stage-*` basenames currently referenced
 // by any `<app>` symlink in srcRoot, so cleanup and prune never create dangling symlinks.
-func ActiveSourceStageTargets(srcRoot string) map[string]struct{} {
+// Fails closed on OpenRoot, Open, ReadDir, or Readlink errors (except missing srcRoot or
+// concurrently unlinked symlinks) so stage GC never deletes pinned directories blindly.
+func ActiveSourceStageTargets(srcRoot string) (map[string]struct{}, error) {
 	active := map[string]struct{}{}
 	root, err := os.OpenRoot(srcRoot)
 	if err != nil {
-		return active
+		if errors.Is(err, os.ErrNotExist) {
+			return active, nil
+		}
+		return nil, fmt.Errorf("open src root %q: %w", srcRoot, err)
 	}
 	defer root.Close()
 	f, err := root.Open(".")
 	if err != nil {
-		return active
+		return nil, fmt.Errorf("open src dir %q: %w", srcRoot, err)
 	}
 	entries, err := f.ReadDir(-1)
 	_ = f.Close()
 	if err != nil {
-		return active
+		return nil, fmt.Errorf("read src dir %q: %w", srcRoot, err)
 	}
 	for _, e := range entries {
 		if e.Type()&os.ModeSymlink == 0 {
@@ -96,14 +102,17 @@ func ActiveSourceStageTargets(srcRoot string) map[string]struct{} {
 		}
 		target, err := root.Readlink(e.Name())
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("readlink src pin %q: %w", e.Name(), err)
 		}
 		base := filepath.Base(target)
 		if sourceStageNameRe.MatchString(base) {
 			active[base] = struct{}{}
 		}
 	}
-	return active
+	return active, nil
 }
 
 // CleanupSourceStage deletes a `.stage-*` directory under srcRoot unless an active
@@ -112,7 +121,11 @@ func CleanupSourceStage(srcRoot, stageBase string) error {
 	if err := ValidateSourceStageName(stageBase); err != nil {
 		return err
 	}
-	if _, pinned := ActiveSourceStageTargets(srcRoot)[stageBase]; pinned {
+	active, err := ActiveSourceStageTargets(srcRoot)
+	if err != nil {
+		return err
+	}
+	if _, pinned := active[stageBase]; pinned {
 		return nil
 	}
 	root, err := os.OpenRoot(srcRoot)
@@ -127,6 +140,67 @@ func CleanupSourceStage(srcRoot, stageBase string) error {
 		return fmt.Errorf("remove source stage %q: %w", stageBase, err)
 	}
 	return nil
+}
+
+// StageInUseMarker returns the sibling marker filename placed in StageRoot while
+// stageName is actively being exported so concurrent stage GC skips it.
+func StageInUseMarker(stageName string) string {
+	return ".in-use-" + stageName
+}
+
+// StageMarkerContent formats the in-use marker payload recording the writer's PID
+// and (on Linux) current host boot_id so stage GC can reclaim crashed builds.
+func StageMarkerContent(pid int) []byte {
+	if bid := currentBootID(); bid != "" {
+		return fmt.Appendf(nil, "%d %s\n", pid, bid)
+	}
+	return fmt.Appendf(nil, "%d\n", pid)
+}
+
+// StageMarkerAlive reports whether stageName has a live in-use marker in root.
+// Confirmed-dead markers (mismatched boot_id or ESRCH) return (false, nil) so stage GC
+// can reclaim stages left behind by a SIGKILLed builder. Unreadable or corrupt markers
+// fail closed by returning (true, err).
+func StageMarkerAlive(root *os.Root, stageName string) (bool, error) {
+	marker := StageInUseMarker(stageName)
+	raw, err := root.ReadFile(marker)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return true, fmt.Errorf("read in-use marker %q: %w", marker, err)
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return true, fmt.Errorf("empty in-use marker %q", marker)
+	}
+	pid, err := strconv.Atoi(fields[0])
+	if err != nil || pid <= 0 {
+		return true, fmt.Errorf("invalid pid in in-use marker %q", marker)
+	}
+	if len(fields) >= 2 {
+		if curBoot := currentBootID(); curBoot != "" && fields[1] != curBoot {
+			return false, nil
+		}
+	}
+	if err := syscall.Kill(pid, 0); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return false, nil
+		}
+		if errors.Is(err, syscall.EPERM) {
+			return true, nil
+		}
+		return true, fmt.Errorf("check pid %d for in-use marker %q: %w", pid, marker, err)
+	}
+	return true, nil
+}
+
+func currentBootID() string {
+	raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
 }
 
 // ValidateTag validates a lowercase OCI tag / release identifier.
@@ -184,12 +258,10 @@ func ImageTag(app, tag string) (string, error) {
 	return fmt.Sprintf("localhost/sublet-%s:%s", app, tag), nil
 }
 
-// ValidateImageRef checks that an OCI image reference is safe to pass as a CLI argument.
+// ValidateImageRef checks that an OCI image reference is safe to pass as a CLI argument
+// and does not use a disallowed Podman transport prefix.
 func ValidateImageRef(ref string) error {
-	if ref == "" || strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, " \t\\") || validate.NoControlChars(ref) != nil {
-		return fmt.Errorf("invalid image reference %q", ref)
-	}
-	return nil
+	return validate.ImageRef(ref)
 }
 
 // Request describes a sublet-builder build + uncompressed OCI staging operation.
@@ -323,7 +395,14 @@ func (b *Builder) BuildAndStage(ctx context.Context, req Request) (*Result, erro
 	}
 	buildMS := time.Since(buildStart).Milliseconds()
 
-	// Prepare clean ephemeral staging directory inside *os.Root.
+	// Prepare clean ephemeral staging directory inside *os.Root with an in-use marker
+	// so concurrent stage GC never deletes an active export.
+	inUseMarker := StageInUseMarker(stageName)
+	if err := root.WriteFile(inUseMarker, StageMarkerContent(os.Getpid()), 0o640); err != nil {
+		return nil, fmt.Errorf("write stage marker %q: %w", inUseMarker, err)
+	}
+	defer func() { _ = root.Remove(inUseMarker) }()
+
 	if err := root.Mkdir(stageName, 0o750); err != nil {
 		return nil, fmt.Errorf("mkdir stage %q: %w", stageName, err)
 	}
@@ -370,6 +449,7 @@ func CleanupStage(stageRoot, stageName string) error {
 		return fmt.Errorf("open oci-stage root %q: %w", stageRoot, err)
 	}
 	defer root.Close()
+	_ = root.Remove(StageInUseMarker(stageName))
 	if err := root.RemoveAll(stageName); err != nil {
 		return fmt.Errorf("remove stage %q: %w", stageName, err)
 	}

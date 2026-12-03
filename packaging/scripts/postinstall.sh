@@ -63,7 +63,10 @@ fi
 chown -R sublet-builder:sublet-builder /var/lib/sublet/builder/.config
 
 runtime_cfg="/var/lib/sublet/runtime/.config/containers"
-install -d -o sublet-runtime -g sublet-runtime -m 0755 /var/lib/sublet/runtime/.config "$runtime_cfg" "${runtime_cfg}/systemd"
+install -d -o sublet-runtime -g sublet-runtime -m 0755 /var/lib/sublet/runtime/.config "$runtime_cfg"
+install -d -o sublet-runtime -g sublet-runtime -m 0750 "${runtime_cfg}/systemd"
+chmod 0750 "${runtime_cfg}/systemd"
+find "${runtime_cfg}/systemd" -maxdepth 1 -type f \( -name '*.container' -o -name '*.network' \) -exec chmod 0640 {} + 2>/dev/null || true
 if [ ! -f "${runtime_cfg}/storage.conf" ]; then
   cat >"${runtime_cfg}/storage.conf" <<'EOF'
 [storage]

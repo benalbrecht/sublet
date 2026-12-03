@@ -334,3 +334,32 @@ func TestDiagnoseNetworkDriftAndFailedPurgingStates(t *testing.T) {
 		})
 	}
 }
+
+func TestAttributeKernelRejectLine(t *testing.T) {
+	// subUIDStart=1000000, uidOffset=1 -> app slice [1000000, 1065536).
+	scope, matched := diagnose.AttributeKernelRejectLine(
+		"kernel: sublet-egress-drop: IN= OUT=eth0 SRC=10.0.0.2 DST=169.254.1.2 UID=1001000 GID=1001000",
+		1000000, 1,
+	)
+	if scope != "app" || !matched {
+		t.Fatalf("in-slice UID got (%q, %v), want (app, true)", scope, matched)
+	}
+
+	// Out-of-slice UID belongs to another app/user -> labeled host-wide, never attributed to this app.
+	scope, matched = diagnose.AttributeKernelRejectLine(
+		"kernel: sublet-egress-drop: IN= OUT=eth0 SRC=10.0.0.2 DST=169.254.1.2 UID=1065536 GID=1065536",
+		1000000, 1,
+	)
+	if scope != "host-wide" || !matched {
+		t.Fatalf("out-of-slice UID got (%q, %v), want (host-wide, true)", scope, matched)
+	}
+
+	// Missing UID= -> labeled host-wide, never attributed to app.
+	scope, matched = diagnose.AttributeKernelRejectLine(
+		"kernel: sublet-egress-drop: IN= OUT=eth0 SRC=10.0.0.2 DST=169.254.1.2",
+		1000000, 1,
+	)
+	if scope != "host-wide" || !matched {
+		t.Fatalf("missing UID got (%q, %v), want (host-wide, true)", scope, matched)
+	}
+}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/build"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/state/statetest"
 )
@@ -850,5 +851,46 @@ func TestPruneRuntimeDurabilityGateTwoAppsAndRebootOutcomes(t *testing.T) {
 	}
 	if !slices.Equal(repAfter.RemovedImages, []string{"localhost/sublet-orphan:v1"}) {
 		t.Fatalf("expected global image sweep to remove orphan image after durability established, got %v", repAfter.RemovedImages)
+	}
+}
+
+func TestSweepStaleStagesLiveAndCrashedMarkers(t *testing.T) {
+	stageRoot := t.TempDir()
+	now := time.Now()
+	oldTime := now.Add(-2 * time.Hour)
+
+	liveStage := "web_v1_aaaaaaaa"
+	deadStage := "web_v2_bbbbbbbb"
+	for _, name := range []string{liveStage, deadStage} {
+		dir := filepath.Join(stageRoot, name)
+		if err := os.Mkdir(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(dir, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Live PID marker protects liveStage even when older than maxAge.
+	if err := os.WriteFile(filepath.Join(stageRoot, build.StageInUseMarker(liveStage)), build.StageMarkerContent(os.Getpid()), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	// Dead PID marker (PID 999999999, guaranteed ESRCH) must NOT permanently pin deadStage.
+	if err := os.WriteFile(filepath.Join(stageRoot, build.StageInUseMarker(deadStage)), []byte("999999999\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := sweepStaleStages(t.Context(), stageRoot, time.Hour, now)
+	if err != nil {
+		t.Fatalf("sweepStaleStages: %v", err)
+	}
+	if !slices.Equal(removed, []string{deadStage}) {
+		t.Fatalf("removed = %v, want [%s]", removed, deadStage)
+	}
+	if _, err := os.Stat(filepath.Join(stageRoot, liveStage)); err != nil {
+		t.Fatalf("live-marked stage should have been preserved: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stageRoot, build.StageInUseMarker(deadStage))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale dead marker should have been removed, got err=%v", err)
 	}
 }

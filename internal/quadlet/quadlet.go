@@ -892,6 +892,8 @@ func writeUnits(unitDir, app string, desired map[string]string) error {
 	if err := os.MkdirAll(unitDir, 0o750); err != nil {
 		return fmt.Errorf("mkdir unit dir %q: %w", unitDir, err)
 	}
+	//nolint:gosec // G302: Quadlet unit directory requires 0750 traverse without world-read
+	_ = os.Chmod(unitDir, 0o750)
 	root, err := os.OpenRoot(unitDir)
 	if err != nil {
 		return fmt.Errorf("open unit dir %q: %w", unitDir, err)
@@ -902,7 +904,7 @@ func writeUnits(unitDir, app string, desired map[string]string) error {
 		if !BelongsToApp(name, app) {
 			return fmt.Errorf("invalid unit filename %q for app %q", name, app)
 		}
-		if err := atomicfile.Write(root, name, []byte(desired[name]), 0o644); err != nil {
+		if err := atomicfile.Write(root, name, []byte(desired[name]), 0o640); err != nil {
 			return fmt.Errorf("write unit %q: %w", name, err)
 		}
 	}
@@ -1252,7 +1254,7 @@ func updateAppAutostart(unitDir, app string, enabled bool, match func(UnitMeta) 
 		if updated == orig {
 			continue
 		}
-		if err := atomicfile.Write(root, name, []byte(updated), 0o644); err != nil {
+		if err := atomicfile.Write(root, name, []byte(updated), 0o640); err != nil {
 			return changed, fmt.Errorf("update autostart for unit %q: %w", name, err)
 		}
 		changed = true

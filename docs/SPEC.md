@@ -140,7 +140,7 @@ All workload roles (`web`, `workers`, `cron`, `addons`, and `deploy.release`) fo
 ### 5.2 Manifest Validation Invariants
 
 - **Volume ownership conflicts:** Two consumers (`web`, `deploy.release_volumes`, `workers.*`, `cron.*`, `addons.*`) mounting the same volume name with conflicting explicit `uid`/`gid` (or conflicting addon images for an addon-only volume) must **fail validation** rather than silently taking the first one.
-- **Image references:** *(See Open Decision #2 — whether to forbid local Podman transports like `dir:`, `oci-archive:`, `containers-storage:`, and other apps' `localhost/sublet-*` tags in `sublet.toml`.)*
+- **Image references:** Reject Podman/containers-image transport prefixes (`dir:`, `oci:`, `oci-archive:`, `docker-archive:`, `docker-daemon:`, `containers-storage:`, `ostree:`, `sif:`, `tarball:`, `file:`, or `://`) everywhere, forbid internal `localhost/sublet-*` build tags in `sublet.toml` (`build.image` and `addons.*.image`), and reject cross-app `localhost/sublet-*` references on deploy.
 - **Security directives on all app units:** Every app container unit must include `NoNewPrivileges=true`, matching `UIDMap=0:<offset>:65536` and `GIDMap=0:<offset>:65536`, loopback-only `PublishPort=127.0.0.1:...` (web only), and never `Network=host` or `Privileged=true`.
 
 ---
@@ -155,8 +155,8 @@ All workload roles (`web`, `workers`, `cron`, `addons`, and `deploy.release`) fo
 | Quadlet unit dir & unit files | `sublet-runtime:sublet-runtime`, dir `0750`, files `0640` (or `0600`) | Must not be world-readable (`0755`/`0644` leaks `[env]` to `sublet-builder`/`sublet-ingress`). |
 | `/var/lib/sublet/traefik/apps.d/*.yml` | `sublet-runtime:sublet-ingress`, `0640` | Atomic write via `*os.Root`. |
 | `sublet-stats` log tailer | `sublet-stats` (`CAP_DAC_READ_SEARCH` in mount ns) | Must open logs via `*os.Root` / `O_NOFOLLOW` so symlinks cannot escape `telemetry/`. |
-| `sublet-stats` HTTP server | Loopback `127.0.0.1:9090` (no auth) | Refuse non-loopback `--listen` by default (require explicit opt-in flag if ever supported). |
-| `inet sublet_egress` (`nftables`) | Root-applied (`sublet-nftables.service`) | Rule-order verified: no `accept` rule may precede the RFC1918/link-local/ULA `counter reject` rules except loopback (`127.0.0.0/8`, `::1`) and DNS `:53`. |
+| `sublet-stats` HTTP server | Loopback `127.0.0.1:9090` (no auth) | Hard-refuse non-loopback `--listen` addresses unconditionally. |
+| `inet sublet_egress` (`nftables`) | Root-applied (`sublet-nftables.service`) | Block-scope & rule-order verified strictly inside `table inet sublet_egress` → `chain output` (`type filter hook output`) **before** `SyncNFTables` writes the file or invokes `nft`: only the canonical `meta skuid` guard, loopback (`127.0.0.0/8`, `::1`), and DNS `:53` `accept` rules may precede the RFC1918/link-local/ULA `counter reject` rules; `limit` and `reject` stay on separate rules. |
 
 ### 6.2 Secret & Error Redaction
 
@@ -169,13 +169,6 @@ All workload roles (`web`, `workers`, `cron`, `addons`, and `deploy.release`) fo
 - **`sublet doctor` exit code:** Exit `0` **only** when all required security and readiness checks pass. Unreadable `storage.conf`, unreadable `egress.toml`, stopped `sublet-traefik.service`, or unreadable runtime storage ACLs are `fail` (not `warn`).
 - **`sublet doctor --host`:** Empty, unparseable, or zero-check remote output must **fail closed** (exit non-zero).
 - **`sublet doctor --probe`:** Must distinguish actual `nftables` rejection (e.g., reject counter delta or admin-prohibited verification) from host "no route" (`ENETUNREACH`) or unrelated sandbox `EPERM`.
-- **`sublet diagnose`:** Any hop whose check could not run (missing `/etc/subuid`, manifest parse error, unreachable Traefik API, failed `nft list`) must mark that hop `OK: false` and exit non-zero. Unrun checks never default to healthy.
-
----
-
-## 7. Open Design Decisions (from `CODE_REVIEW.md`)
-
-Lock these in before implementing the corresponding fixes, then replace each item with its final rule in §§3–6:
-
-1. **`sublet-stats` non-loopback `--listen` (Finding #20):** Hard-refuse non-loopback binds unconditionally, or allow behind an explicit `--allow-insecure-non-loopback` flag?
-2. **Manifest image references (Finding #13):** Reject Podman transport prefixes (`dir:`, `oci-archive:`, `containers-storage:`, etc.) and `localhost/sublet-*` references in `sublet.toml` (`build.image` and `addons.*.image`), requiring registry-style image references?
+- **`sublet diagnose` (app-scoped vs. privileged host-wide boundary — unknown is not absent):**
+  - Any **app-scoped** check that cannot run or errors (missing/corrupt active manifest, unreadable Quadlet units, missing `/etc/subuid` or unresolved image UID/GID for volume ownership, unreachable Traefik API when enabled, unreadable `egress.toml`, or `NetworkExists` error) must mark that hop `OK: false` and exit non-zero. Unrun app-scoped checks never default to healthy.
+  - **Host-wide privileged evidence** (`nft list table inet sublet_egress` counters / kernel drop logs) is explicitly separated from app-scoped checks: when `sublet diagnose` runs unprivileged (e.g. as `sublet-runtime`), unavailable `nftables` evidence is reported visibly as `unavailable (requires root)` (explicitly *unknown*, never faking `OK: true` and never failing a healthy app for an expected privilege boundary); when run privileged (`sudo sublet diagnose`), a failing `nft` inspection fails closed (`OK: false`). Kernel `sublet-egress-drop:` log lines are attributed to an app only when `UID=<host_uid>` is present and verified against that app's 65k subuid slice; otherwise they are labeled `host-wide`.

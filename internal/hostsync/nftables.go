@@ -82,13 +82,14 @@ table inet sublet_egress {
 
 // NFTablesSyncOptions configures SyncNFTables.
 type NFTablesSyncOptions struct {
-	Path        string
-	RuntimeUser string
-	BuilderUser string
-	WriteOnly   bool
-	Runner      backend.Runner
-	LookupUID   func(username string) (uint32, error)
-	LookNFT     func() string
+	Path         string
+	RuntimeUser  string
+	BuilderUser  string
+	WriteOnly    bool
+	Runner       backend.Runner
+	LookupUID    func(username string) (uint32, error)
+	LookNFT      func() string
+	RenderPolicy func(runtimeUID, builderUID uint32) string // optional override for testing
 }
 
 // SyncNFTables resolves the current numeric UIDs of sublet-runtime and sublet-builder,
@@ -120,7 +121,14 @@ func SyncNFTables(ctx context.Context, opts NFTablesSyncOptions) error {
 		return fmt.Errorf("lookup uid for %q: %w", bldUser, err)
 	}
 
-	policy := RenderNFTablesPolicy(rtUID, bldUID)
+	renderFn := opts.RenderPolicy
+	if renderFn == nil {
+		renderFn = RenderNFTablesPolicy
+	}
+	policy := renderFn(rtUID, bldUID)
+	if err := VerifyPolicyText(policy, rtUID, bldUID, true); err != nil {
+		return fmt.Errorf("nftables policy semantic check failed before write: %w", err)
+	}
 	if err := writePolicyFile(path, []byte(policy)); err != nil {
 		return err
 	}
@@ -218,28 +226,129 @@ func ParseLiveRejectCounters(nftOutput string) (packets uint64, bytes uint64, fo
 }
 
 type nftPolicyScan struct {
-	hasTable    bool
-	hasChain    bool
-	hasSKUID    bool
-	skuidMatch  bool
-	hasLoopV4   bool
-	hasLoopV6   bool
-	hasRejectV4 bool
-	hasRejectV6 bool
-	foundV4     map[netip.Prefix]bool
-	foundV6     map[netip.Prefix]bool
+	hasTable       bool
+	hasChain       bool
+	hasOutputHook  bool
+	hasSKUID       bool
+	skuidMatch     bool
+	hasLoopV4      bool
+	hasLoopV6      bool
+	hasRejectV4    bool
+	hasRejectV6    bool
+	foundV4        map[netip.Prefix]bool
+	foundV6        map[netip.Prefix]bool
+	depth          int
+	inTargetTable  bool
+	inTargetChain  bool
+	targetTableDep int
+	targetChainDep int
 }
 
-func (s *nftPolicyScan) recordStmt(stmt string, rtUID, bldUID uint32) error {
+func (s *nftPolicyScan) allRejectsSeen() bool {
+	return s.hasRejectV4 && s.hasRejectV6 &&
+		len(missingPrefixes(DeniedIPv4CIDRs, s.foundV4)) == 0 &&
+		len(missingPrefixes(DeniedIPv6CIDRs, s.foundV6)) == 0
+}
+
+func (s *nftPolicyScan) processLine(rawLine string, rtUID, bldUID uint32) error {
+	code := stripNFTComment(rawLine)
+	for _, part := range splitNFTSemicolons(code) {
+		stmt := strings.TrimSpace(part)
+		if stmt == "" {
+			continue
+		}
+		if err := s.recordScopedStmt(stmt, rtUID, bldUID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *nftPolicyScan) recordScopedStmt(stmt string, rtUID, bldUID uint32) error {
+	opens, closes := countNFTBraces(stmt)
+	trimmed := strings.TrimSpace(stmt)
+
+	// Pure closing brace(s) unwind block scope.
+	if strings.Trim(trimmed, "} \t") == "" {
+		return s.unwindBraces(closes)
+	}
+
+	// Table block header at top level (depth 0).
+	if s.depth == 0 && strings.HasPrefix(trimmed, "table ") && opens > closes {
+		header := strings.TrimSpace(strings.TrimSuffix(trimmed, "{"))
+		s.depth += opens - closes
+		if header == "table inet sublet_egress" {
+			s.hasTable = true
+			s.inTargetTable = true
+			s.targetTableDep = s.depth
+		}
+		return nil
+	}
+
+	// Chain block header directly inside a table (depth 1).
+	if s.depth == 1 && strings.HasPrefix(trimmed, "chain ") && opens > closes {
+		header := strings.TrimSpace(strings.TrimSuffix(trimmed, "{"))
+		s.depth += opens - closes
+		if s.inTargetTable && header == "chain output" {
+			s.hasChain = true
+			s.inTargetChain = true
+			s.targetChainDep = s.depth
+		}
+		return nil
+	}
+
+	// Any nested block (e.g. named set/map) inside table or chain: adjust depth and skip rules inside it.
+	if opens > closes {
+		s.depth += opens - closes
+		return nil
+	}
+
+	// Evaluate statements strictly inside `table inet sublet_egress` -> `chain output` at chain depth.
+	if s.inTargetTable && !s.inTargetChain {
+		tokens := strings.Fields(trimmed)
+		if hasToken(tokens, "reject") && hasToken(tokens, "limit") {
+			return fmt.Errorf("nftables rule combines limit and reject (fail-open risk): %s", trimmed)
+		}
+	} else if s.inTargetChain && s.depth == s.targetChainDep {
+		cleanStmt := strings.TrimSpace(strings.TrimRight(trimmed, "}"))
+		if cleanStmt != "" {
+			if err := s.recordOutputRule(cleanStmt, rtUID, bldUID); err != nil {
+				return err
+			}
+		}
+	}
+
+	if closes > opens {
+		return s.unwindBraces(closes - opens)
+	}
+	return nil
+}
+
+func (s *nftPolicyScan) unwindBraces(n int) error {
+	if n > s.depth {
+		return fmt.Errorf("unexpected closing brace '}' in nftables policy")
+	}
+	s.depth -= n
+	if s.inTargetChain && s.depth < s.targetChainDep {
+		s.inTargetChain = false
+	}
+	if s.inTargetTable && s.depth < s.targetTableDep {
+		s.inTargetTable = false
+	}
+	return nil
+}
+
+func (s *nftPolicyScan) recordOutputRule(stmt string, rtUID, bldUID uint32) error {
 	tokens := strings.Fields(stmt)
 	if len(tokens) == 0 {
 		return nil
 	}
-	if strings.HasPrefix(stmt, "table inet sublet_egress") {
-		s.hasTable = true
+	if isOutputBaseChainDecl(tokens) {
+		s.hasOutputHook = true
+		return nil
 	}
-	if strings.HasPrefix(stmt, "chain output") {
-		s.hasChain = true
+	if len(tokens) == 2 && tokens[0] == "policy" && (tokens[1] == "accept" || tokens[1] == "drop") {
+		return nil
 	}
 	if hasToken(tokens, "reject") && hasToken(tokens, "limit") {
 		return fmt.Errorf("nftables rule combines limit and reject (fail-open risk): %s", stmt)
@@ -250,15 +359,32 @@ func (s *nftPolicyScan) recordStmt(stmt string, rtUID, bldUID uint32) error {
 			if uids[rtUID] && uids[bldUID] {
 				s.skuidMatch = true
 			}
+			return nil
 		}
 	}
 	if stmt == "ip daddr 127.0.0.0/8 accept" {
 		s.hasLoopV4 = true
+		return nil
 	}
 	if stmt == "ip6 daddr ::1 accept" {
 		s.hasLoopV6 = true
+		return nil
+	}
+	if stmt == "udp dport 53 accept" || stmt == "tcp dport 53 accept" {
+		return nil
+	}
+	// Reject any other `accept` rule appearing before all RFC1918/link-local/ULA rejects
+	// (prevents fail-open bypasses like `oifname "lo" accept` or `ip daddr 10.0.0.0/8 accept`).
+	if hasToken(tokens, "accept") && !s.allRejectsSeen() {
+		return fmt.Errorf("disallowed accept rule before egress reject rules in chain output: %s", stmt)
 	}
 	return s.recordRejectStmt(stmt, tokens)
+}
+
+func isOutputBaseChainDecl(tokens []string) bool {
+	return len(tokens) >= 4 &&
+		tokens[0] == "type" && tokens[1] == "filter" &&
+		tokens[2] == "hook" && tokens[3] == "output"
 }
 
 func (s *nftPolicyScan) recordRejectStmt(stmt string, tokens []string) error {
@@ -289,26 +415,32 @@ func (s *nftPolicyScan) recordRejectStmt(stmt string, tokens []string) error {
 }
 
 func (s *nftPolicyScan) validate(rtUID, bldUID uint32, requireUIDs bool) error {
+	if s.depth != 0 {
+		return fmt.Errorf("unbalanced braces in nftables policy (depth=%d)", s.depth)
+	}
 	if !s.hasTable || !s.hasChain {
 		return fmt.Errorf("missing table inet sublet_egress / chain output declaration")
 	}
+	if !s.hasOutputHook {
+		return fmt.Errorf("chain output in table inet sublet_egress missing `type filter hook output` declaration")
+	}
 	if !s.hasSKUID {
-		return fmt.Errorf("missing meta skuid != { ... } accept rule")
+		return fmt.Errorf("missing meta skuid != { ... } accept rule in chain output")
 	}
 	if requireUIDs && !s.skuidMatch {
 		return fmt.Errorf("meta skuid set does not cover runtime UID %d and builder UID %d", rtUID, bldUID)
 	}
 	if !s.hasLoopV4 || !s.hasLoopV6 {
-		return fmt.Errorf("missing required loopback accept rules (127.0.0.0/8 and ::1)")
+		return fmt.Errorf("missing required loopback accept rules (127.0.0.0/8 and ::1) in chain output")
 	}
 	if !s.hasRejectV4 {
-		return fmt.Errorf("missing unconditional IPv4 counter reject rule")
+		return fmt.Errorf("missing unconditional IPv4 counter reject rule in chain output")
 	}
 	if missing := missingPrefixes(DeniedIPv4CIDRs, s.foundV4); len(missing) > 0 {
 		return fmt.Errorf("IPv4 reject rule missing required CIDRs: %s", strings.Join(missing, ", "))
 	}
 	if !s.hasRejectV6 {
-		return fmt.Errorf("missing unconditional IPv6 counter reject rule")
+		return fmt.Errorf("missing unconditional IPv6 counter reject rule in chain output")
 	}
 	if missing := missingPrefixes(DeniedIPv6CIDRs, s.foundV6); len(missing) > 0 {
 		return fmt.Errorf("IPv6 reject rule missing required CIDRs: %s", strings.Join(missing, ", "))
@@ -316,41 +448,78 @@ func (s *nftPolicyScan) validate(rtUID, bldUID uint32, requireUIDs bool) error {
 	return nil
 }
 
-// VerifyPolicyText structurally validates either a rendered sublet-egress.nft file or live
-// `nft -n list table inet sublet_egress` output against Sublet's egress security invariants:
-//   - table inet sublet_egress and chain output exist
-//   - meta skuid != { rtUID, bldUID } accept guard is present (order-independent)
-//   - loopback accept rules (127.0.0.0/8 and ::1) are present
-//   - NO reject rule ever carries a `limit` qualifier (fail-open prevention)
-//   - unconditional IPv4 and IPv6 counter reject rules cover all DeniedIPv4CIDRs and DeniedIPv6CIDRs
-//     (order-independent, accepting both `counter reject` and `counter packets N bytes M reject`)
+// VerifyPolicyText structurally and semantically validates either a rendered sublet-egress.nft
+// file or live `nft -n list table inet sublet_egress` output against Sublet's egress invariants:
+//   - tracks table/chain `{`/`}` block scope strictly inside `table inet sublet_egress` -> `chain output`
+//   - requires base chain `type filter hook output`
+//   - allows only the canonical early UID guard (`meta skuid`), loopback (`127.0.0.0/8`, `::1`),
+//     and DNS `:53` accept exceptions before the RFC1918/link-local/ULA reject rules
+//   - rejects any `limit` + `reject` combination (fail-open prevention)
+//   - requires unconditional IPv4 and IPv6 counter reject rules covering all DeniedIPv4CIDRs and DeniedIPv6CIDRs
 func VerifyPolicyText(text string, rtUID, bldUID uint32, requireUIDs bool) error {
 	scan := nftPolicyScan{
 		foundV4: make(map[netip.Prefix]bool),
 		foundV6: make(map[netip.Prefix]bool),
 	}
-	for _, stmt := range splitNFTStatements(text) {
-		if err := scan.recordStmt(stmt, rtUID, bldUID); err != nil {
+	for line := range strings.SplitSeq(text, "\n") {
+		if err := scan.processLine(line, rtUID, bldUID); err != nil {
 			return err
 		}
 	}
 	return scan.validate(rtUID, bldUID, requireUIDs)
 }
 
-func splitNFTStatements(raw string) []string {
-	var stmts []string
-	for line := range strings.SplitSeq(raw, "\n") {
-		code, _, _ := strings.Cut(line, "#")
-		// Split semicolon-separated statements on one line while preserving braces in sets.
-		for part := range strings.SplitSeq(code, ";") {
-			s := strings.TrimSpace(part)
-			if s == "" || s == "}" {
-				continue
+func stripNFTComment(line string) string {
+	inQuote := false
+	for i := range len(line) {
+		switch line[i] {
+		case '"':
+			inQuote = !inQuote
+		case '#':
+			if !inQuote {
+				return line[:i]
 			}
-			stmts = append(stmts, s)
 		}
 	}
-	return stmts
+	return line
+}
+
+func splitNFTSemicolons(code string) []string {
+	var parts []string
+	start := 0
+	inQuote := false
+	for i := range len(code) {
+		switch code[i] {
+		case '"':
+			inQuote = !inQuote
+		case ';':
+			if !inQuote {
+				parts = append(parts, code[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, code[start:])
+	return parts
+}
+
+func countNFTBraces(stmt string) (opens, closes int) {
+	inQuote := false
+	for i := range len(stmt) {
+		switch stmt[i] {
+		case '"':
+			inQuote = !inQuote
+		case '{':
+			if !inQuote {
+				opens++
+			}
+		case '}':
+			if !inQuote {
+				closes++
+			}
+		}
+	}
+	return opens, closes
 }
 
 func hasToken(tokens []string, want string) bool {

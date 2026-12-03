@@ -186,7 +186,7 @@ func (d *Doctor) checkEgress(ctx context.Context) CheckResult {
 		if errors.Is(err, os.ErrPermission) {
 			return CheckResult{
 				Name:    "egress-allowlist",
-				Status:  StatusWarn,
+				Status:  StatusFail,
 				Message: fmt.Sprintf("cannot inspect %s (mode %04o; run as root)", cfgPath, fi.Mode().Perm()),
 				Hint:    "run `sudo sublet doctor` to validate " + cfgPath,
 			}

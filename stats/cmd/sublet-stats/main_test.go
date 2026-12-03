@@ -66,15 +66,13 @@ func TestIsLoopbackListenAddrAndNonLoopbackWarning(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := run(ctx, []string{
+	err := run(ctx, []string{
 		"--listen=0.0.0.0:0",
 		"--db=:memory:",
 		"--archive-dir=",
 		"--telemetry-dir=" + t.TempDir(),
-	}, &stdout, &stderr); err != nil {
-		t.Fatalf("run non-loopback with canceled ctx failed: %v", err)
-	}
-	if !strings.Contains(stderr.String(), "non-loopback") {
-		t.Fatalf("expected non-loopback warning in stderr, got: %s", stderr.String())
+	}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "must be a loopback address") {
+		t.Fatalf("expected non-loopback --listen to be hard-refused, got: %v", err)
 	}
 }

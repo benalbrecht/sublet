@@ -483,7 +483,7 @@ func (d *Doctor) checkStoragePOSIXACL() CheckResult {
 	if len(unreadable) > 0 {
 		return CheckResult{
 			Name:    "runtime-storage-acl",
-			Status:  StatusWarn,
+			Status:  StatusFail,
 			Message: "cannot inspect POSIX default ACLs on " + strings.Join(unreadable, ", "),
 			Hint:    "run `sudo sublet doctor` to verify runtime storage paths have no inherited default ACLs",
 		}
