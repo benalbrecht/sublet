@@ -1,6 +1,7 @@
 package quadlet
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +13,43 @@ import (
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/state"
 )
+
+func assertContainerSecurityDirectives(t *testing.T, unitName, content string, uidOffset int, allowPublishPort bool) {
+	t.Helper()
+	wantUID := fmt.Sprintf("UIDMap=0:%d:65536", uidOffset)
+	wantGID := fmt.Sprintf("GIDMap=0:%d:65536", uidOffset)
+	var hasUID, hasGID, hasNoNewPriv bool
+	for line := range strings.SplitSeq(content, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == wantUID:
+			hasUID = true
+		case line == wantGID:
+			hasGID = true
+		case line == "NoNewPrivileges=true":
+			hasNoNewPriv = true
+		case line == "Network=host" || strings.HasPrefix(line, "Network=host:"):
+			t.Errorf("%s: forbidden host networking directive %q", unitName, line)
+		case strings.EqualFold(line, "Privileged=true") || line == "SecurityLabelDisable=true":
+			t.Errorf("%s: forbidden privileged directive %q", unitName, line)
+		case strings.HasPrefix(line, "PublishPort="):
+			if !allowPublishPort {
+				t.Errorf("%s: non-web unit must not publish ports (%q)", unitName, line)
+			} else if !strings.HasPrefix(line, "PublishPort=127.0.0.1:") {
+				t.Errorf("%s: PublishPort must bind loopback 127.0.0.1 only, got %q", unitName, line)
+			}
+		}
+	}
+	if !hasUID {
+		t.Errorf("%s: missing %q:\n%s", unitName, wantUID, content)
+	}
+	if !hasGID {
+		t.Errorf("%s: missing %q:\n%s", unitName, wantGID, content)
+	}
+	if !hasNoNewPriv {
+		t.Errorf("%s: missing NoNewPrivileges=true:\n%s", unitName, content)
+	}
+}
 
 func TestParseUnitFileAndPrefixDisjointness(t *testing.T) {
 	// Prefix-overlapping apps ("api" vs "api-v2") and hyphenated service names never collide.
@@ -94,6 +132,7 @@ command = "/app/server --port 8080"
 	if strings.Contains(soloWeb, "Entrypoint=") {
 		t.Errorf("command-only web unit must not emit Entrypoint=:\n%s", soloWeb)
 	}
+	assertContainerSecurityDirectives(t, WebUnitFile("solo", state.SlotBlue), soloWeb, singleMeta.UIDOffset, true)
 
 	// 2. Multi-container app renders network (with explicit NetworkName=), web, addon, worker, cron.
 	meta := &state.Meta{
@@ -228,6 +267,11 @@ image = "docker.io/library/redis:7-alpine"
 	}
 	if !strings.Contains(units["app_api_addon-redis.container"], "MemoryMax=1G") {
 		t.Errorf("addon unit missing resource limits:\n%s", units["app_api_addon-redis.container"])
+	}
+	for name, content := range units {
+		if strings.HasSuffix(name, ".container") {
+			assertContainerSecurityDirectives(t, name, content, meta.UIDOffset, strings.Contains(name, "_web-"))
+		}
 	}
 
 	// Verify SyncUnits preserves draining blue slot AND never touches prefix-overlapping "api-v2".
