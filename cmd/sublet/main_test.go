@@ -1037,6 +1037,81 @@ func TestInternalRejoinNetRoleExclusionsAndLogging(t *testing.T) {
 	}
 }
 
+func TestInternalRejoinNetSkipsWebDuringBlueGreenStaging(t *testing.T) {
+	t.Parallel()
+	newCLIWithUnits := func(hasLive bool, refCount int, displaced []string, unitFiles ...string) (*cli, *backendtest.Runner) {
+		runtimeDir := t.TempDir()
+		homeDir := t.TempDir()
+		runner := backendtest.NewRunner()
+		base := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: homeDir, Runner: runner})
+		unitDir := base.Systemd().UnitDir
+		if err := os.MkdirAll(unitDir, 0o755); err != nil {
+			t.Fatalf("mkdir unitDir: %v", err)
+		}
+		for _, uf := range unitFiles {
+			if err := os.WriteFile(filepath.Join(unitDir, uf), []byte("[Container]\n"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", uf, err)
+			}
+		}
+		rb := &rejoinTestBackend{Backend: base, hasLive: hasLive, refCount: refCount, inode: 4026533333, displaced: displaced}
+		return &cli{
+			stdin:  strings.NewReader(""),
+			stdout: io.Discard,
+			stderr: io.Discard,
+			getenv: func(k string) string {
+				if k == "XDG_RUNTIME_DIR" {
+					return runtimeDir
+				}
+				return ""
+			},
+			backendFactory: func() (backend.Backend, error) { return rb, nil },
+			runner:         runner,
+		}, runner
+	}
+
+	// When both web-blue and web-green are staged on disk (active blue-green deploy),
+	// addon/egress/o11y _rejoin-net hooks must skip web-blue in both pre and post phases
+	// while still healing non-web siblings like worker-bg.
+	for _, caller := range []string{"app_demo_addon-cache.service", "app_demo_egress.service", "app_demo_o11y.service"} {
+		c, runner := newCLIWithUnits(true, 4,
+			[]string{"app_demo_web-blue.service", "app_demo_worker-bg.service"},
+			"app_demo_web-blue.container", "app_demo_web-green.container",
+		)
+		if err := c.run(t.Context(), []string{"_rejoin-net", "--phase", "post", "--app", "demo", "--exclude", caller}); err != nil {
+			t.Fatalf("post %s during blue-green staging failed: %v", caller, err)
+		}
+		wantPost := []string{"--user", "restart", "--no-block", "app_demo_worker-bg.service"}
+		if cmds := runner.SnapshotCmds(); len(cmds) != 1 || !slices.Equal(cmds[0].Args, wantPost) {
+			t.Fatalf("post %s during blue-green staging: expected %v, got %+v", caller, wantPost, cmds)
+		}
+
+		cPre, runnerPre := newCLIWithUnits(false, 0,
+			[]string{"app_demo_web-blue.service", "app_demo_worker-bg.service"},
+			"app_demo_web-blue.container", "app_demo_web-green.container",
+		)
+		if err := cPre.run(t.Context(), []string{"_rejoin-net", "--phase", "pre", "--app", "demo", "--exclude", caller}); err != nil {
+			t.Fatalf("pre %s during blue-green staging failed: %v", caller, err)
+		}
+		wantPre := []string{"--user", "stop", "app_demo_worker-bg.service"}
+		if cmds := runnerPre.SnapshotCmds(); len(cmds) != 1 || !slices.Equal(cmds[0].Args, wantPre) {
+			t.Fatalf("pre %s during blue-green staging: expected %v, got %+v", caller, wantPre, cmds)
+		}
+	}
+
+	// Outside blue-green staging (only web-blue on disk), addon-cache still heals displaced web-blue.
+	c, runner := newCLIWithUnits(true, 4,
+		[]string{"app_demo_web-blue.service"},
+		"app_demo_web-blue.container",
+	)
+	if err := c.run(t.Context(), []string{"_rejoin-net", "--phase", "post", "--app", "demo", "--exclude", "app_demo_addon-cache.service"}); err != nil {
+		t.Fatalf("standalone addon post failed: %v", err)
+	}
+	wantRestartWeb := []string{"--user", "restart", "--no-block", "app_demo_web-blue.service"}
+	if cmds := runner.SnapshotCmds(); len(cmds) != 1 || !slices.Equal(cmds[0].Args, wantRestartWeb) {
+		t.Fatalf("standalone addon post: expected %v, got %+v", wantRestartWeb, cmds)
+	}
+}
+
 type blockingRejoinRunner struct {
 	entered chan struct{}
 	release chan struct{}

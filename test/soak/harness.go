@@ -850,3 +850,56 @@ func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
 			elapsed.Round(time.Second), len(failures), len(byCat))
 	}
 }
+
+// lastDeployRejoinedDisplacedWeb inspects the tail of /var/lib/sublet/telemetry/deploys.jsonl
+// to report whether the just-failed blue-green deploy for (app, gitSHA) restarted a displaced
+// live web slot during rollback (REL-013/REL-007 double-fault auto-heal).
+func (e *soakEnv) lastDeployRejoinedDisplacedWeb(ctx context.Context, app, gitSHA string) bool {
+	out, _, err := e.runAs(ctx, "root", "", "tail", "-n", "20", "/var/lib/sublet/telemetry/deploys.jsonl")
+	if err != nil {
+		return false
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		var ev struct {
+			App                  string `json:"app"`
+			GitSHA               string `json:"git_sha"`
+			Strategy             string `json:"strategy"`
+			Result               string `json:"result"`
+			RejoinedDisplacedWeb bool   `json:"rejoined_displaced_web"`
+		}
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		if ev.App == app && ev.GitSHA == gitSHA {
+			return ev.Strategy == "blue-green" && ev.Result == "error" && ev.RejoinedDisplacedWeb
+		}
+	}
+	return false
+}
+
+// finishBlueGreenDeployGate closes deploySpan and resolves any deferred live prober
+// anomalies for app. Anomalies are excused strictly when a failed blue-green deploy
+// recorded rejoined_displaced_web=true in deploys.jsonl; in all other cases they are
+// flushed immediately as failures.
+func finishBlueGreenDeployGate(ctx context.Context, env *soakEnv, prober *liveProber, span *opSpan, app, gitSHA string, deployErr error, gateTok uint64) {
+	rejoined := gateTok != 0 && deployErr != nil && env.lastDeployRejoinedDisplacedWeb(ctx, app, gitSHA)
+	if span != nil {
+		if deployErr != nil {
+			span.End("error", deployErr.Error(), func(ev *soakEvent) {
+				if rejoined {
+					ev.Impact = "app"
+				}
+			})
+		} else {
+			span.End("ok", "")
+		}
+	}
+	if prober != nil && gateTok != 0 {
+		prober.ResolveBlueGreenDeploy(app, gateTok, rejoined)
+	}
+}

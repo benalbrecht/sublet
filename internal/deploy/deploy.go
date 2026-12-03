@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"os"
@@ -84,6 +85,7 @@ type Engine struct {
 	EgressSubletBin       string                                       // optional override for static sublet binary
 	O11ySocketDir         string                                       // host O11y UDS directory (empty disables preflight stat; CLI sets o11y.DefaultSocketDir)
 	CheckO11ySocket       func(sockPath string) error                  // optional override for O11y socket preflight check
+	Logger                *slog.Logger                                 // optional structured logger for high-visibility recovery warnings
 }
 
 const (
@@ -114,32 +116,39 @@ type pendingVolChown struct {
 
 // deployPlan captures all immutable inputs and staged artifacts for a single locked deploy transition.
 type deployPlan struct {
-	req              Request
-	m                *manifest.Manifest
-	meta             *state.Meta
-	sd               backend.SystemdTarget
-	strat            manifest.Strategy
-	prior            priorState
-	oldSlot          state.Slot
-	targetSlot       state.Slot
-	targetPort       int
-	volDir           string
-	volumeOwners     map[string]string // target VolumeOwners to persist on SaveMeta commit
-	pendingChowns    []pendingVolChown // existing-volume re-chowns deferred until recreate stops live writers
-	appliedChowns    []pendingVolChown // subset of pendingChowns actually applied (restored on auto-rollback)
-	routeCfg         traefik.RouteConfig
-	egressSpec       *egress.AppSidecarSpec
-	egressChanged    bool
-	o11yChanged      bool
-	candidateUnits   map[string]string
-	stagedUnits      map[string]string // subset of candidateUnits actually written to disk so far
-	fullUnits        map[string]string
-	prevUnits        map[string]string // full on-disk unit snapshot captured before Phase 2 for transactional rollback
-	prevRoute        []byte            // saved before pre-bounce retry write in recreate mode for auto_rollback
-	releaseHookRan   bool              // set once deploy.release starts in recreate mode
-	candidateStartAt time.Time         // recorded right before starting candidate unit to scope logs and journalctl
-	warnStage        string
-	warnErrs         []error
+	req                     Request
+	m                       *manifest.Manifest
+	meta                    *state.Meta
+	sd                      backend.SystemdTarget
+	strat                   manifest.Strategy
+	prior                   priorState
+	oldSlot                 state.Slot
+	targetSlot              state.Slot
+	targetPort              int
+	volDir                  string
+	volumeOwners            map[string]string // target VolumeOwners to persist on SaveMeta commit
+	pendingChowns           []pendingVolChown // existing-volume re-chowns deferred until recreate stops live writers
+	appliedChowns           []pendingVolChown // subset of pendingChowns actually applied (restored on auto-rollback)
+	routeCfg                traefik.RouteConfig
+	egressSpec              *egress.AppSidecarSpec
+	egressChanged           bool
+	o11yChanged             bool
+	displacedOldWeb         bool // live blue-green oldSlot was in a displaced rootless-netns at pre-start
+	restartedDisplacedInfra bool // at least one displaced egress/o11y/addon restarted into the live rootless-netns
+	rejoinedDisplacedWeb    bool // failed blue-green rollback restarted displaced oldSlot into the live rootless-netns
+	candidateUnits          map[string]string
+	stagedUnits             map[string]string // subset of candidateUnits actually written to disk so far
+	fullUnits               map[string]string
+	prevUnits               map[string]string // full on-disk unit snapshot captured before Phase 2 for transactional rollback
+	prevRoute               []byte            // saved before pre-bounce retry write in recreate mode for auto_rollback
+	releaseHookRan          bool              // set once deploy.release starts in recreate mode
+	candidateStartAt        time.Time         // recorded right before starting candidate unit to scope logs and journalctl
+	warnStage               string
+	warnErrs                []error
+}
+
+func (p *deployPlan) willRejoinDisplacedWeb() bool {
+	return p.prior == priorRunning && p.strat == manifest.StrategyBlueGreen && p.displacedOldWeb && p.restartedDisplacedInfra
 }
 
 func (p *deployPlan) addWarning(stage string, err error) {
@@ -346,8 +355,12 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 		}
 		return nil, err
 	}
+	var plan *deployPlan
 	defer func() {
 		ev.DurationMS = time.Since(started).Milliseconds()
+		if plan != nil {
+			ev.RejoinedDisplacedWeb = plan.rejoinedDisplacedWeb
+		}
 		if res != nil {
 			res.Event = ev
 		}
@@ -358,7 +371,9 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 
 	// Phase 1: Prepare plan (volumes, log files, unit rendering, previous unit snapshot).
 	// No existing systemd units or Traefik routes are modified during Prepare.
-	plan, stage, err := e.prepareDeploy(ctx, tx, m, req, &ev)
+	var stage string
+	var err error
+	plan, stage, err = e.prepareDeploy(ctx, tx, m, req, &ev)
 	if err != nil {
 		return fail(stage, err)
 	}
@@ -576,48 +591,13 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 		e.rollbackPreStart(ctx, p)
 		return "network", err
 	}
-
-	if p.egressSpec != nil {
-		egFile := quadlet.EgressUnitFile(p.m.App)
-		egSvc := quadlet.EgressServiceName(p.m.App)
-		egAction, iErr := e.infraStartAction(ctx, egFile, p.prevUnits[egFile], p.candidateUnits[egFile], p.egressChanged || displaced[egSvc])
-		if iErr != nil {
-			e.rollbackPreStart(ctx, p)
-			return "egress", fmt.Errorf("inspect egress sidecar: %w", iErr)
-		}
-		if err := e.resetAndStart(ctx, p.sd, egAction, egSvc); err != nil {
-			e.rollbackPreStart(ctx, p)
-			return "egress", fmt.Errorf("start egress sidecar: %w", err)
-		}
+	if p.strat == manifest.StrategyBlueGreen && p.prior == priorRunning && displaced[quadlet.WebServiceName(p.m.App, p.oldSlot)] {
+		p.displacedOldWeb = true
 	}
 
-	if p.m.HasTelemetry() {
-		o11yFile := quadlet.O11yUnitFile(p.m.App)
-		o11ySvc := quadlet.O11yServiceName(p.m.App)
-		o11yAction, iErr := e.infraStartAction(ctx, o11yFile, p.prevUnits[o11yFile], p.candidateUnits[o11yFile], p.o11yChanged || displaced[o11ySvc])
-		if iErr != nil {
-			e.rollbackPreStart(ctx, p)
-			return "o11y", fmt.Errorf("inspect o11y sidecar: %w", iErr)
-		}
-		if err := e.resetAndStart(ctx, p.sd, o11yAction, o11ySvc); err != nil {
-			e.rollbackPreStart(ctx, p)
-			return "o11y", fmt.Errorf("start o11y sidecar: %w", err)
-		}
-	}
-
-	for _, name := range slices.Sorted(maps.Keys(p.m.Addons)) {
-		addonFile := quadlet.AddonUnitFile(p.m.App, name)
-		addonSvc := quadlet.AddonServiceName(p.m.App, name)
-		addonChanged := p.prevUnits[addonFile] != p.candidateUnits[addonFile] || displaced[addonSvc]
-		action, iErr := e.infraStartAction(ctx, addonFile, p.prevUnits[addonFile], p.candidateUnits[addonFile], addonChanged)
-		if iErr != nil {
-			e.rollbackPreStart(ctx, p)
-			return "addons", fmt.Errorf("inspect addon %q: %w", name, iErr)
-		}
-		if err := e.resetAndStart(ctx, p.sd, action, addonSvc); err != nil {
-			e.rollbackPreStart(ctx, p)
-			return "addons", fmt.Errorf("%s addon %q: %w", action, name, err)
-		}
+	if stage, err := e.startStageInfraUnits(ctx, p, displaced); err != nil {
+		e.rollbackPreStart(ctx, p)
+		return stage, err
 	}
 
 	switch p.strat {
@@ -628,6 +608,46 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 	default:
 		return "validate", fmt.Errorf("unsupported strategy %q", p.strat)
 	}
+}
+
+func (e *Engine) startStageInfraUnits(ctx context.Context, p *deployPlan, displaced map[string]bool) (string, error) {
+	if p.egressSpec != nil {
+		egFile := quadlet.EgressUnitFile(p.m.App)
+		egSvc := quadlet.EgressServiceName(p.m.App)
+		if err := e.startOneInfraUnit(ctx, p, egFile, egSvc, p.egressChanged, displaced[egSvc], "egress sidecar"); err != nil {
+			return "egress", err
+		}
+	}
+	if p.m.HasTelemetry() {
+		o11yFile := quadlet.O11yUnitFile(p.m.App)
+		o11ySvc := quadlet.O11yServiceName(p.m.App)
+		if err := e.startOneInfraUnit(ctx, p, o11yFile, o11ySvc, p.o11yChanged, displaced[o11ySvc], "o11y sidecar"); err != nil {
+			return "o11y", err
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(p.m.Addons)) {
+		addonFile := quadlet.AddonUnitFile(p.m.App, name)
+		addonSvc := quadlet.AddonServiceName(p.m.App, name)
+		changed := p.prevUnits[addonFile] != p.candidateUnits[addonFile]
+		if err := e.startOneInfraUnit(ctx, p, addonFile, addonSvc, changed, displaced[addonSvc], fmt.Sprintf("addon %q", name)); err != nil {
+			return "addons", err
+		}
+	}
+	return "", nil
+}
+
+func (e *Engine) startOneInfraUnit(ctx context.Context, p *deployPlan, unitFile, svc string, unitChanged, isDisplaced bool, label string) error {
+	action, err := e.infraStartAction(ctx, unitFile, p.prevUnits[unitFile], p.candidateUnits[unitFile], unitChanged || isDisplaced)
+	if err != nil {
+		return fmt.Errorf("inspect %s: %w", label, err)
+	}
+	if err := e.resetAndStart(ctx, p.sd, action, svc); err != nil {
+		return fmt.Errorf("%s %s: %w", action, label, err)
+	}
+	if isDisplaced && action == "restart" {
+		p.restartedDisplacedInfra = true
+	}
+	return nil
 }
 
 func (e *Engine) infraStartAction(ctx context.Context, unitFile, prev, cand string, changed bool) (string, error) {
@@ -693,6 +713,26 @@ func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
 	var restartErrs []error
 	if p.prior == priorRunning {
 		restartErrs = e.restartModifiedInfraUnits(ctx, p, modified)
+		// If a blue-green deploy restarted a displaced addon/egress/o11y unit into
+		// the live rootless-netns (where _rejoin-net skipped web-<oldSlot> to protect
+		// cutover traffic) and the candidate then failed, restart web-<oldSlot> now
+		// so it rejoins the live rootless-netns instead of staying permanently unable
+		// to reach its addon/egress/o11y over the bridge network.
+		if p.willRejoinDisplacedWeb() {
+			p.rejoinedDisplacedWeb = true
+			oldWebSvc := quadlet.WebServiceName(p.m.App, p.oldSlot)
+			if e.Logger != nil {
+				e.Logger.Warn("restarting live web slot on blue-green rollback to rejoin live rootless-netns",
+					"reason", "rootless-netns-split-brain-recovery",
+					"app", p.m.App,
+					"slot", p.oldSlot,
+					"unit", oldWebSvc,
+				)
+			}
+			if err := e.resetAndStart(ctx, p.sd, "restart", oldWebSvc); err != nil {
+				restartErrs = append(restartErrs, fmt.Errorf("rejoin displaced %s after rollback: %w", oldWebSvc, err))
+			}
+		}
 	}
 	return errors.Join(append([]error{detachErr, stopErr, syncErr, reloadErr, netErr}, restartErrs...)...)
 }
@@ -803,7 +843,11 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 	ev.HealthcheckMS = time.Since(hcStart).Milliseconds()
 	ev.HealthcheckAttempts = attempts
 	if err != nil {
-		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("healthcheck failed for %s (previous slot untouched)", targetSvc), err)
+		slotNote := "previous slot untouched"
+		if p.willRejoinDisplacedWeb() {
+			slotNote = "previous slot restarted for rootless-netns-split-brain-recovery"
+		}
+		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("healthcheck failed for %s (%s)", targetSvc, slotNote), err)
 		_, _ = e.stopUnitFilesOrdered(ctx, p.sd, []string{targetWebFile}, defaultCmdTimeout)
 		e.restoreDeferredChowns(ctx, p)
 		_ = e.restoreUnitSnapshot(ctx, p)

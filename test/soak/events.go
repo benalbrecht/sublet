@@ -218,6 +218,18 @@ func (l *eventLog) endSpan(opID int64, result, errMsg string, opts ...func(*soak
 				break
 			}
 		}
+	} else if isRollbackRejoinWindowEvent(ev) {
+		l.windows = append(l.windows, nemesisWindow{
+			OpID:     ev.OpID,
+			Op:       ev.Op,
+			App:      ev.App,
+			Impact:   ev.Impact,
+			StartMS:  ev.TStartMS,
+			EndMS:    ev.TEndMS,
+			Open:     false,
+			StartSeq: ev.StartSeq,
+			EndSeq:   ev.Seq,
+		})
 	}
 
 	l.appendLocked(ev)
@@ -405,13 +417,28 @@ func isExcusableAvailabilityOp(op string) bool {
 	}
 }
 
+// isRollbackRejoinWindowEvent reports whether ev is a failed blue-green deploy
+// whose rollback explicitly restarted a displaced live web slot to rejoin a
+// restarted addon/egress/o11y unit in the live rootless-netns (REL-013/REL-007).
+func isRollbackRejoinWindowEvent(ev soakEvent) bool {
+	return ev.Actor == "client" && ev.Op == "deploy" && ev.Strategy == "blue-green" &&
+		ev.Result == "error" && ev.Impact == "app" && ev.App != ""
+}
+
+func isDisruptiveWindowEvent(ev soakEvent) bool {
+	if ev.Impact == "" || ev.Impact == "none" {
+		return false
+	}
+	return ev.Actor == "nemesis" || isRollbackRejoinWindowEvent(ev)
+}
+
 // checkAvailabilityWindows verifies that every prober anomaly in events is either
 // covered by a disruptive nemesis window (within graceMS) or flagged as a violation.
 // Routing/body mismatches (http_body_mismatch) are never excused.
 func checkAvailabilityWindows(events []soakEvent, graceMS int64) []availabilityViolation {
 	var windows []nemesisWindow
 	for _, ev := range events {
-		if ev.Actor != "nemesis" || ev.Impact == "" || ev.Impact == "none" {
+		if !isDisruptiveWindowEvent(ev) {
 			continue
 		}
 		w := nemesisWindow{
@@ -603,5 +630,74 @@ func awaitContenderOrWaiter(deadline time.Time, interval time.Duration, contDone
 		return false, true, err
 	default:
 		return false, false, nil
+	}
+}
+
+type deferredProbeFailure struct {
+	batch    int
+	category string
+	msg      string
+}
+
+type bgGateState struct {
+	token   uint64
+	pending []deferredProbeFailure
+}
+
+// blueGreenProbeGate defers live prober availability failures (5xx/probe_err/slow_status)
+// for an app strictly while a blue-green deploy is in-flight so that:
+//   - if the deploy succeeds or fails normally (excused=false), every buffered failure is
+//     emitted immediately with zero false negatives;
+//   - if the deploy failed and its rollback explicitly rejoined a displaced live web slot
+//     into the live rootless-netns (rejoined_displaced_web=true, excused=true), only those
+//     app-scoped transient rollback anomalies are excused.
+//
+// Routing/body mismatches (http_body_mismatch) must never pass through this gate.
+type blueGreenProbeGate struct {
+	mu      sync.Mutex
+	nextTok uint64
+	active  map[string]*bgGateState
+}
+
+func newBlueGreenProbeGate() *blueGreenProbeGate {
+	return &blueGreenProbeGate{active: map[string]*bgGateState{}}
+}
+
+func (g *blueGreenProbeGate) Begin(app string) uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.nextTok++
+	tok := g.nextTok
+	g.active[app] = &bgGateState{token: tok}
+	return tok
+}
+
+func (g *blueGreenProbeGate) RecordOrDefer(app string, f deferredProbeFailure, emit func(deferredProbeFailure)) {
+	g.mu.Lock()
+	st := g.active[app]
+	if st != nil {
+		st.pending = append(st.pending, f)
+		g.mu.Unlock()
+		return
+	}
+	g.mu.Unlock()
+	emit(f)
+}
+
+func (g *blueGreenProbeGate) Resolve(app string, token uint64, excused bool, emit func(deferredProbeFailure)) {
+	g.mu.Lock()
+	st := g.active[app]
+	if st == nil || st.token != token {
+		g.mu.Unlock()
+		return
+	}
+	pending := st.pending
+	delete(g.active, app)
+	g.mu.Unlock()
+	if excused {
+		return
+	}
+	for _, f := range pending {
+		emit(f)
 	}
 }

@@ -46,28 +46,29 @@ func SetSkipSyncForTesting(tb testing.TB, skip bool) {
 // DeployEvent is the canonical wide event written to /var/lib/sublet/telemetry/deploys.jsonl
 // for every deploy, rollback, or removal lifecycle operation.
 type DeployEvent struct {
-	Timestamp           time.Time `json:"ts"`
-	Event               string    `json:"event"`
-	DeployID            string    `json:"deploy_id,omitempty"`
-	App                 string    `json:"app"`
-	Image               string    `json:"image,omitempty"`
-	GitSHA              string    `json:"git_sha,omitempty"`
-	Strategy            string    `json:"strategy,omitempty"`
-	SlotFrom            string    `json:"slot_from,omitempty"`
-	SlotTo              string    `json:"slot_to,omitempty"`
-	Result              string    `json:"result"`
-	ErrorStage          string    `json:"error_stage,omitempty"`
-	Error               string    `json:"error,omitempty"`
-	DurationMS          int64     `json:"duration_ms"`
-	RsyncMS             int64     `json:"rsync_ms,omitzero"`
-	BuildMS             int64     `json:"build_ms,omitzero"`
-	StageTransferMS     int64     `json:"stage_transfer_ms,omitzero"`
-	ReleaseHookMS       int64     `json:"release_hook_ms,omitzero"`
-	DaemonReloadMS      int64     `json:"daemon_reload_ms,omitzero"`
-	HealthcheckMS       int64     `json:"healthcheck_ms,omitzero"`
-	HealthcheckAttempts int       `json:"healthcheck_attempts,omitzero"`
-	DrainMS             int64     `json:"drain_ms,omitzero"`
-	SecretsPruned       int       `json:"secrets_pruned,omitzero"`
+	Timestamp            time.Time `json:"ts"`
+	Event                string    `json:"event"`
+	DeployID             string    `json:"deploy_id,omitempty"`
+	App                  string    `json:"app"`
+	Image                string    `json:"image,omitempty"`
+	GitSHA               string    `json:"git_sha,omitempty"`
+	Strategy             string    `json:"strategy,omitempty"`
+	SlotFrom             string    `json:"slot_from,omitempty"`
+	SlotTo               string    `json:"slot_to,omitempty"`
+	Result               string    `json:"result"`
+	ErrorStage           string    `json:"error_stage,omitempty"`
+	Error                string    `json:"error,omitempty"`
+	DurationMS           int64     `json:"duration_ms"`
+	RsyncMS              int64     `json:"rsync_ms,omitzero"`
+	BuildMS              int64     `json:"build_ms,omitzero"`
+	StageTransferMS      int64     `json:"stage_transfer_ms,omitzero"`
+	ReleaseHookMS        int64     `json:"release_hook_ms,omitzero"`
+	DaemonReloadMS       int64     `json:"daemon_reload_ms,omitzero"`
+	HealthcheckMS        int64     `json:"healthcheck_ms,omitzero"`
+	HealthcheckAttempts  int       `json:"healthcheck_attempts,omitzero"`
+	DrainMS              int64     `json:"drain_ms,omitzero"`
+	SecretsPruned        int       `json:"secrets_pruned,omitzero"`
+	RejoinedDisplacedWeb bool      `json:"rejoined_displaced_web,omitzero"`
 }
 
 // Store manages bounded append-only telemetry handoff files under /var/lib/sublet/telemetry
