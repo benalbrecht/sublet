@@ -123,10 +123,10 @@ func (c *soakConfig) applyProfileDefaults() error {
 		defaultNonEmpty(&c.Duration, c.hasDuration, "2m")
 		defaultNonEmpty(&c.HegelDuration, c.hasHegelDuration, "2h")
 	case "scale":
-		defaultIfUnset(&c.Run, c.hasRun, "TestSoakScale|TestSoakHegelLifecycle|TestSoakChaosDuration")
-		defaultNonEmpty(&c.ScaleDuration, c.hasScaleDuration, "45m")
-		defaultNonEmpty(&c.HegelDuration, c.hasHegelDuration, "10m")
-		defaultNonEmpty(&c.Duration, c.hasDuration, "15m")
+		defaultNonEmpty(&c.Run, c.hasRun, "TestSoakScale")
+		defaultNonEmpty(&c.ScaleDuration, c.hasScaleDuration, "2h")
+		defaultIfUnset(&c.HegelDuration, c.hasHegelDuration, "")
+		defaultIfUnset(&c.Duration, c.hasDuration, "")
 		if !c.hasScaleApps {
 			c.ScaleApps = 25
 		}

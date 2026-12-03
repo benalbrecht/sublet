@@ -46,7 +46,7 @@ Fleet hosts are configured in gitignored `.soak/fleet.conf` (`<name> <ssh_target
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`chaos`** | `TestSoakChaosDuration` | — / `0` | `""` | `2h` | ~2h | 1 (`chaos`) |
 | **`hegel`** | `TestSoakHegelLifecycle` | — / `0` | `2h` | `2m` (unused) | ~2h | 1 (`hegel`) |
-| **`scale`** | `TestSoakScale\|TestSoakHegelLifecycle\|TestSoakChaosDuration` | `45m` / `25` | `10m` | `15m` | ~70m (64% scale) | 3 (`scale`, `hegel`, `chaos`) |
+| **`scale`** | `TestSoakScale` | `2h` / `25` | `""` | `""` | ~2h | 1 (`scale`) |
 | **`default`** | `""` (all non-opt-in soak tests) | — / `0` | `""` (3 cases × 10 steps) | `2m` | ~4m | 2 (`hegel`, `chaos`) |
 
 ### Timeout & Safety Ceilings
@@ -83,7 +83,7 @@ When `soakctl run-loop` receives `SIGTERM` / `SIGINT` during an active slice (`r
 | **`TestSoakScale`** | Test entry (`t.Skip`), between scale rounds | ~10–80s | Completes active 25-app round + parallel `rm --purge-data` + zero-leak sweep, writes `history.jsonl` (`drained: true`, `batches=rounds`). |
 | **`TestSoakJepsenSmoke`** | Test entry (`t.Skip`) | ~40s (natural finish) | Skips if drain requested before start; otherwise finishes naturally. |
 
-In multi-test slices (`profile=scale`), once `.soak/drain` is created during an earlier test (e.g. `TestSoakScale`), all subsequent tests in the same `go test` invocation see `soakDrainRequested()` at entry and `t.Skip` immediately.
+In multi-test slices (e.g. `profile=default` or a custom `SOAK_RUN`), once `.soak/drain` is created during an earlier test, all subsequent tests in the same `go test` invocation see `soakDrainRequested()` at entry and `t.Skip` immediately.
 
 ### 4.3 `fleet-roll` vs `fleet-collect` Contract
 

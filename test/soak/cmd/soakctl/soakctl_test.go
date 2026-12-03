@@ -68,15 +68,14 @@ func TestProfileDefaultsAndOverrides(t *testing.T) {
 		if err := cfg.applyProfileDefaults(); err != nil {
 			t.Fatal(err)
 		}
-		wantRun := "TestSoakScale|TestSoakHegelLifecycle|TestSoakChaosDuration"
-		if cfg.Run != wantRun || cfg.ScaleDuration != "45m" || cfg.HegelDuration != "10m" || cfg.Duration != "15m" || cfg.ScaleApps != 25 {
+		if cfg.Run != "TestSoakScale" || cfg.ScaleDuration != "2h" || cfg.HegelDuration != "" || cfg.Duration != "" || cfg.ScaleApps != 25 {
 			t.Fatalf("unexpected scale defaults: %+v", cfg)
 		}
 		goT, _, err := cfg.computeTimeouts()
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantGoT := 70*time.Minute + 25*10*time.Second + 30*time.Minute
+		wantGoT := 2*time.Hour + 25*10*time.Second + 30*time.Minute
 		if goT != wantGoT {
 			t.Fatalf("scale timeout = %v, want %v", goT, wantGoT)
 		}
@@ -372,13 +371,11 @@ func TestBuildRemoteStartScriptMixedKillModeAndScaleDuration(t *testing.T) {
 		Profile:       "scale",
 		Loop:          true,
 		OnFail:        "continue",
-		ScaleDuration: "45m",
-		HegelDuration: "10m",
-		Duration:      "15m",
+		ScaleDuration: "2h",
 		ScaleApps:     25,
-		Run:           "TestSoakScale|TestSoakHegelLifecycle|TestSoakChaosDuration",
+		Run:           "TestSoakScale",
 	}
-	script := buildRemoteStartScript(cfg, "abc1234", 100*time.Minute, 105*time.Minute)
+	script := buildRemoteStartScript(cfg, "abc1234", 155*time.Minute, 160*time.Minute)
 	for _, want := range []string{
 		`--property="After=${after_units}"`,
 		`after_units="sublet-traefik.service sublet-stats.service sublet-egress.service sublet-nftables.service"`,
@@ -386,7 +383,7 @@ func TestBuildRemoteStartScriptMixedKillModeAndScaleDuration(t *testing.T) {
 		`--property="KillMode=mixed"`,
 		`--property="TimeoutStopSec=150s"`,
 		`--setenv="SOAK_SCALE_DURATION=${soak_scale_duration}"`,
-		`soak_scale_duration='45m'`,
+		`soak_scale_duration='2h'`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("remote start script missing %q", want)

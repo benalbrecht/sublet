@@ -6,3 +6,6 @@
 sublet-soak-1    debian@192.168.100.61    chaos
 sublet-soak-2    debian@192.168.100.62    hegel
 sublet-soak-3    ubuntu@192.168.100.63    scale
+sublet-soak-4    ubuntu@192.168.100.64    chaos
+sublet-soak-5    ubuntu@192.168.100.65    hegel
+sublet-soak-6    debian@192.168.100.66    scale
