@@ -1,6 +1,8 @@
 package telemetry
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -199,5 +201,95 @@ func TestEnsureAppLogFileAndValidation(t *testing.T) {
 	}
 	if !strings.Contains(evs[0].Error, "[REDACTED]") {
 		t.Fatalf("expected [REDACTED] markers in scrubbed error: %q", evs[0].Error)
+	}
+}
+
+type lockedBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestFollowAppLogsStreamsAppendsAndRotation(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	logPath, err := store.EnsureAppLogFile("myapp", "worker-bg.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("old1\nold2\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var out lockedBuf
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- store.FollowAppLogs(ctx, "myapp", "worker-bg", 1, 10*time.Millisecond, &out)
+	}()
+
+	waitFor := func(substr string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if strings.Contains(out.String(), substr) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %q in follow output:\n%s", substr, out.String())
+	}
+
+	// Initial tail should include old2 (not old1).
+	waitFor("old2\n")
+	if strings.Contains(out.String(), "old1") {
+		t.Fatalf("initialLines=1 should not include old1:\n%s", out.String())
+	}
+
+	// Append partial line, then complete it.
+	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("appended-"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	if _, err := f.WriteString("line\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	waitFor("appended-line\n")
+
+	// Simulate log rotation via rename + fresh file.
+	if err := os.Rename(logPath, logPath+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("after-rotate\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("after-rotate\n")
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("FollowAppLogs returned error on cancel: %v", err)
 	}
 }

@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/egress"
@@ -56,10 +59,27 @@ func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
 
 	egressByApp, hasAnyEgress := loadStatusEgressMap(c, apps)
 	pendingByApp, hasAnyPending := loadStatusPendingSecrets(store, apps)
+	hasAnyRoles := statusHasAnyRoles(live, apps)
 
-	printStatusRow(c, hasAnyEgress, hasAnyPending, "APP", "ID", "DESIRED", "LIVE", "SLOT", "PORT", "EGRESS", "SECRETS", "IMAGE")
+	printStatusRow(c, statusColumns{
+		showRoles:   hasAnyRoles,
+		showEgress:  hasAnyEgress,
+		showSecrets: hasAnyPending,
+	}, statusRow{
+		app:     "APP",
+		id:      "ID",
+		desired: "DESIRED",
+		live:    "LIVE",
+		roles:   "ROLES",
+		slot:    "SLOT",
+		port:    "PORT",
+		egress:  "EGRESS",
+		secrets: "SECRETS",
+		image:   "IMAGE",
+	})
 	for _, a := range apps {
 		liveStr := formatLiveStatus(live, a.App)
+		rolesStr := formatRoleStatus(live, a.App)
 		secretsStr := "-"
 		switch s := pendingByApp[a.App]; {
 		case s.unknown:
@@ -67,17 +87,22 @@ func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
 		case s.count > 0:
 			secretsStr = fmt.Sprintf("%d pending", s.count)
 		}
-		printStatusRow(c, hasAnyEgress, hasAnyPending,
-			a.App,
-			fmt.Sprintf("%d", a.ID),
-			string(a.Status),
-			liveStr,
-			string(a.ActiveSlot),
-			fmt.Sprintf("%d", a.ActivePort()),
-			cmp.Or(egressByApp[a.App], "-"),
-			secretsStr,
-			cmp.Or(a.ActiveImage, "-"),
-		)
+		printStatusRow(c, statusColumns{
+			showRoles:   hasAnyRoles,
+			showEgress:  hasAnyEgress,
+			showSecrets: hasAnyPending,
+		}, statusRow{
+			app:     a.App,
+			id:      fmt.Sprintf("%d", a.ID),
+			desired: string(a.Status),
+			live:    liveStr,
+			roles:   rolesStr,
+			slot:    string(a.ActiveSlot),
+			port:    fmt.Sprintf("%d", a.ActivePort()),
+			egress:  cmp.Or(egressByApp[a.App], "-"),
+			secrets: secretsStr,
+			image:   cmp.Or(a.ActiveImage, "-"),
+		})
 	}
 	return nil
 }
@@ -87,17 +112,40 @@ type statusSecretSummary struct {
 	unknown bool
 }
 
-func printStatusRow(c *cli, showEgress, showSecrets bool, app, id, desired, live, slot, port, eg, sec, img string) {
+type statusColumns struct {
+	showRoles   bool
+	showEgress  bool
+	showSecrets bool
+}
+
+type statusRow struct {
+	app, id, desired, live, roles, slot, port, egress, secrets, image string
+}
+
+func printStatusRow(c *cli, cols statusColumns, row statusRow) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%-20s %-6s %-11s %-24s %-8s %-10s", app, id, desired, live, slot, port)
-	if showEgress {
-		fmt.Fprintf(&b, " %-18s", eg)
+	fmt.Fprintf(&b, "%-20s %-6s %-11s %-24s", row.app, row.id, row.desired, row.live)
+	if cols.showRoles {
+		fmt.Fprintf(&b, " %-28s", row.roles)
 	}
-	if showSecrets {
-		fmt.Fprintf(&b, " %-12s", sec)
+	fmt.Fprintf(&b, " %-8s %-10s", row.slot, row.port)
+	if cols.showEgress {
+		fmt.Fprintf(&b, " %-18s", row.egress)
 	}
-	fmt.Fprintf(&b, " %s\n", img)
+	if cols.showSecrets {
+		fmt.Fprintf(&b, " %-12s", row.secrets)
+	}
+	fmt.Fprintf(&b, " %s\n", row.image)
 	_, _ = c.stdout.Write([]byte(b.String()))
+}
+
+func statusHasAnyRoles(live map[string]deploy.LiveStatus, apps []*state.Meta) bool {
+	for _, a := range apps {
+		if ls, ok := live[a.App]; ok && len(ls.Roles) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func loadStatusPendingSecrets(store *state.Store, apps []*state.Meta) (map[string]statusSecretSummary, bool) {
@@ -148,13 +196,33 @@ func loadStatusEgressMap(c *cli, apps []*state.Meta) (map[string]string, bool) {
 
 func formatLiveStatus(live map[string]deploy.LiveStatus, app string) string {
 	ls, ok := live[app]
-	if !ok || ls.Display == "" {
+	if !ok {
 		return "unknown"
 	}
-	if ls.Drifted {
-		return ls.Display + " !"
+	base := cmp.Or(ls.WebDisplay, ls.Display)
+	if base == "" {
+		return "unknown"
 	}
-	return ls.Display
+	if ls.WebDrifted || (len(ls.Roles) == 0 && ls.Drifted) {
+		return base + " !"
+	}
+	return base
+}
+
+func formatRoleStatus(live map[string]deploy.LiveStatus, app string) string {
+	ls, ok := live[app]
+	if !ok || len(ls.Roles) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(ls.Roles))
+	for _, r := range ls.Roles {
+		if r.Drifted {
+			parts = append(parts, fmt.Sprintf("%s=%s !", r.Role, cmp.Or(r.Active, "unknown")))
+		} else {
+			parts = append(parts, r.Role+"=ok")
+		}
+	}
+	return strings.Join(parts, ",")
 }
 
 type maintenanceCmd struct {
@@ -280,12 +348,13 @@ func confirmPurgeData(c *cli, baseDir, app string) error {
 
 type logsCmd struct {
 	Dir     string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
-	Service string `name:"service" help:"Service log name without .log (defaults to active web slot, e.g. web-blue, worker-default, addon-redis)."`
+	Service string `name:"service" help:"Target role or log name (web, worker:<name>, cron:<name>, addon:<name>, or raw log name like web-blue)."`
 	Lines   int    `name:"lines" default:"100" help:"Number of trailing log lines to print."`
+	Follow  bool   `name:"follow" short:"f" help:"Stream appended log lines until interrupted."`
 	App     string `arg:"" name:"app" help:"App name."`
 }
 
-func (cmd *logsCmd) Execute(_ context.Context, c *cli) error {
+func (cmd *logsCmd) Execute(ctx context.Context, c *cli) error {
 	if cmd.Lines < 0 {
 		return fmt.Errorf("--lines must be >= 0 (got %d)", cmd.Lines)
 	}
@@ -293,22 +362,9 @@ func (cmd *logsCmd) Execute(_ context.Context, c *cli) error {
 		return err
 	}
 
-	logName := cmd.Service
-	if logName == "" {
-		store, err := c.openStore(cmd.Dir)
-		if err != nil {
-			return err
-		}
-		meta, err := store.LoadMeta(cmd.App)
-		_ = store.Close()
-		if err != nil {
-			return err
-		}
-		logName = "web-" + string(meta.ActiveSlot)
-	}
-
-	if cmd.Lines == 0 {
-		return nil
+	logName, err := resolveLogTarget(c, cmd.Dir, cmd.App, cmd.Service)
+	if err != nil {
+		return err
 	}
 
 	tel, err := telemetry.Open(filepath.Join(cmd.Dir, "telemetry"))
@@ -316,6 +372,13 @@ func (cmd *logsCmd) Execute(_ context.Context, c *cli) error {
 		return err
 	}
 	defer tel.Close()
+
+	if cmd.Follow {
+		return tel.FollowAppLogs(ctx, cmd.App, logName, cmd.Lines, 0, c.stdout)
+	}
+	if cmd.Lines == 0 {
+		return nil
+	}
 
 	logLines, err := tel.ReadAppLogs(cmd.App, logName, cmd.Lines)
 	if err != nil {
@@ -325,6 +388,37 @@ func (cmd *logsCmd) Execute(_ context.Context, c *cli) error {
 		fmt.Fprintln(c.stdout, line)
 	}
 	return nil
+}
+
+func resolveLogTarget(c *cli, baseDir, app, service string) (string, error) {
+	service = strings.TrimSpace(service)
+	if service == "" || service == "web" {
+		store, err := c.openStore(baseDir)
+		if err != nil {
+			return "", err
+		}
+		meta, err := store.LoadMeta(app)
+		_ = store.Close()
+		if err != nil {
+			return "", err
+		}
+		if !meta.ActiveSlot.Valid() {
+			return "", fmt.Errorf("app %q has no active web slot", app)
+		}
+		return "web-" + string(meta.ActiveSlot), nil
+	}
+	if role, name, hasColon := strings.Cut(service, ":"); hasColon {
+		switch role {
+		case "worker", "cron", "addon":
+			if err := validate.ServiceName(name); err != nil {
+				return "", fmt.Errorf("invalid %s name %q: %w", role, name, err)
+			}
+			return role + "-" + name, nil
+		default:
+			return "", fmt.Errorf("unsupported log target %q (expected web, worker:<name>, cron:<name>, or addon:<name>)", service)
+		}
+	}
+	return service, nil
 }
 
 type historyCmd struct {
@@ -379,6 +473,92 @@ func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
 			fmt.Sprintf("%dms", ev.DurationMS),
 			detail,
 		)
+	}
+	return nil
+}
+
+type releasesCmd struct {
+	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	JSON bool   `name:"json" help:"Emit retained release snapshots as JSON."`
+	App  string `arg:"" name:"app" help:"App name."`
+}
+
+type releaseListEntry struct {
+	ID         string   `json:"id"`
+	Active     bool     `json:"active"`
+	CreatedAt  string   `json:"created_at"`
+	Image      string   `json:"image"`
+	GitSHA     string   `json:"git_sha,omitempty"`
+	SecretKeys []string `json:"secret_keys"`
+}
+
+func (cmd *releasesCmd) Execute(_ context.Context, c *cli) error {
+	if err := validate.AppName(cmd.App); err != nil {
+		return err
+	}
+	store, err := c.openStore(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	meta, err := store.LoadMeta(cmd.App)
+	if err != nil {
+		return err
+	}
+	rels, err := store.ListReleases(cmd.App)
+	if err != nil {
+		return err
+	}
+
+	entries := make([]releaseListEntry, 0, len(rels))
+	for _, r := range rels {
+		keys := slices.Sorted(maps.Keys(r.DeployedSecrets))
+		if keys == nil {
+			keys = []string{}
+		}
+		created := "-"
+		if !r.CreatedAt.IsZero() {
+			created = r.CreatedAt.UTC().Format(time.RFC3339)
+		}
+		entries = append(entries, releaseListEntry{
+			ID:         r.ID,
+			Active:     r.ID == meta.ActiveReleaseID,
+			CreatedAt:  created,
+			Image:      cmp.Or(r.Image, "-"),
+			GitSHA:     r.GitSHA,
+			SecretKeys: keys,
+		})
+	}
+
+	if cmd.JSON {
+		out, err := json.Marshal(entries)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(c.stdout, string(out))
+		return nil
+	}
+	if len(entries) == 0 {
+		fmt.Fprintf(c.stdout, "No releases retained for %s.\n", cmd.App)
+		return nil
+	}
+
+	fmt.Fprintf(c.stdout, "%-8s %-6s %-22s %-24s %s\n", "ID", "ACTIVE", "CREATED", "SECRETS", "IMAGE")
+	for _, e := range entries {
+		active := "-"
+		if e.Active {
+			active = "*"
+		}
+		sec := "-"
+		if len(e.SecretKeys) > 0 {
+			sec = strings.Join(e.SecretKeys, ",")
+		}
+		created := e.CreatedAt
+		if t, parseErr := time.Parse(time.RFC3339, e.CreatedAt); parseErr == nil {
+			created = t.UTC().Format("2006-01-02 15:04:05Z")
+		}
+		fmt.Fprintf(c.stdout, "%-8s %-6s %-22s %-24s %s\n", e.ID, active, created, sec, e.Image)
 	}
 	return nil
 }

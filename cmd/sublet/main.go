@@ -64,6 +64,7 @@ type rootCLI struct {
 	Status      statusCmd      `cmd:"" help:"Show deployed apps, active slots, and ports."`
 	Egress      egressCmd      `cmd:"" help:"Inspect host-authorized internal egress services."`
 	History     historyCmd     `cmd:"" help:"Show canonical deploy wide events (--json for agents)."`
+	Releases    releasesCmd    `cmd:"" help:"List retained release snapshots for an app (--json for automation)."`
 	Logs        logsCmd        `cmd:"" help:"Read container k8s-file logs for an app."`
 	Diagnose    diagnoseCmd    `cmd:"" help:"Run hop-by-hop diagnostics for an app."`
 	Rm          rmCmd          `cmd:"" help:"Stop and remove an app (--purge-data to delete volumes)."`
