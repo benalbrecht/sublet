@@ -1616,3 +1616,270 @@ func TestRmPurgeDataConfirmationGuard(t *testing.T) {
 		t.Fatalf("app dir should be deleted after -y purge, stat err=%v", err)
 	}
 }
+
+func TestLogsRoleTargetingAndFollow(t *testing.T) {
+	c, baseDir, _, stdout, _ := newTestCLI(t)
+	ctx := t.Context()
+
+	store, err := c.openStore(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WithEnsuredApp("demo", func(id int) int { return id*65536 + 1 }, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		meta.Status = state.StatusRunning
+		meta.ActiveSlot = state.SlotGreen
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+
+	tel, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tel.Close() })
+
+	files := map[string]string{
+		"web-green.log":   "web-line\n",
+		"worker-bg.log":   "worker-line\n",
+		"cron-tick.log":   "cron-line\n",
+		"addon-cache.log": "addon-line\n",
+	}
+	var workerPath string
+	for name, body := range files {
+		p, err := tel.EnsureAppLogFile("demo", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if name == "worker-bg.log" {
+			workerPath = p
+		}
+	}
+
+	for _, tc := range []struct {
+		service string
+		want    string
+	}{
+		{"web", "web-line"},
+		{"worker:bg", "worker-line"},
+		{"cron:tick", "cron-line"},
+		{"addon:cache", "addon-line"},
+	} {
+		stdout.Reset()
+		if err := c.run(ctx, []string{"logs", "--dir", baseDir, "--service", tc.service, "demo"}); err != nil {
+			t.Fatalf("logs --service %s: %v", tc.service, err)
+		}
+		if strings.TrimSpace(stdout.String()) != tc.want {
+			t.Fatalf("logs --service %s = %q, want %q", tc.service, stdout.String(), tc.want)
+		}
+	}
+
+	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "--service", "bogus:x", "demo"}); err == nil {
+		t.Fatal("expected unsupported role to fail")
+	}
+
+	// Verify -f streams appended lines until context cancellation.
+	var followBuf syncBuffer
+	c.stdout = &followBuf
+	fCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.run(fCtx, []string{"logs", "--dir", baseDir, "--service", "worker:bg", "-f", "demo"})
+	}()
+
+	waitFor := func(substr string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if strings.Contains(followBuf.String(), substr) {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %q in follow output:\n%s", substr, followBuf.String())
+	}
+
+	waitFor("worker-line\n")
+	f, err := os.OpenFile(workerPath, os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("live-event\n")
+	_ = f.Close()
+	waitFor("live-event\n")
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("logs -f returned error: %v", err)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestStatusPerRoleHealthAndDrift(t *testing.T) {
+	c, baseDir, runner, stdout, _ := newTestCLI(t)
+	ctx := t.Context()
+
+	store, err := c.openStore(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WithEnsuredApp("demo", func(id int) int { return id*65536 + 1 }, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		meta.Status = state.StatusRunning
+		meta.ActiveSlot = state.SlotBlue
+		meta.ActiveImage = "localhost/sublet-demo:v1"
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+
+	b, err := c.backendFactory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := quadlet.WriteTargetUnits(b.Systemd(), "demo", map[string]string{
+		"app_demo_web-blue.container":    "[Container]\nImage=localhost/sublet-demo:v1\n",
+		"app_demo_addon-cache.container": "[Container]\nImage=redis:7\n",
+		"app_demo_worker-bg.container":   "[Container]\nImage=localhost/sublet-demo:v1\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Worker drifted (failed), addon healthy, web healthy.
+	systemctlOut := strings.Join([]string{
+		"Id=app_demo_web-blue.service\nLoadState=loaded\nActiveState=active\nSubState=running\n",
+		"Id=app_demo_web-green.service\nLoadState=not-found\nActiveState=inactive\nSubState=dead\n",
+		"Id=app_demo_addon-cache.service\nLoadState=loaded\nActiveState=active\nSubState=running\n",
+		"Id=app_demo_worker-bg.service\nLoadState=loaded\nActiveState=failed\nSubState=failed\n",
+	}, "\n")
+	runner.Handle = func(cmd backend.Cmd) (backend.Result, bool, error) {
+		if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "show") {
+			return backend.Result{Stdout: systemctlOut}, true, nil
+		}
+		return backend.Result{}, false, nil
+	}
+
+	stdout.Reset()
+	if err := c.run(ctx, []string{"status", "--dir", baseDir}); err != nil {
+		t.Fatalf("status with drifted worker: %v", err)
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "ROLES") {
+		t.Fatalf("expected ROLES column header in status output:\n%s", out)
+	}
+	if !strings.Contains(out, "addon:cache=ok,worker:bg=failed !") {
+		t.Fatalf("expected per-role drift in ROLES column:\n%s", out)
+	}
+
+	// All roles healthy: no `!` marker anywhere.
+	systemctlOut = strings.Join([]string{
+		"Id=app_demo_web-blue.service\nLoadState=loaded\nActiveState=active\nSubState=running\n",
+		"Id=app_demo_web-green.service\nLoadState=not-found\nActiveState=inactive\nSubState=dead\n",
+		"Id=app_demo_addon-cache.service\nLoadState=loaded\nActiveState=active\nSubState=running\n",
+		"Id=app_demo_worker-bg.service\nLoadState=loaded\nActiveState=active\nSubState=running\n",
+	}, "\n")
+
+	stdout.Reset()
+	if err := c.run(ctx, []string{"status", "--dir", baseDir}); err != nil {
+		t.Fatalf("status healthy: %v", err)
+	}
+	out = stdout.String()
+	if !strings.Contains(out, "addon:cache=ok,worker:bg=ok") || strings.Contains(out, " !") {
+		t.Fatalf("expected clean healthy ROLES column without drift marker:\n%s", out)
+	}
+}
+
+func TestReleasesTableAndJSON(t *testing.T) {
+	c, baseDir, _, stdout, _ := newTestCLI(t)
+	ctx := t.Context()
+
+	store, err := c.openStore(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestRaw := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n")
+	if err := store.WithEnsuredApp("demo", func(id int) int { return id*65536 + 1 }, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		meta.Status = state.StatusRunning
+		meta.ActiveSlot = state.SlotBlue
+
+		r1, err := tx.StageRelease(state.ReleaseSnapshot{
+			Image:           "localhost/sublet-demo:v1",
+			CreatedAt:       time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC),
+			DeployedSecrets: map[string]string{"DB_URL": "sublet_demo_DB_URL_v1"},
+		}, manifestRaw)
+		if err != nil {
+			return err
+		}
+		meta.RecordRelease(r1.ID, 5)
+
+		r2, err := tx.StageRelease(state.ReleaseSnapshot{
+			Image:           "localhost/sublet-demo:v2",
+			GitSHA:          "abc1234",
+			CreatedAt:       time.Date(2026, 12, 3, 11, 0, 0, 0, time.UTC),
+			DeployedSecrets: map[string]string{"API_KEY": "sublet_demo_API_KEY_v2", "DB_URL": "sublet_demo_DB_URL_v1"},
+		}, manifestRaw)
+		if err != nil {
+			return err
+		}
+		meta.RecordRelease(r2.ID, 5)
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+
+	// Table output: newest-first, active marker on 000002, sorted secret keys, no secret version names/values.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"releases", "--dir", baseDir, "demo"}); err != nil {
+		t.Fatalf("releases table: %v", err)
+	}
+	table := stdout.String()
+	idx2 := strings.Index(table, "000002")
+	idx1 := strings.Index(table, "000001")
+	if idx2 < 0 || idx1 < 0 || idx2 > idx1 {
+		t.Fatalf("expected newest-first order (000002 before 000001):\n%s", table)
+	}
+	if !strings.Contains(table, "API_KEY,DB_URL") || strings.Contains(table, "sublet_demo_API_KEY_v2") {
+		t.Fatalf("expected secret keys without internal secret ref/value:\n%s", table)
+	}
+
+	// JSON output.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"releases", "--dir", baseDir, "--json", "demo"}); err != nil {
+		t.Fatalf("releases --json: %v", err)
+	}
+	var entries []releaseListEntry
+	if err := json.Unmarshal(stdout.Bytes(), &entries); err != nil {
+		t.Fatalf("unmarshal releases json: %v\n%s", err, stdout.String())
+	}
+	if len(entries) != 2 || entries[0].ID != "000002" || !entries[0].Active || entries[1].ID != "000001" || entries[1].Active {
+		t.Fatalf("unexpected releases json entries: %+v", entries)
+	}
+	if !slices.Equal(entries[0].SecretKeys, []string{"API_KEY", "DB_URL"}) {
+		t.Fatalf("entries[0].SecretKeys = %v, want [API_KEY DB_URL]", entries[0].SecretKeys)
+	}
+}

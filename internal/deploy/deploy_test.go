@@ -1993,6 +1993,120 @@ func TestCgroupOOMBaselineDelta(t *testing.T) {
 	}
 }
 
+func TestDeployStartAndReconcileHealthcheckRedirectPolicy(t *testing.T) {
+	const wantDiag = "GET / returned 302 -> /login; set [web] healthcheck or remove healthcheck_allow_redirect = false"
+	redirResp := func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Header:     http.Header{"Location": []string{"/login"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	}
+
+	makeManifest := func(app, strategy string, strict bool) []byte {
+		strictLine := ""
+		if strict {
+			strictLine = "healthcheck_allow_redirect = false\n"
+		}
+		return []byte("app = \"" + app + "\"\n" +
+			"domains = [\"" + app + ".example.com\"]\n" +
+			"[deploy]\nstrategy = \"" + strategy + "\"\ndeploy_timeout = \"150ms\"\n" +
+			"[web]\nport = 3000\n" + strictLine)
+	}
+
+	// 1. Blue-green & recreate Deploy: 302 succeeds by default, fails with Location hint when strict.
+	for _, strat := range []string{"blue-green", "recreate"} {
+		t.Run("deploy_"+strat, func(t *testing.T) {
+			fr := &fakeRunner{}
+			eng, _, _ := newTestEngine(t, fr, redirResp)
+			eng.PollInterval = 15 * time.Millisecond
+
+			okApp := "redir-ok-" + strat
+			if _, err := eng.Deploy(t.Context(), Request{
+				ManifestRaw: makeManifest(okApp, strat, false),
+				Image:       "ghcr.io/org/app:v1",
+			}); err != nil {
+				t.Fatalf("%s deploy with default 3xx policy failed: %v", strat, err)
+			}
+
+			strictApp := "redir-strict-" + strat
+			_, err := eng.Deploy(t.Context(), Request{
+				ManifestRaw: makeManifest(strictApp, strat, true),
+				Image:       "ghcr.io/org/app:v1",
+			})
+			if err == nil || !strings.Contains(err.Error(), wantDiag) {
+				t.Fatalf("%s deploy with healthcheck_allow_redirect=false got err=%v, want substring %q", strat, err, wantDiag)
+			}
+		})
+	}
+
+	// 2. Start (lifecycle.go) and ReconcileConverge (reconcile.go) forward HealthcheckAllowsRedirect().
+	for _, tc := range []struct {
+		name   string
+		strict bool
+	}{
+		{name: "default_allows_302", strict: false},
+		{name: "strict_rejects_302", strict: true},
+	} {
+		t.Run("start_and_reconcile_"+tc.name, func(t *testing.T) {
+			fr := &fakeRunner{}
+			var allow200 atomic.Bool
+			allow200.Store(true)
+			eng, _, _ := newTestEngine(t, fr, func(r *http.Request) (*http.Response, error) {
+				if allow200.Load() {
+					return httpResp(http.StatusOK), nil
+				}
+				return redirResp(r)
+			})
+			eng.PollInterval = 15 * time.Millisecond
+
+			raw := makeManifest("redir-life", "blue-green", tc.strict)
+			if _, err := eng.Deploy(t.Context(), Request{
+				ManifestRaw: raw,
+				Image:       "ghcr.io/org/app:v1",
+			}); err != nil {
+				t.Fatalf("seed deploy failed: %v", err)
+			}
+			if err := eng.Stop(t.Context(), "redir-life"); err != nil {
+				t.Fatalf("Stop failed: %v", err)
+			}
+
+			// Switch health endpoint to 302 -> /login and verify Start().
+			allow200.Store(false)
+			startErr := eng.Start(t.Context(), "redir-life")
+			if tc.strict {
+				if startErr == nil || !strings.Contains(startErr.Error(), wantDiag) {
+					t.Fatalf("Start (strict) got err=%v, want substring %q", startErr, wantDiag)
+				}
+				// Re-start with 200 so status is running before testing ReconcileConverge.
+				allow200.Store(true)
+				if err := eng.Start(t.Context(), "redir-life"); err != nil {
+					t.Fatalf("Start recovery failed: %v", err)
+				}
+				allow200.Store(false)
+			} else if startErr != nil {
+				t.Fatalf("Start (default) failed on 302: %v", startErr)
+			}
+
+			// Force ReconcileConverge to restart and healthcheck the running web unit.
+			fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
+				if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "show") {
+					return backend.Result{Stdout: "LoadState=loaded\nActiveState=inactive\nSubState=dead\n"}, true
+				}
+				return backend.Result{}, false
+			}
+			recErr := eng.ReconcileConverge(t.Context())
+			if tc.strict {
+				if recErr == nil || !strings.Contains(recErr.Error(), wantDiag) {
+					t.Fatalf("ReconcileConverge (strict) got err=%v, want substring %q", recErr, wantDiag)
+				}
+			} else if recErr != nil {
+				t.Fatalf("ReconcileConverge (default) failed on 302: %v", recErr)
+			}
+		})
+	}
+}
+
 func TestRollbackSecretWarnings(t *testing.T) {
 	fr := &fakeRunner{}
 	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {

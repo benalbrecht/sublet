@@ -3,9 +3,11 @@ package telemetry
 import (
 	"bufio"
 	"cmp"
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -172,39 +174,55 @@ func (s *Store) EnsureAppLogFile(app, filename string) (string, error) {
 	return filepath.Join(s.dir, relFile), nil
 }
 
-// ReadAppLogs reads up to maxLines trailing lines from apps/<app>/<service>.log via *os.Root.
-// Shared by both `sublet logs` and the MCP `sublet_logs` tool.
-func (s *Store) ReadAppLogs(app, service string, maxLines int) ([]string, error) {
+func resolveAppLogRelPath(app, service string) (relPath, logName string, err error) {
 	if err := validate.AppName(app); err != nil {
-		return nil, err
+		return "", "", err
 	}
-	logName := service
+	logName = service
 	if !strings.HasSuffix(logName, ".log") {
 		logName += ".log"
 	}
 	if err := validateLogFilename(logName); err != nil {
+		return "", "", err
+	}
+	return filepath.Join("apps", app, logName), logName, nil
+}
+
+// ReadAppLogs reads up to maxLines trailing lines from apps/<app>/<service>.log via *os.Root.
+// Shared by both `sublet logs` and the MCP `sublet_logs` tool.
+func (s *Store) ReadAppLogs(app, service string, maxLines int) ([]string, error) {
+	relPath, logName, err := resolveAppLogRelPath(app, service)
+	if err != nil {
 		return nil, err
 	}
 	if maxLines <= 0 {
 		maxLines = 100
 	}
-	f, err := s.root.Open(filepath.Join("apps", app, logName))
+	f, err := s.root.Open(relPath)
 	if err != nil {
 		return nil, fmt.Errorf("read %s for %q: %w", logName, app, err)
 	}
 	defer func() { _ = f.Close() }()
 
+	lines, err := readTrailingLines(f, maxLines)
+	if err != nil {
+		return nil, fmt.Errorf("scan %s for %q: %w", logName, app, err)
+	}
+	return lines, nil
+}
+
+func readTrailingLines(r io.Reader, maxLines int) ([]string, error) {
 	// Ring buffer keeps memory bounded to O(maxLines) rather than loading the entire 10MB file.
 	ring := make([]string, maxLines)
 	count := 0
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
 	for sc.Scan() {
 		ring[count%maxLines] = sc.Text()
 		count++
 	}
 	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("scan %s for %q: %w", logName, app, err)
+		return nil, err
 	}
 	if count == 0 {
 		return nil, nil
@@ -217,6 +235,110 @@ func (s *Store) ReadAppLogs(app, service string, maxLines int) ([]string, error)
 	out = append(out, ring[start:]...)
 	out = append(out, ring[:start]...)
 	return out, nil
+}
+
+// FollowAppLogs prints up to initialLines trailing lines (if > 0) from apps/<app>/<service>.log
+// via *os.Root and then streams newly appended lines to out until ctx is canceled, transparently
+// following log rotation and truncation.
+func (s *Store) FollowAppLogs(ctx context.Context, app, service string, initialLines int, pollInterval time.Duration, out io.Writer) error {
+	relPath, logName, err := resolveAppLogRelPath(app, service)
+	if err != nil {
+		return err
+	}
+	f, err := s.root.Open(relPath)
+	if err != nil {
+		return fmt.Errorf("read %s for %q: %w", logName, app, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if initialLines > 0 {
+		lines, err := readTrailingLines(f, initialLines)
+		if err != nil {
+			return fmt.Errorf("scan %s for %q: %w", logName, app, err)
+		}
+		for _, line := range lines {
+			if _, err := fmt.Fprintln(out, line); err != nil {
+				return err
+			}
+		}
+	} else if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		return fmt.Errorf("seek %s for %q: %w", logName, app, err)
+	}
+
+	curInfo, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat %s for %q: %w", logName, app, err)
+	}
+	reader := bufio.NewReader(f)
+	var partial string
+
+	ticker := time.NewTicker(cmp.Or(pollInterval, 200*time.Millisecond))
+	defer ticker.Stop()
+
+	for {
+		var writeErr error
+		partial, writeErr = drainAppendedLines(reader, partial, out)
+		if writeErr != nil {
+			return writeErr
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+
+		nextFile, nextInfo, rotated := s.maybeReopenRotatedLog(relPath, f, curInfo)
+		if rotated {
+			_ = f.Close()
+			f = nextFile
+			curInfo = nextInfo
+			reader = bufio.NewReader(f)
+			partial = ""
+		}
+	}
+}
+
+func drainAppendedLines(r *bufio.Reader, partial string, out io.Writer) (string, error) {
+	for {
+		chunk, err := r.ReadString('\n')
+		if len(chunk) > 0 {
+			partial += chunk
+			if strings.HasSuffix(partial, "\n") {
+				if _, wErr := io.WriteString(out, partial); wErr != nil {
+					return "", wErr
+				}
+				partial = ""
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return partial, nil
+			}
+			return partial, err
+		}
+	}
+}
+
+func (s *Store) maybeReopenRotatedLog(relPath string, cur *os.File, curInfo os.FileInfo) (*os.File, os.FileInfo, bool) {
+	pos, posErr := cur.Seek(0, io.SeekCurrent)
+	diskInfo, statErr := s.root.Stat(relPath)
+	if statErr != nil {
+		return nil, nil, false
+	}
+	if os.SameFile(curInfo, diskInfo) && (posErr != nil || diskInfo.Size() >= pos) {
+		return nil, nil, false
+	}
+	next, err := s.root.Open(relPath)
+	if err != nil {
+		return nil, nil, false
+	}
+	nextInfo, err := next.Stat()
+	if err != nil {
+		_ = next.Close()
+		return nil, nil, false
+	}
+	return next, nextInfo, true
 }
 
 func validateLogFilename(name string) error {

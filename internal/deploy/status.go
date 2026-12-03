@@ -12,15 +12,28 @@ import (
 	"github.com/benalbrecht/sublet/internal/state"
 )
 
+// RoleStatus captures the live systemd state of an auxiliary unit (addon, worker, cron,
+// egress, o11y) or a stray active inactive web slot.
+type RoleStatus struct {
+	Role    string
+	Unit    string
+	Active  string
+	Sub     string
+	Drifted bool
+}
+
 // LiveStatus captures the live systemd runtime state for an app's units
 // alongside whether it agrees with the desired state recorded in meta.toml.
 type LiveStatus struct {
-	Unit    string
-	Load    string
-	Active  string
-	Sub     string
-	Display string
-	Drifted bool
+	Unit       string
+	Load       string
+	Active     string
+	Sub        string
+	WebDisplay string
+	WebDrifted bool
+	Display    string
+	Drifted    bool
+	Roles      []RoleStatus
 }
 
 const liveStatusQueryTimeout = 5 * time.Second
@@ -61,11 +74,11 @@ func QueryLiveStatus(ctx context.Context, sd backend.SystemdTarget, runner backe
 	for _, a := range apps {
 		desired := a.Status
 		if desired == state.StatusUndeployed && a.ActiveImage == "" {
-			out[a.App] = LiveStatus{Active: "-", Display: "-"}
+			out[a.App] = LiveStatus{Active: "-", WebDisplay: "-", Display: "-"}
 			continue
 		}
 		if desired != state.StatusPurging && !a.ActiveSlot.Valid() {
-			out[a.App] = LiveStatus{Active: "unknown", Display: "unknown"}
+			out[a.App] = LiveStatus{Active: "unknown", WebDisplay: "unknown", Display: "unknown"}
 			continue
 		}
 		slot := a.ActiveSlot
@@ -88,7 +101,7 @@ func QueryLiveStatus(ctx context.Context, sd backend.SystemdTarget, runner backe
 			inactiveSlot: slot.Other(),
 			auxiliary:    aux,
 		})
-		out[a.App] = LiveStatus{Unit: primaryWeb, Active: "unknown", Display: "unknown"}
+		out[a.App] = LiveStatus{Unit: primaryWeb, Active: "unknown", WebDisplay: "unknown", Display: "unknown"}
 	}
 
 	if len(allUnits) == 0 || runner == nil {
@@ -147,14 +160,23 @@ func reconcileAppLiveStatus(q appUnitQuery, parsed map[string]rawUnitProps) Live
 	if ok {
 		ls = reconcileLiveStatus(desired, q.primaryWeb, raw)
 	} else {
-		ls = LiveStatus{Unit: q.primaryWeb, Active: "unknown", Display: "unknown"}
+		ls = LiveStatus{Unit: q.primaryWeb, Active: "unknown", WebDisplay: "unknown", Display: "unknown"}
 	}
+	ls.WebDisplay = ls.Display
+	ls.WebDrifted = ls.Drifted
 
 	var notes []string
 	// Catch stray active inactive web slot even after its unit file was removed.
 	if inact, hasInact := parsed[q.inactiveWeb]; hasInact && inact.active == "active" {
 		ls.Drifted = true
 		notes = append(notes, "stray "+string(q.inactiveSlot))
+		ls.Roles = append(ls.Roles, RoleStatus{
+			Role:    "stray-web:" + string(q.inactiveSlot),
+			Unit:    q.inactiveWeb,
+			Active:  inact.active,
+			Sub:     inact.sub,
+			Drifted: true,
+		})
 	}
 
 	desiredRunning := desired == state.StatusRunning || desired == state.StatusMaintenance
@@ -163,21 +185,43 @@ func reconcileAppLiveStatus(q appUnitQuery, parsed map[string]rawUnitProps) Live
 		if !has || p.active == "" {
 			continue
 		}
+		drifted := false
 		if desiredRunning {
 			if p.active != "active" {
+				drifted = true
 				ls.Drifted = true
 				notes = append(notes, shortUnitLabel(q.meta.App, auxUnit)+"="+p.active)
 			}
 		} else if p.active == "active" {
+			drifted = true
 			ls.Drifted = true
 			notes = append(notes, shortUnitLabel(q.meta.App, auxUnit)+"=active")
 		}
+		ls.Roles = append(ls.Roles, RoleStatus{
+			Role:    roleLabel(q.meta.App, auxUnit),
+			Unit:    auxUnit,
+			Active:  p.active,
+			Sub:     p.sub,
+			Drifted: drifted,
+		})
 	}
 
 	if len(notes) > 0 {
 		ls.Display = fmt.Sprintf("%s [%s]", ls.Display, strings.Join(notes, ","))
 	}
 	return ls
+}
+
+func roleLabel(app, unit string) string {
+	s := strings.TrimPrefix(unit, "app_"+app+"_")
+	s = strings.TrimSuffix(s, ".service")
+	s = strings.TrimSuffix(s, ".timer")
+	for _, prefix := range []string{"addon-", "worker-", "cron-"} {
+		if name, ok := strings.CutPrefix(s, prefix); ok {
+			return strings.TrimSuffix(prefix, "-") + ":" + name
+		}
+	}
+	return s
 }
 
 func shortUnitLabel(app, unit string) string {
