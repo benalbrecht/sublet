@@ -128,8 +128,8 @@ func (c *cli) runDoctorRemote(ctx context.Context, host string, port int, baseDi
 	if rtChk.Status == doctor.StatusOK {
 		checks = append(checks, runRemoteScopedDoctor(ctx, ssh, rtTarget, baseDir, "runtime", probe)...)
 	}
-	if probe && bldChk.Status == doctor.StatusOK {
-		checks = append(checks, runRemoteScopedDoctor(ctx, ssh, bldTarget, baseDir, "builder", true)...)
+	if bldChk.Status == doctor.StatusOK {
+		checks = append(checks, runRemoteScopedDoctor(ctx, ssh, bldTarget, baseDir, "builder", probe)...)
 	}
 	return doctor.Report{Checks: checks}
 }

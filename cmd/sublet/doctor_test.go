@@ -72,10 +72,50 @@ func TestDoctorRemoteHostAndFixCLI(t *testing.T) {
 	for _, chk := range got.Checks {
 		seen[chk.Name] = chk.Status
 	}
-	for _, want := range []string{"ssh-builder", "ssh-runtime", "version-parity", "probe-linger", "probe-egress-block", "probe-linger-builder", "probe-podman-builder"} {
+	for _, want := range []string{"ssh-builder", "ssh-runtime", "version-parity", "probe-linger", "probe-egress-block", "storage-builder", "probe-linger-builder", "probe-podman-builder"} {
 		if seen[want] != doctor.StatusOK {
 			t.Errorf("check %q = %q, want ok (all: %+v)", want, seen[want], got.Checks)
 		}
+	}
+
+	// Non-probe --host must still run --scope builder (without --probe) so storage-builder is checked once.
+	builderStaticReport, err := json.Marshal(doctor.Report{
+		Checks: []doctor.CheckResult{
+			{Name: "storage-builder", Status: doctor.StatusOK, Message: "native overlayfs"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.sshFactory = func(_ int) sshRunner {
+		return &doctorFakeSSH{
+			responses: map[string]backend.Result{
+				"sublet-builder@paas.example.com sublet version":                                             {Stdout: "sublet " + version + "\n"},
+				"sublet-builder@paas.example.com rsync --version":                                            {Stdout: "rsync 3.4\n"},
+				"sublet-runtime@paas.example.com sublet version":                                             {Stdout: "sublet " + version + "\n"},
+				"sublet-runtime@paas.example.com rsync --version":                                            {Stdout: "rsync 3.4\n"},
+				"sublet-runtime@paas.example.com sublet doctor --dir " + baseDir + " --scope runtime --json": {Stdout: string(runtimeReport) + "\n"},
+				"sublet-builder@paas.example.com sublet doctor --dir " + baseDir + " --scope builder --json": {Stdout: string(builderStaticReport) + "\n"},
+			},
+			errs: map[string]error{},
+		}
+	}
+	stdout.Reset()
+	if err := c.run(t.Context(), []string{"doctor", "--dir", baseDir, "--host", "paas.example.com", "--json"}); err != nil {
+		t.Fatalf("doctor --host (non-probe) failed: %v\nstdout=%s", err, stdout.String())
+	}
+	var gotStatic doctor.Report
+	if err := json.Unmarshal(stdout.Bytes(), &gotStatic); err != nil {
+		t.Fatalf("unmarshal non-probe remote doctor json: %v\n%s", err, stdout.String())
+	}
+	storageBuilderCount := 0
+	for _, chk := range gotStatic.Checks {
+		if chk.Name == "storage-builder" && chk.Status == doctor.StatusOK {
+			storageBuilderCount++
+		}
+	}
+	if storageBuilderCount != 1 {
+		t.Fatalf("non-probe doctor --host storage-builder ok count = %d, want 1 (all: %+v)", storageBuilderCount, gotStatic.Checks)
 	}
 
 	// --fix + --host must be rejected.
