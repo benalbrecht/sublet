@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -20,9 +22,11 @@ import (
 
 // DomainClaim records an in-flight deploy/rollback domain lease held outside .alloc.lock.
 type DomainClaim struct {
-	App     string   `toml:"app"`
-	Domains []string `toml:"domains"`
-	PID     int      `toml:"pid"`
+	App       string   `toml:"app"`
+	Domains   []string `toml:"domains"`
+	PID       int      `toml:"pid"`
+	BootID    string   `toml:"boot_id,omitempty"`
+	StartTime uint64   `toml:"start_time,omitempty"`
 }
 
 // ClaimDomains reserves candidateDomains for app under .alloc.lock without blocking on any
@@ -60,10 +64,14 @@ func (s *Store) ClaimDomains(app string, candidateDomains []string) (string, err
 	}
 
 	claimID := rand.Text()
+	pid := os.Getpid()
+	startTime, _ := s.pidStartTime(pid)
 	st.PendingClaims[claimID] = DomainClaim{
-		App:     app,
-		Domains: normalized,
-		PID:     os.Getpid(),
+		App:       app,
+		Domains:   normalized,
+		PID:       pid,
+		BootID:    s.currentBootID(),
+		StartTime: startTime,
 	}
 	if err := s.saveAllocStateLocked(st); err != nil {
 		return "", err
@@ -348,7 +356,7 @@ func (s *Store) reconcileAppDomainsLocked(st *allocState, targetApp string) (cha
 	}
 
 	for _, claim := range st.PendingClaims {
-		if claim.App == targetApp && s.isPIDAlive(claim.PID) {
+		if claim.App == targetApp && s.isClaimAlive(claim) {
 			return false, true, nil
 		}
 	}
@@ -574,6 +582,88 @@ func (s *Store) readRouteDomains(app string) ([]string, bool, error) {
 	return out, true, nil
 }
 
+func (s *Store) isClaimAlive(claim DomainClaim) bool {
+	if claim.PID <= 0 {
+		return false
+	}
+	if claim.BootID != "" {
+		if curBoot := s.currentBootID(); curBoot != "" && claim.BootID != curBoot {
+			return false
+		}
+	}
+	if claim.StartTime != 0 {
+		curStart, ok := s.pidStartTime(claim.PID)
+		if !ok {
+			if s.PIDStartTime != nil || defaultBootID() != "" {
+				return false
+			}
+		} else if curStart != claim.StartTime {
+			return false
+		}
+	}
+	return s.isPIDAlive(claim.PID)
+}
+
+func (s *Store) currentBootID() string {
+	if s.BootID != nil {
+		return strings.TrimSpace(s.BootID())
+	}
+	return defaultBootID()
+}
+
+func (s *Store) pidStartTime(pid int) (uint64, bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	if s.PIDStartTime != nil {
+		return s.PIDStartTime(pid)
+	}
+	return defaultPIDStartTime(pid)
+}
+
+func readProcFile(relPath string) ([]byte, error) {
+	procRoot, err := os.OpenRoot("/proc")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = procRoot.Close() }()
+	return procRoot.ReadFile(relPath)
+}
+
+func defaultBootID() string {
+	raw, err := readProcFile("sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func defaultPIDStartTime(pid int) (uint64, bool) {
+	raw, err := readProcFile(filepath.Join(strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return 0, false
+	}
+	return parseProcStatStartTime(raw)
+}
+
+// parseProcStatStartTime extracts field 22 (starttime in clock ticks) from Linux /proc/<pid>/stat.
+func parseProcStatStartTime(raw []byte) (uint64, bool) {
+	_, after, ok := bytes.CutLast(raw, []byte(")"))
+	if !ok {
+		return 0, false
+	}
+	fields := strings.Fields(string(after))
+	// Field 3 (state) is fields[0], so field 22 (starttime) is fields[19].
+	if len(fields) <= 19 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil || v == 0 {
+		return 0, false
+	}
+	return v, true
+}
+
 func (s *Store) isPIDAlive(pid int) bool {
 	if pid <= 0 {
 		return false
@@ -601,6 +691,7 @@ func (s *Store) tryAcquireAppLock(app string) (handle *flockHandle, busy bool, e
 }
 
 func defaultPIDAlive(pid int) bool {
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+	// Only err == nil proves the PID is alive and owned by the same runtime UID;
+	// EPERM means the PID belongs to another user (e.g. recycled after reboot/crash).
+	return syscall.Kill(pid, 0) == nil
 }

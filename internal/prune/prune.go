@@ -353,47 +353,10 @@ func pruneRuntimeAt(ctx context.Context, b backend.Backend, runner backend.Runne
 
 	var keepSetErrs []error
 	for _, meta := range apps {
-		// Acquire each app's flock to read consistent active/rollback refs and prune orphaned secrets safely.
-		entered := false
-		wErr := store.WithExistingApp(meta.App, func(tx *state.AppTx) error {
-			entered = true
-			latest := tx.Meta()
-			if latest.ActiveImage != "" {
-				protected[latest.ActiveImage] = struct{}{}
-			}
-			rels, rErr := tx.ListReleases()
-			if rErr != nil {
-				return fmt.Errorf("list releases for %q: %w", meta.App, rErr)
-			}
-			var activeDeployedSecrets []string
-			for i, r := range rels {
-				if r.ID == latest.ActiveReleaseID {
-					for _, secName := range r.DeployedSecrets {
-						if secName != "" {
-							activeDeployedSecrets = append(activeDeployedSecrets, secName)
-						}
-					}
-				}
-				if i >= keepRollbackN {
-					continue
-				}
-				if r.Image != "" {
-					protected[r.Image] = struct{}{}
-				}
-			}
-			if unitSecs, uErr := quadlet.ReferencedSecrets(b.Systemd().UnitDir, latest.App); uErr == nil {
-				keepSecs := slices.Concat(unitSecs, activeDeployedSecrets)
-				if pruned, pErr := secMgr.PruneUnused(ctx, latest, keepSecs...); pErr == nil {
-					rep.PrunedSecrets = append(rep.PrunedSecrets, pruned...)
-				}
-			}
-			return nil
-		})
-		if wErr != nil {
-			if !entered && (errors.Is(wErr, os.ErrNotExist) || errors.Is(wErr, state.ErrAppPurging)) {
-				continue
-			}
-			keepSetErrs = append(keepSetErrs, fmt.Errorf("app %q keep-set: %w", meta.App, wErr))
+		pruned, kErr := collectAppRuntimeKeepSet(ctx, b, store, secMgr, meta, keepRollbackN, protected)
+		rep.PrunedSecrets = append(rep.PrunedSecrets, pruned...)
+		if kErr != nil {
+			keepSetErrs = append(keepSetErrs, kErr)
 		}
 	}
 	slices.Sort(rep.PrunedSecrets)
@@ -455,6 +418,83 @@ func pruneRuntimeAt(ctx context.Context, b backend.Backend, runner backend.Runne
 
 	rep.DurationMS = time.Since(started).Milliseconds()
 	return rep, nil
+}
+
+func collectAppRuntimeKeepSet(
+	ctx context.Context,
+	b backend.Backend,
+	store *state.Store,
+	secMgr *secrets.Manager,
+	meta *state.Meta,
+	keepRollbackN int,
+	protected map[string]struct{},
+) ([]string, error) {
+	// Acquire each app's flock to read consistent active/rollback refs and prune orphaned secrets safely.
+	var prunedSecrets []string
+	entered := false
+	wErr := store.WithExistingApp(meta.App, func(tx *state.AppTx) error {
+		entered = true
+		latest := tx.Meta()
+		if latest.ActiveImage != "" {
+			protected[latest.ActiveImage] = struct{}{}
+		}
+		rels, rErr := tx.ListReleases()
+		if rErr != nil {
+			return fmt.Errorf("list releases for %q: %w", meta.App, rErr)
+		}
+		activeDeployedSecrets := collectReleaseProtectedRefs(rels, latest.ActiveReleaseID, keepRollbackN, protected)
+		if unitSecs, uErr := quadlet.ReferencedSecrets(b.Systemd().UnitDir, latest.App); uErr == nil {
+			keepSecs := slices.Concat(unitSecs, activeDeployedSecrets)
+			if pruned, pErr := secMgr.PruneUnused(ctx, latest, keepSecs...); pErr == nil {
+				prunedSecrets = append(prunedSecrets, pruned...)
+			}
+		}
+		return nil
+	})
+	if wErr == nil {
+		return prunedSecrets, nil
+	}
+	if !entered && errors.Is(wErr, os.ErrNotExist) {
+		return nil, nil
+	}
+	if !entered && errors.Is(wErr, state.ErrAppPurging) {
+		protectPurgingAppImages(store, meta, keepRollbackN, protected)
+		return nil, nil
+	}
+	return prunedSecrets, fmt.Errorf("app %q keep-set: %w", meta.App, wErr)
+}
+
+func collectReleaseProtectedRefs(rels []state.ReleaseSnapshot, activeReleaseID string, keepRollbackN int, protected map[string]struct{}) []string {
+	var activeDeployedSecrets []string
+	for i, r := range rels {
+		if r.ID == activeReleaseID {
+			for _, secName := range r.DeployedSecrets {
+				if secName != "" {
+					activeDeployedSecrets = append(activeDeployedSecrets, secName)
+				}
+			}
+		}
+		if i < keepRollbackN && r.Image != "" {
+			protected[r.Image] = struct{}{}
+		}
+	}
+	return activeDeployedSecrets
+}
+
+func protectPurgingAppImages(store *state.Store, meta *state.Meta, keepRollbackN int, protected map[string]struct{}) {
+	// Still protect a purging app's images until its containers are actually removed.
+	if meta.ActiveImage != "" {
+		protected[meta.ActiveImage] = struct{}{}
+	}
+	rels, rErr := store.ListReleases(meta.App)
+	if rErr != nil {
+		return
+	}
+	for i, r := range rels {
+		if i < keepRollbackN && r.Image != "" {
+			protected[r.Image] = struct{}{}
+		}
+	}
 }
 
 func listSubletImages(ctx context.Context, b backend.Backend, runner backend.Runner) ([]localImage, error) {

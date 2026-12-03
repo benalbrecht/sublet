@@ -145,8 +145,12 @@ type Store struct {
 	// sublet-runtime so Store can persist and verify start offsets against /etc/subuid drift.
 	SubIDProvider func() (uidStart, gidStart int, ok bool)
 	// PIDAlive optionally overrides the live-PID probe used to garbage-collect stale
-	// domain claims from crashed processes. When nil, syscall.Kill(pid, 0) is used.
+	// domain claims from crashed processes. When nil, syscall.Kill(pid, 0) == nil is used.
 	PIDAlive func(pid int) bool
+	// BootID optionally overrides reading the host boot identity (Linux /proc/sys/kernel/random/boot_id).
+	BootID func() string
+	// PIDStartTime optionally overrides reading a PID's start time (Linux /proc/<pid>/stat field 22).
+	PIDStartTime func(pid int) (uint64, bool)
 	// RouteDomains optionally returns the Host(...) domains currently present in
 	// Traefik's apps.d/<app>.yml (exists=false only when the route file is absent).
 	// When nil, Store reads traefik/apps.d/<app>.yml directly through its *os.Root.
@@ -565,7 +569,10 @@ func (s *Store) LoadMeta(app string) (*Meta, error) {
 		return nil, fmt.Errorf("decode meta.toml for %q: %w", app, err)
 	}
 	if !m.ActiveSlot.Valid() {
-		m.ActiveSlot = SlotBlue
+		return nil, fmt.Errorf("corrupt meta.toml for %q: invalid active_slot %q", app, m.ActiveSlot)
+	}
+	if m.UIDOffset < 1 {
+		return nil, fmt.Errorf("corrupt meta.toml for %q: invalid uid_offset %d (must be >= 1)", app, m.UIDOffset)
 	}
 	if m.VolumeOwners == nil {
 		m.VolumeOwners = map[string]string{}
@@ -888,19 +895,27 @@ func (s *Store) PurgeApp(app string) error {
 	}
 	defer func() { _ = allocLock.unlock() }()
 
+	// Hold both .alloc.lock and app.lock BEFORE checking the Traefik route so an in-flight
+	// deploy cannot publish a route between the check and deletion (matching FinalizePurge).
+	appLock, err := s.acquireLock(appLockRelPath(app))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = appLock.unlock() }()
+
+	_, routeExists, routeErr := s.readRouteDomains(app)
+	if routeErr != nil {
+		return fmt.Errorf("read route before purging %q: %w", app, routeErr)
+	}
+	if routeExists {
+		return fmt.Errorf("cannot purge %q: traefik route is still present", app)
+	}
 	if _, err := s.root.Stat(filepath.Join("apps", app)); errors.Is(err, os.ErrNotExist) {
 		if err := s.clearDomainsAndWriteUIDMapLocked(app); err != nil {
 			return fmt.Errorf("update state after purging %q: %w", app, err)
 		}
 		return nil
 	}
-	// Hold the per-app lock across RemoveAll while under .alloc.lock so any
-	// in-flight per-app transaction completes first and no WithExistingApp can enter mid-delete.
-	appLock, err := s.acquireLock(appLockRelPath(app))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = appLock.unlock() }()
 	if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
 		return fmt.Errorf("purge app %q: %w", app, err)
 	}

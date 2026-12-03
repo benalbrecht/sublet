@@ -712,3 +712,16 @@ func TestRenderAppAdversarialContainerPathAddonAndCron(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderRejectsZeroUIDOffset(t *testing.T) {
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir()})
+	m := &manifest.Manifest{
+		App:     "zero",
+		Domains: []string{"zero.example.com"},
+		Web:     manifest.WebConfig{Port: 3000, Healthcheck: "/"},
+	}
+	meta := &state.Meta{App: "zero", ID: 1, UIDOffset: 0, ActiveSlot: state.SlotBlue}
+	if _, err := RenderApp(RenderOptions{Manifest: m, Meta: meta, Backend: b, Image: "localhost/sublet-zero:v1", Slot: state.SlotBlue, HostPort: 18002}); err == nil || !strings.Contains(err.Error(), "uid_offset") {
+		t.Fatalf("expected RenderApp to reject UIDOffset=0, got: %v", err)
+	}
+}

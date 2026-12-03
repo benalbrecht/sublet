@@ -181,7 +181,7 @@ func (s *Store) pruneAppDomainsAndDeadClaimsLocked(st *allocState, app string) b
 		if claim.App != app {
 			continue
 		}
-		if s.isPIDAlive(claim.PID) {
+		if s.isClaimAlive(claim) {
 			continue
 		}
 		delete(st.PendingClaims, id)

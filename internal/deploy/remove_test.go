@@ -249,3 +249,73 @@ func TestRemovePurgeDisagreementCorruptMetaOrphanContainersAndWedgedRM(t *testin
 		}
 	})
 }
+
+func TestPlainRemoveAndStopCommitMetaBeforeSideEffects(t *testing.T) {
+	t.Run("plain_remove_commits_meta_before_pruning_secrets", func(t *testing.T) {
+		fr := &fakeRunner{secrets: map[string]struct{}{}}
+		eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+			return httpResp(http.StatusOK), nil
+		})
+		m := []byte("app = \"rmord\"\ndomains = [\"rmord.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-rmord:v1", LocalImage: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Store.WithExistingApp("rmord", func(tx *state.AppTx) error {
+			meta := tx.Meta()
+			meta.ActiveSecrets["API_KEY"] = "rmord_API_KEY_v1"
+			return tx.SaveMeta(meta)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fr.secrets["rmord_API_KEY_v1"] = struct{}{}
+
+		// Fail podman secret rm during plain rm: meta.toml must ALREADY be persisted as undeployed
+		// with empty ActiveSecrets so a crash/reboot never references pruned secrets.
+		fr.failWhen = func(cmd backend.Cmd) error {
+			if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "secret" && cmd.Args[1] == "rm" {
+				return errors.New("simulated secret rm failure")
+			}
+			return nil
+		}
+		if err := eng.Remove(t.Context(), "rmord", false); err == nil {
+			t.Fatal("expected plain Remove to return secret prune error")
+		}
+		meta, err := eng.Store.LoadMeta("rmord")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.EffectiveStatus() != state.StatusUndeployed || len(meta.ActiveSecrets) != 0 {
+			t.Fatalf("expected meta committed as undeployed with empty ActiveSecrets before secret rm, got %+v", meta)
+		}
+	})
+
+	t.Run("stop_commits_meta_before_teardown", func(t *testing.T) {
+		fr := &fakeRunner{}
+		eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+			return httpResp(http.StatusOK), nil
+		})
+		m := []byte("app = \"stopord\"\ndomains = [\"stopord.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-stopord:v1", LocalImage: true}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Fail systemctl stop during Stop: EventStop must ALREADY be committed in meta.toml
+		// so boot reconciliation converges to stopped instead of resurrecting the app.
+		fr.failWhen = func(cmd backend.Cmd) error {
+			if cmd.Name == "systemctl" && strings.Contains(DescribeCmd(cmd), " stop ") {
+				return errors.New("simulated stop failure")
+			}
+			return nil
+		}
+		if err := eng.Stop(t.Context(), "stopord"); err == nil {
+			t.Fatal("expected Stop to return teardown error")
+		}
+		meta, err := eng.Store.LoadMeta("stopord")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.EffectiveStatus() != state.StatusStopped {
+			t.Fatalf("expected meta committed as stopped before teardown failure, got %q", meta.EffectiveStatus())
+		}
+	})
+}

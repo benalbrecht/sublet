@@ -58,11 +58,15 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 			return fail("stop", err)
 		}
 
-		// Prune all versioned secrets belonging to this app.
+		// Commit removal to meta.toml BEFORE deleting Podman secrets so a crash or
+		// SaveMeta error can never leave meta.toml referencing already-pruned secrets.
 		meta.ActiveSecrets = map[string]string{}
 		meta.SecretUpdated = map[string]string{}
 		meta.ActiveImage = ""
 		if err := meta.Apply(state.EventRemove); err != nil {
+			return fail("state", err)
+		}
+		if err := tx.SaveMeta(meta); err != nil {
 			return fail("state", err)
 		}
 		if e.Secrets != nil {
@@ -71,9 +75,6 @@ func (e *Engine) Remove(ctx context.Context, app string, purgeData bool) error {
 				return fail("secrets", fmt.Errorf("prune app secrets: %w", err))
 			}
 			ev.SecretsPruned = len(pruned)
-		}
-		if err := tx.SaveMeta(meta); err != nil {
-			return fail("state", err)
 		}
 		return nil
 	}

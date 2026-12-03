@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/benalbrecht/sublet/internal/atomicfile"
 )
@@ -777,5 +778,101 @@ func TestRecoverPurgeMidRemoveAllAndLiveClaimPreservation(t *testing.T) {
 	cleanedTypo, err := store.RecoverPurge("nonexistent-typo")
 	if err != nil || cleanedTypo {
 		t.Fatalf("RecoverPurge(nonexistent-typo) = (%v, %v), want (false, nil)", cleanedTypo, err)
+	}
+}
+
+func TestLoadMetaFailsClosedOnCorruptSlotAndZeroUIDOffset(t *testing.T) {
+	base := t.TempDir()
+	store, err := Open(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.PortAvailable = func(int) bool { return true }
+
+	if err := store.WithEnsuredApp("badmeta", func(id int) int { return (id-1)*65536 + 1 }, func(*AppTx) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	metaPath := filepath.Join(base, "apps", "badmeta", "meta.toml")
+
+	// 1. Invalid active_slot must fail closed (never silently default to blue).
+	if err := os.WriteFile(metaPath, []byte("app = \"badmeta\"\nid = 1\nuid_offset = 1\nport_a = 18002\nport_b = 18003\nactive_slot = \"yellow\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LoadMeta("badmeta"); err == nil || !strings.Contains(err.Error(), "invalid active_slot") {
+		t.Fatalf("expected LoadMeta to fail closed on invalid active_slot, got: %v", err)
+	}
+
+	// 2. UIDOffset < 1 must fail closed (never map container root to host 0).
+	if err := os.WriteFile(metaPath, []byte("app = \"badmeta\"\nid = 1\nuid_offset = 0\nport_a = 18002\nport_b = 18003\nactive_slot = \"blue\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LoadMeta("badmeta"); err == nil || !strings.Contains(err.Error(), "invalid uid_offset") {
+		t.Fatalf("expected LoadMeta to fail closed on uid_offset=0, got: %v", err)
+	}
+}
+
+func TestPurgeAppRefusesWhileRouteExists(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.PortAvailable = func(int) bool { return true }
+	routePresent := true
+	store.RouteDomains = func(app string) ([]string, bool, error) {
+		if app == "routed" && routePresent {
+			return []string{"routed.example.com"}, true, nil
+		}
+		return nil, false, nil
+	}
+
+	if err := store.WithEnsuredApp("routed", func(id int) int { return (id-1)*65536 + 1 }, func(*AppTx) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PurgeApp("routed"); err == nil || !strings.Contains(err.Error(), "traefik route is still present") {
+		t.Fatalf("expected PurgeApp to fail while route exists, got: %v", err)
+	}
+	routePresent = false
+	if err := store.PurgeApp("routed"); err != nil {
+		t.Fatalf("expected PurgeApp to succeed once route removed, got: %v", err)
+	}
+
+	// Verify PurgeApp acquires app.lock BEFORE checking the route: an in-flight transaction
+	// holding app.lock that publishes a route before unlocking must block PurgeApp and cause
+	// PurgeApp's post-lock route check to refuse deletion.
+	if err := store.WithEnsuredApp("raced", func(id int) int { return (id-1)*65536 + 1 }, func(*AppTx) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	var racedRoutePresent atomic.Bool
+	store.RouteDomains = func(app string) ([]string, bool, error) {
+		if app == "raced" && racedRoutePresent.Load() {
+			return []string{"raced.example.com"}, true, nil
+		}
+		return nil, false, nil
+	}
+	lockHeld := make(chan struct{})
+	releaseLock := make(chan struct{})
+	txDone := make(chan error, 1)
+	go func() {
+		txDone <- store.WithExistingApp("raced", func(*AppTx) error {
+			close(lockHeld)
+			<-releaseLock
+			racedRoutePresent.Store(true)
+			return nil
+		})
+	}()
+	<-lockHeld
+	purgeDone := make(chan error, 1)
+	go func() {
+		purgeDone <- store.PurgeApp("raced")
+	}()
+	time.Sleep(40 * time.Millisecond)
+	close(releaseLock)
+	if err := <-txDone; err != nil {
+		t.Fatalf("WithExistingApp(raced): %v", err)
+	}
+	if err := <-purgeDone; err == nil || !strings.Contains(err.Error(), "traefik route is still present") {
+		t.Fatalf("expected PurgeApp to observe route published before app.lock release, got: %v", err)
 	}
 }

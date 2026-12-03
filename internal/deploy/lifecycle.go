@@ -193,16 +193,15 @@ func (e *Engine) SetMaintenance(ctx context.Context, app string, on bool) error 
 func (e *Engine) Stop(ctx context.Context, app string) error {
 	return e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
 		meta := tx.Meta()
-		if err := meta.CanTransition(state.EventStop); err != nil {
-			return err
-		}
-		if err := e.teardownRuntime(ctx, e.Backend.Systemd(), app, false); err != nil {
-			return err
-		}
 		if err := meta.Apply(state.EventStop); err != nil {
 			return err
 		}
-		return tx.SaveMeta(meta)
+		// Persist EventStop BEFORE teardown so a crash mid-teardown converges to stopped on reboot,
+		// and a SaveMeta error leaves the app untouched in its prior state.
+		if err := tx.SaveMeta(meta); err != nil {
+			return err
+		}
+		return e.teardownRuntime(ctx, e.Backend.Systemd(), app, false)
 	})
 }
 
