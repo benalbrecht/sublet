@@ -156,9 +156,9 @@ func transitionError(app string, from AppStatus, event LifecycleEvent) error {
 		return fmt.Errorf("%s is in failed state with no active web unit on disk; redeploy a fix or run `sublet rollback`", label)
 	case StatusPurging:
 		if app != "" {
-			return fmt.Errorf("%s is currently being purged (retry `sublet rm --purge-data %s` to finish cleanup)", label, app)
+			return fmt.Errorf("%s is currently being purged (retry `sublet rm --purge-data --yes %s` to finish cleanup)", label, app)
 		}
-		return fmt.Errorf("%s is currently being purged (retry `sublet rm --purge-data` to finish cleanup)", label)
+		return fmt.Errorf("%s is currently being purged (retry `sublet rm --purge-data --yes` to finish cleanup)", label)
 	default:
 		return fmt.Errorf("invalid transition %q from state %q for %s", event, from, label)
 	}

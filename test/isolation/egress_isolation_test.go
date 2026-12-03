@@ -338,7 +338,7 @@ func TestEgressBridgeSNIAndSOPEERCREDIsolation(t *testing.T) {
 	)
 	cleanupApp := func(app string) {
 		img := fmt.Sprintf("localhost/sublet-%s:%s", app, tag)
-		runAsBestEffort("sublet-runtime", subletBin, "rm", "--purge-data", app)
+		runAsBestEffort("sublet-runtime", subletBin, "rm", "--purge-data", "--yes", app)
 		runAsBestEffort("sublet-runtime", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", img))
 		runAsBestEffort("sublet-builder", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", img))
 		_ = exec.Command("sudo", "-n", "rm", "-rf", filepath.Join("/var/lib/sublet/telemetry/apps", app)).Run()

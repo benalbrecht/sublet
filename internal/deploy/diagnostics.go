@@ -220,14 +220,23 @@ func parseUnitHealth(stdout string) unitHealth {
 	return uh
 }
 
+type candidateReadySpec struct {
+	targetSvc     string
+	port          int
+	healthPath    string
+	allowRedirect bool
+	timeout       time.Duration
+	oomBaseline   uint64
+}
+
 // waitCandidateReady polls the candidate HTTP healthcheck while periodically checking
 // systemd unit health so crashed, OOM-killed, or crash-looping containers abort
 // immediately instead of waiting out the entire deploy_timeout.
-func (e *Engine) waitCandidateReady(ctx context.Context, sd backend.SystemdTarget, targetSvc string, port int, healthPath string, timeout time.Duration, oomBaseline uint64) (int, error) {
-	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("timed out after %s waiting for %s", timeout, healthPath))
+func (e *Engine) waitCandidateReady(ctx context.Context, sd backend.SystemdTarget, spec candidateReadySpec) (int, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, spec.timeout, fmt.Errorf("timed out after %s waiting for %s", spec.timeout, spec.healthPath))
 	defer cancel()
 
-	client := probe.NewLoopbackClient(port, e.HTTPClient, e.HealthURLFunc == nil)
+	client := probe.NewLoopbackClient(spec.port, e.HTTPClient, e.HealthURLFunc == nil)
 	poll := cmp.Or(e.PollInterval, 250*time.Millisecond)
 	unitCheckStride := 4
 	if poll < 100*time.Millisecond {
@@ -237,7 +246,7 @@ func (e *Engine) waitCandidateReady(ctx context.Context, sd backend.SystemdTarge
 	if urlFn == nil {
 		urlFn = probe.LoopbackURL
 	}
-	targetURL := urlFn(port, healthPath)
+	targetURL := urlFn(spec.port, spec.healthPath)
 
 	var lastErr error
 	attempts := 0
@@ -246,14 +255,14 @@ func (e *Engine) waitCandidateReady(ctx context.Context, sd backend.SystemdTarge
 
 	for {
 		attempts++
-		_, _, ok, probeErr := probe.HTTPOnce(ctx, client, targetURL)
+		_, _, ok, probeErr := probe.HTTPOnce(ctx, client, targetURL, spec.allowRedirect)
 		if ok {
 			return attempts, nil
 		}
 		lastErr = probeErr
 
 		if attempts%unitCheckStride == 0 {
-			if uh, hasUH := e.queryUnitHealth(ctx, sd, targetSvc, oomBaseline); hasUH {
+			if uh, hasUH := e.queryUnitHealth(ctx, sd, spec.targetSvc, spec.oomBaseline); hasUH {
 				if reason, fatal := uh.fatalReason(); fatal {
 					return attempts, fmt.Errorf("%s (last probe: %w)", reason, lastErr)
 				}

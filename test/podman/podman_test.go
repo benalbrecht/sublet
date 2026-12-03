@@ -129,7 +129,7 @@ func buildAndStage(t *testing.T, subletBin, app, tag, srcDir string) (image, sta
 }
 
 func cleanupApp(subletBin, app string, tags ...string) {
-	runAsBestEffort("sublet-runtime", subletBin, "rm", "--purge-data", app)
+	runAsBestEffort("sublet-runtime", subletBin, "rm", "--purge-data", "--yes", app)
 	for _, tag := range tags {
 		img := fmt.Sprintf("localhost/sublet-%s:%s", app, tag)
 		runAsBestEffort("sublet-runtime", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s", img))
@@ -322,7 +322,7 @@ volumes = ["data:/data"]
 	}
 
 	// Explicitly verify `sublet rm --purge-data` cleanly deletes UID-shifted 0700 volumes.
-	runAs(t, "sublet-runtime", "", subletBin, "rm", "--purge-data", app)
+	runAs(t, "sublet-runtime", "", subletBin, "rm", "--purge-data", "--yes", app)
 	if out := runAs(t, "sublet-runtime", "", "bash", "-c", fmt.Sprintf("test -e /var/lib/sublet/apps/%s && echo exists || echo gone", app)); strings.TrimSpace(out) != "gone" {
 		t.Fatalf("expected /var/lib/sublet/apps/%s purged after rm --purge-data, got %q", app, strings.TrimSpace(out))
 	}

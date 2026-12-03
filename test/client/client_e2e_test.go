@@ -231,7 +231,7 @@ func main() {
 }
 
 func cleanupRemoteTestApp(vm vmTarget, app string) {
-	vm.runSSHBestEffort("sublet-runtime", "sublet", "rm", "--purge-data", app)
+	vm.runSSHBestEffort("sublet-runtime", "sublet", "rm", "--purge-data", "--yes", app)
 	vm.runSSHBestEffort("sublet-builder", "rm", "-rf", "--", "src/"+app)
 	pruneImgs := fmt.Sprintf(
 		`export XDG_RUNTIME_DIR="/run/user/$(id -u)"; for img in $(podman images --format '{{.Repository}}:{{.Tag}}' | grep '^localhost/sublet-%s:' || true); do podman rmi -f "$img" >/dev/null 2>&1 || true; done`,

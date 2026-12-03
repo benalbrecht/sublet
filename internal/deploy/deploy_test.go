@@ -1963,7 +1963,14 @@ func TestCgroupOOMBaselineDelta(t *testing.T) {
 	}
 
 	// Unchanged stale OOM count (2 == baseline 2) must not trigger a false OOM kill.
-	if _, err := eng.waitCandidateReady(t.Context(), sd, svc, 18002, "/health", 200*time.Millisecond, baseline); err != nil {
+	if _, err := eng.waitCandidateReady(t.Context(), sd, candidateReadySpec{
+		targetSvc:     svc,
+		port:          18002,
+		healthPath:    "/health",
+		allowRedirect: true,
+		timeout:       200 * time.Millisecond,
+		oomBaseline:   baseline,
+	}); err != nil {
 		t.Fatalf("stale OOM count triggered false failure: %v", err)
 	}
 
@@ -1973,7 +1980,14 @@ func TestCgroupOOMBaselineDelta(t *testing.T) {
 	eng.HTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return httpResp(http.StatusServiceUnavailable), nil
 	})}
-	_, err := eng.waitCandidateReady(t.Context(), sd, svc, 18002, "/health", 200*time.Millisecond, baseline)
+	_, err := eng.waitCandidateReady(t.Context(), sd, candidateReadySpec{
+		targetSvc:     svc,
+		port:          18002,
+		healthPath:    "/health",
+		allowRedirect: true,
+		timeout:       200 * time.Millisecond,
+		oomBaseline:   baseline,
+	})
 	if err == nil || !strings.Contains(err.Error(), "OOM-killed") {
 		t.Fatalf("expected OOM-killed error when cgroup count rises above baseline, got: %v", err)
 	}

@@ -323,7 +323,14 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 		if err := e.resetAndStart(ctx, sd, startOrRestart(webSvc), webSvc); err != nil {
 			return fmt.Errorf("start %s: %w", webSvc, err)
 		}
-		if _, err := e.waitCandidateReady(ctx, sd, webSvc, meta.ActivePort(), m.Web.Healthcheck, m.DeployTimeoutDuration(), oomBaseline); err != nil {
+		if _, err := e.waitCandidateReady(ctx, sd, candidateReadySpec{
+			targetSvc:     webSvc,
+			port:          meta.ActivePort(),
+			healthPath:    m.Web.Healthcheck,
+			allowRedirect: m.Web.HealthcheckAllowsRedirect(),
+			timeout:       m.DeployTimeoutDuration(),
+			oomBaseline:   oomBaseline,
+		}); err != nil {
 			return fmt.Errorf("healthcheck failed starting %s: %w", webSvc, err)
 		}
 

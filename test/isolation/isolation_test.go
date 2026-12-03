@@ -224,7 +224,7 @@ func TestCrossAppVolumeLoopbackAndLANEgressIsolation(t *testing.T) {
 
 	cleanup := func() {
 		for _, app := range allApps {
-			runAsBestEffort("sublet-runtime", subletBin, "rm", "--purge-data", app)
+			runAsBestEffort("sublet-runtime", subletBin, "rm", "--purge-data", "--yes", app)
 			_ = exec.Command("sudo", "-n", "rm", "-rf", filepath.Join("/var/lib/sublet/telemetry/apps", app)).Run()
 		}
 		runAsBestEffort("sublet-runtime", "bash", "-c", fmt.Sprintf("export XDG_RUNTIME_DIR=/run/user/$(id -u); podman rmi -f %s %s", imgA, sharedProbeImg))

@@ -448,7 +448,14 @@ func (e *Engine) convergeRunningAppLocked(ctx context.Context, sd backend.System
 	if err := e.convergeOneUnit(ctx, sd, webFile, plan.fullUnits[webFile], webSvc, displaced[webSvc]); err != nil {
 		return false, err
 	}
-	if _, err := e.waitCandidateReady(ctx, sd, webSvc, plan.meta.ActivePort(), plan.manifest.Web.Healthcheck, plan.manifest.DeployTimeoutDuration(), oomBaseline); err != nil {
+	if _, err := e.waitCandidateReady(ctx, sd, candidateReadySpec{
+		targetSvc:     webSvc,
+		port:          plan.meta.ActivePort(),
+		healthPath:    plan.manifest.Web.Healthcheck,
+		allowRedirect: plan.manifest.Web.HealthcheckAllowsRedirect(),
+		timeout:       plan.manifest.DeployTimeoutDuration(),
+		oomBaseline:   oomBaseline,
+	}); err != nil {
 		return false, fmt.Errorf("healthcheck %s: %w", webSvc, err)
 	}
 	if e.Traefik != nil {

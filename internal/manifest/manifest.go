@@ -69,13 +69,20 @@ type ResourceConfig struct {
 }
 
 type WebConfig struct {
-	Port          int           `toml:"port"`
-	Healthcheck   string        `toml:"healthcheck"`
-	Strategy      Strategy      `toml:"strategy"`
-	Entrypoint    Entrypoint    `toml:"entrypoint"`
-	Command       Command       `toml:"command"`
-	Volumes       []string      `toml:"volumes"`
-	ParsedVolumes []VolumeMount `toml:"-"`
+	Port                     int           `toml:"port"`
+	Healthcheck              string        `toml:"healthcheck"`
+	HealthcheckAllowRedirect *bool         `toml:"healthcheck_allow_redirect"`
+	Strategy                 Strategy      `toml:"strategy"`
+	Entrypoint               Entrypoint    `toml:"entrypoint"`
+	Command                  Command       `toml:"command"`
+	Volumes                  []string      `toml:"volumes"`
+	ParsedVolumes            []VolumeMount `toml:"-"`
+}
+
+// HealthcheckAllowsRedirect reports whether 3xx HTTP responses count as healthy
+// during readiness and diagnostic probes. Defaults to true unless explicitly set to false.
+func (w WebConfig) HealthcheckAllowsRedirect() bool {
+	return w.HealthcheckAllowRedirect == nil || *w.HealthcheckAllowRedirect
 }
 
 type WorkerConfig struct {

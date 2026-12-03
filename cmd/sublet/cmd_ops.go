@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -230,10 +232,17 @@ func (cmd *startCmd) Execute(ctx context.Context, c *cli) error {
 type rmCmd struct {
 	Dir       string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	PurgeData bool   `name:"purge-data" help:"Permanently delete /var/lib/sublet/apps/<app> including persistent volumes."`
+	Yes       bool   `name:"yes" short:"y" help:"Skip interactive confirmation for --purge-data."`
 	App       string `arg:"" name:"app" help:"App name."`
 }
 
 func (cmd *rmCmd) Execute(ctx context.Context, c *cli) error {
+	if cmd.PurgeData && !cmd.Yes {
+		if err := confirmPurgeData(c, cmd.Dir, cmd.App); err != nil {
+			return err
+		}
+	}
+
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
 		return err
@@ -247,6 +256,24 @@ func (cmd *rmCmd) Execute(ctx context.Context, c *cli) error {
 		fmt.Fprintf(c.stdout, "Removed %s (data purged)\n", cmd.App)
 	} else {
 		fmt.Fprintf(c.stdout, "Removed %s (volumes preserved under %s/apps/%s/volumes)\n", cmd.App, cmd.Dir, cmd.App)
+	}
+	return nil
+}
+
+func confirmPurgeData(c *cli, baseDir, app string) error {
+	if err := validate.AppName(app); err != nil {
+		return err
+	}
+	if !c.stdinIsTTY() {
+		return fmt.Errorf("refusing to purge persistent data for %q without confirmation: pass --yes (or run interactively in a TTY)", app)
+	}
+	fmt.Fprintf(c.stderr, "WARNING: --purge-data permanently deletes %s/apps/%s (including volumes, releases, and state).\nType %q to confirm: ", baseDir, app, app)
+	line, err := bufio.NewReader(c.stdin).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("read confirmation: %w", err)
+	}
+	if strings.TrimSpace(line) != app {
+		return fmt.Errorf("aborted purge of %q (confirmation did not match app name)", app)
 	}
 	return nil
 }

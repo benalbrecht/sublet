@@ -90,6 +90,7 @@ type cli struct {
 	stdin            io.Reader
 	stdout           io.Writer
 	stderr           io.Writer
+	isTTY            func(io.Reader) bool
 	getenv           func(string) string
 	openStore        func(string) (*state.Store, error)
 	backendFactory   func() (backend.Backend, error)
@@ -108,11 +109,28 @@ type cli struct {
 	o11ySocketDir    string
 }
 
+func defaultIsTTY(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+}
+
+func (c *cli) stdinIsTTY() bool {
+	if c.isTTY != nil {
+		return c.isTTY(c.stdin)
+	}
+	return defaultIsTTY(c.stdin)
+}
+
 func defaultCLI() *cli {
 	c := &cli{
 		stdin:     os.Stdin,
 		stdout:    os.Stdout,
 		stderr:    os.Stderr,
+		isTTY:     defaultIsTTY,
 		getenv:    os.Getenv,
 		openStore: state.Open,
 		backendFactory: func() (backend.Backend, error) {

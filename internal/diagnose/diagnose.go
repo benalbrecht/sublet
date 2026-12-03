@@ -548,8 +548,12 @@ func (d *Diagnoser) checkLoopback(ctx context.Context, meta *state.Meta, m *mani
 	case state.StatusRunning, state.StatusMaintenance:
 	}
 	healthPath := "/"
-	if m != nil && m.Web.Healthcheck != "" {
-		healthPath = m.Web.Healthcheck
+	allowRedirect := true
+	if m != nil {
+		if m.Web.Healthcheck != "" {
+			healthPath = m.Web.Healthcheck
+		}
+		allowRedirect = m.Web.HealthcheckAllowsRedirect()
 	}
 	urlFn := d.HealthURLFunc
 	if urlFn == nil {
@@ -561,7 +565,7 @@ func (d *Diagnoser) checkLoopback(ctx context.Context, meta *state.Meta, m *mani
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	code, lat, ok, err := probe.HTTPOnce(reqCtx, client, target)
+	code, lat, ok, err := probe.HTTPOnce(reqCtx, client, target, allowRedirect)
 	if err != nil && code == 0 {
 		return LoopbackHop{
 			URL:       target,
@@ -570,12 +574,16 @@ func (d *Diagnoser) checkLoopback(ctx context.Context, meta *state.Meta, m *mani
 			Message:   fmt.Sprintf("loopback probe failed: %v", err),
 		}
 	}
+	msg := fmt.Sprintf("HTTP %d in %dms", code, lat)
+	if !ok && err != nil {
+		msg = fmt.Sprintf("%v (%dms)", err, lat)
+	}
 	return LoopbackHop{
 		URL:        target,
 		StatusCode: code,
 		LatencyMS:  lat,
 		OK:         ok,
-		Message:    fmt.Sprintf("HTTP %d in %dms", code, lat),
+		Message:    msg,
 	}
 }
 
