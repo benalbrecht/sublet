@@ -1,6 +1,7 @@
 package sshclient
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
@@ -211,12 +212,19 @@ func (c *Client) SyncSourceWithLinkDest(ctx context.Context, target, localDir, r
 	if info, err := os.Stat(filepath.Join(localDir, ".gitignore")); err == nil && !info.IsDir() {
 		args = append(args, "--filter=:- .gitignore")
 	}
-	// Only apply .dockerignore on the rsync side when it contains no '!' negation rules;
-	// rsync's exclude rules are first-match-wins and would drop negated entries (e.g. "*\n!Dockerfile"),
-	// whereas podman build evaluates full .dockerignore semantics natively on the builder.
+	var rsyncStdin io.Reader
 	dockerignorePath := filepath.Join(localDir, ".dockerignore")
-	if info, err := os.Stat(dockerignorePath); err == nil && !info.IsDir() && !fileHasNegationRule(dockerignorePath) {
-		args = append(args, "--exclude-from", dockerignorePath)
+	if info, err := os.Stat(dockerignorePath); err == nil && !info.IsDir() {
+		if fileHasNegationRule(dockerignorePath) {
+			fileList, err := collectDockerignoreFiles(localDir, dockerignorePath)
+			if err != nil {
+				return 0, fmt.Errorf("evaluate .dockerignore: %w", err)
+			}
+			args = append(args, "--files-from=-", "--from0")
+			rsyncStdin = bytes.NewReader(fileList)
+		} else {
+			args = append(args, "--exclude-from", dockerignorePath)
+		}
 	}
 	src := strings.TrimSuffix(localDir, string(filepath.Separator)) + string(filepath.Separator)
 	dst := fmt.Sprintf("%s:%s/", target, strings.TrimSuffix(remoteDir, "/"))
@@ -224,8 +232,9 @@ func (c *Client) SyncSourceWithLinkDest(ctx context.Context, target, localDir, r
 
 	start := time.Now()
 	if _, err := c.runner().Run(ctx, backend.Cmd{
-		Name: "rsync",
-		Args: args,
+		Name:  "rsync",
+		Args:  args,
+		Stdin: rsyncStdin,
 	}); err != nil {
 		return time.Since(start).Milliseconds(), fmt.Errorf("rsync to %s: %w", dst, err)
 	}

@@ -64,6 +64,7 @@ sudo sublet doctor                    # Validate permissions, active daemon, and
 
 ## Docs
 
+- [`docs/SPEC.md`](./docs/SPEC.md) — Normative behavioral contract (lifecycle, state/secrets, manifest/Quadlet semantics, security & CLI diagnostics)
 - [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md) — Day-0 host setup, dual-account SSH bootstrap, Traefik TLS (ACME & Internal CA), and day-2 recovery cheat sheet
 - [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md) — Architecture, threat model, manifest spec, and roadmap
 - [`TESTING.md`](./TESTING.md) — Three-tier + packaging + overnight soak test strategy
@@ -79,7 +80,7 @@ make test-unit          # Tier 1 pure-Go race tests + Layer 1 packaging checks (
 make test-stats         # sublet-stats module tests (DuckDB, tailer, UI)
 make test-deb-container # Layer 2 .deb install/upgrade/purge matrix (Debian 13, Sid, Ubuntu 26.04)
 make vm-install-all-debs # Build and install sublet, sublet-traefik, and sublet-stats .debs on Debian 13 VM
-make vm-test            # Sync to Debian 13 test VM and run Tiers 1, stats, 2, and 3
+make vm-test            # Sync to Debian 13 test VM and run Tiers 1, stats, 2, 3, and client E2E
 make vm-soak            # Run Tier 2/3 Hegel + chaos soak suite on Debian 13 VM and sync .soak/history.jsonl
 make soak-stats         # Summarize local .soak/history.jsonl soak history
 ```
