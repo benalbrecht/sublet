@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -177,8 +178,13 @@ func TestParseMemoryEventsOOMKills(t *testing.T) {
 }
 
 func TestCandidateOOMFailsFastViaCgroupMemoryEvents(t *testing.T) {
+	var started atomic.Bool
 	fr := &fakeRunner{}
 	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
+		if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "restart") {
+			started.Store(true)
+			return backend.Result{}, true
+		}
 		if cmd.Name == "systemctl" && len(cmd.Args) >= 2 && cmd.Args[1] == "show" {
 			return backend.Result{
 				Stdout: "ActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nNRestarts=0\nControlGroup=/user.slice/user-998.slice/app_cgapp_web-blue.service\n",
@@ -193,7 +199,10 @@ func TestCandidateOOMFailsFastViaCgroupMemoryEvents(t *testing.T) {
 	eng, _, _ := newTestEngine(t, fr, rt)
 	eng.ReadCgroupOOMKills = func(cg string) (uint64, bool) {
 		if cg == "/user.slice/user-998.slice/app_cgapp_web-blue.service" {
-			return 1, true
+			if started.Load() {
+				return 1, true
+			}
+			return 0, true
 		}
 		return 0, false
 	}

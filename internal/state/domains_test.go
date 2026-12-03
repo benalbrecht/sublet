@@ -1,8 +1,10 @@
 package state
 
 import (
+	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -810,7 +812,7 @@ func TestDomainClaimReclaimAcrossRebootAndPIDReuse(t *testing.T) {
 		store.PortAvailable = func(int) bool { return true }
 		store.RouteDomains = func(string) ([]string, bool, error) { return nil, false, nil }
 		store.PIDAlive = func(int) bool { return true }
-		store.BootID = func() string { return "boot-2" }
+		store.BootID = func() (string, error) { return "boot-2", nil }
 
 		st, err := store.loadAllocStateLocked()
 		if err != nil {
@@ -841,12 +843,12 @@ func TestDomainClaimReclaimAcrossRebootAndPIDReuse(t *testing.T) {
 		store.PortAvailable = func(int) bool { return true }
 		store.RouteDomains = func(string) ([]string, bool, error) { return nil, false, nil }
 		store.PIDAlive = func(int) bool { return true }
-		store.BootID = func() string { return "boot-1" }
-		store.PIDStartTime = func(pid int) (uint64, bool) {
+		store.BootID = func() (string, error) { return "boot-1", nil }
+		store.PIDStartTime = func(pid int) (uint64, error) {
 			if pid == 4242 {
-				return 999, true // recycled PID with newer start time
+				return 999, nil // recycled PID with newer start time
 			}
-			return 500, true
+			return 500, nil
 		}
 
 		st, err := store.loadAllocStateLocked()
@@ -875,6 +877,73 @@ func TestDomainClaimReclaimAcrossRebootAndPIDReuse(t *testing.T) {
 		got, ok := parseProcStatStartTime(line)
 		if !ok || got != 123456789 {
 			t.Fatalf("parseProcStatStartTime = (%d, %v), want (123456789, true)", got, ok)
+		}
+	})
+
+	t.Run("claim_fails_closed_when_identity_unreadable", func(t *testing.T) {
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		store.BootID = func() (string, error) { return "", errors.New("proc unavailable") }
+		if _, err := store.ClaimDomains("app-a", []string{"idfail.example.com"}); err == nil {
+			t.Fatal("expected ClaimDomains to fail when boot_id is unreadable")
+		}
+
+		store.BootID = func() (string, error) { return "boot-1", nil }
+		store.PIDStartTime = func(int) (uint64, error) { return 0, os.ErrPermission }
+		if _, err := store.ClaimDomains("app-a", []string{"idfail.example.com"}); err == nil {
+			t.Fatal("expected ClaimDomains to fail when start_time is unreadable")
+		}
+	})
+
+	t.Run("unreadable_claimant_identity_stays_fenced_fail_closed", func(t *testing.T) {
+		store, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		store.PortAvailable = func(int) bool { return true }
+		store.RouteDomains = func(string) ([]string, bool, error) { return nil, false, nil }
+		store.PIDAlive = func(int) bool { return true }
+		store.BootID = func() (string, error) { return "boot-1", nil }
+
+		st, err := store.loadAllocStateLocked()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.PendingClaims["live-claim"] = DomainClaim{
+			App:       "app-a",
+			Domains:   []string{"fenced.example.com"},
+			PID:       4242,
+			BootID:    "boot-1",
+			StartTime: 100,
+		}
+		if err := store.saveAllocStateLocked(st); err != nil {
+			t.Fatal(err)
+		}
+
+		// Transient EACCES / I/O error reading claimant /proc/<pid>/stat: unknown is not absent -> stays fenced.
+		store.PIDStartTime = func(pid int) (uint64, error) {
+			if pid == 4242 {
+				return 0, os.ErrPermission
+			}
+			return 500, nil
+		}
+		if _, err := store.ClaimDomains("app-b", []string{"fenced.example.com"}); err == nil {
+			t.Fatal("expected ClaimDomains to fail closed on transient EACCES reading claimant start_time")
+		}
+
+		// Confirmed gone (os.ErrNotExist) allows reclaiming the stale claim.
+		store.PIDStartTime = func(pid int) (uint64, error) {
+			if pid == 4242 {
+				return 0, os.ErrNotExist
+			}
+			return 500, nil
+		}
+		if _, err := store.ClaimDomains("app-b", []string{"fenced.example.com"}); err != nil {
+			t.Fatalf("expected ClaimDomains to reclaim confirmed-gone claimant, got: %v", err)
 		}
 	})
 }

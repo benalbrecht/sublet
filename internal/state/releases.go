@@ -98,6 +98,11 @@ func (tx *AppTx) StageRelease(snap ReleaseSnapshot, manifestRaw []byte) (*Releas
 	if err := atomicfile.Write(tx.store.root, filepath.Join(relDir, "release.json"), metaJSON, 0o600); err != nil {
 		return nil, err
 	}
+	// Ensure the parent releases/ directory entry naming snap.ID is durable before
+	// SaveMeta can point ActiveReleaseID at it.
+	if err := atomicfile.SyncDir(tx.store.root, filepath.Join("apps", tx.app, "releases")); err != nil {
+		return nil, fmt.Errorf("sync releases dir for %q: %w", tx.app, err)
+	}
 	return &snap, nil
 }
 

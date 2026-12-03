@@ -148,9 +148,10 @@ type Store struct {
 	// domain claims from crashed processes. When nil, syscall.Kill(pid, 0) == nil is used.
 	PIDAlive func(pid int) bool
 	// BootID optionally overrides reading the host boot identity (Linux /proc/sys/kernel/random/boot_id).
-	BootID func() string
+	BootID func() (string, error)
 	// PIDStartTime optionally overrides reading a PID's start time (Linux /proc/<pid>/stat field 22).
-	PIDStartTime func(pid int) (uint64, bool)
+	// Return os.ErrNotExist when the process is confirmed gone; any other error is treated fail-closed.
+	PIDStartTime func(pid int) (uint64, error)
 	// RouteDomains optionally returns the Host(...) domains currently present in
 	// Traefik's apps.d/<app>.yml (exists=false only when the route file is absent).
 	// When nil, Store reads traefik/apps.d/<app>.yml directly through its *os.Root.
@@ -170,6 +171,21 @@ func (tx *AppTx) Meta() *Meta { return tx.meta }
 
 // Created reports whether WithEnsuredApp allocated this app for the first time.
 func (tx *AppTx) Created() bool { return tx.created }
+
+// SyncAppDir fsyncs the locked app's directory inside the app-lock critical section so any
+// previously renamed meta.toml is guaranteed durable before destructive cleanup proceeds.
+func (tx *AppTx) SyncAppDir() error {
+	return tx.store.SyncAppDir(tx.app)
+}
+
+// SyncAppDir fsyncs apps/<app> so any previously renamed meta.toml in that directory
+// is guaranteed durable across power loss before domain reassignment or cleanup proceeds.
+func (s *Store) SyncAppDir(app string) error {
+	if err := validate.AppName(app); err != nil {
+		return err
+	}
+	return atomicfile.SyncDir(s.root, filepath.Join("apps", app))
+}
 
 // Open opens (creating if necessary) the Sublet state directory under an *os.Root.
 func Open(baseDir string) (*Store, error) {

@@ -3,10 +3,12 @@ package backend
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -282,12 +284,14 @@ func (r *Rootless) PurgeVolumeDir(ctx context.Context, hostPath string) error {
 
 // NetworkExists reports whether an app's isolated Podman network (`app_<app>_net`)
 // currently exists in Podman storage (used to detect RemainAfterExit=yes drift).
+// Fails closed (returns an error) on storage locks, Podman exit 125, or non-empty stderr
+// rather than misreporting an indeterminate check as network absence.
 func (r *Rootless) NetworkExists(ctx context.Context, app string) (bool, error) {
 	if err := validate.AppName(app); err != nil {
 		return false, err
 	}
 	netName := "app_" + app + "_net"
-	_, err := r.runner.Run(ctx, Cmd{
+	res, err := r.runner.Run(ctx, Cmd{
 		Name: "podman",
 		Args: []string{"network", "exists", netName},
 		Env:  r.Systemd().Env,
@@ -298,7 +302,34 @@ func (r *Rootless) NetworkExists(ctx context.Context, app string) (bool, error) 
 	if ctx.Err() != nil || IsUserBusError(err) {
 		return false, err
 	}
-	return false, nil
+	if isPodmanNetworkNotFound(res, err) {
+		return false, nil
+	}
+	return false, fmt.Errorf("check podman network %q: %w", netName, err)
+}
+
+func isPodmanNetworkNotFound(res Result, err error) bool {
+	if strings.TrimSpace(res.Stderr) != "" {
+		return false
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		return exitErr.ExitCode() == 1
+	}
+	lower := strings.ToLower(err.Error())
+	return hasExactExitStatus1(lower) ||
+		strings.Contains(lower, "not found") ||
+		strings.Contains(lower, "no such network") ||
+		strings.Contains(lower, "network missing")
+}
+
+func hasExactExitStatus1(s string) bool {
+	const marker = "exit status 1"
+	idx := strings.Index(s, marker)
+	if idx < 0 {
+		return false
+	}
+	end := idx + len(marker)
+	return end == len(s) || s[end] < '0' || s[end] > '9'
 }
 
 // RemoveNetwork deletes an app's isolated Podman network (`app_<app>_net`) if present.

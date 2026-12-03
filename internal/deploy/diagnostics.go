@@ -98,7 +98,31 @@ func (u unitHealth) formatSummary() string {
 	)
 }
 
-func (e *Engine) queryUnitHealth(ctx context.Context, sd backend.SystemdTarget, svc string) (unitHealth, bool) {
+func (e *Engine) captureCgroupOOMBaseline(ctx context.Context, sd backend.SystemdTarget, svc string) uint64 {
+	if e.Runner == nil || svc == "" {
+		return 0
+	}
+	qCtx, cancel := context.WithTimeout(ctx, unitHealthQueryTimeout)
+	defer cancel()
+	res, err := e.Runner.Run(qCtx, sd.SystemctlCmd(
+		"show",
+		"--property=ControlGroup",
+		svc,
+	))
+	if err != nil || strings.TrimSpace(res.Stdout) == "" {
+		return 0
+	}
+	uh := parseUnitHealth(res.Stdout)
+	if uh.ControlGroup == "" {
+		return 0
+	}
+	if kills, ok := e.cgroupOOMKills(uh.ControlGroup); ok {
+		return kills
+	}
+	return 0
+}
+
+func (e *Engine) queryUnitHealth(ctx context.Context, sd backend.SystemdTarget, svc string, oomBaseline uint64) (unitHealth, bool) {
 	if e.Runner == nil || svc == "" {
 		return unitHealth{}, false
 	}
@@ -114,8 +138,8 @@ func (e *Engine) queryUnitHealth(ctx context.Context, sd backend.SystemdTarget, 
 	}
 	uh := parseUnitHealth(res.Stdout)
 	if uh.ControlGroup != "" && uh.Result != "oom-kill" {
-		if kills, ok := e.cgroupOOMKills(uh.ControlGroup); ok {
-			uh.OOMKills = kills
+		if kills, ok := e.cgroupOOMKills(uh.ControlGroup); ok && kills > oomBaseline {
+			uh.OOMKills = kills - oomBaseline
 		}
 	}
 	return uh, true
@@ -199,7 +223,7 @@ func parseUnitHealth(stdout string) unitHealth {
 // waitCandidateReady polls the candidate HTTP healthcheck while periodically checking
 // systemd unit health so crashed, OOM-killed, or crash-looping containers abort
 // immediately instead of waiting out the entire deploy_timeout.
-func (e *Engine) waitCandidateReady(ctx context.Context, sd backend.SystemdTarget, targetSvc string, port int, healthPath string, timeout time.Duration) (int, error) {
+func (e *Engine) waitCandidateReady(ctx context.Context, sd backend.SystemdTarget, targetSvc string, port int, healthPath string, timeout time.Duration, oomBaseline uint64) (int, error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("timed out after %s waiting for %s", timeout, healthPath))
 	defer cancel()
 
@@ -229,7 +253,7 @@ func (e *Engine) waitCandidateReady(ctx context.Context, sd backend.SystemdTarge
 		lastErr = probeErr
 
 		if attempts%unitCheckStride == 0 {
-			if uh, hasUH := e.queryUnitHealth(ctx, sd, targetSvc); hasUH {
+			if uh, hasUH := e.queryUnitHealth(ctx, sd, targetSvc, oomBaseline); hasUH {
 				if reason, fatal := uh.fatalReason(); fatal {
 					return attempts, fmt.Errorf("%s (last probe: %w)", reason, lastErr)
 				}
@@ -252,7 +276,7 @@ func (e *Engine) wrapCandidateFailure(ctx context.Context, p *deployPlan, target
 
 	summary := fmt.Sprintf("%s: %v", prefix, cause)
 	var uh unitHealth
-	if queried, ok := e.queryUnitHealth(diagCtx, p.sd, targetSvc); ok {
+	if queried, ok := e.queryUnitHealth(diagCtx, p.sd, targetSvc, p.candidateOOMBaseline); ok {
 		uh = queried
 		if s := uh.formatSummary(); s != "" {
 			summary = fmt.Sprintf("%s [%s]", summary, s)

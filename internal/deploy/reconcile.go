@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/egress"
@@ -73,7 +75,7 @@ func (e *Engine) ReconcilePrestart(ctx context.Context, app string) error {
 	if err == nil {
 		return nil
 	}
-	e.cancelQueuedAppUnits(ctx, sd, app)
+	e.cancelQueuedAppStarts(ctx, sd, app)
 	return err
 }
 
@@ -97,7 +99,7 @@ func (e *Engine) cleanupAbsentAppPrestart(ctx context.Context, sd backend.System
 	if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
 		return fmt.Errorf("daemon-reload after orphan cleanup for %q: %w", app, err)
 	}
-	e.cancelQueuedUnitFiles(ctx, sd, names)
+	e.stopUnitFilesNoBlock(ctx, sd, names)
 	return nil
 }
 
@@ -137,7 +139,7 @@ func (e *Engine) quiescePrestartUnits(ctx context.Context, sd backend.SystemdTar
 			return fmt.Errorf("daemon-reload for %q: %w", app, err)
 		}
 	}
-	e.cancelQueuedUnitFiles(ctx, sd, names)
+	e.stopUnitFilesNoBlock(ctx, sd, names)
 	return nil
 }
 
@@ -177,7 +179,7 @@ func (e *Engine) reconcilePrestartLocked(ctx context.Context, sd backend.Systemd
 		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
 			return fmt.Errorf("daemon-reload for %q: %w", meta.App, err)
 		}
-		e.cancelQueuedUnitFiles(ctx, sd, obsolete)
+		e.stopUnitFilesNoBlock(ctx, sd, obsolete)
 		return e.syncRouteFileIfDrifted(meta.App, plan.routeCfg)
 	default:
 		return fmt.Errorf("app %q has unexpected status %q", meta.App, meta.EffectiveStatus())
@@ -242,6 +244,13 @@ func (e *Engine) ReconcileConverge(ctx context.Context) error {
 		}
 		if cErr != nil {
 			errs = append(errs, fmt.Errorf("app %q: %w", app, cErr))
+			continue
+		}
+		// Repair committed domain ownership and confirmed-dead pending claims strictly OUTSIDE
+		// convergeOneApp's app.lock (preserving .alloc.lock -> app.lock ordering) and AFTER
+		// route reconciliation has completed.
+		if _, _, dErr := syncAppDomainsWithBoundedRetry(ctx, e.Store, app, "", 2*time.Second); dErr != nil {
+			errs = append(errs, fmt.Errorf("app %q domain sync: %w", app, dErr))
 		}
 	}
 	if needsCleanupReload {
@@ -435,10 +444,11 @@ func (e *Engine) convergeRunningAppLocked(ctx context.Context, sd backend.System
 
 	webFile := quadlet.WebUnitFile(app, plan.meta.ActiveSlot)
 	webSvc := quadlet.WebServiceName(app, plan.meta.ActiveSlot)
+	oomBaseline := e.captureCgroupOOMBaseline(ctx, sd, webSvc)
 	if err := e.convergeOneUnit(ctx, sd, webFile, plan.fullUnits[webFile], webSvc, displaced[webSvc]); err != nil {
 		return false, err
 	}
-	if _, err := e.waitCandidateReady(ctx, sd, webSvc, plan.meta.ActivePort(), plan.manifest.Web.Healthcheck, plan.manifest.DeployTimeoutDuration()); err != nil {
+	if _, err := e.waitCandidateReady(ctx, sd, webSvc, plan.meta.ActivePort(), plan.manifest.Web.Healthcheck, plan.manifest.DeployTimeoutDuration(), oomBaseline); err != nil {
 		return false, fmt.Errorf("healthcheck %s: %w", webSvc, err)
 	}
 	if e.Traefik != nil {
@@ -695,15 +705,37 @@ func (e *Engine) syncRouteFileIfDrifted(app string, cfg traefik.RouteConfig) err
 	return nil
 }
 
-func (e *Engine) cancelQueuedAppUnits(ctx context.Context, sd backend.SystemdTarget, app string) {
-	names, err := quadlet.ListTargetUnits(sd, app)
-	if err != nil || len(names) == 0 {
+// cancelQueuedAppStarts is best effort: workload starts already Require the failed gate.
+// Cancel job IDs, never stop units by name: a job can finish between observation and
+// cancellation, and a unit with unknown state may already be serving traffic.
+func (e *Engine) cancelQueuedAppStarts(ctx context.Context, sd backend.SystemdTarget, app string) {
+	if e.Runner == nil {
 		return
 	}
-	e.cancelQueuedUnitFiles(ctx, sd, names)
+	qCtx, cancel := context.WithTimeout(ctx, unitHealthQueryTimeout)
+	defer cancel()
+	res, err := e.Runner.Run(qCtx, sd.SystemctlCmd("list-jobs", "--no-legend", "--no-pager", "--full", "app_"+app+"_*"))
+	if err != nil {
+		return
+	}
+	var ids []string
+	for line := range strings.SplitSeq(res.Stdout, "\n") {
+		// systemctl list-jobs columns: JOB UNIT TYPE STATE.
+		fields := strings.Fields(line)
+		if len(fields) != 4 || fields[2] != "start" || fields[3] != "waiting" || !quadlet.BelongsToApp(fields[1], app) {
+			continue
+		}
+		if id, err := strconv.ParseUint(fields[0], 10, 32); err == nil && id != 0 {
+			ids = append(ids, fields[0])
+		}
+	}
+	// A bare `systemctl cancel` would cancel every job in the user manager.
+	if len(ids) > 0 {
+		_ = e.runCmd(qCtx, unitHealthQueryTimeout, sd.SystemctlCmd(append([]string{"cancel"}, ids...)...))
+	}
 }
 
-func (e *Engine) cancelQueuedUnitFiles(ctx context.Context, sd backend.SystemdTarget, filenames []string) {
+func (e *Engine) stopUnitFilesNoBlock(ctx context.Context, sd backend.SystemdTarget, filenames []string) {
 	for _, name := range filenames {
 		unitName, _, ok := quadlet.SystemdUnitFromFile(name)
 		if !ok {

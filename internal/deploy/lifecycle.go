@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
@@ -66,8 +67,9 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 		return nil, err
 	}
 	committed := false
+	uncertainCommit := false
 	defer func() {
-		if !committed {
+		if !committed && !uncertainCommit {
 			_ = e.Store.ReleaseDomainClaim(claimID)
 		}
 	}()
@@ -119,6 +121,9 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 		if depErr == nil {
 			didCommit = true
 			return nil
+		}
+		if errors.Is(depErr, atomicfile.ErrDirSync) {
+			uncertainCommit = true
 		}
 		if _, isWarn := errors.AsType[*PostCommitWarningError](depErr); isWarn {
 			didCommit = true
@@ -260,10 +265,11 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 		}
 
 		webSvc := quadlet.WebServiceName(m.App, meta.ActiveSlot)
+		oomBaseline := e.captureCgroupOOMBaseline(ctx, sd, webSvc)
 		if err := e.resetAndStart(ctx, sd, startOrRestart(webSvc), webSvc); err != nil {
 			return fmt.Errorf("start %s: %w", webSvc, err)
 		}
-		if _, err := e.waitCandidateReady(ctx, sd, webSvc, meta.ActivePort(), m.Web.Healthcheck, m.DeployTimeoutDuration()); err != nil {
+		if _, err := e.waitCandidateReady(ctx, sd, webSvc, meta.ActivePort(), m.Web.Healthcheck, m.DeployTimeoutDuration(), oomBaseline); err != nil {
 			return fmt.Errorf("healthcheck failed starting %s: %w", webSvc, err)
 		}
 
