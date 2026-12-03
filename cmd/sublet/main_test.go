@@ -1617,6 +1617,20 @@ func TestRmPurgeDataConfirmationGuard(t *testing.T) {
 	}
 }
 
+func TestLogsFollowUnknownAppFailsFast(t *testing.T) {
+	c, baseDir, _, _, _ := newTestCLI(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	start := time.Now()
+	err := c.run(ctx, []string{"logs", "--dir", baseDir, "-f", "missing"})
+	if err == nil {
+		t.Fatal("expected unknown app follow to fail")
+	}
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("unknown app follow took %s, want a fast failure: %v", time.Since(start), err)
+	}
+}
+
 func TestLogsRoleTargetingAndFollow(t *testing.T) {
 	c, baseDir, _, stdout, _ := newTestCLI(t)
 	ctx := t.Context()
