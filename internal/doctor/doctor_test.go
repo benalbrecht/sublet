@@ -20,6 +20,36 @@ type fakeFileInfo struct {
 	mode fs.FileMode
 }
 
+func TestAllocSubIDCheckDistinguishesFreshFromIncompleteState(t *testing.T) {
+	d := healthyDoctor()
+	d.BaseDir = t.TempDir()
+	d.ReadFile, d.ReadDir = os.ReadFile, os.ReadDir
+	apps := filepath.Join(d.BaseDir, "apps")
+	if err := os.Mkdir(apps, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var fails []string
+	d.checkAllocSubIDDrift(&fails)
+	if len(fails) != 0 {
+		t.Fatalf("fresh store: %v", fails)
+	}
+	if err := os.Mkdir(filepath.Join(apps, "demo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d.checkAllocSubIDDrift(&fails)
+	if len(fails) != 1 {
+		t.Fatalf("missing baseline beside app: %v", fails)
+	}
+	if err := os.WriteFile(filepath.Join(apps, ".alloc.state"), []byte("subuid_start = 123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fails = nil
+	d.checkAllocSubIDDrift(&fails)
+	if len(fails) != 1 || !strings.Contains(fails[0], "subgid_start") {
+		t.Fatalf("partial baseline: %v", fails)
+	}
+}
+
 func (f fakeFileInfo) Name() string       { return f.name }
 func (f fakeFileInfo) Size() int64        { return 0 }
 func (f fakeFileInfo) Mode() fs.FileMode  { return f.mode }

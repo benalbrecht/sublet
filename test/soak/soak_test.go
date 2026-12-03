@@ -415,7 +415,7 @@ func reconcileAppTracker(ctx context.Context, env *soakEnv, app string, st *appT
 		}
 		st.pendingSecretHash = prevPending
 	}
-	if meta.EffectiveStatus() == state.StatusUndeployed || meta.ActiveSlot == "" {
+	if meta.Status == state.StatusUndeployed || meta.ActiveSlot == "" {
 		st.resetUndeployed()
 		syncPendingSecret()
 		return

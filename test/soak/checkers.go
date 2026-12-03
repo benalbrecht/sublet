@@ -226,7 +226,7 @@ func (e *soakEnv) checkAppConsistency(ctx context.Context, batch int, app string
 	routeRaw, _, routeErr := e.runAs(ctx, "sublet-runtime", "", "cat", filepath.Join("/var/lib/sublet/traefik/apps.d", app+".yml"))
 	hasRoute := routeErr == nil && strings.TrimSpace(routeRaw) != ""
 
-	if !exists || meta.Status == state.StatusStopped || meta.Status == state.StatusFailed || meta.EffectiveStatus() == state.StatusUndeployed || meta.ActiveSlot == "" {
+	if !exists || meta.Status == state.StatusStopped || meta.Status == state.StatusFailed || meta.Status == state.StatusUndeployed || meta.ActiveSlot == "" {
 		if hasRoute {
 			e.recordFailure(batch, "dangling_route",
 				"app %s is stopped/failed/undeployed (exists=%v status=%q) but Traefik route still exists", app, exists, meta.Status)
@@ -513,7 +513,7 @@ func (e *soakEnv) checkStatusNoDrift(ctx context.Context, batch int, apps []stri
 			continue
 		}
 		fields := strings.Fields(row)
-		wantDesired := string(meta.EffectiveStatus())
+		wantDesired := string(meta.Status)
 		if len(fields) < 4 || fields[2] != wantDesired {
 			e.recordFailure(batch, "status_desired_mismatch", "sublet status for %s: row=%q want desired=%q", app, row, wantDesired)
 		}

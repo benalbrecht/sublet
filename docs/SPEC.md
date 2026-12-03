@@ -42,6 +42,7 @@
 
 Statuses: `undeployed`, `running`, `maintenance`, `stopped`, `failed`, `purging`.
 
+- Allocation explicitly writes `undeployed`. Missing, blank, or unknown `status` is invalid metadata; readers do not infer a lifecycle state.
 - `purging` is a **one-way latch**: once persisted (`EventPurgeBegin`), every non-purge mutation must fail fast with `ErrAppPurging` until `FinalizeOrRecoverPurge` completes.
 - `active_slot` must be `blue` or `green`. Corrupt/unknown `active_slot` or `UIDOffset < 1` must **fail closed** on load/render (never silently default to `blue` or `0:0:65536`).
 
@@ -74,6 +75,7 @@ Statuses: `undeployed`, `running`, `maintenance`, `stopped`, `failed`, `purging`
 
 ### 4.1 Locking & Allocation
 
+- **Clean-slate allocator:** The first allocator writer records both positive `subuid_start` and `subgid_start` under `.alloc.lock`, before publishing any app. A missing allocator file beside existing app directories, incomplete starts, or invalid allocation cursors are errors, not upgrade inputs. Ensuring an app requires live starts matching the recorded pair. Inspection never initializes the baseline.
 - **Strict lock order:** `.alloc.lock` → `apps/.locks/<app>.lock`. Never acquire `.alloc.lock` inside an `AppTx` callback.
 - **ID / Port / UID bounds:** `app_id` ∈ `[1..1000]`, ports ∈ `[18002..20001]` (disjoint from control-plane `18000`, `17443`), `UIDMap`/`GIDMap` = `0:<offset>:65536` with `offset >= 1`.
 - **Purging & prune safety:** Image prune must protect images of apps in `StatusPurging` (under `WithAppLock`) until their containers are removed; unreadable app metadata or unreadable retained release snapshots on a purging app abort runtime image prune fail-closed with zero image deletions.
@@ -96,6 +98,7 @@ Statuses: `undeployed`, `running`, `maintenance`, `stopped`, `failed`, `purging`
 
 ### 4.4 Build Stage Pinning & GC
 
+- The builder's `src/<app>` cache pin may be absent or a symlink. Promotion leaves unexpected files and directories untouched and warns without invalidating an otherwise successful image build.
 - `sublet-builder` stages in `/var/lib/sublet/oci-stage/<app>-<sha>` and cleans up immediately after runtime pull.
 - Stale stage GC must not delete a stage that is actively in use or whose pin directory cannot be read (fail closed on `ReadDir`/`Readlink` errors).
 

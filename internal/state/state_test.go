@@ -18,7 +18,7 @@ import (
 )
 
 func TestConcurrentAppAllocation(t *testing.T) {
-	store, err := Open(t.TempDir())
+	store, err := openTestStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestConcurrentAppAllocation(t *testing.T) {
 
 func TestWithExistingAppDoesNotCreateOrphanDirAndStrayDirsIgnored(t *testing.T) {
 	baseDir := t.TempDir()
-	store, err := Open(baseDir)
+	store, err := openTestStore(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestWithExistingAppDoesNotCreateOrphanDirAndStrayDirsIgnored(t *testing.T) 
 }
 
 func TestTraversalRejected(t *testing.T) {
-	store, err := Open(t.TempDir())
+	store, err := openTestStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestTraversalRejected(t *testing.T) {
 }
 
 func TestPurgingAdmissionFinalizeAndConcurrentLockSafety(t *testing.T) {
-	store, err := Open(t.TempDir())
+	store, err := openTestStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +311,7 @@ func TestPurgingAdmissionFinalizeAndConcurrentLockSafety(t *testing.T) {
 
 func TestMonotonicIDWraparoundAndDecoupledPortProbe(t *testing.T) {
 	baseDir := t.TempDir()
-	store, err := Open(baseDir)
+	store, err := openTestStore(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +356,7 @@ func TestMonotonicIDWraparoundAndDecoupledPortProbe(t *testing.T) {
 	}
 
 	// Verify wraparound from MaxAppID back to 1 (skipping active ID=2).
-	if err := store.saveAllocStateLocked(allocState{NextID: MaxAppID, NextPort: MaxAppPort - 1, UIDGen: 5}); err != nil {
+	if err := store.saveAllocStateLocked(allocState{NextID: MaxAppID, NextPort: MaxAppPort - 1, UIDGen: 5, SubUIDStart: 1000000, SubGIDStart: 1000000}); err != nil {
 		t.Fatal(err)
 	}
 	var third, fourth *Meta
@@ -405,7 +405,7 @@ func TestMonotonicIDWraparoundAndDecoupledPortProbe(t *testing.T) {
 
 	// Real loopback bind-probe test: occupy a real loopback port and verify allocator skips it.
 	baseDir2 := t.TempDir()
-	store2, err := Open(baseDir2)
+	store2, err := openTestStore(baseDir2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -430,11 +430,15 @@ func TestMonotonicIDWraparoundAndDecoupledPortProbe(t *testing.T) {
 func TestMaxAppIDPoolExhaustionAndReclaim(t *testing.T) {
 	atomicfile.SetSkipSyncForTesting(t, true)
 	baseDir := t.TempDir()
-	store, err := Open(baseDir)
+	store, err := openTestStore(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
+
+	if _, err := store.loadAllocStateLocked(); err != nil {
+		t.Fatal(err)
+	}
 
 	// Pre-populate all MaxAppID (1000) app directories with valid meta.toml files directly
 	// to test allocator exhaustion without 1000 sequential port-probe syscalls.
@@ -479,7 +483,7 @@ func TestMaxAppIDPoolExhaustionAndReclaim(t *testing.T) {
 
 func TestSaveMetaSweepsOrphanedTempFiles(t *testing.T) {
 	baseDir := t.TempDir()
-	store, err := Open(baseDir)
+	store, err := openTestStore(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +525,7 @@ func TestSaveMetaSweepsOrphanedTempFiles(t *testing.T) {
 
 func TestUIDMapConsistentUnderConcurrentAllocAndPurge(t *testing.T) {
 	baseDir := t.TempDir()
-	store, err := Open(baseDir)
+	store, err := openTestStore(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -577,7 +581,7 @@ func TestUIDMapConsistentUnderConcurrentAllocAndPurge(t *testing.T) {
 func TestEnsureAppRepairsMissingUIDMapOnRetry(t *testing.T) {
 	baseDir := t.TempDir()
 	uidMapDir := filepath.Join(t.TempDir(), "egress")
-	store, err := Open(baseDir)
+	store, err := openTestStore(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -652,7 +656,7 @@ func TestEnsureAppRepairsMissingUIDMapOnRetry(t *testing.T) {
 func TestRecoverPurgeMidRemoveAllAndLiveClaimPreservation(t *testing.T) {
 	baseDir := t.TempDir()
 	uidMapDir := t.TempDir()
-	store, err := Open(baseDir)
+	store, err := openTestStore(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -783,7 +787,7 @@ func TestRecoverPurgeMidRemoveAllAndLiveClaimPreservation(t *testing.T) {
 
 func TestLoadMetaFailsClosedOnCorruptSlotAndZeroUIDOffset(t *testing.T) {
 	base := t.TempDir()
-	store, err := Open(base)
+	store, err := openTestStore(base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -810,10 +814,19 @@ func TestLoadMetaFailsClosedOnCorruptSlotAndZeroUIDOffset(t *testing.T) {
 	if _, err := store.LoadMeta("badmeta"); err == nil || !strings.Contains(err.Error(), "invalid uid_offset") {
 		t.Fatalf("expected LoadMeta to fail closed on uid_offset=0, got: %v", err)
 	}
+	for _, field := range []string{"", `status = ""`, `status = "unknown"`} {
+		raw := "app = 'badmeta'\nuid_offset = 1\nactive_slot = 'blue'\n" + field
+		if err := os.WriteFile(metaPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.LoadMeta("badmeta"); err == nil || !strings.Contains(err.Error(), "invalid status") {
+			t.Errorf("LoadMeta with %q: %v", field, err)
+		}
+	}
 }
 
 func TestPurgeAppRefusesWhileRouteExists(t *testing.T) {
-	store, err := Open(t.TempDir())
+	store, err := openTestStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

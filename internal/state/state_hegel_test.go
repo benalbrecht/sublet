@@ -487,7 +487,7 @@ func (m *storeStateMachine) checkAppInvariants(tc hegel.TestCase, listed []*Meta
 		if meta.ID != model.id || meta.UIDOffset != model.uidOffset ||
 			meta.PortA != model.portA || meta.PortB != model.portB ||
 			meta.ActiveSlot != model.slot || meta.ActiveImage != model.image ||
-			(meta.EffectiveStatus() == StatusPurging) != model.purging {
+			(meta.Status == StatusPurging) != model.purging {
 			tc.Errorf("meta mismatch for %q: got %+v, want %+v", meta.App, meta, model)
 		}
 		if !maps.Equal(meta.ActiveSecrets, model.secrets) {
@@ -598,9 +598,9 @@ func TestHegelStoreStateMachine(t *testing.T) {
 	atomicfile.SetSkipSyncForTesting(t, true)
 	hegel.Test(t, func(ht *hegel.T) {
 		baseDir := t.TempDir()
-		store, err := Open(baseDir)
+		store, err := openTestStore(baseDir)
 		if err != nil {
-			ht.Fatalf("Open(%q) failed: %v", baseDir, err)
+			ht.Fatalf("openTestStore(%q) failed: %v", baseDir, err)
 		}
 		store.PortAvailable = func(int) bool { return true }
 		defer func() { _ = store.Close() }()

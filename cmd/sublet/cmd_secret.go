@@ -35,7 +35,7 @@ func (cmd *secretSetCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		return err
 	}
-	store, err := state.Open(cmd.Dir)
+	store, err := c.openStore(cmd.Dir)
 	if err != nil {
 		return err
 	}
@@ -56,7 +56,7 @@ type secretUnsetCmd struct {
 }
 
 func (cmd *secretUnsetCmd) Execute(_ context.Context, c *cli) error {
-	store, err := state.Open(cmd.Dir)
+	store, err := c.openStore(cmd.Dir)
 	if err != nil {
 		return err
 	}
@@ -85,7 +85,7 @@ type secretLsCmd struct {
 }
 
 func (cmd *secretLsCmd) Execute(_ context.Context, c *cli) error {
-	store, err := state.Open(cmd.Dir)
+	store, err := c.openStore(cmd.Dir)
 	if err != nil {
 		return err
 	}
@@ -126,7 +126,7 @@ func (cmd *secretImportCmd) Execute(ctx context.Context, c *cli) error {
 		fmt.Fprintln(c.stdout, "No secrets found on stdin.")
 		return nil
 	}
-	store, err := state.Open(cmd.Dir)
+	store, err := c.openStore(cmd.Dir)
 	if err != nil {
 		return err
 	}

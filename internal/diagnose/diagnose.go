@@ -207,7 +207,7 @@ func computeOverallOK(rep *Report) bool {
 func (d *Diagnoser) checkState(meta *state.Meta) StateHop {
 	sh := StateHop{
 		ID:            meta.ID,
-		DesiredStatus: meta.EffectiveStatus(),
+		DesiredStatus: meta.Status,
 		ActiveSlot:    meta.ActiveSlot,
 		ActivePort:    meta.ActivePort(),
 		UIDOffset:     meta.UIDOffset,
@@ -215,27 +215,12 @@ func (d *Diagnoser) checkState(meta *state.Meta) StateHop {
 		Maintenance:   meta.Maintenance,
 		SubIDOK:       true,
 	}
-	recU, recG, recorded, err := d.Store.AllocSubIDStarts()
-	if err != nil {
+	if err := d.Store.VerifySubIDStarts(); err != nil {
 		sh.SubIDOK = false
-		sh.SubIDMessage = fmt.Sprintf("read .alloc.state: %v", err)
+		sh.SubIDMessage = err.Error()
 		return sh
 	}
-	if !recorded || d.Store.SubIDProvider == nil {
-		sh.SubIDMessage = "subuid offset check deferred (not yet recorded)"
-		return sh
-	}
-	liveU, liveG, ok := d.Store.SubIDProvider()
-	if !ok {
-		sh.SubIDMessage = "host /etc/subuid unavailable for comparison"
-		return sh
-	}
-	if recU != liveU || recG != liveG {
-		sh.SubIDOK = false
-		sh.SubIDMessage = fmt.Sprintf("/etc/subuid or /etc/subgid start drifted (recorded %d:%d, live %d:%d)", recU, recG, liveU, liveG)
-		return sh
-	}
-	sh.SubIDMessage = fmt.Sprintf("subuid/subgid starts match (%d:%d)", recU, recG)
+	sh.SubIDMessage = "subuid/subgid starts match"
 	return sh
 }
 
@@ -267,7 +252,7 @@ func (d *Diagnoser) checkUnits(ctx context.Context, sd backend.SystemdTarget, me
 	unitNames := slices.Sorted(maps.Keys(roles))
 	props := d.querySystemdUnits(ctx, sd, unitNames)
 
-	desiredRunning := meta.EffectiveStatus() == state.StatusRunning || meta.EffectiveStatus() == state.StatusMaintenance
+	desiredRunning := meta.Status == state.StatusRunning || meta.Status == state.StatusMaintenance
 	out := make([]UnitHop, 0, len(unitNames))
 	for _, unit := range unitNames {
 		role := roles[unit]
@@ -501,13 +486,8 @@ func (d *Diagnoser) resolveExpectedVolumeOwner(
 }
 
 func (d *Diagnoser) lookupSubIDStarts() (uidStart, gidStart int, ok bool) {
-	if u, g, recorded, err := d.Store.AllocSubIDStarts(); err == nil && recorded {
-		return u, g, true
-	}
-	if d.Store.SubIDProvider != nil {
-		return d.Store.SubIDProvider()
-	}
-	return 0, 0, false
+	u, g, err := d.Store.AllocSubIDStarts()
+	return u, g, err == nil
 }
 
 func (d *Diagnoser) latestReleaseImageUser(app string) (uid, gid int) {
@@ -519,9 +499,9 @@ func (d *Diagnoser) latestReleaseImageUser(app string) (uid, gid int) {
 }
 
 func (d *Diagnoser) checkLoopback(ctx context.Context, meta *state.Meta, m *manifest.Manifest) LoopbackHop {
-	switch meta.EffectiveStatus() {
+	switch meta.Status {
 	case state.StatusStopped, state.StatusUndeployed, state.StatusFailed, state.StatusPurging:
-		return LoopbackHop{OK: true, Message: fmt.Sprintf("app status is %s (loopback probe skipped)", meta.EffectiveStatus())}
+		return LoopbackHop{OK: true, Message: fmt.Sprintf("app status is %s (loopback probe skipped)", meta.Status)}
 	case state.StatusRunning, state.StatusMaintenance:
 	}
 	healthPath := "/"
@@ -557,18 +537,18 @@ func (d *Diagnoser) checkLoopback(ctx context.Context, meta *state.Meta, m *mani
 }
 
 func (d *Diagnoser) checkTraefik(ctx context.Context, meta *state.Meta) TraefikHop {
-	switch meta.EffectiveStatus() {
+	switch meta.Status {
 	case state.StatusStopped, state.StatusUndeployed, state.StatusFailed, state.StatusPurging:
 		if d.Traefik != nil {
 			if raw, err := d.Traefik.ReadRaw(meta.App); err == nil && len(raw) > 0 {
 				return TraefikHop{
 					RoutePresent: true,
 					OK:           false,
-					Message:      fmt.Sprintf("app status is %s but Traefik route file still exists", meta.EffectiveStatus()),
+					Message:      fmt.Sprintf("app status is %s but Traefik route file still exists", meta.Status),
 				}
 			}
 		}
-		return TraefikHop{OK: true, Message: fmt.Sprintf("app status is %s (no active route expected)", meta.EffectiveStatus())}
+		return TraefikHop{OK: true, Message: fmt.Sprintf("app status is %s (no active route expected)", meta.Status)}
 	case state.StatusRunning, state.StatusMaintenance:
 	}
 	th := TraefikHop{OK: true}
@@ -683,7 +663,7 @@ func (d *Diagnoser) checkEgress(ctx context.Context, sd backend.SystemdTarget, m
 		sidecarSvc := quadlet.EgressServiceName(meta.App)
 		uProps := d.querySystemdUnits(ctx, sd, []string{sidecarSvc})
 		eh.SidecarState = cmp.Or(uProps[sidecarSvc].active, "unknown")
-		if (meta.EffectiveStatus() == state.StatusRunning || meta.EffectiveStatus() == state.StatusMaintenance) && eh.SidecarState != "active" {
+		if (meta.Status == state.StatusRunning || meta.Status == state.StatusMaintenance) && eh.SidecarState != "active" {
 			eh.OK = false
 		}
 	}

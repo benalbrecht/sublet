@@ -974,8 +974,8 @@ healthcheck = "/healthz"
 	if err != nil {
 		t.Fatalf("expected app to remain in store as StatusPurging after aborted purge: %v", err)
 	}
-	if meta.EffectiveStatus() != state.StatusPurging {
-		t.Fatalf("expected StatusPurging, got %s", meta.EffectiveStatus())
+	if meta.Status != state.StatusPurging {
+		t.Fatalf("expected StatusPurging, got %s", meta.Status)
 	}
 	if _, err := quadlet.ReadTargetUnit(eng.Backend.Systemd(), "app_other_web-blue.container"); err != nil {
 		t.Fatalf("expected unit file preserved when stop aborted purge: %v", err)

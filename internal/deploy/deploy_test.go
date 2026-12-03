@@ -23,6 +23,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/state/statetest"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/traefik"
 )
@@ -105,7 +106,7 @@ func newTestEngine(t *testing.T, fr *fakeRunner, rt roundTripFunc) (*Engine, str
 	homeDir := t.TempDir()
 	traefikDir := filepath.Join(baseDir, "traefik", "apps.d")
 
-	store, err := state.Open(baseDir)
+	store, err := statetest.Open(baseDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,7 +416,7 @@ healthcheck = "/health"
 		t.Fatalf("expected v1 unit restored on disk, got err=%v:\n%s", err, webRaw)
 	}
 	meta, _ := eng.Store.LoadMeta("sqliteapp")
-	if meta.ActiveImage != "localhost/sublet-sqliteapp:v1" || meta.EffectiveStatus() != state.StatusRunning {
+	if meta.ActiveImage != "localhost/sublet-sqliteapp:v1" || meta.Status != state.StatusRunning {
 		t.Fatalf("unexpected meta after auto-rollback: %+v", meta)
 	}
 
@@ -442,8 +443,8 @@ healthcheck = "/health"
 		t.Fatal("traefik route should be removed on auto_rollback=false")
 	}
 	meta, _ = eng.Store.LoadMeta("sqliteapp")
-	if meta.EffectiveStatus() != state.StatusFailed {
-		t.Fatalf("expected status=failed after auto_rollback=false, got %q", meta.EffectiveStatus())
+	if meta.Status != state.StatusFailed {
+		t.Fatalf("expected status=failed after auto_rollback=false, got %q", meta.Status)
 	}
 	if err := eng.Start(t.Context(), "sqliteapp"); err == nil || !strings.Contains(err.Error(), "failed state") {
 		t.Fatalf("expected Start to reject failed app with actionable error, got: %v", err)
@@ -455,8 +456,8 @@ healthcheck = "/health"
 		t.Fatalf("expected Stop to reject failed app without corrupting status to stopped, got: %v", err)
 	}
 	meta, _ = eng.Store.LoadMeta("sqliteapp")
-	if meta.EffectiveStatus() != state.StatusFailed {
-		t.Fatalf("Stop on failed app mutated status to %q", meta.EffectiveStatus())
+	if meta.Status != state.StatusFailed {
+		t.Fatalf("Stop on failed app mutated status to %q", meta.Status)
 	}
 
 	// Recovery via redeploy works cleanly once healthy.
@@ -762,8 +763,8 @@ func TestRecreateStoppedAppHealthcheckFailureLeavesNoDanglingRoute(t *testing.T)
 	if err != nil {
 		t.Fatalf("LoadMeta: %v", err)
 	}
-	if meta.EffectiveStatus() != state.StatusStopped {
-		t.Fatalf("status = %q, want stopped", meta.EffectiveStatus())
+	if meta.Status != state.StatusStopped {
+		t.Fatalf("status = %q, want stopped", meta.Status)
 	}
 }
 
@@ -1618,7 +1619,7 @@ command = ["/app/tick"]
 		t.Fatalf("expected previous route restored (old.example.com), got err=%v:\n%s", err, routeRaw)
 	}
 	meta, err := eng.Store.LoadMeta("recdrain")
-	if err != nil || meta.EffectiveStatus() != state.StatusRunning || meta.ActiveImage != "localhost/sublet-recdrain:v1" {
+	if err != nil || meta.Status != state.StatusRunning || meta.ActiveImage != "localhost/sublet-recdrain:v1" {
 		t.Fatalf("unexpected meta after drain auto-rollback: (%+v, %v)", meta, err)
 	}
 
@@ -1653,7 +1654,7 @@ command = ["/app/tick"]
 		t.Fatalf("expected auto_rollback=false error on drain failure, got: %v", err)
 	}
 	meta, err = eng.Store.LoadMeta("recdrain")
-	if err != nil || meta.EffectiveStatus() != state.StatusFailed {
+	if err != nil || meta.Status != state.StatusFailed {
 		t.Fatalf("expected status=failed after auto_rollback=false drain failure, got (%+v, %v)", meta, err)
 	}
 	if _, err := os.Stat(filepath.Join(traefikDir, "recdrain.yml")); !errors.Is(err, os.ErrNotExist) {

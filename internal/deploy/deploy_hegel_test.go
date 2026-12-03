@@ -22,6 +22,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/state/statetest"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/traefik"
 )
@@ -691,7 +692,7 @@ func TestHegelDeployStateMachine(t *testing.T) {
 		homeDir := t.TempDir()
 		traefikDir := filepath.Join(baseDir, "traefik", "apps.d")
 
-		store, err := state.Open(baseDir)
+		store, err := statetest.Open(baseDir)
 		if err != nil {
 			ht.Fatalf("state.Open: %v", err)
 		}

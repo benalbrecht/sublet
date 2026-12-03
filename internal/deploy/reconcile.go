@@ -67,7 +67,7 @@ func (e *Engine) ReconcilePrestart(ctx context.Context, app string) error {
 			}
 			return metaErr
 		}
-		if tx.Meta().EffectiveStatus() == state.StatusPurging {
+		if tx.Meta().Status == state.StatusPurging {
 			return e.quiescePrestartUnits(ctx, sd, app, false, "")
 		}
 		return e.reconcilePrestartLocked(ctx, sd, tx)
@@ -152,7 +152,7 @@ func inactiveWebSlotUnit(meta *state.Meta) string {
 
 func (e *Engine) reconcilePrestartLocked(ctx context.Context, sd backend.SystemdTarget, tx *state.AppTx) error {
 	meta := tx.Meta()
-	switch meta.EffectiveStatus() {
+	switch meta.Status {
 	case state.StatusUndeployed:
 		return e.quiescePrestartUnits(ctx, sd, meta.App, true, "")
 	case state.StatusStopped, state.StatusFailed:
@@ -182,7 +182,7 @@ func (e *Engine) reconcilePrestartLocked(ctx context.Context, sd backend.Systemd
 		e.stopUnitFilesNoBlock(ctx, sd, obsolete)
 		return e.syncRouteFileIfDrifted(meta.App, plan.routeCfg)
 	default:
-		return fmt.Errorf("app %q has unexpected status %q", meta.App, meta.EffectiveStatus())
+		return fmt.Errorf("app %q has unexpected status %q", meta.App, meta.Status)
 	}
 }
 
@@ -310,7 +310,7 @@ func (e *Engine) appNeedsNetworkLocked(tx *state.AppTx, metaErr error) bool {
 		// Fail closed on corrupt meta.toml (only sweep when absent or committed without network).
 		return !errors.Is(metaErr, os.ErrNotExist)
 	}
-	st := tx.Meta().EffectiveStatus()
+	st := tx.Meta().Status
 	if st == state.StatusUndeployed || st == state.StatusPurging {
 		return false
 	}
@@ -333,7 +333,7 @@ func (e *Engine) stageConvergeUnits(sd backend.SystemdTarget, app string) error 
 	err := e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
 		entered = true
 		meta := tx.Meta()
-		st := meta.EffectiveStatus()
+		st := meta.Status
 		if st == state.StatusStopped || st == state.StatusFailed {
 			if pruneWeb := inactiveWebSlotUnit(meta); pruneWeb != "" {
 				names, lErr := quadlet.ListTargetUnits(sd, app)
@@ -390,7 +390,7 @@ func (e *Engine) convergeOneApp(ctx context.Context, app string) (cleaned bool, 
 
 func (e *Engine) convergeAppLocked(ctx context.Context, sd backend.SystemdTarget, tx *state.AppTx) (bool, error) {
 	meta := tx.Meta()
-	switch meta.EffectiveStatus() {
+	switch meta.Status {
 	case state.StatusUndeployed:
 		return false, e.teardownRuntime(ctx, sd, meta.App, true)
 	case state.StatusStopped, state.StatusFailed:
@@ -398,7 +398,7 @@ func (e *Engine) convergeAppLocked(ctx context.Context, sd backend.SystemdTarget
 	case state.StatusRunning, state.StatusMaintenance:
 		return e.convergeRunningAppLocked(ctx, sd, tx)
 	default:
-		return false, fmt.Errorf("unexpected status %q", meta.EffectiveStatus())
+		return false, fmt.Errorf("unexpected status %q", meta.Status)
 	}
 }
 

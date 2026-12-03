@@ -109,7 +109,9 @@ func (cmd *internalBuildCmd) Execute(ctx context.Context, c *cli) error {
 		return err
 	}
 	if base := filepath.Base(absSrc); build.ValidateSourceStageName(base) == nil {
-		_ = build.PromoteSourceStage(filepath.Dir(absSrc), cmd.App, base)
+		if err := build.PromoteSourceStage(filepath.Dir(absSrc), cmd.App, base); err != nil {
+			fmt.Fprintf(c.stderr, "sublet: warning: source cache not updated: %v\n", err)
+		}
 	}
 	out, err := json.Marshal(res)
 	if err != nil {
@@ -473,7 +475,7 @@ func (cmd *internalPruneCmd) Execute(ctx context.Context, c *cli) error {
 	case "builder":
 		rep, err = prune.Builder(ctx, b, c.runner, cmd.StageRoot, cmd.MaxStageAge)
 	case "runtime":
-		store, openErr := state.Open(cmd.Dir)
+		store, openErr := c.openStore(cmd.Dir)
 		if openErr != nil {
 			return openErr
 		}

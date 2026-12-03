@@ -54,10 +54,12 @@ func PromoteSourceStage(srcRoot, app, stageBase string) error {
 	}
 	defer root.Close()
 
-	if info, err := root.Lstat(app); err == nil && info.Mode()&os.ModeSymlink == 0 {
-		if err := root.RemoveAll(app); err != nil {
-			return fmt.Errorf("replace legacy src dir %q: %w", app, err)
-		}
+	info, err := root.Lstat(app)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("inspect src pin %q: %w", app, err)
+	}
+	if err == nil && info.Mode()&os.ModeSymlink == 0 {
+		return fmt.Errorf("src pin %q is not a symlink; leaving it untouched", app)
 	}
 	tmpLink := ".link-" + app + "-" + strings.ToLower(rand.Text()[:8])
 	if err := root.Symlink(stageBase, tmpLink); err != nil {

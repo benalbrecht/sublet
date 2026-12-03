@@ -249,7 +249,7 @@ func (s *Server) handleStatus(ctx context.Context, _ *sdkmcp.CallToolRequest, _ 
 		out = append(out, appStatus{
 			App:          a.App,
 			ID:           a.ID,
-			Status:       a.EffectiveStatus(),
+			Status:       a.Status,
 			LiveState:    cmp.Or(ls.Active, "unknown"),
 			LiveSubState: ls.Sub,
 			LiveDisplay:  cmp.Or(ls.Display, "unknown"),

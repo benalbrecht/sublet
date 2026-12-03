@@ -180,7 +180,7 @@ func TestRemovePurgeDisagreementCorruptMetaOrphanContainersAndWedgedRM(t *testin
 			t.Fatal("expected purge to fail closed when podman rm -f --ignore fails")
 		}
 		meta, err := eng.Store.LoadMeta("orp")
-		if err != nil || meta.EffectiveStatus() != state.StatusPurging {
+		if err != nil || meta.Status != state.StatusPurging {
 			t.Fatalf("expected app preserved in StatusPurging after wedged rm, got meta=%+v err=%v", meta, err)
 		}
 
@@ -222,7 +222,7 @@ func TestRemovePurgeDisagreementCorruptMetaOrphanContainersAndWedgedRM(t *testin
 		if err := eng.Remove(t.Context(), "midf", true); err == nil {
 			t.Fatal("expected purge to fail when Secrets.PruneUnused fails")
 		}
-		if meta, err := eng.Store.LoadMeta("midf"); err != nil || meta.EffectiveStatus() != state.StatusPurging {
+		if meta, err := eng.Store.LoadMeta("midf"); err != nil || meta.Status != state.StatusPurging {
 			t.Fatalf("expected StatusPurging preserved after secret prune failure, got meta=%+v err=%v", meta, err)
 		}
 
@@ -231,7 +231,7 @@ func TestRemovePurgeDisagreementCorruptMetaOrphanContainersAndWedgedRM(t *testin
 		if err := eng.Remove(t.Context(), "midf", true); err == nil {
 			t.Fatal("expected purge to fail when PurgeVolumeDir fails")
 		}
-		if meta, err := eng.Store.LoadMeta("midf"); err != nil || meta.EffectiveStatus() != state.StatusPurging {
+		if meta, err := eng.Store.LoadMeta("midf"); err != nil || meta.Status != state.StatusPurging {
 			t.Fatalf("expected StatusPurging preserved after volume purge failure, got meta=%+v err=%v", meta, err)
 		}
 
@@ -284,7 +284,7 @@ func TestPlainRemoveAndStopCommitMetaBeforeSideEffects(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if meta.EffectiveStatus() != state.StatusUndeployed || len(meta.ActiveSecrets) != 0 {
+		if meta.Status != state.StatusUndeployed || len(meta.ActiveSecrets) != 0 {
 			t.Fatalf("expected meta committed as undeployed with empty ActiveSecrets before secret rm, got %+v", meta)
 		}
 	})
@@ -314,8 +314,8 @@ func TestPlainRemoveAndStopCommitMetaBeforeSideEffects(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if meta.EffectiveStatus() != state.StatusStopped {
-			t.Fatalf("expected meta committed as stopped before teardown failure, got %q", meta.EffectiveStatus())
+		if meta.Status != state.StatusStopped {
+			t.Fatalf("expected meta committed as stopped before teardown failure, got %q", meta.Status)
 		}
 	})
 }
