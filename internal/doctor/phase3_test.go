@@ -468,3 +468,56 @@ func TestDoctorFirewallConflictsUFWAndNFTables(t *testing.T) {
 		}
 	})
 }
+
+func TestProbeLingerWaitsForStarting(t *testing.T) {
+	newStartingDoctor := func(waitRes backend.Result, waitErr error) *Doctor {
+		d := healthyDoctor()
+		d.initDefaults()
+		d.CurrentUID = func() int { return 1001 }
+		d.StartingWaitTimeout = 50 * time.Millisecond
+		origStat := d.Stat
+		d.Stat = func(p string) (fs.FileInfo, error) {
+			if p == "/run/user/1001/bus" {
+				return fakeFileInfo{name: "bus", mode: os.ModeSocket | 0o600}, nil
+			}
+			return origStat(p)
+		}
+		d.Runner = &fakeDoctorRunner{
+			results: map[string]backend.Result{
+				"systemctl is-active user@1001.service":             {Stdout: "active\n"},
+				"systemctl --user is-system-running":                {Stdout: "starting\n"},
+				"systemctl --user is-system-running --wait":         waitRes,
+				"systemctl --user list-jobs --no-pager --no-legend": {Stdout: "67 sublet-boot-converge.service start running\n"},
+			},
+			errs: map[string]error{
+				"systemctl --user is-system-running":        errors.New("exit status 1"),
+				"systemctl --user is-system-running --wait": waitErr,
+			},
+		}
+		return d
+	}
+
+	t.Run("starting transitions to running via --wait", func(t *testing.T) {
+		d := newStartingDoctor(backend.Result{Stdout: "running\n"}, nil)
+		got := d.probeLingeredSystemdFor(t.Context(), "probe-linger", []string{d.RuntimeUser})
+		if got.Status != StatusOK {
+			t.Fatalf("expected StatusOK after --wait settles to running, got %+v", got)
+		}
+	})
+
+	t.Run("starting transitions to degraded via --wait", func(t *testing.T) {
+		d := newStartingDoctor(backend.Result{Stdout: "degraded\n"}, errors.New("exit status 1"))
+		got := d.probeLingeredSystemdFor(t.Context(), "probe-linger", []string{d.RuntimeUser})
+		if got.Status != StatusOK {
+			t.Fatalf("expected StatusOK after --wait settles to degraded, got %+v", got)
+		}
+	})
+
+	t.Run("starting timeout fails with stuck jobs diagnostic", func(t *testing.T) {
+		d := newStartingDoctor(backend.Result{}, context.DeadlineExceeded)
+		got := d.probeLingeredSystemdFor(t.Context(), "probe-linger", []string{d.RuntimeUser})
+		if got.Status != StatusFail || !strings.Contains(got.Message, `state="starting"`) || !strings.Contains(got.Message, "sublet-boot-converge.service") {
+			t.Fatalf("expected StatusFail with starting state and jobs list, got %+v", got)
+		}
+	})
+}
