@@ -201,7 +201,7 @@ func validateNetworkUnit(app, filename string, u *parsedUnit) error {
 		return err
 	}
 	deps := "sublet-dns-heal.service sublet-reconcile@" + app + ".service"
-	if err := requireExactSpecifier(filename, "net", u, "Unit", "Description", "Sublet network for "+app); err != nil {
+	if _, err := u.singleSpecifierValue(filename, "net", "Unit", "Description"); err != nil {
 		return err
 	}
 	if err := requireExactSpecifier(filename, "net", u, "Unit", "Requires", deps); err != nil {
@@ -225,7 +225,7 @@ func validateCronTimerUnit(app, name string, cron manifest.CronConfig, filename 
 	if err := requireAllowedSectionsAndKeys(filename, "cron-timer", u, allowed); err != nil {
 		return err
 	}
-	if err := requireExactSpecifier(filename, "cron-timer", u, "Unit", "Description", fmt.Sprintf("Sublet cron timer (%s/%s)", app, name)); err != nil {
+	if _, err := u.singleSpecifierValue(filename, "cron-timer", "Unit", "Description"); err != nil {
 		return err
 	}
 	if err := requireExactSpecifier(filename, "cron-timer", u, "Timer", "Unit", fmt.Sprintf("app_%s_cron-%s.service", app, name)); err != nil {
@@ -356,8 +356,7 @@ func validateUnitHashLabel(filename, role, raw string, u *parsedUnit) error {
 func validateContainerUnitSection(opts RenderOptions, filename string, exp expectedUnit, u *parsedUnit) error {
 	app := opts.Manifest.App
 	deps := "sublet-dns-heal.service sublet-reconcile@" + app + ".service"
-	wantDesc := expectedUnitDescription(opts, exp)
-	if err := requireExactSpecifier(filename, exp.role, u, "Unit", "Description", wantDesc); err != nil {
+	if _, err := u.singleSpecifierValue(filename, exp.role, "Unit", "Description"); err != nil {
 		return err
 	}
 	if err := requireExactSpecifier(filename, exp.role, u, "Unit", "Requires", deps); err != nil {
@@ -393,26 +392,6 @@ func validateContainerUnitSection(opts RenderOptions, filename string, exp expec
 		return nil
 	}
 	return requireExactSpecifier(filename, exp.role, u, "Unit", "Wants", strings.Join(wants, " "))
-}
-
-func expectedUnitDescription(opts RenderOptions, exp expectedUnit) string {
-	app := opts.Manifest.App
-	switch exp.role {
-	case "web":
-		return fmt.Sprintf("Sublet web (%s/%s)", app, opts.Slot)
-	case "worker":
-		return fmt.Sprintf("Sublet worker (%s/%s)", app, exp.name)
-	case "cron":
-		return fmt.Sprintf("Sublet cron (%s/%s)", app, exp.name)
-	case "addon":
-		return fmt.Sprintf("Sublet addon (%s/%s)", app, exp.name)
-	case "egress":
-		return fmt.Sprintf("Sublet egress sidecar (%s)", app)
-	case "o11y":
-		return fmt.Sprintf("Sublet o11y sidecar (%s)", app)
-	default:
-		return ""
-	}
 }
 
 func validateContainerNetworks(opts RenderOptions, multi bool, filename, role string, u *parsedUnit) error {
