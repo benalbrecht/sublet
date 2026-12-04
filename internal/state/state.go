@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"syscall"
+	"testing"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -148,6 +149,9 @@ type Store struct {
 	// Traefik's apps.d/<app>.yml (exists=false only when the route file is absent).
 	// When nil, Store reads traefik/apps.d/<app>.yml directly through its *os.Root.
 	RouteDomains func(app string) (domains []string, exists bool, err error)
+	// OnPurgeBarrier is a test-only void callback invoked at named boundaries inside
+	// finalizePurgingAppLocked when testing.Testing() is true.
+	OnPurgeBarrier func(stage string, app string)
 }
 
 // AppTx is a lock-capability handle representing a held per-app exclusive flock.
@@ -793,14 +797,25 @@ func (s *Store) finalizePurgingAppLocked(app string) error {
 	if routeExists {
 		return fmt.Errorf("cannot finalize purge for %q: traefik route is still present", app)
 	}
+	if testing.Testing() && s.OnPurgeBarrier != nil {
+		s.OnPurgeBarrier("before_clear_domains", app)
+	}
 	// Clear .alloc.state domains BEFORE RemoveAll("apps/<app>") so a SIGKILL mid-RemoveAll
 	// can never leave meta.toml deleted with domains still wedged in .alloc.state.
 	gen, err := s.clearDomainsLocked(app)
 	if err != nil {
 		return fmt.Errorf("clear domains before purging %q: %w", app, err)
 	}
+	if testing.Testing() && s.OnPurgeBarrier != nil {
+		s.OnPurgeBarrier("after_clear_domains", app)
+		_ = s.root.Remove(filepath.Join("apps", app, "meta.toml"))
+		s.OnPurgeBarrier("mid_remove_app_after_meta", app)
+	}
 	if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
 		return fmt.Errorf("purge app %q: %w", app, err)
+	}
+	if testing.Testing() && s.OnPurgeBarrier != nil {
+		s.OnPurgeBarrier("after_remove_app", app)
 	}
 	if err := s.writeUIDMapLocked(gen); err != nil {
 		return fmt.Errorf("update uidmap after purging %q: %w", app, err)

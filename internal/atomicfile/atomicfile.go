@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,12 +17,127 @@ import (
 // but syncing the parent directory failed (so durability across power loss is uncertain).
 var ErrDirSync = errors.New("directory fsync failed after rename")
 
+// WriteStage identifies a deterministic publication boundary inside Write.
+type WriteStage string
+
+const (
+	StageBeforeWrite    WriteStage = "before_write"
+	StageAfterTempWrite WriteStage = "after_temp"
+	StageAfterRename    WriteStage = "after_rename"
+)
+
 var (
 	tmpSeq             atomic.Uint64
 	skipSyncForTesting atomic.Bool
 	dirSyncHook        atomic.Pointer[func(dir string) error]
 	beforeWriteHook    atomic.Pointer[func(relPath string) error]
+
+	rootHooksActive atomic.Bool
+	rootHooksMu     sync.RWMutex
+	rootBarriers    = map[string]func(stage WriteStage, relPath, tmpPath string){}
+	rootDirSyncs    = map[string]func(dir string) error{}
 )
+
+func normalizeRootDir(dir string) string {
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Clean(resolved)
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(dir)
+}
+
+func updateRootHooksActiveLocked() {
+	rootHooksActive.Store(len(rootBarriers) > 0 || len(rootDirSyncs) > 0)
+}
+
+// RegisterBarrierForTesting registers a void publication-boundary observer scoped to rootDir.
+// It is a no-op outside `go test` binaries and automatically unregisters via tb.Cleanup.
+func RegisterBarrierForTesting(tb testing.TB, rootDir string, fn func(stage WriteStage, relPath, tmpPath string)) {
+	tb.Helper()
+	if !testing.Testing() {
+		return
+	}
+	key := normalizeRootDir(rootDir)
+	rootHooksMu.Lock()
+	prev, hadPrev := rootBarriers[key]
+	if fn == nil {
+		delete(rootBarriers, key)
+	} else {
+		rootBarriers[key] = fn
+	}
+	updateRootHooksActiveLocked()
+	rootHooksMu.Unlock()
+
+	tb.Cleanup(func() {
+		rootHooksMu.Lock()
+		if hadPrev {
+			rootBarriers[key] = prev
+		} else {
+			delete(rootBarriers, key)
+		}
+		updateRootHooksActiveLocked()
+		rootHooksMu.Unlock()
+	})
+}
+
+// RegisterDirSyncHookForTesting registers a SyncDir fault hook scoped to rootDir.
+// It is a no-op outside `go test` binaries and automatically unregisters via tb.Cleanup.
+func RegisterDirSyncHookForTesting(tb testing.TB, rootDir string, fn func(dir string) error) {
+	tb.Helper()
+	if !testing.Testing() {
+		return
+	}
+	key := normalizeRootDir(rootDir)
+	rootHooksMu.Lock()
+	prev, hadPrev := rootDirSyncs[key]
+	if fn == nil {
+		delete(rootDirSyncs, key)
+	} else {
+		rootDirSyncs[key] = fn
+	}
+	updateRootHooksActiveLocked()
+	rootHooksMu.Unlock()
+
+	tb.Cleanup(func() {
+		rootHooksMu.Lock()
+		if hadPrev {
+			rootDirSyncs[key] = prev
+		} else {
+			delete(rootDirSyncs, key)
+		}
+		updateRootHooksActiveLocked()
+		rootHooksMu.Unlock()
+	})
+}
+
+func fireBarrier(root *os.Root, stage WriteStage, relPath, tmpPath string) {
+	if !testing.Testing() || !rootHooksActive.Load() {
+		return
+	}
+	key := normalizeRootDir(root.Name())
+	rootHooksMu.RLock()
+	fn := rootBarriers[key]
+	rootHooksMu.RUnlock()
+	if fn != nil {
+		fn(stage, relPath, tmpPath)
+	}
+}
+
+func checkRootDirSyncHook(root *os.Root, syncDir string) error {
+	if !testing.Testing() || !rootHooksActive.Load() {
+		return nil
+	}
+	key := normalizeRootDir(root.Name())
+	rootHooksMu.RLock()
+	fn := rootDirSyncs[key]
+	rootHooksMu.RUnlock()
+	if fn != nil {
+		return fn(syncDir)
+	}
+	return nil
+}
 
 // SetBeforeWriteHookForTesting intercepts atomicfile.Write before creating a temp file so
 // tests can deterministically inject pre-rename write failures (e.g. SaveMeta errors).
@@ -67,6 +183,9 @@ func SyncDir(root *os.Root, dir string) error {
 		syncDir = "."
 	}
 	if testing.Testing() {
+		if err := checkRootDirSyncHook(root, syncDir); err != nil {
+			return err
+		}
 		if hook := dirSyncHook.Load(); hook != nil {
 			if err := (*hook)(syncDir); err != nil {
 				return err
@@ -109,6 +228,7 @@ func SetSkipSyncForTesting(tb testing.TB, skip bool) {
 // Temporary files use a dot-prefixed, PID + monotonic-counter name so concurrent
 // callers never collide on O_EXCL and directory watchers ignore in-flight writes.
 func Write(root *os.Root, relPath string, data []byte, mode os.FileMode) error {
+	fireBarrier(root, StageBeforeWrite, relPath, "")
 	if testing.Testing() {
 		if hook := beforeWriteHook.Load(); hook != nil {
 			if err := (*hook)(relPath); err != nil {
@@ -158,10 +278,12 @@ func Write(root *os.Root, relPath string, data []byte, mode os.FileMode) error {
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close temp %q: %w", tmpPath, err)
 	}
+	fireBarrier(root, StageAfterTempWrite, relPath, tmpPath)
 	if err := root.Rename(tmpPath, relPath); err != nil {
 		return fmt.Errorf("rename %q -> %q: %w", tmpPath, relPath, err)
 	}
 	cleanup = false
+	fireBarrier(root, StageAfterRename, relPath, tmpPath)
 	if err := SyncDir(root, dir); err != nil {
 		return fmt.Errorf("%w: %w", ErrDirSync, err)
 	}

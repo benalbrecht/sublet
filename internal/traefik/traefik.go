@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"testing"
 
 	"gopkg.in/yaml.v3"
 
@@ -55,6 +56,9 @@ type RouteConfig struct {
 type Writer struct {
 	dir  string
 	root *os.Root
+	// OnRemoveBarrier is a test-only void callback invoked around route deletion in
+	// RemoveApp when testing.Testing() is true.
+	OnRemoveBarrier func(stage string, app string)
 }
 
 // Open opens (creating if necessary) the Traefik apps.d directory under an *os.Root.
@@ -347,8 +351,14 @@ func (w *Writer) RemoveApp(app string) error {
 	if err := validate.AppName(app); err != nil {
 		return err
 	}
+	if testing.Testing() && w.OnRemoveBarrier != nil {
+		w.OnRemoveBarrier("before_remove_route", app)
+	}
 	if err := w.root.Remove(app + ".yml"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	if testing.Testing() && w.OnRemoveBarrier != nil {
+		w.OnRemoveBarrier("after_remove_route", app)
 	}
 	return atomicfile.RemoveTempsFor(w.root, ".", app+".yml")
 }
