@@ -1,6 +1,8 @@
 package backendtest
 
 import (
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -162,6 +164,76 @@ func (r *Runner) UnitState(unit string) UnitState {
 		return st
 	}
 	return UnitState{Active: "inactive", Sub: "dead"}
+}
+
+// RuntimeSnapshot captures the modeled systemd units, Podman containers (including
+// sublet.unit_hash labels), and networks so subprocess crash tests can preserve runtime
+// state across SIGKILL.
+type RuntimeSnapshot struct {
+	Units      map[string]UnitState      `json:"units"`
+	Containers map[string]ContainerState `json:"containers"`
+	Networks   map[string]bool           `json:"networks"`
+}
+
+// SaveRuntimeSnapshot atomically persists the modeled runtime state to path.
+func (r *Runner) SaveRuntimeSnapshot(path string) error {
+	r.mu.Lock()
+	snap := RuntimeSnapshot{
+		Units:      map[string]UnitState{},
+		Containers: map[string]ContainerState{},
+		Networks:   map[string]bool{},
+	}
+	if r.systemd != nil {
+		snap.Units = maps.Clone(r.systemd.units)
+		for k, v := range r.systemd.containers {
+			snap.Containers[k] = ContainerState{
+				Running: v.Running,
+				Labels:  maps.Clone(v.Labels),
+			}
+		}
+		snap.Networks = maps.Clone(r.systemd.networks)
+	}
+	r.mu.Unlock()
+
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid())
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// LoadRuntimeSnapshot restores modeled runtime state from path (no-op if path is absent).
+func (r *Runner) LoadRuntimeSnapshot(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var snap RuntimeSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.systemd == nil {
+		return nil
+	}
+	if snap.Units != nil {
+		r.systemd.units = snap.Units
+	}
+	if snap.Containers != nil {
+		r.systemd.containers = snap.Containers
+	}
+	if snap.Networks != nil {
+		r.systemd.networks = snap.Networks
+	}
+	return nil
 }
 
 func (r *Runner) handleSystemdOrPodman(cmd backend.Cmd) (backend.Result, bool, error) {
