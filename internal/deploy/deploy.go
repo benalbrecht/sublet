@@ -146,6 +146,7 @@ type deployPlan struct {
 	prevUnits               map[string]string // full on-disk unit snapshot captured before Phase 2 for transactional rollback
 	prevRoute               []byte            // saved before pre-bounce retry write in recreate mode for auto_rollback
 	releaseHookRan          bool              // set once deploy.release starts in recreate mode
+	candidateStarted        bool              // set once blue-green candidate web service start has been attempted
 	candidateStartAt        time.Time         // recorded right before starting candidate unit to scope logs and journalctl
 	candidateOOMBaseline    uint64            // cgroup memory.events oom_kill baseline captured before starting candidate
 	warnStage               string
@@ -620,7 +621,7 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 		reloadStart := time.Now()
 		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
 			ev.DaemonReloadMS = time.Since(reloadStart).Milliseconds()
-			e.rollbackPreStart(ctx, p)
+			e.rollbackStagedUnits(ctx, p)
 			return "daemon_reload", fmt.Errorf("systemd daemon-reload: %w", err)
 		}
 		ev.DaemonReloadMS = time.Since(reloadStart).Milliseconds()
@@ -629,7 +630,7 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 	hasNetwork := p.candidateUnits[quadlet.NetworkUnitFile(p.m.App)] != ""
 	displaced, err := e.ensureAppNetwork(ctx, p.sd, p.m.App, hasNetwork)
 	if err != nil {
-		e.rollbackPreStart(ctx, p)
+		e.rollbackStagedUnits(ctx, p)
 		return "network", err
 	}
 	if p.strat == manifest.StrategyBlueGreen && p.prior == priorRunning && displaced[quadlet.WebServiceName(p.m.App, p.oldSlot)] {
@@ -637,7 +638,7 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 	}
 
 	if stage, err := e.startStageInfraUnits(ctx, p, displaced); err != nil {
-		e.rollbackPreStart(ctx, p)
+		e.rollbackStagedUnits(ctx, p)
 		return stage, err
 	}
 
@@ -739,6 +740,7 @@ func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
 	if len(toStop) > 0 {
 		_, stopErr = e.stopUnitFilesOrdered(ctx, p.sd, toStop, defaultCmdTimeout)
 	}
+	e.restoreDeferredChowns(ctx, p)
 
 	_, syncErr := quadlet.SyncTargetUnits(p.sd, p.m.App, p.prevUnits, nil)
 	reloadErr := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload"))
@@ -815,19 +817,21 @@ func (e *Engine) restartModifiedInfraUnits(ctx context.Context, p *deployPlan, m
 
 func unitsToStopOnRestore(p *deployPlan, added []string) []string {
 	toStop := slices.Clone(added)
-	if p.prior != priorStopped {
-		return toStop
+	if p.candidateStarted {
+		toStop = append(toStop, quadlet.WebUnitFile(p.m.App, p.targetSlot))
 	}
-	for name := range p.stagedUnits {
-		if _, existed := p.prevUnits[name]; !existed {
-			continue
-		}
-		if u, ok := quadlet.ParseUnitFile(name); ok && (u.Role == "web" || u.Role == "egress" || u.Role == "o11y" || u.Role == "addon") {
-			toStop = append(toStop, name)
+	if p.prior == priorStopped {
+		for name := range p.stagedUnits {
+			if _, existed := p.prevUnits[name]; !existed {
+				continue
+			}
+			if u, ok := quadlet.ParseUnitFile(name); ok && (u.Role == "web" || u.Role == "egress" || u.Role == "o11y" || u.Role == "addon") {
+				toStop = append(toStop, name)
+			}
 		}
 	}
 	slices.Sort(toStop)
-	return toStop
+	return slices.Compact(toStop)
 }
 
 func (e *Engine) checkO11yReady() error {
@@ -852,25 +856,15 @@ func detachRollbackCtx(ctx context.Context, extra time.Duration) (context.Contex
 	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
 }
 
-func (e *Engine) rollbackPreStart(ctx context.Context, p *deployPlan) {
+func (e *Engine) rollbackStagedUnits(ctx context.Context, p *deployPlan) {
 	cleanCtx, cancel := detachRollbackCtx(ctx, 0)
 	defer cancel()
-	_ = e.restoreUnitSnapshot(cleanCtx, p)
-}
-
-func (e *Engine) cleanupBlueGreenCandidate(ctx context.Context, p *deployPlan, targetWebFile string) {
-	cleanCtx, cancel := detachRollbackCtx(ctx, 0)
-	defer cancel()
-	if targetWebFile != "" {
-		_, _ = e.stopUnitFilesOrdered(cleanCtx, p.sd, []string{targetWebFile}, defaultCmdTimeout)
-	}
-	e.restoreDeferredChowns(cleanCtx, p)
 	_ = e.restoreUnitSnapshot(cleanCtx, p)
 }
 
 func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
 	if err := e.applyDeferredChowns(ctx, p); err != nil {
-		e.cleanupBlueGreenCandidate(ctx, p, "")
+		e.rollbackStagedUnits(ctx, p)
 		return "volumes", err
 	}
 	if !p.req.SkipReleaseHook && hasReleaseHook(p.m) {
@@ -887,7 +881,7 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 		relStart := time.Now()
 		if err := e.runReleaseHook(ctx, p.m, p.meta, p.req.Image, p.volDir, p.egressSpec != nil); err != nil {
 			ev.ReleaseHookMS = time.Since(relStart).Milliseconds()
-			e.cleanupBlueGreenCandidate(ctx, p, "")
+			e.rollbackStagedUnits(ctx, p)
 			return "release_hook", err
 		}
 		ev.ReleaseHookMS = time.Since(relStart).Milliseconds()
@@ -896,12 +890,12 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 	targetSvc := quadlet.WebServiceName(p.m.App, p.targetSlot)
 	// Always use "restart" so a stale container left running by a prior failed drain
 	// is replaced with the candidate image rather than silently certified as healthy.
-	targetWebFile := quadlet.WebUnitFile(p.m.App, p.targetSlot)
 	p.candidateOOMBaseline = e.captureCgroupOOMBaseline(ctx, p.sd, targetSvc)
 	p.candidateStartAt = time.Now()
+	p.candidateStarted = true
 	if err := e.resetAndStart(ctx, p.sd, "restart", targetSvc); err != nil {
 		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("start %s", targetSvc), err)
-		e.cleanupBlueGreenCandidate(ctx, p, targetWebFile)
+		e.rollbackStagedUnits(ctx, p)
 		return "start", wrapped
 	}
 
@@ -922,7 +916,7 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 			slotNote = "previous slot restarted for rootless-netns-split-brain-recovery"
 		}
 		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("healthcheck failed for %s (%s)", targetSvc, slotNote), err)
-		e.cleanupBlueGreenCandidate(ctx, p, targetWebFile)
+		e.rollbackStagedUnits(ctx, p)
 		return "healthcheck", wrapped
 	}
 	return "", nil
@@ -937,7 +931,7 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 			p.prevRoute = raw
 		}
 		if err := e.Traefik.WriteApp(p.routeCfg); err != nil {
-			e.rollbackPreStart(ctx, p)
+			e.rollbackStagedUnits(ctx, p)
 			return "traefik", fmt.Errorf("write traefik route (retry): %w", err)
 		}
 
@@ -1143,7 +1137,7 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 		} else {
 			_ = e.Traefik.RemoveApp(p.m.App)
 		}
-		_ = e.restoreUnitSnapshot(cleanCtx, p)
+		e.rollbackStagedUnits(cleanCtx, p)
 		_ = tx.PruneReleases()
 		return cause
 	}
@@ -1164,7 +1158,7 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 			if p.strat == manifest.StrategyRecreate && p.prior == priorRunning {
 				return "state", e.handleRecreateFailure(context.WithoutCancel(ctx), tx, p, err)
 			}
-			_ = e.restoreUnitSnapshot(context.WithoutCancel(ctx), p)
+			e.rollbackStagedUnits(ctx, p)
 			return "state", err
 		}
 		stagedID = snap.ID

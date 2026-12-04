@@ -16,11 +16,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/backend/backendtest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/state/statetest"
 	"github.com/benalbrecht/sublet/internal/telemetry"
+	"github.com/benalbrecht/sublet/internal/traefik"
 )
 
 func TestPhase2FailedBlueGreenDrainPreservesUnitStripsInstallProtectsSecretsAndWarns(t *testing.T) {
@@ -1173,5 +1177,96 @@ volumes = ["data:/data"]
 	}
 	if after := countChowns(); after <= beforeChowns {
 		t.Fatalf("expected ChownVolume to re-chown uncommitted volume dir on retry (before=%d, after=%d)", beforeChowns, after)
+	}
+}
+
+func TestPhase2SaveMetaFailureAfterFailedDrainStopsCandidate(t *testing.T) {
+	runner := &statefulRunner{Runner: backendtest.NewRunner()}
+	baseDir := t.TempDir()
+	homeDir := t.TempDir()
+	store, err := statetest.Open(baseDir)
+	if err != nil {
+		t.Fatalf("statetest.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	tw, err := traefik.Open(filepath.Join(baseDir, "traefik", "apps.d"))
+	if err != nil {
+		t.Fatalf("traefik.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = tw.Close() })
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: homeDir, Runner: runner})
+	runner.BindSystemd(b.Systemd())
+	eng := &Engine{
+		Store:        store,
+		Traefik:      tw,
+		Backend:      b,
+		Runner:       runner,
+		Secrets:      secrets.NewManager(b, runner),
+		HTTPClient:   &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) { return httpResp(http.StatusOK), nil })},
+		PollInterval: 2 * time.Millisecond,
+		CutoverDelay: -1,
+	}
+
+	manifestRaw := []byte(`
+app = "drainmeta"
+domains = ["drainmeta.example.com"]
+[deploy]
+strategy = "blue-green"
+[web]
+port = 3000
+healthcheck = "/healthz"
+`)
+
+	// 1. Healthy blue-green deploy v1 -> active slot is blue.
+	res1, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-drainmeta:v1", LocalImage: true})
+	if err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+	if res1.ActiveSlot != state.SlotBlue {
+		t.Fatalf("v1 active slot = %q, want blue", res1.ActiveSlot)
+	}
+
+	// 2. Blue-green deploy v2 with failed drain of blue -> green active, web-blue.container
+	// remains on disk (without [Install]) and web-blue.service remains active as a stray slot.
+	runner.failDrainSlot = state.SlotBlue
+	res2, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-drainmeta:v2", LocalImage: true})
+	runner.failDrainSlot = ""
+	if _, ok := errors.AsType[*PostCommitWarningError](err); !ok {
+		t.Fatalf("deploy v2 expected *PostCommitWarningError, got %v", err)
+	}
+	if res2 == nil || res2.ActiveSlot != state.SlotGreen {
+		t.Fatalf("deploy v2 active slot = %+v, want green", res2)
+	}
+
+	// 3. Blue-green deploy v3 (candidate = blue, which already exists in prevUnits!) fails SaveMeta.
+	// rollbackBeforeCommit MUST stop the restarted candidate web-blue.service instead of leaving
+	// the failed v3 candidate running as a stray active slot.
+	failSaveMeta := true
+	atomicfile.SetBeforeWriteHookForTesting(t, func(relPath string) error {
+		if failSaveMeta && relPath == filepath.Join("apps", "drainmeta", "meta.toml") {
+			failSaveMeta = false
+			return errors.New("injected SaveMeta failure")
+		}
+		return nil
+	})
+
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-drainmeta:v3", LocalImage: true}); err == nil {
+		t.Fatal("deploy v3 expected SaveMeta failure")
+	}
+
+	meta, err := eng.Store.LoadMeta("drainmeta")
+	if err != nil {
+		t.Fatalf("LoadMeta: %v", err)
+	}
+	if meta.ActiveSlot != state.SlotGreen || meta.ActiveImage != "localhost/sublet-drainmeta:v2" {
+		t.Fatalf("meta after rollback = slot:%s image:%s, want green/v2", meta.ActiveSlot, meta.ActiveImage)
+	}
+
+	live := QueryLiveStatus(t.Context(), eng.Backend.Systemd(), runner, []*state.Meta{meta})["drainmeta"]
+	if live.Active != "active" {
+		t.Fatalf("expected active slot green to remain active, got %+v", live)
+	}
+	if live.Drifted {
+		t.Fatalf("expected candidate web-blue to be stopped on SaveMeta rollback (no stray-web drift), got %+v", live)
 	}
 }
