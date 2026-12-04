@@ -207,6 +207,10 @@ func TestHegelQuadletValidatorRejectsMutations(t *testing.T) {
 			"inject_privileged",
 			"inject_podman_args",
 			"inject_mount",
+			"inject_service_exec_start",
+			"inject_container_sysctl",
+			"inject_unit_on_failure",
+			"remove_unit_after",
 			"add_extra_unit",
 			"remove_web_unit",
 			"flip_web_install",
@@ -289,6 +293,14 @@ func TestHegelQuadletValidatorRejectsMutations(t *testing.T) {
 			mutated[target] = restampContainer(appendToSection(mutated[target], "Container", "PodmanArgs=--net=host"))
 		case "inject_mount":
 			mutated[target] = restampContainer(appendToSection(mutated[target], "Container", "Mount=type=bind,src=/etc,dst=/etc"))
+		case "inject_service_exec_start":
+			mutated[target] = restampContainer(appendToSection(mutated[target], "Service", "ExecStart=/bin/false"))
+		case "inject_container_sysctl":
+			mutated[target] = restampContainer(appendToSection(mutated[target], "Container", "Sysctl=net.ipv4.ip_forward=1"))
+		case "inject_unit_on_failure":
+			mutated[target] = restampContainer(appendToSection(mutated[target], "Unit", "OnFailure=evil.service"))
+		case "remove_unit_after":
+			mutated[target] = restampContainer(removeLinesWithPrefix(mutated[target], "After="))
 		case "add_extra_unit":
 			mutated["app_rogue_web-blue.container"] = mutated[webFile]
 		case "remove_web_unit":

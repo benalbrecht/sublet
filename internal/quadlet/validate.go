@@ -155,64 +155,137 @@ func validateParsedUnit(opts RenderOptions, phase RenderPhase, multi bool, filen
 	case "cron-timer":
 		return validateCronTimerUnit(opts.Manifest.App, exp.name, opts.Manifest.Cron[exp.name], filename, u)
 	case "web", "worker", "cron", "addon":
-		if err := validateContainerCommon(opts, multi, filename, exp.role, raw, u); err != nil {
+		if err := validateContainerCommon(opts, phase, multi, filename, exp, raw, u); err != nil {
 			return err
 		}
-		return validateAppContainer(opts, phase, filename, exp, u)
+		return validateAppContainer(opts, phase, multi, filename, exp, u)
 	case "egress", "o11y":
-		if err := validateContainerCommon(opts, multi, filename, exp.role, raw, u); err != nil {
+		if err := validateContainerCommon(opts, phase, multi, filename, exp, raw, u); err != nil {
 			return err
 		}
-		return validateSidecarContainer(opts, filename, exp.role, u)
+		return validateSidecarContainer(opts, filename, exp, u)
 	default:
 		return fmt.Errorf("%s: unknown expected role %q", filename, exp.role)
 	}
 }
 
-func validateNetworkUnit(app, filename string, u *parsedUnit) error {
-	netName, err := u.singleSpecifierValue(filename, "net", "Network", "NetworkName")
-	if err != nil {
-		return err
+func keySet(keys ...string) map[string]struct{} {
+	m := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		m[k] = struct{}{}
 	}
-	if netName != "app_"+app+"_net" {
-		return fmt.Errorf("%s (net): [Network] NetworkName mismatch", filename)
-	}
-	optsVal, err := u.singleSpecifierValue(filename, "net", "Network", "Options")
-	if err != nil {
-		return err
-	}
-	if optsVal != "isolate=strict" {
-		return fmt.Errorf("%s (net): [Network] Options must be isolate=strict", filename)
+	return m
+}
+
+func requireAllowedSectionsAndKeys(filename, role string, u *parsedUnit, allowed map[string]map[string]struct{}) error {
+	for _, sec := range slices.Sorted(maps.Keys(u.sections)) {
+		allowedKeys, ok := allowed[sec]
+		if !ok {
+			return fmt.Errorf("%s (%s): unexpected [%s] section", filename, role, sec)
+		}
+		for _, key := range slices.Sorted(maps.Keys(u.sections[sec])) {
+			if _, ok := allowedKeys[key]; !ok {
+				return fmt.Errorf("%s (%s): [%s] unexpected directive %s=", filename, role, sec, key)
+			}
+		}
 	}
 	return nil
 }
 
+func validateNetworkUnit(app, filename string, u *parsedUnit) error {
+	allowed := map[string]map[string]struct{}{
+		"Unit":    keySet("Description", "Requires", "After"),
+		"Network": keySet("NetworkName", "Options"),
+	}
+	if err := requireAllowedSectionsAndKeys(filename, "net", u, allowed); err != nil {
+		return err
+	}
+	deps := "sublet-dns-heal.service sublet-reconcile@" + app + ".service"
+	if err := requireExactSpecifier(filename, "net", u, "Unit", "Description", "Sublet network for "+app); err != nil {
+		return err
+	}
+	if err := requireExactSpecifier(filename, "net", u, "Unit", "Requires", deps); err != nil {
+		return err
+	}
+	if err := requireExactSpecifier(filename, "net", u, "Unit", "After", deps); err != nil {
+		return err
+	}
+	if err := requireExactSpecifier(filename, "net", u, "Network", "NetworkName", "app_"+app+"_net"); err != nil {
+		return err
+	}
+	return requireExactSpecifier(filename, "net", u, "Network", "Options", "isolate=strict")
+}
+
 func validateCronTimerUnit(app, name string, cron manifest.CronConfig, filename string, u *parsedUnit) error {
-	unitVal, err := u.singleSpecifierValue(filename, "cron-timer", "Timer", "Unit")
-	if err != nil {
+	allowed := map[string]map[string]struct{}{
+		"Unit":    keySet("Description"),
+		"Timer":   keySet("OnCalendar", "Persistent", "Unit"),
+		"Install": keySet("WantedBy"),
+	}
+	if err := requireAllowedSectionsAndKeys(filename, "cron-timer", u, allowed); err != nil {
 		return err
 	}
-	if unitVal != fmt.Sprintf("app_%s_cron-%s.service", app, name) {
-		return fmt.Errorf("%s (cron-timer): [Timer] Unit target mismatch", filename)
-	}
-	calVal, err := u.singleSpecifierValue(filename, "cron-timer", "Timer", "OnCalendar")
-	if err != nil {
+	if err := requireExactSpecifier(filename, "cron-timer", u, "Unit", "Description", fmt.Sprintf("Sublet cron timer (%s/%s)", app, name)); err != nil {
 		return err
 	}
-	if calVal != cron.OnCalendar {
-		return fmt.Errorf("%s (cron-timer): [Timer] OnCalendar mismatch", filename)
-	}
-	persVal, err := u.singleSpecifierValue(filename, "cron-timer", "Timer", "Persistent")
-	if err != nil {
+	if err := requireExactSpecifier(filename, "cron-timer", u, "Timer", "Unit", fmt.Sprintf("app_%s_cron-%s.service", app, name)); err != nil {
 		return err
 	}
-	if persVal != "true" {
-		return fmt.Errorf("%s (cron-timer): [Timer] Persistent must be true", filename)
+	if err := requireExactSpecifier(filename, "cron-timer", u, "Timer", "OnCalendar", cron.OnCalendar); err != nil {
+		return err
+	}
+	if err := requireExactSpecifier(filename, "cron-timer", u, "Timer", "Persistent", "true"); err != nil {
+		return err
 	}
 	return requireInstallWantedBy(filename, "cron-timer", u, "timers.target")
 }
 
-func validateContainerCommon(opts RenderOptions, multi bool, filename, role, raw string, u *parsedUnit) error {
+func allowedContainerSchema(phase RenderPhase, role string) map[string]map[string]struct{} {
+	unitKeys := keySet("Description", "Requires", "After")
+	if role == "web" || role == "worker" || role == "cron" {
+		unitKeys["Wants"] = struct{}{}
+	}
+
+	var containerKeys map[string]struct{}
+	if role == "egress" || role == "o11y" {
+		containerKeys = keySet(
+			"Rootfs", "ReadOnly", "NoNewPrivileges", "DropCapability", "AddCapability",
+			"UIDMap", "GIDMap", "Network", "NetworkAlias", "Volume",
+			"LogDriver", "LogOpt", "Entrypoint", "Label",
+		)
+	} else {
+		containerKeys = keySet(
+			"Image", "Pull", "UIDMap", "GIDMap", "Network", "NetworkAlias",
+			"PublishPort", "LogDriver", "LogOpt", "NoNewPrivileges", "Tmpfs",
+			"Environment", "Secret", "Volume", "Entrypoint", "Exec", "Label",
+		)
+	}
+
+	serviceKeys := keySet("ExecStartPre", "ExecStartPost", "UMask", "MemoryMax", "CPUQuota")
+	if role == "cron" {
+		serviceKeys["Type"] = struct{}{}
+	} else {
+		serviceKeys["Restart"] = struct{}{}
+		serviceKeys["RestartSec"] = struct{}{}
+		serviceKeys["SuccessExitStatus"] = struct{}{}
+		if role == "web" {
+			serviceKeys["TimeoutStopSec"] = struct{}{}
+		}
+	}
+
+	allowed := map[string]map[string]struct{}{
+		"Unit":      unitKeys,
+		"Container": containerKeys,
+		"Service":   serviceKeys,
+	}
+	if role != "cron" && (role != "web" || phase != PhaseCandidate) {
+		allowed["Install"] = keySet("WantedBy")
+	}
+	return allowed
+}
+
+func validateContainerCommon(opts RenderOptions, phase RenderPhase, multi bool, filename string, exp expectedUnit, raw string, u *parsedUnit) error {
+	role := exp.role
 	if !u.hasSection("Container") {
 		return fmt.Errorf("%s (%s): missing [Container] section", filename, role)
 	}
@@ -220,6 +293,15 @@ func validateContainerCommon(opts RenderOptions, multi bool, filename, role, raw
 		if len(u.values("Container", key)) > 0 {
 			return fmt.Errorf("%s (%s): [Container] %s= is forbidden", filename, role, key)
 		}
+	}
+	if err := validateUnitHashLabel(filename, role, raw, u); err != nil {
+		return err
+	}
+	if err := requireAllowedSectionsAndKeys(filename, role, u, allowedContainerSchema(phase, role)); err != nil {
+		return err
+	}
+	if err := validateContainerUnitSection(opts, filename, exp, u); err != nil {
+		return err
 	}
 	wantMap := fmt.Sprintf("0:%d:%d", opts.Meta.UIDOffset, backend.UIDSliceSize)
 	if err := requireExactSpecifier(filename, role, u, "Container", "UIDMap", wantMap); err != nil {
@@ -231,10 +313,13 @@ func validateContainerCommon(opts RenderOptions, multi bool, filename, role, raw
 	if err := requireExactSpecifier(filename, role, u, "Container", "NoNewPrivileges", "true"); err != nil {
 		return err
 	}
-	if err := validateUnitHashLabel(filename, role, raw, u); err != nil {
+	if err := validateContainerNetworks(opts, multi, filename, role, u); err != nil {
 		return err
 	}
-	return validateContainerNetworks(opts, multi, filename, role, u)
+	if err := validateContainerAliases(opts, filename, exp, u); err != nil {
+		return err
+	}
+	return validateContainerLogging(opts, filename, exp, u)
 }
 
 func validateUnitHashLabel(filename, role, raw string, u *parsedUnit) error {
@@ -251,7 +336,7 @@ func validateUnitHashLabel(filename, role, raw string, u *parsedUnit) error {
 			}
 			hashVal, ok := strings.CutPrefix(unesc, prefix)
 			if !ok {
-				continue
+				return fmt.Errorf("%s (%s): [%s] unexpected Label= directive", filename, role, sec)
 			}
 			if sec != "Container" {
 				return fmt.Errorf("%s (%s): [%s] Label=%s is only allowed in [Container]", filename, role, sec, UnitHashLabel)
@@ -266,6 +351,68 @@ func validateUnitHashLabel(filename, role, raw string, u *parsedUnit) error {
 		return fmt.Errorf("%s (%s): [Container] Label=%s does not match computed unit hash", filename, role, UnitHashLabel)
 	}
 	return nil
+}
+
+func validateContainerUnitSection(opts RenderOptions, filename string, exp expectedUnit, u *parsedUnit) error {
+	app := opts.Manifest.App
+	deps := "sublet-dns-heal.service sublet-reconcile@" + app + ".service"
+	wantDesc := expectedUnitDescription(opts, exp)
+	if err := requireExactSpecifier(filename, exp.role, u, "Unit", "Description", wantDesc); err != nil {
+		return err
+	}
+	if err := requireExactSpecifier(filename, exp.role, u, "Unit", "Requires", deps); err != nil {
+		return err
+	}
+
+	after := []string{"network-online.target", "sublet-dns-heal.service", "sublet-reconcile@" + app + ".service"}
+	var wants []string
+	if exp.role == "web" || exp.role == "worker" || exp.role == "cron" {
+		if opts.HasEgress() {
+			egSvc := fmt.Sprintf("app_%s_egress.service", app)
+			after = append(after, egSvc)
+			wants = append(wants, egSvc)
+		}
+		if opts.HasO11y() {
+			o11ySvc := fmt.Sprintf("app_%s_o11y.service", app)
+			after = append(after, o11ySvc)
+			wants = append(wants, o11ySvc)
+		}
+		for _, a := range slices.Sorted(maps.Keys(opts.Manifest.Addons)) {
+			svc := fmt.Sprintf("app_%s_addon-%s.service", app, a)
+			after = append(after, svc)
+			wants = append(wants, svc)
+		}
+	}
+	if err := requireExactSpecifier(filename, exp.role, u, "Unit", "After", strings.Join(after, " ")); err != nil {
+		return err
+	}
+	if len(wants) == 0 {
+		if len(u.values("Unit", "Wants")) > 0 {
+			return fmt.Errorf("%s (%s): [Unit] unexpected Wants= directive", filename, exp.role)
+		}
+		return nil
+	}
+	return requireExactSpecifier(filename, exp.role, u, "Unit", "Wants", strings.Join(wants, " "))
+}
+
+func expectedUnitDescription(opts RenderOptions, exp expectedUnit) string {
+	app := opts.Manifest.App
+	switch exp.role {
+	case "web":
+		return fmt.Sprintf("Sublet web (%s/%s)", app, opts.Slot)
+	case "worker":
+		return fmt.Sprintf("Sublet worker (%s/%s)", app, exp.name)
+	case "cron":
+		return fmt.Sprintf("Sublet cron (%s/%s)", app, exp.name)
+	case "addon":
+		return fmt.Sprintf("Sublet addon (%s/%s)", app, exp.name)
+	case "egress":
+		return fmt.Sprintf("Sublet egress sidecar (%s)", app)
+	case "o11y":
+		return fmt.Sprintf("Sublet o11y sidecar (%s)", app)
+	default:
+		return ""
+	}
 }
 
 func validateContainerNetworks(opts RenderOptions, multi bool, filename, role string, u *parsedUnit) error {
@@ -294,7 +441,75 @@ func validateContainerNetworks(opts RenderOptions, multi bool, filename, role st
 	return nil
 }
 
-func validateAppContainer(opts RenderOptions, phase RenderPhase, filename string, exp expectedUnit, u *parsedUnit) error {
+func validateContainerAliases(opts RenderOptions, filename string, exp expectedUnit, u *parsedUnit) error {
+	got, err := u.containerSpecifierValues(filename, exp.role, "NetworkAlias")
+	if err != nil {
+		return err
+	}
+	var want []string
+	switch exp.role {
+	case "web":
+		if opts.HasO11y() && opts.Manifest.Telemetry.MetricsPath != "" {
+			want = []string{"web"}
+		}
+	case "addon":
+		want = []string{exp.name}
+	case "egress":
+		want = opts.EgressSpec.Aliases
+	case "o11y":
+		want = []string{manifest.O11yNetworkAlias}
+	}
+	if !equalMultiset(got, want) {
+		return fmt.Errorf("%s (%s): [Container] NetworkAlias= mismatch", filename, exp.role)
+	}
+	return nil
+}
+
+func validateContainerLogging(opts RenderOptions, filename string, exp expectedUnit, u *parsedUnit) error {
+	if opts.LogDir == "" {
+		if len(u.values("Container", "LogDriver")) > 0 || len(u.values("Container", "LogOpt")) > 0 {
+			return fmt.Errorf("%s (%s): [Container] unexpected LogDriver/LogOpt when LogDir is empty", filename, exp.role)
+		}
+		return nil
+	}
+	if err := requireExactSpecifier(filename, exp.role, u, "Container", "LogDriver", "k8s-file"); err != nil {
+		return err
+	}
+	gotOpts, err := u.containerSpecifierValues(filename, exp.role, "LogOpt")
+	if err != nil {
+		return err
+	}
+	logFile := expectedRoleLogFile(opts, exp)
+	wantOpts := []string{
+		"path=" + filepath.Join(opts.LogDir, logFile),
+		"max-size=" + cmp.Or(opts.LogMaxSize, DefaultLogMaxSize),
+	}
+	if !equalMultiset(gotOpts, wantOpts) {
+		return fmt.Errorf("%s (%s): [Container] LogOpt= mismatch", filename, exp.role)
+	}
+	return nil
+}
+
+func expectedRoleLogFile(opts RenderOptions, exp expectedUnit) string {
+	switch exp.role {
+	case "web":
+		return fmt.Sprintf("web-%s.log", opts.Slot)
+	case "worker":
+		return fmt.Sprintf("worker-%s.log", exp.name)
+	case "cron":
+		return fmt.Sprintf("cron-%s.log", exp.name)
+	case "addon":
+		return fmt.Sprintf("addon-%s.log", exp.name)
+	case "egress":
+		return EgressLogFile
+	case "o11y":
+		return O11yLogFile
+	default:
+		return ""
+	}
+}
+
+func validateAppContainer(opts RenderOptions, phase RenderPhase, multi bool, filename string, exp expectedUnit, u *parsedUnit) error {
 	if len(u.values("Container", "Rootfs")) > 0 {
 		return fmt.Errorf("%s (%s): [Container] Rootfs= is forbidden on app role", filename, exp.role)
 	}
@@ -309,6 +524,12 @@ func validateAppContainer(opts RenderOptions, phase RenderPhase, filename string
 	if err := validateAppPull(filename, exp.role, u, wantPull); err != nil {
 		return err
 	}
+	if err := validateAppTmpfs(filename, exp.role, u); err != nil {
+		return err
+	}
+	if err := validateAppEnvironment(opts, filename, exp, u); err != nil {
+		return err
+	}
 	if err := validateAppSecrets(filename, exp.role, u, wantSecrets); err != nil {
 		return err
 	}
@@ -318,10 +539,13 @@ func validateAppContainer(opts RenderOptions, phase RenderPhase, filename string
 	if err := validateAppPublishPort(opts, filename, exp.role, u); err != nil {
 		return err
 	}
-	if err := validateAppInstallAndService(phase, filename, exp.role, u); err != nil {
+	if err := validateEntrypointAndExec(filename, exp.role, u, ep, cmd); err != nil {
 		return err
 	}
-	return validateEntrypointAndExec(filename, exp.role, u, ep, cmd)
+	if err := validateContainerServiceSection(opts, multi, filename, exp.role, u); err != nil {
+		return err
+	}
+	return validateAppInstall(phase, filename, exp.role, u)
 }
 
 func appRoleSpec(opts RenderOptions, exp expectedUnit) (
@@ -354,6 +578,95 @@ func validateAppPull(filename, role string, u *parsedUnit, pullNever bool) error
 		return fmt.Errorf("%s (%s): [Container] unexpected Pull= directive", filename, role)
 	}
 	return nil
+}
+
+func validateAppTmpfs(filename, role string, u *parsedUnit) error {
+	got, err := u.containerSpecifierValues(filename, role, "Tmpfs")
+	if err != nil {
+		return err
+	}
+	want := []string{"/tmp:rw,noexec,nosuid", "/run:rw,noexec,nosuid"}
+	if !equalMultiset(got, want) {
+		return fmt.Errorf("%s (%s): [Container] Tmpfs= mismatch", filename, role)
+	}
+	return nil
+}
+
+func validateAppEnvironment(opts RenderOptions, filename string, exp expectedUnit, u *parsedUnit) error {
+	rawVals := u.values("Container", "Environment")
+	want := expectedAppEnv(opts, exp)
+	if len(rawVals) != len(want) {
+		return fmt.Errorf("%s (%s): [Container] Environment= count mismatch", filename, exp.role)
+	}
+	seen := make(map[string]struct{}, len(rawVals))
+	for _, raw := range rawVals {
+		if raw == "" {
+			return fmt.Errorf("%s (%s): [Container] Environment= empty-value reset is forbidden", filename, exp.role)
+		}
+		k, v, err := parseSystemdEnvValue(raw)
+		if err != nil {
+			return fmt.Errorf("%s (%s): [Container] Environment= syntax error", filename, exp.role)
+		}
+		if _, dup := seen[k]; dup {
+			return fmt.Errorf("%s (%s): [Container] Environment= duplicate key", filename, exp.role)
+		}
+		wantVal, ok := want[k]
+		if !ok || v != wantVal {
+			return fmt.Errorf("%s (%s): [Container] Environment= entries do not match expected environment", filename, exp.role)
+		}
+		seen[k] = struct{}{}
+	}
+	return nil
+}
+
+func expectedAppEnv(opts RenderOptions, exp expectedUnit) map[string]string {
+	m := opts.Manifest
+	if exp.role == "addon" {
+		return m.Addons[exp.name].Env
+	}
+	env := maps.Clone(m.Env)
+	if env == nil {
+		env = make(map[string]string)
+	}
+	if opts.HasO11y() {
+		if _, ok := env["OTEL_EXPORTER_OTLP_ENDPOINT"]; !ok {
+			env["OTEL_EXPORTER_OTLP_ENDPOINT"] = fmt.Sprintf("http://%s:4318", manifest.O11yNetworkAlias)
+		}
+		if _, ok := env["OTEL_EXPORTER_OTLP_PROTOCOL"]; !ok {
+			env["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf"
+		}
+		if _, ok := env["OTEL_SERVICE_NAME"]; !ok {
+			env["OTEL_SERVICE_NAME"] = m.App
+		}
+	}
+	if exp.role == "web" {
+		if _, inEnv := env["PORT"]; !inEnv {
+			if _, inSec := opts.Meta.ActiveSecrets["PORT"]; !inSec {
+				env["PORT"] = fmt.Sprintf("%d", m.Web.Port)
+			}
+		}
+	}
+	return env
+}
+
+func parseSystemdEnvValue(raw string) (string, string, error) {
+	unesc, err := unescapeSystemdPercent(raw)
+	if err != nil {
+		return "", "", err
+	}
+	entry := unesc
+	if strings.HasPrefix(unesc, `"`) || strings.HasPrefix(unesc, `'`) {
+		tokens, err := tokenizeSystemdExec(unesc)
+		if err != nil || len(tokens) != 1 {
+			return "", "", fmt.Errorf("invalid quoted environment entry")
+		}
+		entry = tokens[0]
+	}
+	k, v, ok := strings.Cut(entry, "=")
+	if !ok || k == "" {
+		return "", "", fmt.Errorf("missing '=' in environment entry")
+	}
+	return k, v, nil
 }
 
 func validateAppSecrets(filename, role string, u *parsedUnit, activeSecrets map[string]string) error {
@@ -412,7 +725,7 @@ func validateAppPublishPort(opts RenderOptions, filename, role string, u *parsed
 	return requireExactSpecifier(filename, role, u, "Container", "PublishPort", want)
 }
 
-func validateAppInstallAndService(phase RenderPhase, filename, role string, u *parsedUnit) error {
+func validateAppInstall(phase RenderPhase, filename, role string, u *parsedUnit) error {
 	switch role {
 	case "web":
 		if phase == PhaseCandidate {
@@ -425,9 +738,6 @@ func validateAppInstallAndService(phase RenderPhase, filename, role string, u *p
 	case "worker", "addon":
 		return requireInstallWantedBy(filename, role, u, "default.target")
 	case "cron":
-		if err := requireExactSpecifier(filename, role, u, "Service", "Type", "oneshot"); err != nil {
-			return err
-		}
 		if u.hasSection("Install") {
 			return fmt.Errorf("%s (cron): [Install] must be absent on cron container", filename)
 		}
@@ -435,6 +745,101 @@ func validateAppInstallAndService(phase RenderPhase, filename, role string, u *p
 	default:
 		return nil
 	}
+}
+
+func validateContainerServiceSection(opts RenderOptions, multi bool, filename, role string, u *parsedUnit) error {
+	if !u.hasSection("Service") {
+		return fmt.Errorf("%s (%s): missing [Service] section", filename, role)
+	}
+	wantBridgeHooks := multi || role != "web"
+	if err := validateServiceBridgeHooks(opts.Manifest.App, filename, role, u, wantBridgeHooks); err != nil {
+		return err
+	}
+	if opts.LogDir != "" {
+		if err := requireExactSpecifier(filename, role, u, "Service", "UMask", "0027"); err != nil {
+			return err
+		}
+	} else if len(u.values("Service", "UMask")) > 0 {
+		return fmt.Errorf("%s (%s): [Service] unexpected UMask= when LogDir is empty", filename, role)
+	}
+
+	if role == "cron" {
+		if err := requireExactSpecifier(filename, role, u, "Service", "Type", "oneshot"); err != nil {
+			return err
+		}
+	} else {
+		if err := requireExactSpecifier(filename, role, u, "Service", "Restart", "always"); err != nil {
+			return err
+		}
+		if err := requireExactSpecifier(filename, role, u, "Service", "RestartSec", "1s"); err != nil {
+			return err
+		}
+		if err := requireExactSpecifier(filename, role, u, "Service", "SuccessExitStatus", "143"); err != nil {
+			return err
+		}
+		if role == "web" {
+			wantStop := fmt.Sprintf("%d", max(1, int(opts.Manifest.DrainTimeoutDuration().Seconds())))
+			if err := requireExactSpecifier(filename, role, u, "Service", "TimeoutStopSec", wantStop); err != nil {
+				return err
+			}
+		}
+	}
+
+	wantMem, wantCPU := expectedServiceResources(opts, role)
+	if err := requireOptionalRawDirective(filename, role, u, "Service", "MemoryMax", wantMem); err != nil {
+		return err
+	}
+	return requireOptionalRawDirective(filename, role, u, "Service", "CPUQuota", wantCPU)
+}
+
+func validateServiceBridgeHooks(app, filename, role string, u *parsedUnit, wantHooks bool) error {
+	pre := u.values("Service", "ExecStartPre")
+	post := u.values("Service", "ExecStartPost")
+	if !wantHooks {
+		if len(pre) > 0 || len(post) > 0 {
+			return fmt.Errorf("%s (%s): [Service] unexpected bridge DNS hooks on single-container web", filename, role)
+		}
+		return nil
+	}
+	wantPre := []string{
+		fmt.Sprintf("-/usr/bin/sublet _rejoin-net --phase pre --app %s --exclude %%n", app),
+		"-/usr/bin/sublet _heal-dns",
+	}
+	wantPost := []string{
+		fmt.Sprintf("-/usr/bin/sublet _rejoin-net --phase post --app %s --exclude %%n", app),
+	}
+	if !slices.Equal(pre, wantPre) {
+		return fmt.Errorf("%s (%s): [Service] ExecStartPre= mismatch", filename, role)
+	}
+	if !slices.Equal(post, wantPost) {
+		return fmt.Errorf("%s (%s): [Service] ExecStartPost= mismatch", filename, role)
+	}
+	return nil
+}
+
+func expectedServiceResources(opts RenderOptions, role string) (mem, cpu string) {
+	switch role {
+	case "egress":
+		return "128M", "50%"
+	case "o11y":
+		return "64M", "25%"
+	default:
+		return opts.Manifest.Resources.Memory, opts.Manifest.Resources.CPU
+	}
+}
+
+func requireOptionalRawDirective(filename, role string, u *parsedUnit, sec, key, want string) error {
+	vals := u.values(sec, key)
+	if want == "" {
+		if len(vals) > 0 {
+			return fmt.Errorf("%s (%s): [%s] unexpected %s= directive", filename, role, sec, key)
+		}
+		return nil
+	}
+	if len(vals) != 1 || vals[0] != want {
+		return fmt.Errorf("%s (%s): [%s] %s= mismatch", filename, role, sec, key)
+	}
+	return nil
 }
 
 func validateEntrypointAndExec(filename, role string, u *parsedUnit, ep manifest.Entrypoint, cmd manifest.Command) error {
@@ -472,7 +877,8 @@ func validateEntrypointAndExec(filename, role string, u *parsedUnit, ep manifest
 	return nil
 }
 
-func validateSidecarContainer(opts RenderOptions, filename, role string, u *parsedUnit) error {
+func validateSidecarContainer(opts RenderOptions, filename string, exp expectedUnit, u *parsedUnit) error {
+	role := exp.role
 	if len(u.values("Container", "Image")) > 0 {
 		return fmt.Errorf("%s (%s): [Container] Image= is forbidden on sidecar", filename, role)
 	}
@@ -517,6 +923,9 @@ func validateSidecarContainer(opts RenderOptions, filename, role string, u *pars
 		return err
 	}
 	if err := checkJSONEntrypoint(filename, role, rawEP, wantEP); err != nil {
+		return err
+	}
+	if err := validateContainerServiceSection(opts, true, filename, role, u); err != nil {
 		return err
 	}
 	return requireInstallWantedBy(filename, role, u, "default.target")
