@@ -2,6 +2,8 @@ package quadlet
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -111,6 +113,18 @@ func TestHegelQuadletTopologyAndAutostartInvariants(t *testing.T) {
 		if err != nil {
 			ht.Fatalf("RenderApp(full) failed: %v", err)
 		}
+		if err := ValidateRenderedUnits(fullOpts, PhaseFinal, fullUnits); err != nil {
+			ht.Fatalf("ValidateRenderedUnits(PhaseFinal) failed: %v", err)
+		}
+		candOpts := opts
+		candOpts.OmitWebAutostart = true
+		candUnits, err := RenderCandidate(candOpts)
+		if err != nil {
+			ht.Fatalf("RenderCandidate failed: %v", err)
+		}
+		if err := ValidateRenderedUnits(candOpts, PhaseCandidate, candUnits); err != nil {
+			ht.Fatalf("ValidateRenderedUnits(PhaseCandidate) failed: %v", err)
+		}
 		quadlets, _ := splitUnits(fullUnits)
 		orphanFile := WebUnitFile(app, activeSlot.Other())
 		if hasOrphanSlot {
@@ -120,6 +134,9 @@ func TestHegelQuadletTopologyAndAutostartInvariants(t *testing.T) {
 			orphanCand, err := RenderCandidate(orphanOpts)
 			if err != nil {
 				ht.Fatalf("RenderCandidate(orphan) failed: %v", err)
+			}
+			if err := ValidateRenderedUnits(orphanOpts, PhaseCandidate, orphanCand); err != nil {
+				ht.Fatalf("ValidateRenderedUnits(orphan PhaseCandidate) failed: %v", err)
 			}
 			quadlets[orphanFile] = orphanCand[orphanFile]
 		}
@@ -168,6 +185,128 @@ func TestHegelQuadletTopologyAndAutostartInvariants(t *testing.T) {
 			if string(raw) != wantContent {
 				ht.Fatalf("%s mismatch after EnableAppAutostart:\ngot:\n%s\nwant:\n%s", name, raw, wantContent)
 			}
+		}
+	}, hegel.WithTestCases(40))
+}
+
+func TestHegelQuadletValidatorRejectsMutations(t *testing.T) {
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: "/home/sublet-runtime"})
+
+	hegel.Test(t, func(ht *hegel.T) {
+		app := hegel.Draw(ht, hegel.SampledFrom([]string{"api", "shop", "app-2"}))
+		slot := hegel.Draw(ht, hegel.SampledFrom([]state.Slot{state.SlotBlue, state.SlotGreen}))
+		hasAddon := hegel.Draw(ht, hegel.Booleans())
+		hasWorker := hegel.Draw(ht, hegel.Booleans())
+		hasCron := hegel.Draw(ht, hegel.Booleans())
+		hasEgress := hegel.Draw(ht, hegel.Booleans())
+		isCandidate := hegel.Draw(ht, hegel.Booleans())
+		mutation := hegel.Draw(ht, hegel.SampledFrom([]string{
+			"alter_uidmap",
+			"duplicate_nonewprivileges",
+			"reset_network",
+			"inject_privileged",
+			"inject_podman_args",
+			"inject_mount",
+			"add_extra_unit",
+			"remove_web_unit",
+			"flip_web_install",
+		}))
+
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "app = %q\ndomains = [%q]\n[web]\nport = 3000\n", app, app+".example.com")
+		if hasAddon {
+			sb.WriteString("[addons.pg]\nimage = \"postgres:16\"\n")
+		}
+		if hasWorker {
+			sb.WriteString("[workers.default]\ncommand = \"./worker\"\n")
+		}
+		if hasCron {
+			sb.WriteString("[cron.nightly]\nschedule = \"@daily\"\ncommand = \"./nightly\"\n")
+		}
+		m, err := manifest.Parse([]byte(sb.String()))
+		if err != nil {
+			ht.Fatalf("parse manifest: %v", err)
+		}
+
+		var egSpec *egress.AppSidecarSpec
+		if hasEgress {
+			egSpec = &egress.AppSidecarSpec{
+				Aliases:    []string{"ext.example.com"},
+				SocketDirs: []string{"sni"},
+				Routes:     []egress.SidecarRoute{{Port: 443, SocketRelPath: "sni/sni.sock"}},
+			}
+		}
+
+		meta := &state.Meta{App: app, ID: 1, UIDOffset: 1, PortA: 18002, PortB: 18003, ActiveSlot: slot}
+		opts := RenderOptions{
+			Manifest:         m,
+			Meta:             meta,
+			Backend:          b,
+			Image:            "localhost/sublet-" + app + ":v1",
+			LocalImage:       true,
+			Slot:             slot,
+			HostPort:         meta.ActivePort(),
+			EgressSpec:       egSpec,
+			OmitWebAutostart: isCandidate,
+		}
+
+		phase := PhaseFinal
+		var units map[string]string
+		if isCandidate {
+			phase = PhaseCandidate
+			units, err = RenderCandidate(opts)
+		} else {
+			units, err = RenderApp(opts)
+		}
+		if err != nil {
+			ht.Fatalf("render failed: %v", err)
+		}
+		if err := ValidateRenderedUnits(opts, phase, units); err != nil {
+			ht.Fatalf("unmutated units failed validation: %v", err)
+		}
+
+		// Pick a deterministic .container target from the rendered set.
+		var containers []string
+		for _, name := range slices.Sorted(maps.Keys(units)) {
+			if strings.HasSuffix(name, ".container") {
+				containers = append(containers, name)
+			}
+		}
+		target := hegel.Draw(ht, hegel.SampledFrom(containers))
+		webFile := WebUnitFile(app, slot)
+
+		mutated := maps.Clone(units)
+		switch mutation {
+		case "alter_uidmap":
+			mutated[target] = restampContainer(strings.Replace(mutated[target], "UIDMap=0:1:65536", "UIDMap=0:65537:65536", 1))
+		case "duplicate_nonewprivileges":
+			mutated[target] = restampContainer(appendToSection(mutated[target], "Container", "NoNewPrivileges=true"))
+		case "reset_network":
+			mutated[target] = restampContainer(appendToSection(mutated[target], "Container", "Network="))
+		case "inject_privileged":
+			mutated[target] = restampContainer(appendToSection(mutated[target], "Container", "Privileged=true"))
+		case "inject_podman_args":
+			mutated[target] = restampContainer(appendToSection(mutated[target], "Container", "PodmanArgs=--net=host"))
+		case "inject_mount":
+			mutated[target] = restampContainer(appendToSection(mutated[target], "Container", "Mount=type=bind,src=/etc,dst=/etc"))
+		case "add_extra_unit":
+			mutated["app_rogue_web-blue.container"] = mutated[webFile]
+		case "remove_web_unit":
+			delete(mutated, webFile)
+		case "flip_web_install":
+			if isCandidate {
+				mutated[webFile] += "\n[Install]\nWantedBy=default.target\n"
+			} else {
+				mutated[webFile] = setUnitAutostart(mutated[webFile], false)
+			}
+		}
+
+		err = ValidateRenderedUnits(opts, phase, mutated)
+		if err == nil {
+			ht.Fatalf("mutation %q on %s unexpectedly passed validation", mutation, target)
+		}
+		if strings.Contains(err.Error(), UnitHashLabel) {
+			ht.Fatalf("mutation %q on %s was masked by unit_hash error: %v", mutation, target, err)
 		}
 	}, hegel.WithTestCases(40))
 }

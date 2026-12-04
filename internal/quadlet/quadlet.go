@@ -363,7 +363,10 @@ func ExtractUnitHash(content string) string {
 func stampUnitHash(content string) string {
 	hashLine := "Label=" + UnitHashLabel + "=" + UnitHash(content) + "\n"
 	if before, after, ok := strings.Cut(content, "\n[Service]\n"); ok {
-		return before + "\n" + hashLine + "\n[Service]\n" + after
+		if strings.HasSuffix(before, "\n") {
+			return before + hashLine + "\n[Service]\n" + after
+		}
+		return before + "\n" + hashLine + "[Service]\n" + after
 	}
 	return content + hashLine
 }

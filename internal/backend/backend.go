@@ -181,6 +181,7 @@ type Backend interface {
 	DisplacedAppUnits(ctx context.Context, app string) ([]string, error)
 	NetNSRejoinStatus() NetNSStatus
 	NetworkDirectives(app string, multiContainer bool) []string
+	ValidateNetworkDirectives(app string, multiContainer bool, networks []string) error
 	OneOffRunCmd(spec OneOffRunSpec) Cmd
 	ExecContainerCmd(unitBase string, interactive bool, cmdArgs []string) Cmd
 	ForceRemoveContainerCmd(ctrName string) Cmd

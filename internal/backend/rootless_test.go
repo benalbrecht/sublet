@@ -362,3 +362,44 @@ func TestNetworkExistsFailClosed(t *testing.T) {
 type RunnerFunc func(context.Context, Cmd) (Result, error)
 
 func (f RunnerFunc) Run(ctx context.Context, cmd Cmd) (Result, error) { return f(ctx, cmd) }
+
+func TestRootlessValidateNetworkDirectives(t *testing.T) {
+	b := NewRootless(RootlessConfig{RuntimeUID: 1002, HomeDir: "/home/sublet-runtime"})
+
+	if err := b.ValidateNetworkDirectives("hello", false, []string{"pasta:--no-map-gw"}); err != nil {
+		t.Fatalf("valid single-container rejected: %v", err)
+	}
+	if err := b.ValidateNetworkDirectives("myapp", true, []string{"app_myapp_net.network"}); err != nil {
+		t.Fatalf("valid multi-container rejected: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		app      string
+		multi    bool
+		networks []string
+	}{
+		{name: "invalid_app_name", app: "bad_app", multi: false, networks: []string{"pasta:--no-map-gw"}},
+		{name: "empty_single", app: "hello", multi: false, networks: nil},
+		{name: "empty_multi", app: "myapp", multi: true, networks: []string{}},
+		{name: "blank_value", app: "hello", multi: false, networks: []string{""}},
+		{name: "duplicate_single", app: "hello", multi: false, networks: []string{"pasta:--no-map-gw", "pasta:--no-map-gw"}},
+		{name: "duplicate_multi", app: "myapp", multi: true, networks: []string{"app_myapp_net.network", "app_myapp_net.network"}},
+		{name: "extra_pasta_flag", app: "hello", multi: false, networks: []string{"pasta:--no-map-gw,--dns=1.1.1.1"}},
+		{name: "pasta_without_no_map_gw", app: "hello", multi: false, networks: []string{"pasta"}},
+		{name: "wrong_order_extra", app: "myapp", multi: true, networks: []string{"pasta:--no-map-gw", "app_myapp_net.network"}},
+		{name: "single_with_multi_net", app: "hello", multi: false, networks: []string{"app_hello_net.network"}},
+		{name: "multi_with_pasta", app: "myapp", multi: true, networks: []string{"pasta:--no-map-gw"}},
+		{name: "cross_app_network", app: "myapp", multi: true, networks: []string{"app_other_net.network"}},
+		{name: "host_network", app: "hello", multi: false, networks: []string{"host"}},
+		{name: "container_network", app: "hello", multi: false, networks: []string{"container:other"}},
+		{name: "ns_network", app: "myapp", multi: true, networks: []string{"ns:/proc/1/ns/net"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := b.ValidateNetworkDirectives(tc.app, tc.multi, tc.networks); err == nil {
+				t.Fatalf("ValidateNetworkDirectives(%q, %v, %v) = nil, want error", tc.app, tc.multi, tc.networks)
+			}
+		})
+	}
+}

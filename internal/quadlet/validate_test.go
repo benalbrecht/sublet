@@ -1,0 +1,621 @@
+package quadlet
+
+import (
+	"maps"
+	"strings"
+	"testing"
+
+	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/egress"
+	"github.com/benalbrecht/sublet/internal/manifest"
+	"github.com/benalbrecht/sublet/internal/state"
+)
+
+func fullTestRenderOptions(t *testing.T, omitWebAutostart bool) RenderOptions {
+	t.Helper()
+	rawManifest := `
+app = "demo"
+domains = ["demo.example.com"]
+
+[env]
+APP_SECRET_ENV = "super-sensitive-env-value-999"
+
+[resources]
+memory = "50%"
+cpu = "200%"
+
+[telemetry]
+metrics_path = "/metrics"
+metrics_interval = "15s"
+
+[web]
+port = 8080
+entrypoint = ["/bin/app", "--fmt=%s"]
+command = ["serve", "a b", "\"q\"", "\\path", "", "--pct=100%"]
+volumes = ["data:/data"]
+
+[addons.pg]
+image = "postgres:16"
+command = ["postgres", "-c", "max_connections=50"]
+volumes = ["pgdata:/var/lib/postgresql/data"]
+
+[workers.jobs]
+command = ["worker", "--concurrency=4"]
+volumes = ["data:/data"]
+
+[cron.nightly]
+schedule = "0 3 * * *"
+command = ["cleanup", "--dry-run=false"]
+`
+	m, err := manifest.Parse([]byte(rawManifest))
+	if err != nil {
+		t.Fatalf("parse manifest: %v", err)
+	}
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: "/home/sublet-runtime"})
+	meta := &state.Meta{
+		App:        "demo",
+		ID:         2,
+		UIDOffset:  65537,
+		PortA:      18002,
+		PortB:      18003,
+		ActiveSlot: state.SlotBlue,
+		ActiveSecrets: map[string]string{
+			"DB_PASS": "sublet_demo_DB_PASS_v3_deadbeef",
+			"API_KEY": "sublet_demo_API_KEY_v1_cafebabe",
+		},
+	}
+	return RenderOptions{
+		Manifest:   m,
+		Meta:       meta,
+		Backend:    b,
+		Image:      "localhost/sublet-demo:v1",
+		LocalImage: true,
+		Slot:       state.SlotBlue,
+		HostPort:   18002,
+		VolumeDir:  "/var/lib/sublet/apps/demo/volumes",
+		EgressSpec: &egress.AppSidecarSpec{
+			Aliases:    []string{"ext.example.com"},
+			SocketDirs: []string{"sni"},
+			Routes: []egress.SidecarRoute{
+				{Port: 443, SocketRelPath: "sni/sni.sock"},
+			},
+		},
+		OmitWebAutostart: omitWebAutostart,
+	}
+}
+
+// restampContainer re-stamps Label=sublet.unit_hash=<UnitHash(content)> on a mutated
+// .container unit so invalid-output fixtures test the intended semantic invariant rather
+// than failing on a stale unit hash.
+func restampContainer(content string) string {
+	var kept []string
+	prefix := "Label=" + UnitHashLabel + "="
+	for line := range strings.SplitSeq(content, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	stripped := strings.Join(kept, "\n")
+	return stampUnitHash(stripped)
+}
+
+func appendToSection(content, sectionHeader, line string) string {
+	needle := "[" + sectionHeader + "]\n"
+	before, after, ok := strings.Cut(content, needle)
+	if !ok {
+		return content + "\n" + needle + line + "\n"
+	}
+	return before + needle + line + "\n" + after
+}
+
+func removeLinesWithPrefix(content, prefix string) string {
+	var out []string
+	for line := range strings.SplitSeq(content, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
+func TestValidateRenderedUnitsValidFixtures(t *testing.T) {
+	t.Run("final_full_topology_with_percent_and_escapes", func(t *testing.T) {
+		opts := fullTestRenderOptions(t, false)
+		units, err := RenderApp(opts)
+		if err != nil {
+			t.Fatalf("RenderApp: %v", err)
+		}
+		if err := ValidateRenderedUnits(opts, PhaseFinal, units); err != nil {
+			t.Fatalf("ValidateRenderedUnits(PhaseFinal) failed: %v", err)
+		}
+	})
+
+	t.Run("candidate_topology", func(t *testing.T) {
+		opts := fullTestRenderOptions(t, true)
+		units, err := RenderCandidate(opts)
+		if err != nil {
+			t.Fatalf("RenderCandidate: %v", err)
+		}
+		if err := ValidateRenderedUnits(opts, PhaseCandidate, units); err != nil {
+			t.Fatalf("ValidateRenderedUnits(PhaseCandidate) failed: %v", err)
+		}
+	})
+
+	t.Run("single_container_cleared_entrypoint_no_volumes_no_secrets", func(t *testing.T) {
+		m, err := manifest.Parse([]byte("app = \"solo\"\ndomains = [\"solo.example.com\"]\n[web]\nport = 3000\nentrypoint = \"\"\n"))
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: "/home/sublet-runtime"})
+		opts := RenderOptions{
+			Manifest: m,
+			Meta:     &state.Meta{App: "solo", ID: 1, UIDOffset: 1, PortA: 18002, PortB: 18003, ActiveSlot: state.SlotGreen},
+			Backend:  b,
+			Image:    "ghcr.io/example/solo:v1",
+			Slot:     state.SlotGreen,
+			HostPort: 18003,
+		}
+		units, err := RenderApp(opts)
+		if err != nil {
+			t.Fatalf("RenderApp: %v", err)
+		}
+		if err := ValidateRenderedUnits(opts, PhaseFinal, units); err != nil {
+			t.Fatalf("ValidateRenderedUnits(solo) failed: %v", err)
+		}
+	})
+
+	t.Run("repeated_section_headers_comments_and_line_continuations", func(t *testing.T) {
+		opts := fullTestRenderOptions(t, false)
+		units, err := RenderApp(opts)
+		if err != nil {
+			t.Fatalf("RenderApp: %v", err)
+		}
+		webFile := WebUnitFile("demo", state.SlotBlue)
+		// Split [Container] across two headers, add #/; comments, and split Exec= with a line continuation.
+		web := units[webFile]
+		web = "# top comment\n; semicolon comment\n" + web
+		web = strings.Replace(web, "Exec=serve ", "Exec=serve \\\n  ", 1)
+		web = strings.Replace(web, "\nNoNewPrivileges=true\n", "\n[Container]\n# merged container section\nNoNewPrivileges=true\n", 1)
+		units[webFile] = restampContainer(web)
+		if err := ValidateRenderedUnits(opts, PhaseFinal, units); err != nil {
+			t.Fatalf("expected valid unit with repeated sections/comments/continuation, got: %v", err)
+		}
+	})
+}
+
+func TestValidateRenderedUnitsRejectsContainerMutations(t *testing.T) {
+	baseOpts := fullTestRenderOptions(t, false)
+	baseUnits, err := RenderApp(baseOpts)
+	if err != nil {
+		t.Fatalf("RenderApp: %v", err)
+	}
+
+	webFile := WebUnitFile("demo", state.SlotBlue)
+	workerFile := WorkerUnitFile("demo", "jobs")
+	addonFile := AddonUnitFile("demo", "pg")
+	cronFile := CronUnitFile("demo", "nightly")
+	egressFile := EgressUnitFile("demo")
+	o11yFile := O11yUnitFile("demo")
+
+	cases := []struct {
+		name   string
+		target string
+		mutate func(string) string
+	}{
+		{
+			name:   "wrong_uidmap",
+			target: webFile,
+			mutate: func(s string) string { return strings.Replace(s, "UIDMap=0:65537:65536", "UIDMap=0:1:65536", 1) },
+		},
+		{
+			name:   "wrong_gidmap",
+			target: webFile,
+			mutate: func(s string) string { return strings.Replace(s, "GIDMap=0:65537:65536", "GIDMap=0:1:65536", 1) },
+		},
+		{
+			name:   "duplicate_nonewprivileges",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "NoNewPrivileges=false") },
+		},
+		{
+			name:   "empty_reset_uidmap",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "UIDMap=") },
+		},
+		{
+			name:   "duplicate_identical_volume",
+			target: webFile,
+			mutate: func(s string) string {
+				return appendToSection(s, "Container", "Volume=/var/lib/sublet/apps/demo/volumes/data:/data")
+			},
+		},
+		{
+			name:   "duplicate_identical_secret",
+			target: webFile,
+			mutate: func(s string) string {
+				return appendToSection(s, "Container", "Secret=sublet_demo_DB_PASS_v3_deadbeef,type=env,target=DB_PASS")
+			},
+		},
+		{
+			name:   "duplicate_identical_add_capability_egress",
+			target: egressFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "AddCapability=NET_BIND_SERVICE") },
+		},
+		{
+			name:   "privileged_true",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "Privileged=true") },
+		},
+		{
+			name:   "security_label_disable_yes",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "SecurityLabelDisable=yes") },
+		},
+		{
+			name:   "userns_host",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "UserNS=host") },
+		},
+		{
+			name:   "userns_auto",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "UserNS=auto") },
+		},
+		{
+			name:   "add_capability_on_app",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "AddCapability=NET_BIND_SERVICE") },
+		},
+		{
+			name:   "extra_add_capability_on_egress",
+			target: egressFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "AddCapability=SYS_ADMIN") },
+		},
+		{
+			name:   "add_capability_on_o11y",
+			target: o11yFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "AddCapability=NET_BIND_SERVICE") },
+		},
+		{
+			name:   "missing_readonly_on_egress",
+			target: egressFile,
+			mutate: func(s string) string { return removeLinesWithPrefix(s, "ReadOnly=") },
+		},
+		{
+			name:   "missing_drop_capability_on_o11y",
+			target: o11yFile,
+			mutate: func(s string) string { return removeLinesWithPrefix(s, "DropCapability=") },
+		},
+		{
+			name:   "image_on_sidecar",
+			target: egressFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "Image=alpine:latest") },
+		},
+		{
+			name:   "rootfs_on_app",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "Rootfs=/var/lib/sublet/egress/rootfs") },
+		},
+		{
+			name:   "missing_pull_never_when_local_image",
+			target: webFile,
+			mutate: func(s string) string { return removeLinesWithPrefix(s, "Pull=") },
+		},
+		{
+			name:   "unexpected_pull_on_addon",
+			target: addonFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "Pull=never") },
+		},
+		{
+			name:   "mismatched_secret_multiset",
+			target: webFile,
+			mutate: func(s string) string {
+				return strings.Replace(s, "sublet_demo_DB_PASS_v3_deadbeef", "sublet_demo_DB_PASS_v2_wrong", 1)
+			},
+		},
+		{
+			name:   "secret_on_addon",
+			target: addonFile,
+			mutate: func(s string) string {
+				return appendToSection(s, "Container", "Secret=sublet_demo_DB_PASS_v3_deadbeef,type=env,target=DB_PASS")
+			},
+		},
+		{
+			name:   "missing_network",
+			target: webFile,
+			mutate: func(s string) string { return removeLinesWithPrefix(s, "Network=") },
+		},
+		{
+			name:   "network_host",
+			target: webFile,
+			mutate: func(s string) string { return strings.Replace(s, "Network=app_demo_net.network", "Network=host", 1) },
+		},
+		{
+			name:   "podman_args",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "PodmanArgs=--privileged") },
+		},
+		{
+			name:   "global_args",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "GlobalArgs=--root=/tmp") },
+		},
+		{
+			name:   "mount_directive",
+			target: webFile,
+			mutate: func(s string) string {
+				return appendToSection(s, "Container", "Mount=type=bind,src=/etc,dst=/host-etc")
+			},
+		},
+		{
+			name:   "volume_outside_volume_dir",
+			target: webFile,
+			mutate: func(s string) string {
+				return strings.Replace(s, "/var/lib/sublet/apps/demo/volumes/data:/data", "/etc/passwd:/data", 1)
+			},
+		},
+		{
+			name:   "unexpected_sidecar_mount_host",
+			target: egressFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "Volume=/etc:/etc:ro") },
+		},
+		{
+			name:   "unexpected_sidecar_mount_container_side",
+			target: o11yFile,
+			mutate: func(s string) string { return strings.Replace(s, ":/sublet:ro", ":/sublet:rw", 1) },
+		},
+		{
+			name:   "egress_entrypoint_mismatch",
+			target: egressFile,
+			mutate: func(s string) string { return strings.Replace(s, "_egress-sidecar", "_other-cmd", 1) },
+		},
+		{
+			name:   "o11y_entrypoint_mismatch",
+			target: o11yFile,
+			mutate: func(s string) string { return strings.Replace(s, "/metrics", "/wrong", 1) },
+		},
+		{
+			name:   "non_loopback_publish_port",
+			target: webFile,
+			mutate: func(s string) string { return strings.Replace(s, "127.0.0.1:18002:8080", "0.0.0.0:18002:8080", 1) },
+		},
+		{
+			name:   "publish_port_on_worker",
+			target: workerFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "PublishPort=127.0.0.1:19999:8080") },
+		},
+		{
+			name:   "publish_port_on_addon",
+			target: addonFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "PublishPort=127.0.0.1:15432:5432") },
+		},
+		{
+			name:   "publish_port_on_sidecar",
+			target: egressFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "PublishPort=127.0.0.1:19443:443") },
+		},
+		{
+			name:   "blank_entrypoint",
+			target: webFile,
+			mutate: func(s string) string {
+				return appendToSection(removeLinesWithPrefix(s, "Entrypoint="), "Container", "Entrypoint=")
+			},
+		},
+		{
+			name:   "unexpected_entrypoint_when_unset",
+			target: workerFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", `Entrypoint=["/bin/sh"]`) },
+		},
+		{
+			name:   "unescaped_percent_in_exec",
+			target: webFile,
+			mutate: func(s string) string { return strings.Replace(s, "--pct=100%%", "--pct=100%n", 1) },
+		},
+		{
+			name:   "web_command_mismatch",
+			target: webFile,
+			mutate: func(s string) string { return strings.Replace(s, "Exec=serve ", "Exec=hack ", 1) },
+		},
+		{
+			name:   "addon_command_mismatch",
+			target: addonFile,
+			mutate: func(s string) string { return strings.Replace(s, "max_connections=50", "max_connections=99", 1) },
+		},
+		{
+			name:   "cron_missing_oneshot",
+			target: cronFile,
+			mutate: func(s string) string { return strings.Replace(s, "Type=oneshot", "Type=simple", 1) },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			units := maps.Clone(baseUnits)
+			units[tc.target] = restampContainer(tc.mutate(units[tc.target]))
+			err := ValidateRenderedUnits(baseOpts, PhaseFinal, units)
+			if err == nil {
+				t.Fatalf("expected validation failure for %s, got nil", tc.name)
+			}
+			if strings.Contains(err.Error(), UnitHashLabel) {
+				t.Fatalf("mutation %s was masked by unit_hash error: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestValidateRenderedUnitsRejectsPhaseTopologyTimerNetworkHashAndParserErrors(t *testing.T) {
+	finalOpts := fullTestRenderOptions(t, false)
+	finalUnits, err := RenderApp(finalOpts)
+	if err != nil {
+		t.Fatalf("RenderApp: %v", err)
+	}
+	candOpts := fullTestRenderOptions(t, true)
+	candUnits, err := RenderCandidate(candOpts)
+	if err != nil {
+		t.Fatalf("RenderCandidate: %v", err)
+	}
+
+	t.Run("phase_omit_web_autostart_mismatch", func(t *testing.T) {
+		if err := ValidateRenderedUnits(finalOpts, PhaseCandidate, candUnits); err == nil {
+			t.Fatal("expected error when PhaseCandidate has OmitWebAutostart=false")
+		}
+		if err := ValidateRenderedUnits(candOpts, PhaseFinal, finalUnits); err == nil {
+			t.Fatal("expected error when PhaseFinal has OmitWebAutostart=true")
+		}
+		if err := ValidateRenderedUnits(finalOpts, RenderPhase(0), finalUnits); err == nil {
+			t.Fatal("expected error for invalid RenderPhase(0)")
+		}
+	})
+
+	t.Run("invalid_host_port_and_relative_volume_dir", func(t *testing.T) {
+		badPort := finalOpts
+		badPort.HostPort = 0
+		if err := ValidateRenderedUnits(badPort, PhaseFinal, finalUnits); err == nil {
+			t.Fatal("expected error for HostPort=0")
+		}
+		badVol := finalOpts
+		badVol.VolumeDir = "relative/volumes"
+		if err := ValidateRenderedUnits(badVol, PhaseFinal, finalUnits); err == nil {
+			t.Fatal("expected error for relative VolumeDir")
+		}
+	})
+
+	t.Run("worker_present_in_candidate_phase", func(t *testing.T) {
+		units := maps.Clone(candUnits)
+		wk := WorkerUnitFile("demo", "jobs")
+		units[wk] = finalUnits[wk]
+		if err := ValidateRenderedUnits(candOpts, PhaseCandidate, units); err == nil {
+			t.Fatal("expected error for worker unit in candidate phase")
+		}
+	})
+
+	t.Run("unexpected_extra_and_missing_unit", func(t *testing.T) {
+		extra := maps.Clone(finalUnits)
+		extra["app_other_web-blue.container"] = finalUnits[WebUnitFile("demo", state.SlotBlue)]
+		if err := ValidateRenderedUnits(finalOpts, PhaseFinal, extra); err == nil {
+			t.Fatal("expected error for unexpected cross-app unit")
+		}
+		missing := maps.Clone(finalUnits)
+		delete(missing, AddonUnitFile("demo", "pg"))
+		if err := ValidateRenderedUnits(finalOpts, PhaseFinal, missing); err == nil {
+			t.Fatal("expected error for missing addon unit")
+		}
+	})
+
+	t.Run("install_section_phase_and_role_rules", func(t *testing.T) {
+		webFile := WebUnitFile("demo", state.SlotBlue)
+		// Candidate web with [Install]
+		cUnits := maps.Clone(candUnits)
+		cUnits[webFile] += "\n[Install]\nWantedBy=default.target\n"
+		if err := ValidateRenderedUnits(candOpts, PhaseCandidate, cUnits); err == nil {
+			t.Fatal("expected error for candidate web with [Install]")
+		}
+		// Final web missing [Install]
+		fUnits := maps.Clone(finalUnits)
+		fUnits[webFile] = setUnitAutostart(fUnits[webFile], false)
+		if err := ValidateRenderedUnits(finalOpts, PhaseFinal, fUnits); err == nil {
+			t.Fatal("expected error for final web missing [Install]")
+		}
+		// Cron container with [Install]
+		cronUnits := maps.Clone(finalUnits)
+		cronFile := CronUnitFile("demo", "nightly")
+		cronUnits[cronFile] += "\n[Install]\nWantedBy=default.target\n"
+		if err := ValidateRenderedUnits(finalOpts, PhaseFinal, cronUnits); err == nil {
+			t.Fatal("expected error for cron container with [Install]")
+		}
+	})
+
+	t.Run("network_unit_invariants", func(t *testing.T) {
+		netFile := NetworkUnitFile("demo")
+		u := maps.Clone(finalUnits)
+		u[netFile] = removeLinesWithPrefix(u[netFile], "Options=")
+		if err := ValidateRenderedUnits(finalOpts, PhaseFinal, u); err == nil {
+			t.Fatal("expected error for .network missing isolate=strict")
+		}
+	})
+
+	t.Run("cron_timer_invariants", func(t *testing.T) {
+		timerFile := CronTimerName("demo", "nightly")
+		u1 := maps.Clone(finalUnits)
+		u1[timerFile] = strings.Replace(u1[timerFile], "app_demo_cron-nightly.service", "app_demo_cron-other.service", 1)
+		if err := ValidateRenderedUnits(finalOpts, PhaseFinal, u1); err == nil {
+			t.Fatal("expected error for cron timer targeting wrong service")
+		}
+		u2 := maps.Clone(finalUnits)
+		u2[timerFile] = removeLinesWithPrefix(u2[timerFile], "Persistent=")
+		if err := ValidateRenderedUnits(finalOpts, PhaseFinal, u2); err == nil {
+			t.Fatal("expected error for cron timer missing Persistent=true")
+		}
+	})
+
+	t.Run("unit_hash_mismatch_duplicate_wrong_section_and_reset", func(t *testing.T) {
+		webFile := WebUnitFile("demo", state.SlotBlue)
+		// Stale hash
+		u1 := maps.Clone(finalUnits)
+		u1[webFile] = strings.Replace(u1[webFile], "Label=sublet.unit_hash=", "Label=sublet.unit_hash=0000", 1)
+		if err := ValidateRenderedUnits(finalOpts, PhaseFinal, u1); err == nil {
+			t.Fatal("expected error for stale unit_hash")
+		}
+		// Duplicate hash
+		u2 := maps.Clone(finalUnits)
+		u2[webFile] = appendToSection(u2[webFile], "Container", "Label=sublet.unit_hash="+UnitHash(u2[webFile]))
+		if err := ValidateRenderedUnits(finalOpts, PhaseFinal, u2); err == nil {
+			t.Fatal("expected error for duplicate unit_hash")
+		}
+		// Wrong section ([Service])
+		u3 := maps.Clone(finalUnits)
+		stripped := removeLinesWithPrefix(u3[webFile], "Label=sublet.unit_hash=")
+		u3[webFile] = appendToSection(stripped, "Service", "Label=sublet.unit_hash="+UnitHash(stripped))
+		if err := ValidateRenderedUnits(finalOpts, PhaseFinal, u3); err == nil {
+			t.Fatal("expected error for unit_hash in [Service]")
+		}
+		// Empty Label= reset
+		u4 := maps.Clone(finalUnits)
+		u4[webFile] = restampContainer(appendToSection(u4[webFile], "Container", "Label="))
+		if err := ValidateRenderedUnits(finalOpts, PhaseFinal, u4); err == nil {
+			t.Fatal("expected error for empty Label= reset")
+		}
+	})
+
+	t.Run("ini_parser_malformed_inputs", func(t *testing.T) {
+		webFile := WebUnitFile("demo", state.SlotBlue)
+		badUnits := []string{
+			"KeyBeforeSection=1\n" + finalUnits[webFile],
+			"[Unclosed\nKey=val\n",
+			"[Unit]\nMissingEqualsLine\n",
+			finalUnits[webFile] + "TrailingContinuation=abc\\",
+			strings.ReplaceAll(finalUnits[webFile], "\n", "\r\n"),
+		}
+		for i, bad := range badUnits {
+			u := maps.Clone(finalUnits)
+			u[webFile] = bad
+			if err := ValidateRenderedUnits(finalOpts, PhaseFinal, u); err == nil {
+				t.Fatalf("malformed INI case %d unexpectedly passed", i)
+			}
+		}
+	})
+
+	t.Run("secret_hygiene_never_leaks_secret_or_env_values", func(t *testing.T) {
+		webFile := WebUnitFile("demo", state.SlotBlue)
+		u := maps.Clone(finalUnits)
+		u[webFile] = restampContainer(removeLinesWithPrefix(u[webFile], "Secret="))
+		err := ValidateRenderedUnits(finalOpts, PhaseFinal, u)
+		if err == nil {
+			t.Fatal("expected error for missing Secret= lines")
+		}
+		msg := err.Error()
+		for _, sensitive := range []string{
+			"sublet_demo_DB_PASS_v3_deadbeef",
+			"sublet_demo_API_KEY_v1_cafebabe",
+			"DB_PASS",
+			"API_KEY",
+			"super-sensitive-env-value-999",
+		} {
+			if strings.Contains(msg, sensitive) {
+				t.Fatalf("validation error leaked sensitive string %q: %s", sensitive, msg)
+			}
+		}
+	})
+}

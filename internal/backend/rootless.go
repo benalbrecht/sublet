@@ -363,6 +363,25 @@ func (r *Rootless) NetworkDirectives(app string, multiContainer bool) []string {
 	return []string{"Network=pasta:--no-map-gw"}
 }
 
+// ValidateNetworkDirectives independently verifies parsed Quadlet [Container] Network=
+// values (without the "Network=" prefix) for rootless mode.
+func (r *Rootless) ValidateNetworkDirectives(app string, multiContainer bool, networks []string) error {
+	if err := validate.AppName(app); err != nil {
+		return fmt.Errorf("validate network directives: %w", err)
+	}
+	if len(networks) != 1 {
+		return fmt.Errorf("expected exactly 1 Network= directive, got %d", len(networks))
+	}
+	want := "pasta:--no-map-gw"
+	if multiContainer {
+		want = "app_" + app + "_net.network"
+	}
+	if networks[0] != want {
+		return fmt.Errorf("invalid Network= value %q: want %q", networks[0], want)
+	}
+	return nil
+}
+
 func (r *Rootless) podmanNetworkArg(app string, multiContainer bool) string {
 	if multiContainer {
 		return "app_" + app + "_net"
