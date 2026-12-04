@@ -213,7 +213,7 @@ Scheduled after Phase 6 once state, manifest, and packaging contracts have stabi
 
 ### Verification Hardening ([`docs/VERIFICATION_PLAN.md`](./VERIFICATION_PLAN.md))
 - **Pre-publication translation validators (§2.1–2.2) — Done:** Independent Quadlet effective-directive validator (`internal/quadlet/validate.go`, wired into deploy/rollback/reconcile chokepoints) and strict Traefik YAML intent validator (`internal/traefik/validate.go`, wired into `Writer.WriteApp`), plus Tier 1 mutation property tests and Tier 2 live generated-service inspection (`TestGeneratedSystemdUnitMatchesManifestIntent`).
-- **Stuttering-simulation crash matrix (§3):** Named, instance-scoped `atomicfile`/store barrier hooks, child-process `SIGKILL` tests, and full transition-table coverage across blue-green, recreate, and purge.
+- **Stuttering-simulation crash matrix (§3) — Done:** Root-scoped void `atomicfile`/purge/route-delete barrier hooks, strictly read-only `CrashObservation` + per-operation transition predicates (`crash_observer_test.go`), file-backed `backendtest.Runner` runtime snapshots with `sublet.unit_hash`, unified trace-then-`SIGKILL` subprocess sweep across `EnsureApp`, blue-green domain move, recreate, stopped-app deploy, and two-phase purge (`stuttering_sigkill_test.go`), and root-scoped post-rename `ErrDirSync` durability matrix (`stuttering_durability_test.go`).
 - **Offline linearizability checker & soak history integration (§4):** Independent domain-claim and same-app metadata models (e.g. Porcupine) wired into `test/soak/` contention bursts.
 
 ### Operator & Packaging Backlog (Post-Phase 6)
