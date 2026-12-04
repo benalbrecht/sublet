@@ -428,6 +428,23 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 	return out, nil
 }
 
+// validateRenderedUnitsFn is the pre-publication Quadlet validation hook (overridable in tests).
+var validateRenderedUnitsFn = quadlet.ValidateRenderedUnits
+
+func verifyCandidateFinalSharedUnits(app string, slot state.Slot, candUnits, fullUnits map[string]string) error {
+	webFile := quadlet.WebUnitFile(app, slot)
+	for name, candContent := range candUnits {
+		if name == webFile {
+			continue
+		}
+		finalContent, ok := fullUnits[name]
+		if !ok || finalContent != candContent {
+			return fmt.Errorf("candidate and final rendered unit %q diverged", name)
+		}
+	}
+	return nil
+}
+
 func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, req Request, ev *telemetry.DeployEvent) (*deployPlan, string, error) {
 	meta := tx.Meta()
 	strat := m.EffectiveStrategy()
@@ -520,8 +537,17 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 	if err != nil {
 		return nil, "quadlet", err
 	}
+	if err := validateRenderedUnitsFn(candOpts, quadlet.PhaseCandidate, candUnits); err != nil {
+		return nil, "quadlet", fmt.Errorf("validate candidate units: %w", err)
+	}
 	fullUnits, err := quadlet.RenderApp(renderOpts)
 	if err != nil {
+		return nil, "quadlet", err
+	}
+	if err := validateRenderedUnitsFn(renderOpts, quadlet.PhaseFinal, fullUnits); err != nil {
+		return nil, "quadlet", fmt.Errorf("validate final units: %w", err)
+	}
+	if err := verifyCandidateFinalSharedUnits(m.App, targetSlot, candUnits, fullUnits); err != nil {
 		return nil, "quadlet", err
 	}
 

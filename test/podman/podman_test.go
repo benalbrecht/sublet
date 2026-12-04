@@ -610,3 +610,102 @@ func main() {
 	// 3. Entrypoint-only (no command): overrides ENTRYPOINT and clears image CMD (img-cmd NOT appended).
 	deployCase("entrypoint-only", `entrypoint = ["/cmd", "custom-ep"]`, "/cmd|custom-ep", false)
 }
+
+func TestGeneratedSystemdUnitMatchesManifestIntent(t *testing.T) {
+	subletBin := buildSubletBinary(t)
+	const app = "t2gen"
+	const host = "t2gen.sublet.test"
+	cleanupApp(subletBin, app, "v1")
+	t.Cleanup(func() { cleanupApp(subletBin, app, "v1") })
+
+	srcDir := buildScratchGoFixture(t, `package main
+import (
+	"fmt"
+	"net/http"
+)
+func main() {
+	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+	http.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "ok") })
+	_ = http.ListenAndServe(":3000", nil)
+}
+`, "FROM scratch\nCOPY app /app\nENTRYPOINT [\"/app\"]\n")
+
+	manifest := fmt.Sprintf(`app = %q
+domains = [%q]
+[web]
+port = 3000
+healthcheck = "/healthz"
+entrypoint = ["/app", "--ep-flag"]
+command = ["--cmd-arg", "hello world"]
+`, app, host)
+
+	img, stage := buildAndStage(t, subletBin, app, "v1", srcDir)
+	t.Cleanup(func() {
+		runAsBestEffort("sublet-builder", subletBin, "_build", "--cleanup", stage)
+	})
+	runAs(t, "sublet-runtime", manifest, subletBin, "_server", "deploy", "--app", app, "--stage", stage, "--image", img, "--git-sha", "v1")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stage)
+
+	metaRaw := runAs(t, "sublet-runtime", "", "cat", filepath.Join("/var/lib/sublet/apps", app, "meta.toml"))
+	var uidOffset, portA, portB int
+	var activeSlot string
+	for line := range strings.SplitSeq(metaRaw, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.Trim(strings.TrimSpace(v), `"`)
+		switch k {
+		case "uid_offset":
+			_, _ = fmt.Sscanf(v, "%d", &uidOffset)
+		case "port_a":
+			_, _ = fmt.Sscanf(v, "%d", &portA)
+		case "port_b":
+			_, _ = fmt.Sscanf(v, "%d", &portB)
+		case "active_slot":
+			activeSlot = v
+		}
+	}
+	if uidOffset < 1 || activeSlot == "" {
+		t.Fatalf("failed to parse meta.toml:\n%s", metaRaw)
+	}
+	activePort := portA
+	if activeSlot == "green" {
+		activePort = portB
+	}
+
+	runtimeUID := strings.TrimSpace(runAs(t, "sublet-runtime", "", "id", "-u"))
+	svcName := fmt.Sprintf("app_%s_web-%s.service", app, activeSlot)
+	unitOut := runAs(t, "sublet-runtime", "", "env",
+		"XDG_RUNTIME_DIR=/run/user/"+runtimeUID,
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/"+runtimeUID+"/bus",
+		"systemctl", "--user", "cat", svcName,
+	)
+
+	var execStart string
+	for line := range strings.SplitSeq(unitOut, "\n") {
+		if val, ok := strings.CutPrefix(strings.TrimSpace(line), "ExecStart="); ok {
+			execStart = val
+			break
+		}
+	}
+	if execStart == "" {
+		t.Fatalf("missing ExecStart= in generated service %s:\n%s", svcName, unitOut)
+	}
+
+	wantUIDMap := fmt.Sprintf("0:%d:65536", uidOffset)
+	wantPublish := fmt.Sprintf("127.0.0.1:%d:3000", activePort)
+	for _, want := range []string{
+		"--uidmap " + wantUIDMap,
+		"--gidmap " + wantUIDMap,
+		"--publish " + wantPublish,
+		"--security-opt=no-new-privileges",
+		`--entrypoint "[\"/app\",\"--ep-flag\"]"`,
+		img + ` --cmd-arg "hello world"`,
+	} {
+		if !strings.Contains(execStart, want) {
+			t.Fatalf("generated %s ExecStart missing %q:\n%s", svcName, want, execStart)
+		}
+	}
+}

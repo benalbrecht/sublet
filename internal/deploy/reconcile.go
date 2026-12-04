@@ -663,7 +663,7 @@ func (e *Engine) loadCommittedRenderPlan(tx *state.AppTx) (*committedRenderPlan,
 	}
 
 	volDir := filepath.Join(e.Store.BaseDir(), "apps", meta.App, "volumes")
-	fullUnits, err := quadlet.RenderApp(quadlet.RenderOptions{
+	renderOpts := quadlet.RenderOptions{
 		Manifest:        m,
 		Meta:            renderMeta,
 		Backend:         e.Backend,
@@ -678,9 +678,13 @@ func (e *Engine) loadCommittedRenderPlan(tx *state.AppTx) (*committedRenderPlan,
 		EgressRootfsDir: e.EgressRootfsDir,
 		EgressSubletBin: e.EgressSubletBin,
 		O11ySocketDir:   e.O11ySocketDir,
-	})
+	}
+	fullUnits, err := quadlet.RenderApp(renderOpts)
 	if err != nil {
 		return nil, fmt.Errorf("render committed units: %w", err)
+	}
+	if err := validateRenderedUnitsFn(renderOpts, quadlet.PhaseFinal, fullUnits); err != nil {
+		return nil, fmt.Errorf("validate committed units: %w", err)
 	}
 
 	return &committedRenderPlan{
