@@ -73,6 +73,7 @@ command = ["cleanup", "--dry-run=false"]
 		Slot:       state.SlotBlue,
 		HostPort:   18002,
 		VolumeDir:  "/var/lib/sublet/apps/demo/volumes",
+		LogDir:     "/var/lib/sublet/telemetry/apps/demo",
 		EgressSpec: &egress.AppSidecarSpec{
 			Aliases:    []string{"ext.example.com"},
 			SocketDirs: []string{"sni"},
@@ -428,6 +429,111 @@ func TestValidateRenderedUnitsRejectsContainerMutations(t *testing.T) {
 			target: cronFile,
 			mutate: func(s string) string { return strings.Replace(s, "Type=oneshot", "Type=simple", 1) },
 		},
+		{
+			name:   "injected_service_exec_start",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Service", "ExecStart=/bin/false") },
+		},
+		{
+			name:   "injected_service_exec_start_pre",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Service", "ExecStartPre=/bin/evil") },
+		},
+		{
+			name:   "injected_container_environment",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "Environment=INJECTED=value") },
+		},
+		{
+			name:   "injected_container_network_alias",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "NetworkAlias=evil") },
+		},
+		{
+			name:   "injected_container_tmpfs",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "Tmpfs=/mnt:rw,exec") },
+		},
+		{
+			name:   "injected_container_sysctl",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "Sysctl=net.ipv4.ip_forward=1") },
+		},
+		{
+			name:   "injected_container_label",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Container", "Label=extra=1") },
+		},
+		{
+			name:   "injected_unit_requires",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Unit", "Requires=evil.service") },
+		},
+		{
+			name:   "injected_unit_on_failure",
+			target: webFile,
+			mutate: func(s string) string { return appendToSection(s, "Unit", "OnFailure=evil.service") },
+		},
+		{
+			name:   "injected_unknown_section",
+			target: webFile,
+			mutate: func(s string) string { return s + "\n[X-Evil]\nFoo=bar\n" },
+		},
+		{
+			name:   "removed_tmpfs_tmp",
+			target: webFile,
+			mutate: func(s string) string { return removeLinesWithPrefix(s, "Tmpfs=/tmp:") },
+		},
+		{
+			name:   "removed_tmpfs_run",
+			target: webFile,
+			mutate: func(s string) string { return removeLinesWithPrefix(s, "Tmpfs=/run:") },
+		},
+		{
+			name:   "removed_web_network_alias",
+			target: webFile,
+			mutate: func(s string) string { return removeLinesWithPrefix(s, "NetworkAlias=web") },
+		},
+		{
+			name:   "removed_o11y_network_alias",
+			target: o11yFile,
+			mutate: func(s string) string { return removeLinesWithPrefix(s, "NetworkAlias=otel") },
+		},
+		{
+			name:   "removed_addon_network_alias",
+			target: addonFile,
+			mutate: func(s string) string { return removeLinesWithPrefix(s, "NetworkAlias=pg") },
+		},
+		{
+			name:   "removed_otel_service_name_env",
+			target: webFile,
+			mutate: func(s string) string { return removeLinesWithPrefix(s, "Environment=OTEL_SERVICE_NAME=") },
+		},
+		{
+			name:   "removed_log_opt_path",
+			target: webFile,
+			mutate: func(s string) string { return removeLinesWithPrefix(s, "LogOpt=path=") },
+		},
+		{
+			name:   "removed_unit_wants",
+			target: webFile,
+			mutate: func(s string) string { return removeLinesWithPrefix(s, "Wants=") },
+		},
+		{
+			name:   "removed_unit_after",
+			target: webFile,
+			mutate: func(s string) string { return removeLinesWithPrefix(s, "After=") },
+		},
+		{
+			name:   "removed_service_umask",
+			target: webFile,
+			mutate: func(s string) string { return removeLinesWithPrefix(s, "UMask=") },
+		},
+		{
+			name:   "injected_sidecar_exec_start",
+			target: egressFile,
+			mutate: func(s string) string { return appendToSection(s, "Service", "ExecStart=/bin/sh") },
+		},
 	}
 
 	for _, tc := range cases {
@@ -548,6 +654,11 @@ func TestValidateRenderedUnitsRejectsPhaseTopologyTimerNetworkHashAndParserError
 		if err := ValidateRenderedUnits(finalOpts, PhaseFinal, u2); err == nil {
 			t.Fatal("expected error for cron timer missing Persistent=true")
 		}
+		u3 := maps.Clone(finalUnits)
+		u3[timerFile] = appendToSection(u3[timerFile], "Timer", "OnBootSec=1min")
+		if err := ValidateRenderedUnits(finalOpts, PhaseFinal, u3); err == nil {
+			t.Fatal("expected error for cron timer with injected OnBootSec=1min")
+		}
 	})
 
 	t.Run("unit_hash_mismatch_duplicate_wrong_section_and_reset", func(t *testing.T) {
@@ -615,6 +726,19 @@ func TestValidateRenderedUnitsRejectsPhaseTopologyTimerNetworkHashAndParserError
 		} {
 			if strings.Contains(msg, sensitive) {
 				t.Fatalf("validation error leaked sensitive string %q: %s", sensitive, msg)
+			}
+		}
+
+		// Also verify Environment= mismatch never leaks env values.
+		uEnv := maps.Clone(finalUnits)
+		uEnv[webFile] = restampContainer(strings.Replace(uEnv[webFile], "super-sensitive-env-value-999", "mutated-secret-env-value-000", 1))
+		envErr := ValidateRenderedUnits(finalOpts, PhaseFinal, uEnv)
+		if envErr == nil {
+			t.Fatal("expected error for altered Environment= value")
+		}
+		for _, sensitive := range []string{"super-sensitive-env-value-999", "mutated-secret-env-value-000", "APP_SECRET_ENV"} {
+			if strings.Contains(envErr.Error(), sensitive) {
+				t.Fatalf("Environment= validation error leaked sensitive string %q: %v", sensitive, envErr)
 			}
 		}
 	})
