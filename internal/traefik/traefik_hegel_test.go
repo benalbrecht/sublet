@@ -25,7 +25,7 @@ func TestHegelTraefikUniformPriorityAndValidYAML(t *testing.T) {
 		retry := hegel.Draw(ht, hegel.Booleans())
 		maxBody := int64(hegel.Draw(ht, hegel.SampledFrom([]int{0, 1024, 10485760})))
 
-		raw, err := RenderYAML(RouteConfig{
+		cfg := RouteConfig{
 			App:          app,
 			Slot:         slot,
 			Domains:      domains,
@@ -35,9 +35,13 @@ func TestHegelTraefikUniformPriorityAndValidYAML(t *testing.T) {
 			MaxBodyBytes: maxBody,
 			Maintenance:  maint,
 			TLS:          true,
-		})
+		}
+		raw, err := RenderYAML(cfg)
 		if err != nil {
 			ht.Fatalf("RenderYAML failed: %v", err)
+		}
+		if err := ValidateRenderedYAML(cfg, raw); err != nil {
+			ht.Fatalf("ValidateRenderedYAML failed: %v\nYAML:\n%s", err, raw)
 		}
 		s := string(raw)
 		if !strings.Contains(s, fmt.Sprintf("priority: %d\n", DefaultRouterPriority)) {
