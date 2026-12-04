@@ -261,6 +261,13 @@ func (w *Writer) WriteApp(cfg RouteConfig) error {
 	if err != nil {
 		return err
 	}
+	return w.writeValidatedApp(cfg, data)
+}
+
+func (w *Writer) writeValidatedApp(cfg RouteConfig, data []byte) error {
+	if err := ValidateRenderedYAML(cfg, data); err != nil {
+		return err
+	}
 	if err := atomicfile.Write(w.root, cfg.App+".yml", data, 0o640); err != nil {
 		return err
 	}
