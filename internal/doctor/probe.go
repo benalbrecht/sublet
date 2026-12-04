@@ -147,6 +147,31 @@ func (d *Doctor) runAsUser(ctx context.Context, username string, cmdName string,
 	return d.Runner.Run(ctx, backend.Cmd{Name: "runuser", Args: runArgs, Dir: "/"})
 }
 
+const defaultStartingWaitTimeout = 60 * time.Second
+
+func (d *Doctor) startingWaitTimeout() time.Duration {
+	return cmp.Or(d.StartingWaitTimeout, defaultStartingWaitTimeout)
+}
+
+func (d *Doctor) probeUserSystemRunning(ctx context.Context, u string) (string, error) {
+	uRes, uErr := d.runAsUser(ctx, u, "systemctl", "--user", "is-system-running")
+	if errors.Is(uErr, errCrossUserUnavailable) {
+		return "", uErr
+	}
+	state := strings.TrimSpace(uRes.Stdout)
+	if state != "starting" {
+		return state, uErr
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, d.startingWaitTimeout())
+	defer cancel()
+	wRes, wErr := d.runAsUser(waitCtx, u, "systemctl", "--user", "is-system-running", "--wait")
+	if ws := strings.TrimSpace(wRes.Stdout); ws != "" {
+		return ws, wErr
+	}
+	return state, wErr
+}
+
 func (d *Doctor) probeLingeredSystemdFor(ctx context.Context, checkName string, users []string) CheckResult {
 	var fails, warns []string
 	for _, u := range users {
@@ -173,12 +198,11 @@ func (d *Doctor) probeLingeredSystemdFor(ctx context.Context, checkName string, 
 			}
 		}
 
-		uRes, uErr := d.runAsUser(ctx, u, "systemctl", "--user", "is-system-running")
+		state, uErr := d.probeUserSystemRunning(ctx, u)
 		if errors.Is(uErr, errCrossUserUnavailable) {
 			warns = append(warns, fmt.Sprintf("%s: cross-user bus probe requires root", u))
 			continue
 		}
-		state := strings.TrimSpace(uRes.Stdout)
 		if state != "running" && state != "degraded" {
 			detail := fmt.Sprintf("%s: user systemd state=%q (%v)", u, state, uErr)
 			if state == "starting" {

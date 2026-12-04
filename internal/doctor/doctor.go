@@ -60,36 +60,37 @@ type SubIDRange = subid.Range
 
 // Doctor validates Linux host prerequisites for Sublet's 5-user rootless runtime.
 type Doctor struct {
-	BaseDir           string
-	RuntimeUser       string
-	BuilderUser       string
-	EgressConfigPath  string
-	O11ySocketPath    string
-	TraefikConfigPath string
-	TraefikAPIURL     string
-	EgressGroup       string
-	SubletBin         string
-	Scope             string // "", "all" (default), "runtime", or "builder"
-	Probe             bool
-	Runner            backend.Runner
-	HTTPClient        *http.Client
-	LookPath          func(file string) (string, error)
-	ReadFile          func(name string) ([]byte, error)
-	Stat              func(name string) (fs.FileInfo, error)
-	Lstat             func(name string) (fs.FileInfo, error)
-	ReadDir           func(name string) ([]os.DirEntry, error)
-	HomeDirOf         func(username string) string
-	FileOwner         func(fi fs.FileInfo) (uid, gid uint32, ok bool)
-	LookupGroupGID    func(name string) (uint32, error)
-	LookupUID         func(username string) (uint32, error)
-	UserGroups        func(username string) ([]string, error)
-	CurrentUID        func() int
-	DiskStat          func(path string) (DiskUsage, error)
-	HasDefaultACL     func(path string) (bool, error)
-	DialProbe         func(ctx context.Context, network, addr string) error
-	LocalAddrs        func() ([]netip.Addr, error)
-	CheckNetworkDNS   func(ctx context.Context, runtimeUID int) error
-	Now               func() time.Time
+	BaseDir             string
+	RuntimeUser         string
+	BuilderUser         string
+	EgressConfigPath    string
+	O11ySocketPath      string
+	TraefikConfigPath   string
+	TraefikAPIURL       string
+	EgressGroup         string
+	SubletBin           string
+	Scope               string // "", "all" (default), "runtime", or "builder"
+	Probe               bool
+	Runner              backend.Runner
+	HTTPClient          *http.Client
+	LookPath            func(file string) (string, error)
+	ReadFile            func(name string) ([]byte, error)
+	Stat                func(name string) (fs.FileInfo, error)
+	Lstat               func(name string) (fs.FileInfo, error)
+	ReadDir             func(name string) ([]os.DirEntry, error)
+	HomeDirOf           func(username string) string
+	FileOwner           func(fi fs.FileInfo) (uid, gid uint32, ok bool)
+	LookupGroupGID      func(name string) (uint32, error)
+	LookupUID           func(username string) (uint32, error)
+	UserGroups          func(username string) ([]string, error)
+	CurrentUID          func() int
+	DiskStat            func(path string) (DiskUsage, error)
+	HasDefaultACL       func(path string) (bool, error)
+	DialProbe           func(ctx context.Context, network, addr string) error
+	LocalAddrs          func() ([]netip.Addr, error)
+	CheckNetworkDNS     func(ctx context.Context, runtimeUID int) error
+	Now                 func() time.Time
+	StartingWaitTimeout time.Duration // max wait when user systemd is in "starting" state (default 60s)
 }
 
 func (d *Doctor) initDefaults() {
