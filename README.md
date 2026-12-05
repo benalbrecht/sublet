@@ -26,7 +26,7 @@ A single-host Linux PaaS engine written in Go — built for fast server-side dep
 
 - **Target scale:** **1–50 apps on a single Linux host** (VPS, homelab, or dedicated VM). Sublet's `/etc/subuid` allocation reserves 65,536,000 IDs (~1,000 65k slices, with `sublet doctor` accepting custom ranges down to 100 slices), which is an ID-space ceiling — not a recommendation to pack 1,000 apps onto one machine.
 - **Target OS:** Debian 13 (Trixie), Debian Sid, and Ubuntu 26.04+ (`podman >= 5.4`, `passt`, `fuse-overlayfs`, `nftables`, cgroup v2).
-- **Security boundary:** Containers share the Linux host kernel (recommended host hardening: `io_uring_disabled=2`, `unprivileged_bpf_disabled=1`; `nftables` blocks RFC1918/link-local/CGNAT/ULA while leaving UDP/TCP port 53 open for DNS). For actively hostile untrusted multi-tenant workloads, use KVM microVMs or gVisor (see [`COMPARISON.md`](./COMPARISON.md)).
+- **Security boundary:** Containers share the Linux host kernel (recommended host hardening: `io_uring_disabled=2`, `unprivileged_bpf_disabled=1`; `nftables` blocks RFC1918/link-local/CGNAT/ULA while leaving UDP/TCP port 53 open for DNS). For actively hostile untrusted multi-tenant workloads, use KVM microVMs or gVisor (see [`docs/COMPARISON.md`](./docs/COMPARISON.md)).
 
 ## Per-App Internal Egress (`sublet-egress`)
 
@@ -66,9 +66,11 @@ sudo sublet doctor                    # Validate permissions, active daemon, and
 
 - [`docs/SPEC.md`](./docs/SPEC.md) — Normative behavioral contract (lifecycle, state/secrets, manifest/Quadlet semantics, security & CLI diagnostics)
 - [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md) — Day-0 host setup, dual-account SSH bootstrap, Traefik TLS (ACME & Internal CA), and day-2 recovery cheat sheet
-- [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md) — Architecture, threat model, manifest spec, and roadmap
+- [`docs/README.md`](./docs/README.md) — Index of all documentation
+- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — Architecture, threat model, manifest spec, and shipped-phase history
+- [`docs/ROADMAP.md`](./docs/ROADMAP.md) — Open work
 - [`TESTING.md`](./TESTING.md) — Three-tier + packaging + overnight soak test strategy
-- [`COMPARISON.md`](./COMPARISON.md) — Candid comparison against Dokku, Kamal, Coolify, Incus, and Nomad
+- [`docs/COMPARISON.md`](./docs/COMPARISON.md) — Candid comparison against Dokku, Kamal, Coolify, Incus, and Nomad
 
 ## Quick Commands
 

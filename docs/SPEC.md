@@ -1,7 +1,7 @@
 # Sublet Behavioral Specification & System Map
 
 > **Role:** Normative behavioral contract for Sublet (Diátaxis *Reference* quadrant).
-> - **Architecture & rationale:** [`IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md)
+> - **Architecture & rationale:** [`ARCHITECTURE.md`](./ARCHITECTURE.md)
 > - **Operator setup & workflows:** [`README.md`](../README.md), [`docs/HOST_SETUP.md`](./HOST_SETUP.md)
 > - **Test execution guide:** [`TESTING.md`](../TESTING.md)
 > - **Incident history:** [`docs/RELIABILITY_LEDGER.md`](./RELIABILITY_LEDGER.md)

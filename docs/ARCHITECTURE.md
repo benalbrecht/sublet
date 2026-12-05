@@ -1,4 +1,4 @@
-# Sublet Implementation Plan & Architecture Spec
+# Sublet Architecture & Roadmap
 
 ## 1. Product Thesis
 
@@ -248,7 +248,7 @@ test/
 
 ### v0.1 — Core Rootless MVP
 **Scaffolded & Tier 1 `-race` tested:**
-- [x] Repo triad (`AGENTS.md`, `IMPLEMENTATION_PLAN.md`, `TESTING.md`), `Makefile`, Go `1.27` + `use-modern-go` skill
+- [x] Repo triad (`AGENTS.md`, `docs/ARCHITECTURE.md`, `TESTING.md`), `Makefile`, Go `1.27` + `use-modern-go` skill
 - [x] `internal/validate` — strict regex validation for apps, services, volumes, domains, env/secret keys, container paths
 - [x] `internal/manifest` — `sublet.toml` parser, defaults, `VolumeSpec` (`:uid,gid`), adversarial tests
 - [x] `internal/backend` — `Backend` interface, `Runner`, `RootlessBackend` (`systemd --user`, `XDG_RUNTIME_DIR` + `DBUS_SESSION_BUS_ADDRESS`, `podman unshare chown`, `pasta:--no-map-gw` / `app_<app>_net`, build scope)
@@ -266,7 +266,7 @@ test/
 - [x] Tier 2 (`-tags=podman`, `test/podman`) & Tier 3 (`-tags=isolation`, `test/isolation`) Linux integration suites passing via `make vm-test` on Debian 13 VM
 
 **Completed v0.1 host-bootstrap & hardening:**
-- [x] Tool-agnostic host provisioning, dual-account SSH bootstrap, Traefik TLS (ACME & Internal CA wildcard), and day-2 recovery guide ([`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md))
+- [x] Tool-agnostic host provisioning, dual-account SSH bootstrap, Traefik TLS (ACME & Internal CA wildcard), and day-2 recovery guide ([`docs/HOST_SETUP.md`](./HOST_SETUP.md))
 - [x] Host support-surface hardening: fail-fast crash-loop/OOM healthchecks with secret-safe telemetry summaries, Phase 3 Traefik cutover confirmation before `SaveMeta`, context-gated domain error classifier, app-isolated Quadlet dry-run gate, `.alloc.state` `subuid` drift guard, `oci-stage` disk/inode preflight, `sublet-nftables.service` (`PartOf=` + `ReloadPropagatedFrom=`) with separate rate-limited log + unconditional `counter reject`, `sublet doctor --probe`/`--fix`/`--host`, and hop-by-hop `sublet diagnose` (+ `sublet_diagnose` MCP tool)
 
 ### v0.2 — Production Ergonomics & Built-in Observability
@@ -285,5 +285,6 @@ test/
 - [x] Overnight Tier 2/3 Hegel + chaos soak suite (`test/soak`, `-tags=podman,soak`, `make vm-soak` with `12h` timeout): Go + Hegel stateful lifecycle (`TestSoakHegelLifecycle`) + duration chaos driver (`TestSoakChaosDuration`) against live Podman/Quadlets/Traefik/nftables with pre-baked fixture images, background HTTP+WS probers, concurrent contention bursts, interrupted `_prune` + `daemon-reload` churn, live secret-leak sweeps, periodic Tier 3 isolation checks, `sublet-stats` stability checks, zero-leak sweeps, failure snapshot bundles, and local `.soak/history.jsonl` run tracking (`make soak-stats`)
 
 ### v0.3 — Performance, Dual-Mode & Ops
+Open items are tracked in [`ROADMAP.md`](./ROADMAP.md). Copy kept here for context:
 - [ ] Opt-in `RootfulBackend` (`--mode=rootful`) for zero-FUSE *runtime* container rootfs: system systemd, native `os.Chown(host_offset)`, kernel `overlay` idmapped mounts with deterministic `UIDMap=0:<host_offset>:65536` (NOT `--userns=auto`), rootful `netavark` `isolate=strict`, restricted `ForceCommand`/`sudo` SSH entrypoint
 - [ ] Per-app disk quotas (XFS project quotas / ZFS datasets) and backup sidecars/hooks (Litestream / PBS / restic)

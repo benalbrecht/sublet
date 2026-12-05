@@ -1,6 +1,6 @@
 # Sublet Testing Strategy & Debian VM Test Guide
 
-This document defines the three-tier testing architecture and Debian 13 VM workflow for **Sublet** (see [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md)).
+This document defines the three-tier testing architecture and Debian 13 VM workflow for **Sublet** (see [`ARCHITECTURE.md`](./docs/ARCHITECTURE.md)).
 
 ---
 
@@ -94,7 +94,7 @@ Verified live on Debian 13 (`test/podman/podman_test.go` + `-tags=client_e2e`):
 2. **Non-root image volumes & host UID ownership**: Deploys a `USER 1000` container with a bind volume; verifies persisted readback across redeploy, host-side `stat` ownership matching `subuidStart + (uid_offset - 1) + 1000`, and clean `rm --purge-data --yes` teardown.
 3. **Blue/green secret rotation, rollback, maintenance, stop/start**: Rotates versioned secrets (`16-hex` domain-separated + `sublet.digest`), verifies old secret pruning, rollback, `503` maintenance toggle, and stop/start restoration (including stripping `[Install]` on `stop` and restoring `[Install]` on `start`).
 4. **Compose `ENTRYPOINT` + `CMD` argv semantics (`TestComposeEntrypointAndCommandArgv`)**: Deploys a fixture image defining both `ENTRYPOINT` and `CMD` and verifies actual process `argv` for command-only, entrypoint-only, omitted `entrypoint`, and explicit `entrypoint = ""`.
-5. **Generated systemd unit verification (`TestGeneratedSystemdUnitMatchesManifestIntent`)**: Deploys an app with explicit `entrypoint` and `command`, inspects the live systemd-loaded generated service via `systemctl --user cat app_<app>_web-<slot>.service`, and verifies effective `ExecStart` (`--uidmap`, `--gidmap`, `--publish`, `--entrypoint`, and trailing argv) matches manifest intent.
+5. **Generated systemd unit verification (`TestGeneratedSystemdUnitMatchesManifestIntent`)**: Deploys an app with explicit `entrypoint` and `command`, inspects the live systemd-loaded generated service via `systemctl --user cat app_<app>_web-<slot>.service`, and verifies effective `ExecStart` argv (`--uidmap`, `--gidmap`, `--publish`, `--entrypoint`, and trailing command) matches manifest intent. Comparison is after systemd C-unescape, so Podman 5.4's quoted space and Podman 5.6+'s `\x20` spelling are the same argument.
 
 ---
 
