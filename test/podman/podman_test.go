@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/subid"
 )
 
@@ -694,18 +696,36 @@ command = ["--cmd-arg", "hello world"]
 		t.Fatalf("missing ExecStart= in generated service %s:\n%s", svcName, unitOut)
 	}
 
+	// Podman 5.4 quotes a space as "hello world". Podman 5.6+ writes
+	// "hello\x20world". Both decode to the same argv.
+	args, err := quadlet.ParseExecArgv(execStart)
+	if err != nil {
+		t.Fatalf("parse generated %s ExecStart: %v\n%s", svcName, err, execStart)
+	}
 	wantUIDMap := fmt.Sprintf("0:%d:65536", uidOffset)
 	wantPublish := fmt.Sprintf("127.0.0.1:%d:3000", activePort)
-	for _, want := range []string{
-		"--uidmap " + wantUIDMap,
-		"--gidmap " + wantUIDMap,
-		"--publish " + wantPublish,
-		"--security-opt=no-new-privileges",
-		`--entrypoint "[\"/app\",\"--ep-flag\"]"`,
-		img + ` --cmd-arg "hello world"`,
+	for _, want := range [][]string{
+		{"--uidmap", wantUIDMap},
+		{"--gidmap", wantUIDMap},
+		{"--publish", wantPublish},
+		{"--security-opt=no-new-privileges"},
+		{"--entrypoint", `["/app","--ep-flag"]`},
+		{img, "--cmd-arg", "hello world"},
 	} {
-		if !strings.Contains(execStart, want) {
-			t.Fatalf("generated %s ExecStart missing %q:\n%s", svcName, want, execStart)
+		if !execArgvHas(args, want...) {
+			t.Fatalf("generated %s ExecStart argv missing %q:\n%s\nargv: %#v", svcName, want, execStart, args)
 		}
 	}
+}
+
+func execArgvHas(args []string, seq ...string) bool {
+	if len(seq) == 0 || len(seq) > len(args) {
+		return false
+	}
+	for i := range len(args) - len(seq) + 1 {
+		if slices.Equal(args[i:i+len(seq)], seq) {
+			return true
+		}
+	}
+	return false
 }
