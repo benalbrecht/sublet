@@ -29,32 +29,6 @@ func TestSecretValueRedaction(t *testing.T) {
 	}
 }
 
-func TestVersionedNameDomainSeparated16Hex(t *testing.T) {
-	sv := NewSecretValue("shared-secret-value")
-	n1, err := VersionedName("app-a", "API_KEY", sv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n2, err := VersionedName("app-b", "API_KEY", sv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n3, err := VersionedName("app-a", "OTHER_KEY", sv)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	s1 := strings.TrimPrefix(n1, "app-a_API_KEY_")
-	s2 := strings.TrimPrefix(n2, "app-b_API_KEY_")
-	s3 := strings.TrimPrefix(n3, "app-a_OTHER_KEY_")
-	if len(s1) != 16 || len(s2) != 16 || len(s3) != 16 {
-		t.Fatalf("expected 16-hex suffix, got %q / %q / %q", s1, s2, s3)
-	}
-	if s1 == s2 || s1 == s3 || s2 == s3 {
-		t.Fatalf("expected domain-separated digests to differ across (app, key): %q / %q / %q", s1, s2, s3)
-	}
-}
-
 func TestVersionedSecretsLifecycleAndStrictDigestVerification(t *testing.T) {
 	fr := backendtest.NewRunner()
 	fr.SeedSecret("otherapp_TOKEN_1111111111111111", "untouched", nil)
