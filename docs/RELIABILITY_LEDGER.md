@@ -16,16 +16,16 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| [`REL-020`](#rel-020--addon-connectivity-during-recovery) | `open` | `test/soak` | One-shot addon check during recovery | `c141474` | checker changed; awaiting fleet soak |
-| [`REL-019`](#rel-019--ubuntu-2604-user-5s-stop-timeout-sigkills-podman-mid-teardown--convergeoneunit-lacks-restart-fallback) | `open` | `packaging/deploy` | Ubuntu 26.04 `user@` 5s stop timeout `SIGKILL`s Podman mid-teardown & `convergeOneUnit` lacks `restart` fallback (+ AppArmor `fusermount3` audit denials) | `c141474` | pending (drafted locally) |
-| [`REL-018`](#rel-018--sublet-stats-apistats-24h-query-exceeds-2s-and-244-mb-rss-at-3m-rows) | `verifying` | `stats` | `sublet-stats` `/api/stats` 24h query exceeds 2s & 244 MB RSS at ~3M rows | `c141474` | `a438084` + multi-page UI (awaiting fleet soak) |
-| [`REL-017`](#rel-017--_heal-dns-toctou-during-concurrent-bridge-container-startup-wipes-aardvark-dns-files) | `verifying` | `backend` | `_heal-dns` TOCTOU during concurrent bridge container startup wipes `aardvark-dns` files | `1e78a46` | `334434f` |
-| [`REL-016`](#rel-016--builder-prune-silently-fails-to-parse-podman-5-rfc3339-external-container-json) | `verifying` | `prune` | Builder prune silently fails to parse Podman 5 RFC3339 external container JSON | `1cbc536` | `1e78a46` |
+| [`REL-020`](#rel-020--addon-connectivity-during-recovery) | `verifying` | `test/soak` | One-shot addon check during recovery | `c141474` | `534e50f` (rolled on `dafe39a`) |
+| [`REL-019`](#rel-019--ubuntu-2604-user-5s-stop-timeout-sigkills-podman-mid-teardown--convergeoneunit-lacks-restart-fallback) | `verifying` | `packaging/deploy` | Ubuntu 26.04 `user@` 5s stop timeout `SIGKILL`s Podman mid-teardown & `convergeOneUnit` lacks `restart` fallback (+ AppArmor `fusermount3` audit denials) | `c141474` | `dd2952d` (rolled on `dafe39a`) |
+| [`REL-018`](#rel-018--sublet-stats-apistats-24h-query-exceeds-2s-and-244-mb-rss-at-3m-rows) | `verifying` | `stats` | `sublet-stats` `/api/stats` 24h query exceeds 2s & 244 MB RSS at ~3M rows | `c141474` | `a438084`, `dafe39a` (rolled on `dafe39a`) |
+| [`REL-017`](#rel-017--_heal-dns-toctou-during-concurrent-bridge-container-startup-wipes-aardvark-dns-files) | `verified` | `backend` | `_heal-dns` TOCTOU during concurrent bridge container startup wipes `aardvark-dns` files | `1e78a46` | `334434f` |
+| [`REL-016`](#rel-016--builder-prune-silently-fails-to-parse-podman-5-rfc3339-external-container-json) | `verified` | `prune` | Builder prune silently fails to parse Podman 5 RFC3339 external container JSON | `1cbc536` | `1e78a46` |
 | [`REL-015`](#rel-015--sigkill-mid-allocation-leaves-uidmapjson-missing-app-across-boot-reconcile) | `verified` | `state/deploy` | `SIGKILL` mid-allocation leaves `uidmap.json` missing app across boot reconcile | `b117a66` | `92f6fa3` |
 | [`REL-014`](#rel-014--boot-reconcile-leaves-uncommitted-candidate-web-slot-quadlet-for-stoppedfailed-apps) | `verified` | `deploy` | Boot reconcile leaves uncommitted candidate web slot Quadlet for `stopped`/`failed` apps | `b117a66` | `92f6fa3` |
-| [`REL-013`](#rel-013--_rejoin-net-restarts-live-sibling-web-slot-during-blue-green-deploy) | `verifying` | `cmd/deploy` | `_rejoin-net` restarts live sibling web slot during blue-green deploy | `8106bae` | `aade7a9`, `1cbc536` |
+| [`REL-013`](#rel-013--_rejoin-net-restarts-live-sibling-web-slot-during-blue-green-deploy) | `verified` | `cmd/deploy` | `_rejoin-net` restarts live sibling web slot during blue-green deploy | `8106bae` | `aade7a9`, `1cbc536` |
 | [`REL-012`](#rel-012--o11y-uds-otlp-503--so_peercred-subuid-resolution-mismatch) | `verified` | `o11y/stats/soak` | O11y UDS OTLP 503 & `SO_PEERCRED` subuid resolution mismatch | `0c98219` | `0c98219`, `e79280a` |
-| [`REL-011`](#rel-011--rapid-sublet-nftablesservice-restarts-hit-systemd-start-limit) | `verifying` | `packaging/soak` | Rapid `sublet-nftables.service` restarts hit systemd start-limit | `5c73e5e` | `3a9088d` |
+| [`REL-011`](#rel-011--rapid-sublet-nftablesservice-restarts-hit-systemd-start-limit) | `verified` | `packaging/soak` | Rapid `sublet-nftables.service` restarts hit systemd start-limit | `5c73e5e` | `3a9088d` |
 | [`REL-010`](#rel-010--crash-mid-rm---purge-data-leaves-unrecoverable-missing-metatoml) | `verified` | `state/deploy` | Crash mid-`rm --purge-data` leaves unrecoverable missing `meta.toml` | `5c73e5e` | `3a9088d` |
 | [`REL-009`](#rel-009--bootcrash-reconciliation-gaps-secrets-timers-stale-workers--empty-inspect) | `verified` | `deploy/prune/quadlet` | Boot/crash reconciliation gaps: active secrets, timer dir, stale workers & empty inspect | `9c51bff` | `0ab8b9a`, `340bc8f`, `4e2e2e6`, `b047515`, `3a9088d` |
 | [`REL-008`](#rel-008--dangling-metatomltmp-files-after-sigkill-during-secret-set) | `verified` | `state/traefik` | Dangling `.meta.toml.tmp.*` files after `SIGKILL` during `secret set` | `e0142b9` | `746523c` |
@@ -46,7 +46,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 | Bundle Category | Related Incident(s) | Notes |
 | :--- | :--- | :--- |
 | `nemesis_stats_recover` | `REL-018` | `sublet-stats.service /api/stats` (default 24h window) exceeding 2s per-request HTTP timeout after ~3M accumulated `http_requests` rows in `stats.duckdb`. |
-| `nemesis_usermgr_converge` | `REL-019` | `sublet-boot-converge.service` failing after `user@<uid>.service` restart when Ubuntu 26.04's 5s `TimeoutStopSec` `SIGKILL`s Podman mid-teardown and `convergeOneUnit` fails on the joined first boot `start` job (`netavark: setns EINVAL`) instead of falling through to `restart`. |
+| `nemesis_usermgr_converge`, `scale_boot_converge` | `REL-019` | `sublet-boot-converge.service` failing after `user@<uid>.service` restart when Ubuntu 26.04's 5s `TimeoutStopSec` `SIGKILL`s Podman mid-teardown and `convergeOneUnit` fails on the joined first boot `start` job (`netavark: setns EINVAL` or sidecar start race) instead of falling through to `restart`. |
 | `addon_dns_err` | `REL-007`, `REL-020` | Private-network DNS split-brain or addon connectivity not yet restored after restart. |
 | `scale_addon_dns` | `REL-017` | Private-network DNS (`lookup cache on 10.89.1.1:53: server misbehaving`) after `user@<uid>.service` restart at scale when concurrent `_heal-dns` wipes newly written `aardvark-dns` files. |
 | `scale_doctor` | `REL-007` | `sublet doctor --probe` failing `runtime-dns` after `user@<uid>.service` restart at scale. |
@@ -78,12 +78,13 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ### Rootless Podman Networking, NetNS & `aardvark-dns`
 
 #### `REL-020` — Addon connectivity during recovery
+- **Status:** `verifying` (checker updated in `534e50f`; rolled on `dafe39a`) · **Subsystem:** `test/soak`
 - **Evidence:** `20261204-215951-sublet-soak-6-hegel` (`sublet-soak-6`, Debian 13, `c141474`, seed `1796421591083988934`): ten `addon_dns_err` bundles. Batch 19: `status=502 body="dial tcp: lookup cache on 10.89.1.1:53: no such host"`. These are real failed requests; a single sample does not establish how long the outage lasted.
 - **Checker change:** Include web and declared addons in the unit settle check. Then allow five seconds from the first loopback `/addon` probe to observe `200 ADDON_OK`. The `addon_recovery` event measures this probe interval, not time since the crash. Failure to converge still raises `addon_dns_err`. Production recovery, hosted apps and continuous availability checks are unchanged.
-- **Regression guard:** `TestAddonRecoveryProbe`. Awaiting fleet soak verification.
+- **Regression guard:** `TestAddonRecoveryProbe` (rolled on `dafe39a`, awaiting fleet soak verification).
 
 #### `REL-017` — `_heal-dns` TOCTOU during concurrent bridge container startup wipes `aardvark-dns` files
-- **Status:** `verifying` (fixed in `334434f`; rolled on `c5e32a6`) · **Subsystem:** `backend`
+- **Status:** `verified` (fixed in `334434f`; rolled on `c5e32a6`; 210+ soak hours across `a6e4632`/`042bbb4`/`c141474` with zero recurrences) · **Subsystem:** `backend`
 - **Symptoms:** `scale_addon_dns` (1x / 1 run, 1/299 addon checks).
   - `addon check failed for soak-sc-10: status=502 body="dial tcp: lookup cache on 10.89.1.1:53: server misbehaving"`
 - **Representative Evidence:**
@@ -96,7 +97,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 - **Invariant:** `HealNetworkDNS` must never delete `aardvark-dns` per-network files or `aardvark.pid` (or kill an `aardvark-dns` process) if a live `rootless-netns` or live `aardvark.pid` appears concurrently during startup.
 
 #### `REL-013` — `_rejoin-net` restarts live sibling web slot during blue-green deploy
-- **Status:** `verifying` (rolled on `1cbc536`) · **Subsystem:** `cmd/deploy`
+- **Status:** `verified` (fixed in `aade7a9` + `1cbc536`; 245+ soak hours across `1cbc536`–`c141474` with zero recurrences) · **Subsystem:** `cmd/deploy`
 - **Symptoms:** `http_5xx`, `http_slow_status`, `availability_window_violation` during a healthy blue-green deploy on a live app.
   - `unexpected HTTP 502 on live blue-green app soak-a`
   - `unexpected HTTP 502 on live blue-green app soak-c`
@@ -143,17 +144,17 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ### Egress Firewall, Isolation & O11y Sidecar
 
 #### `REL-018` — `sublet-stats` `/api/stats` 24h query exceeds 2s and 244 MB RSS at ~3M rows
-- **Status:** `verifying` (fixed locally in `a438084` + multi-page UI commit; awaiting fleet soak verification) · **Subsystem:** `stats`
-- **Symptoms:** `nemesis_stats_recover` (34x / 6 runs on `c141474` across Debian 13 and Ubuntu 26.04; 100% failure rate once ~20h of chaos traffic accumulated).
+- **Status:** `verifying` (fixed in `a438084` + `dafe39a`; rolled on `dafe39a`, awaiting fleet soak verification) · **Subsystem:** `stats`
+- **Symptoms:** `nemesis_stats_recover` (84x / 12 `chaos` runs on `c141474` across Debian 13 and Ubuntu 26.04; 100% failure rate once ~20h of chaos traffic accumulated).
   - `sublet-stats.service /api/stats did not return 200 within 10s after restart`
   - `sublet-stats` journal: `level=ERROR msg="api stats query failed" err="query buckets: context canceled\nINTERRUPT Error: Interrupted!"`
 - **Representative Evidence:**
-  - `20261204-160914-sublet-soak-2-chaos` (`debian-13`, `c141474`, seed `1796400553575907071`) — 8/8 `stats_restart` nemeses failed; `stats.duckdb` = `42 MB` (+ `2.4 MB` WAL), `3,044,009` 24h `http_requests`, `17,844` deploys, `peak_stats_rss = 244,480 KB`; live `GET /api/stats` (24h) measured `3.20s` vs `?window=1h` `0.37s`.
+  - `20261204-160914-sublet-soak-2-chaos` (`debian-13`, `c141474`, seed `1796400553575907071`) — 8/8 `stats_restart` nemeses failed; `stats.duckdb` = `42 MB` (+ `2.4 MB` WAL), `3,044,009` 24h `http_requests`, `17,844` deploys, `peak_stats_rss = 244,480 KB` (peaking at `250,996 KB` in `20261204-235413-sublet-soak-2-chaos`); live `GET /api/stats` (24h) measured `3.20s` vs `?window=1h` `0.37s`.
   - `20261204-161304-sublet-soak-5-chaos` (`ubuntu-26.04`, `c141474`, seed `1796400783585357058`) — 7/7 `stats_restart` nemeses failed; `stats.duckdb` = `39.9 MB` (+ `0.3 MB` WAL), `3,050,084` 24h `http_requests`, `18,317` deploys, `peak_stats_rss = 209,940 KB`; live `GET /api/stats` (24h) measured `2.53s` vs `?window=1h` `0.33s`.
-- **Root Cause:** `sublet-stats.service` restarts in `<0.5s` (and `/healthz` passes 100%), but `QueryDashboard` (`stats/internal/store/queries.go`) executed 12 sequential DuckDB queries under `s.mu.RLock()` on `CPUQuota=100%`, scanning `http_requests` 6 separate times per `/api/stats` call — including an unbounded `queryKnownApps` scan with no `ts` filter, a redundant `botQ` scan, and 4 separate exact `quantile_cont` sort passes (global p50/p95/p99, per-bucket p95, per-app p95, per-path p95). At ~3M rows, 24h `QueryDashboard` took `2.5–3.2s` and drove RSS to `244 MB` (near DuckDB's `256MB` `memory_limit`), causing every `2s`-timeout probe in `nemesisRestartStats` (`test/soak/host_nemesis.go`) to abort mid-query. Additionally, `stats/cmd/sublet-stats/main.go` ran `runArchivePass` synchronously before `ListenAndServe`, blocking startup across 48h UTC archive boundaries, and `/var/lib/sublet/telemetry/traefik/access.log` grew to `2.7 GB` in ~24h under `daily`-only logrotate.
+- **Root Cause:** `sublet-stats.service` restarts in `<0.5s` (and `/healthz` passes 100%), but `QueryDashboard` (`stats/internal/store/queries.go`) executed 12 sequential DuckDB queries under `s.mu.RLock()` on `CPUQuota=100%`, scanning `http_requests` 6 separate times per `/api/stats` call — including an unbounded `queryKnownApps` scan with no `ts` filter, a redundant `botQ` scan, and 4 separate exact `quantile_cont` sort passes (global p50/p95/p99, per-bucket p95, per-app p95, per-path p95). At ~3M rows, 24h `QueryDashboard` took `2.5–3.2s` and drove RSS to `244–251 MB` (near DuckDB's `256MB` `memory_limit`), causing every `2s`-timeout probe in `nemesisRestartStats` (`test/soak/host_nemesis.go`) to abort mid-query. Additionally, `stats/cmd/sublet-stats/main.go` ran `runArchivePass` synchronously before `ListenAndServe`, blocking startup across 48h UTC archive boundaries, and `/var/lib/sublet/telemetry/traefik/access.log` grew to `2.7 GB` in ~24h under `daily`-only logrotate.
 - **Fix:**
   - `a438084` (Phase 1 — Rolling cache & companion fixes): replaced raw `QueryDashboard` scans with a bounded 4-tier in-memory rolling rollup cache (`2m`/`10m`/`30m`/`4h`, 164 total slots) using mergeable `LogHistogram` (160-bin `uint32` log-linear latency sketch) and sparse-to-dense `VisitorSketch` (`p=10` HLL, exact `<256`), backed by append-only closed `2m` bucket persistence in `http_rollups` (compacted to `4h` during `ArchiveBefore`) for `<20ms` cold-start hydration and `~11ms` (`-race`) 3M-row 24h `QueryDashboard` latency. Moved initial log poll, cgroup poll, and `runArchivePass` off the synchronous startup path in `stats/cmd/sublet-stats/main.go`, and added `maxsize 256M` to `packaging/traefik/logrotate.conf`.
-  - Phase 2 (Multi-page Datastar UI): split the dashboard into 5 separate bookmarkable HTML pages (`/`, `/apps/{app}`, `/deploys`, `/events`, `/o11y`) with bounded DuckDB drill-down queries (`QueryDeploysPage`, `QueryEventsPage`, `QueryO11yPage`), per-page `POST /_feed` streams with `retry: 'always'`, `$_controller` abort, live `#sse-status` bound to `datastar-fetch`, page-seeded `tabSession` + SSR SHA-256 hash dedup, whole-view `$view` signals, and `sse.ReplaceURL`.
+  - `dafe39a` (Phase 2 — Multi-page Datastar UI): split the dashboard into 5 separate bookmarkable HTML pages (`/`, `/apps/{app}`, `/deploys`, `/events`, `/o11y`) with bounded DuckDB drill-down queries (`QueryDeploysPage`, `QueryEventsPage`, `QueryO11yPage`), per-page `POST /_feed` streams with `retry: 'always'`, `$_controller` abort, live `#sse-status` bound to `datastar-fetch`, page-seeded `tabSession` + SSR SHA-256 hash dedup, whole-view `$view` signals, and `sse.ReplaceURL`.
 - **Regression Guards:** `TestLogHistogramAccuracyMergeAndRoundTrip`, `TestVisitorSketchSparseExactDenseHLLAndRoundTrip`, `TestRollupCachePersistenceAndColdStartHydration`, `TestRollupCacheTopPathsCappedPerHour`, `TestRollupCache3MRowsQueryUnder50ms`, `TestMultiPageDashboardFeedsSignalsAndReplaceURL`, `TestFeedReconnectAfterRestartReconstructsState`, `TestSSRHashDedupSkipsRedundantFirstFrame`.
 - **Invariant:** `QueryDashboard` and `GET /api/stats` must serve from bounded O(buckets) rollups decoupled from DuckDB write locks, `sublet-stats` HTTP startup must never block on initial ingest or Parquet archiving, and Datastar SSE feeds must use `retry: 'always'` and reconstruct page/filter state cleanly across restarts.
 
@@ -171,7 +172,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 - **Invariant:** Host `SO_PEERCRED` UID resolution for rootless containers must resolve against `sublet-runtime`'s live `/etc/subuid` base range and have read access to both `/etc/subuid` and `/var/lib/sublet/egress/uidmap.json`.
 
 #### `REL-011` — Rapid `sublet-nftables.service` restarts hit systemd start-limit
-- **Status:** `verifying` (rolled on `8106bae`) · **Subsystem:** `packaging/soak`
+- **Status:** `verified` (fixed in `3a9088d`; rolled on `8106bae`; 290+ soak hours with zero recurrences) · **Subsystem:** `packaging/soak`
 - **Symptoms:** `async_nftables_restart` (3x / 3 runs).
   - `async systemctl restart sublet-nftables.service failed: exit status 1 (Job for sublet-nftables.service failed because start of the service was attempted too often.)`
 - **Representative Evidence:**
@@ -194,17 +195,19 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ### Deploy Lifecycle, Purge, State Locking & Reconciliation
 
 #### `REL-019` — Ubuntu 26.04 `user@` 5s stop timeout `SIGKILL`s Podman mid-teardown & `convergeOneUnit` lacks `restart` fallback
-- **Status:** `open` (fix drafted locally) · **Subsystem:** `packaging/deploy`
-- **Symptoms:** `nemesis_usermgr_converge` (1x / 1 run on Ubuntu 26.04); plus `14,666` silent AppArmor `fusermount3` `umount` denials/24h on Ubuntu 26.04.
+- **Status:** `verifying` (fixed in `dd2952d`; rolled on `dafe39a`, awaiting fleet soak verification) · **Subsystem:** `packaging/deploy`
+- **Symptoms:** `nemesis_usermgr_converge` (1x / 1 `chaos` run on Ubuntu 26.04), `scale_boot_converge` (1x / 1 `scale` run on Ubuntu 26.04); plus `14,666` silent AppArmor `fusermount3` `umount` denials/24h on Ubuntu 26.04.
   - `boot converge failed after user@1002.service restart: sublet-boot-converge.service failed (ActiveState=failed SubState=failed Result=exit-code ... sublet: app "soak-a": addon "cache": start app_soak-a_addon-cache.service: systemctl [--user start app_soak-a_addon-cache.service] failed: exit status 1)`
   - `app_soak-a_addon-cache` journal: `Error: cleaning up container 6d73373e...: removing container 6d73373e... network: netavark: setns: IO error: Invalid argument (os error 22)`
+  - `sublet-boot-converge.service did not succeed after user@1002.service restart at scale: ... sublet: app "soak-sc-05": o11y sidecar: start app_soak-sc-05_o11y.service: systemctl [--user start app_soak-sc-05_o11y.service] failed: exit status 1`
 - **Representative Evidence:**
   - `20261204-141158-sublet-soak-5-chaos` (`ubuntu-26.04`, `c141474`, seed `1796393517689425150`, batch `24`, `14:42:24Z–14:42:35Z`) — `app_soak-a_web-blue.service` took `4.2s` to stop during `systemctl restart user@1002.service`, delaying `app_soak-a_addon-cache.service` stop (ordered `Before=web`) until `14:42:28Z`. At `14:42:29Z` (5s), `user@1002.service` timed out (`State 'stop-sigterm' timed out. Killing.`) and `SIGKILL`ed `podman` mid-removal of `6d73373e...`. On boot (`14:42:30–33Z`), `app_soak-a_addon-cache.service` (`--replace`) removed `6d73373e...` and exited `125` (`netavark: setns EINVAL`); `sublet-boot-converge.service` joined that start job and exited `1`, even though systemd's `Restart=always` started the addon cleanly 1s later (`14:42:34–35Z`).
+  - `20261204-235614-sublet-soak-4-scale` (`ubuntu-26.04`, `c141474`, seed `1796428573167873235`, batch `74`, `01:11:46Z`) — after `systemctl restart user@1002.service` with 25 apps, `sublet-boot-converge.service` failed when `app_soak-sc-05_o11y.service` failed its joined first `start` job, while systemd's restart policy had `app_soak-sc-05_o11y.service` `active (running)` by bundle capture.
 - **Root Cause:** Three interacting issues on Ubuntu 26.04:
   1. Ubuntu 26.04 ships `/usr/lib/systemd/system/user@.service.d/timeout.conf` (`TimeoutStopSec=5` for desktop X.org sessions), overriding systemd's `120s` default (Debian 13 keeps `2min`). Sublet's per-UID `/etc/systemd/system/user@${uid}.service.d/sublet-restart.conf` did not set `TimeoutStopSec` (and sorted lexicographically before `timeout.conf`), allowing systemd to `SIGKILL` `sublet-runtime` container teardowns at 5s.
   2. `Engine.convergeOneUnit` (`internal/deploy/reconcile.go`) returned immediately when the `!running` `resetAndStart(ctx, sd, "start", svc)` call failed (joining a doomed boot start job), rather than falling through to the `restart` retry + positive `unit_hash` verification path.
   3. (Companion host audit noise) Ubuntu 26.04's `/etc/apparmor.d/fusermount3` only permits `umount` under `@{HOME}` (`/home/*/`, `/root/`), not `/var/lib/sublet/runtime/`. `containers/storage` falls back to in-userns `umount2(..., MNT_DETACH)` in ~4ms, so teardown still succeeds, but every container removal emits 2 `apparmor="DENIED"` kernel audit records (`fusermount3` and `fusermount`).
-- **Fix (drafted locally):**
+- **Fix (`dd2952d`):**
   - `packaging/scripts/postinstall.sh`: set `TimeoutStopSec=120s` in `/etc/systemd/system/user@${uid}.service.d/zz-sublet-restart.conf` (instance drop-in strictly for `sublet-builder`/`sublet-runtime` with `zz-` prefix so it sorts lexicographically after template `/usr/lib/systemd/system/user@.service.d/timeout.conf`, removing legacy `sublet-restart.conf` on upgrade), and add a narrow `# sublet-managed` `umount /var/lib/sublet/runtime/.local/share/containers/storage/overlay/*/merged/,` line to `/etc/apparmor.d/local/fusermount3` when `/etc/apparmor.d/fusermount3` exists (cleaned up on `purge` in `packaging/scripts/postrm.sh`).
   - `internal/deploy/reconcile.go`: in `convergeOneUnit`, fall through from a non-canceled `!running` `start` error to `restart` + positive `unit_hash` verification.
 - **Regression Guard:** `TestConvergeOneUnitFallsThroughToRestartOnStartError`, `TestPostinstallRestartTimeoutAndAppArmorFusermount3`, and `test/packaging/container_matrix.sh` (`TimeoutStopSec=120s` + `local/fusermount3` upgrade/purge assertions).
@@ -270,7 +273,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 - **Invariant:** Locked `atomicfile` writers must sweep stale `.*.tmp.*` leftovers on subsequent successful commits.
 
 #### `REL-016` — Builder prune silently fails to parse Podman 5 RFC3339 external container JSON
-- **Status:** `verifying` (rolled on `1e78a46`; first 2h Debian chaos slice passed) · **Subsystem:** `prune`
+- **Status:** `verified` (fixed in `1e78a46`; 230+ soak hours across `1e78a46`–`c141474` with zero recurrences) · **Subsystem:** `prune`
 - **Symptoms:** `nemesis_build_prune_recover` (1x / 1 run).
   - `_prune builder after SIGKILL _build failed: exit status 1 (sublet: builder image prune: podman [image prune -f] failed: exit status 125 (stderr: Error: image used by 5e99768d9c3b7f013fce447ac3fc9d53b51a269c109567029f51e06b49523767: image is in use by a container: consider listing external containers and force-removing image))`
 - **Representative Evidence:**
@@ -360,7 +363,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ## 4. Fleet Verification Milestones
 
-Summary of cumulative soak history from `.soak/history.jsonl` (**157 runs · 109.71 h · 201,819 ops · 7,325,400 live HTTP probes · 0 body errors · 90 WS drops** — all 90 WS drops occurred during the `1cbc536` host-shutdown ordering race fixed in `1e78a46` — as of `2026-12-03`):
+Summary of cumulative soak history from `.soak/history.jsonl` (**281 runs · 340.04 h · 533,619 ops · 16,673,682 live HTTP probes · 0 body errors · 90 WS drops** — all 90 WS drops occurred during the `1cbc536` host-shutdown ordering race fixed in `1e78a46` — as of `2026-12-05`, with `dafe39a` actively running slice 1 across all 6 hosts):
 
 | SHA | Window (UTC) | Hours | Runs (P/F) | Key Reliability Changes / Findings |
 | :--- | :--- | ---: | :--- | :--- |
@@ -377,7 +380,11 @@ Summary of cumulative soak history from `.soak/history.jsonl` (**157 runs · 109
 | `0108cb1` | `2026-12-02 20:06–2026-12-03 08:50` | 30.44 h | 26 (22p / 4f) | 30h+ multi-VM soak; 3× Ubuntu short-chaos `coverage_zero_hit` (`REL-005`, fixed by shuffle-bag in `1cbc536`) and 1× Debian `chaos` `REL-013` vector 2 (fixed in `1cbc536`). |
 | `1cbc536` | `2026-12-03 09:21–14:31` | 13.49 h | 18 (16p / 2f) | `sublet-soak-2` (3/3) and `sublet-soak-3` (13/13) 100% green; `sublet-soak-1` slice 1 exposed `REL-016` (Podman 5 RFC3339 external container JSON, fixed in `1e78a46`); slice 2 hit a host-shutdown ordering race while draining (fixed by `After=` ordering in `soakctl` in `1e78a46`). |
 | `1e78a46` | `2026-12-03 15:12–19:12` | 11.76 h | 14 (12p / 2f) | Both 2h Debian `chaos` (`sublet-soak-1`, 2/2) and `hegel` (`sublet-soak-2`, 2/2) slices 100% green (`REL-016`/`REL-013` clean); `sublet-soak-3` 8/10 green, 1× `scale_addon_dns` (`REL-017`, fixed in `334434f`) and 1× 15m chaos `coverage_zero_hit` (`REL-005`). |
-| `c5e32a6` | `2026-12-03 19:11–21:16` | 3.27 h | 9 (7p / 2f) | 0 Sublet bugs across 6-host fleet expansion (`REL-017` clean on both 45m `scale` slices across Debian 13 & Ubuntu 26.04); 2× harness-only failures: 1× `scale_usermgr_restart` during host reboot drain (mitigated by mid-round drain checkpoints + `240s` drain budget in `1c6b2de`) and 1× 15m `scale`-profile chaos `coverage_zero_hit: nemesis_kill_rollback` (`REL-005`, eliminated by dedicating `profile=scale` to 2h `TestSoakScale` in `23fccfe`). |
+| `c5e32a6` | `2026-12-03 19:11–2026-12-04 00:01` | 19.40 h | 19 (17p / 2f) | 0 Sublet bugs across 6-host fleet expansion (`REL-017` clean across Debian 13 & Ubuntu 26.04); 2× harness-only failures: 1× `scale_usermgr_restart` during host reboot drain (mitigated by mid-round drain checkpoints + `240s` drain budget in `1c6b2de`) and 1× 15m `scale`-profile chaos `coverage_zero_hit: nemesis_kill_rollback` (`REL-005`, eliminated by dedicating `profile=scale` to 2h `TestSoakScale` in `23fccfe`). |
+| `23fccfe` | `2026-12-03 21:43–23:49` | 4.04 h | 2 (2p / 0f) | First dedicated 2h `TestSoakScale` slices on Debian 13 (`sublet-soak-1`) & Ubuntu 26.04 (`sublet-soak-4`) — 100% green. |
+| `a6e4632` | `2026-12-03 23:55–2026-12-04 02:31` | 14.21 h | 11 (11p / 0f) | Fleet-wide 100% green across all 6 hosts (`chaos`, `hegel`, `scale`). |
+| `042bbb4` | `2026-12-04 02:23–12:10` | 56.06 h | 29 (29p / 0f) | 56h 100% green across all 6 hosts (`chaos`, `hegel`, `scale`), confirming `REL-011`/`REL-013`/`REL-016`/`REL-017` clean before `c141474` roll. |
+| `c141474` | `2026-12-04 12:05–2026-12-05 17:19` | 139.89 h | 72 (58p / 14f) | `hegel` 29/30 (`sublet-soak-3` 15/15, `sublet-soak-6` 14/15; 1× `REL-020` `addon_dns_err`) and `scale` 29/30 (`sublet-soak-1` 15/15, `sublet-soak-4` 14/15; 1× `REL-019` `scale_boot_converge`); `chaos` 0/12 once ~20h `stats.duckdb` accumulated (`84×` `REL-018` `nemesis_stats_recover` across Debian 13 & Ubuntu 26.04 + `1×` `REL-019` `nemesis_usermgr_converge` on `sublet-soak-5`). |
 
 ---
 
