@@ -124,30 +124,6 @@ func newTestCLI(t *testing.T) (*cli, string, *backendtest.Runner, *bytes.Buffer,
 	return c, baseDir, runner, &stdout, &stderr
 }
 
-func TestDispatchBasicCommands(t *testing.T) {
-	c, _, _, stdout, _ := newTestCLI(t)
-	ctx := context.Background()
-
-	if err := c.run(ctx, nil); err != nil {
-		t.Fatalf("empty args: %v", err)
-	}
-	if !strings.Contains(stdout.String(), "Usage:") {
-		t.Fatalf("expected usage, got %q", stdout.String())
-	}
-
-	stdout.Reset()
-	if err := c.run(ctx, []string{"version"}); err != nil {
-		t.Fatalf("version: %v", err)
-	}
-	if !strings.Contains(stdout.String(), "sublet ") {
-		t.Fatalf("unexpected version output: %q", stdout.String())
-	}
-
-	if err := c.run(ctx, []string{"nope"}); err == nil {
-		t.Fatal("expected error for unknown command")
-	}
-}
-
 func TestSecretLifecycleAndRedaction(t *testing.T) {
 	c, baseDir, runner, stdout, stderr := newTestCLI(t)
 	ctx := context.Background()
@@ -792,6 +768,10 @@ func TestKongSchemaAndEdgeCases(t *testing.T) {
 		if got := strings.TrimSpace(stdout.String()); got != "sublet "+version {
 			t.Fatalf("%v output = %q, want %q", argv, got, "sublet "+version)
 		}
+	}
+
+	if err := c.run(ctx, []string{"nope"}); err == nil {
+		t.Fatal("expected error for unknown command")
 	}
 
 	// Help output hides internal _* commands.
