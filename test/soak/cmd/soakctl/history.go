@@ -10,43 +10,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/benalbrecht/sublet/test/soak/soakhist"
 )
 
-// historyRecord mirrors test/soak/harness.go's soakHistoryRecord.
-type historyRecord struct {
-	TS                    string  `json:"ts"`
-	RunID                 string  `json:"run_id"`
-	Host                  string  `json:"host,omitempty"`
-	OS                    string  `json:"os,omitempty"`
-	Profile               string  `json:"profile,omitempty"`
-	GitSHA                string  `json:"git_sha"`
-	Suite                 string  `json:"suite"`
-	Seed                  int64   `json:"seed"`
-	Result                string  `json:"result"`
-	DurationS             float64 `json:"duration_s"`
-	Batches               int     `json:"batches,omitzero"`
-	Cases                 int     `json:"cases,omitzero"`
-	OpsTotal              int64   `json:"ops_total"`
-	Deploys               int64   `json:"deploys"`
-	Rollbacks             int64   `json:"rollbacks"`
-	NemesisTotal          int64   `json:"nemesis_total"`
-	PauseSameApp          int64   `json:"pause_same_app,omitzero"`
-	PauseDomainClaim      int64   `json:"pause_domain_claim,omitzero"`
-	PauseEgress           int64   `json:"pause_egress,omitzero"`
-	AsyncOverlaps         int64   `json:"async_overlaps,omitzero"`
-	IsolationChecks       int64   `json:"isolation_checks"`
-	HTTPReqs              int64   `json:"http_reqs"`
-	HTTP5xx               int64   `json:"http_5xx"`
-	HTTPBodyErrs          int64   `json:"http_body_errs"`
-	WSDrops               int64   `json:"ws_drops"`
-	PeakStatsRSSKB        int64   `json:"peak_stats_rss_kb"`
-	Failures              int     `json:"failures"`
-	FirstFailure          string  `json:"first_failure,omitempty"`
-	FailureBundle         string  `json:"failure_bundle,omitempty"`
-	AppCount              int     `json:"app_count"`
-	InvariantChecksPassed int64   `json:"invariant_checks_passed"`
-	Drained               bool    `json:"drained,omitzero"`
-}
+type historyRecord = soakhist.Record
 
 // mergeHistoryFile merges remotePath into localPath, deduplicating by run_id
 // (or exact raw line when run_id is absent) and writing atomically.
@@ -196,6 +164,8 @@ type historySummary struct {
 	passed                                                      int
 	ops, deploys, rollbacks, nemesis, iso                       int64
 	pauseSameApp, pauseDomainClaim, pauseEgress, asyncOverlaps  int64
+	linChecks, linDomainChecks, linMetaChecks, linOps           int64
+	linNotChecked, linInconclusive                              int64
 	httpReqs, http5xx, httpBodyErrs, wsDrops, peakStatsRSSBytes int64
 	byHost                                                      map[string]*hostAggregate
 	bySHA                                                       map[string]*shaAggregate
@@ -222,6 +192,12 @@ func summarizeHistory(rows []historyRecord) historySummary {
 		s.pauseEgress += r.PauseEgress
 		s.asyncOverlaps += r.AsyncOverlaps
 		s.iso += r.IsolationChecks
+		s.linChecks += r.LinearizabilityChecks
+		s.linDomainChecks += r.LinearizabilityDomainChecks
+		s.linMetaChecks += r.LinearizabilityMetaChecks
+		s.linOps += r.LinearizabilityOps
+		s.linNotChecked += r.LinearizabilityNotChecked
+		s.linInconclusive += r.LinearizabilityInconclusive
 		s.httpReqs += r.HTTPReqs
 		s.http5xx += r.HTTP5xx
 		s.httpBodyErrs += r.HTTPBodyErrs
@@ -296,6 +272,10 @@ func printStats(w io.Writer, path string) error {
 	if s.pauseSameApp > 0 || s.pauseDomainClaim > 0 || s.pauseEgress > 0 || s.asyncOverlaps > 0 {
 		_, _ = fmt.Fprintf(w, "Jepsen nemeses:   pause_same_app=%d, pause_domain_claim=%d, pause_egress=%d, async_overlaps=%d\n",
 			s.pauseSameApp, s.pauseDomainClaim, s.pauseEgress, s.asyncOverlaps)
+	}
+	if s.linChecks > 0 || s.linNotChecked > 0 || s.linInconclusive > 0 {
+		_, _ = fmt.Fprintf(w, "Linearizability:  checks=%d (domain=%d, meta=%d, ops=%d, not_checked=%d, inconclusive=%d)\n",
+			s.linChecks, s.linDomainChecks, s.linMetaChecks, s.linOps, s.linNotChecked, s.linInconclusive)
 	}
 	_, _ = fmt.Fprintf(w, "Live prober:      http_reqs=%d, http_5xx=%d, body_errs=%d, ws_drops=%d, peak_stats_rss=%d KB\n",
 		s.httpReqs, s.http5xx, s.httpBodyErrs, s.wsDrops, s.peakStatsRSSBytes)

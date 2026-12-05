@@ -1748,28 +1748,49 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 	// to stress apps/.locks/<app>.lock + Store.FinalizePurge under real Podman/systemd load
 	// while preserving soak-a's /data volume marker for end-of-batch durability checks.
 	withPurgeRace := app != "soak-a" && rng.IntN(4) == 0
+	apps := []string{app}
+	priorClear := env.linWriters.reconcileBeforeBurst(apps, true, func() bool {
+		return env.probeSubletWritersDead(ctx)
+	})
+	var initSnap burstSnapshot
+	if priorClear {
+		initSnap = env.captureBurstSnapshot(ctx, apps, false)
+	}
+
+	appDomains := []string{app + ".sublet.test"}
+	var opsMu sync.Mutex
+	var burstOps []burstOpRecord
+	recordOp := func(rec burstOpRecord) {
+		opsMu.Lock()
+		burstOps = append(burstOps, rec)
+		opsMu.Unlock()
+	}
+
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		_, _, _ = env.runAs(ctx, "sublet-runtime", raw1, env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV1, "--git-sha", fmt.Sprintf("c%da", seq))
+		recordOp(env.runBurstDeploy(ctx, batch, 0, app, raw1, appDomains, env.fixtures.imageV1, fmt.Sprintf("c%da", seq)))
 	})
 	wg.Go(func() {
-		_, _, _ = env.runAs(ctx, "sublet-runtime", sentinel+"\n", env.subletBin, "secret", "set", "--stdin", app, "API_KEY")
+		recordOp(env.runBurstSecretSet(ctx, batch, 1, app, "API_KEY", sentinel))
 	})
 	switch {
 	case withPurgeRace:
 		wg.Go(func() {
-			_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "rm", "--purge-data", "--yes", app)
+			recordOp(env.runBurstPurge(ctx, batch, 2, app))
 		})
 	case rng.IntN(2) == 0:
 		wg.Go(func() {
-			_, _, _ = env.runAs(ctx, "sublet-runtime", raw2, env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV2, "--git-sha", fmt.Sprintf("c%db", seq))
+			recordOp(env.runBurstDeploy(ctx, batch, 2, app, raw2, appDomains, env.fixtures.imageV2, fmt.Sprintf("c%db", seq)))
 		})
 	default:
 		wg.Go(func() {
-			_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "_prune", "--role", "runtime")
+			recordOp(env.runBurstPrune(ctx, batch, 2, app))
 		})
 	}
 	wg.Wait()
+
+	// Check linearizability on read-only snapshots BEFORE reconcileAppTracker.
+	env.finishBurstLinearizability(ctx, batch, fmt.Sprintf("contention(%s,seq=%d)", app, seq), apps, priorClear, initSnap, burstOps)
 
 	// After concurrent operations settle, reconcile local tracker with actual meta.toml,
 	// release manifests, and live GET / body, then verify invariants.
@@ -1828,37 +1849,57 @@ func runCrossAppContentionBurst(ctx context.Context, env *soakEnv, prober *liveP
 	purgeA2 := states["soak-a-v2"].deployed && rng.IntN(2) == 0
 	doSecretB := rng.IntN(2) == 0
 
+	priorClear := env.linWriters.reconcileBeforeBurst(peers, true, func() bool {
+		return env.probeSubletWritersDead(ctx)
+	})
+	var initSnap burstSnapshot
+	if priorClear {
+		initSnap = env.captureBurstSnapshot(ctx, peers, false)
+	}
+
+	var opsMu sync.Mutex
+	var burstOps []burstOpRecord
+	recordOp := func(rec burstOpRecord) {
+		opsMu.Lock()
+		burstOps = append(burstOps, rec)
+		opsMu.Unlock()
+	}
+
 	var bOK, cOK atomic.Bool
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		if _, _, err := env.runAs(ctx, "sublet-runtime", rawB,
-			env.subletBin, "_server", "deploy", "--app", "soak-b", "--local", "--image", env.fixtures.imageV1, "--git-sha", fmt.Sprintf("xb%d", seq)); err == nil {
+		rec := env.runBurstDeploy(ctx, batch, 0, "soak-b", rawB, []string{"soak-b.sublet.test", raceDomain}, env.fixtures.imageV1, fmt.Sprintf("xb%d", seq))
+		if rec.Run.Err == nil {
 			bOK.Store(true)
 		}
+		recordOp(rec)
 	})
 	wg.Go(func() {
-		if _, _, err := env.runAs(ctx, "sublet-runtime", rawC,
-			env.subletBin, "_server", "deploy", "--app", "soak-c", "--local", "--image", env.fixtures.imageV2, "--git-sha", fmt.Sprintf("xc%d", seq)); err == nil {
+		rec := env.runBurstDeploy(ctx, batch, 1, "soak-c", rawC, []string{"soak-c.sublet.test", raceDomain}, env.fixtures.imageV2, fmt.Sprintf("xc%d", seq))
+		if rec.Run.Err == nil {
 			cOK.Store(true)
 		}
+		recordOp(rec)
 	})
 	wg.Go(func() {
 		if purgeA2 {
-			_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "rm", "--purge-data", "--yes", "soak-a-v2")
+			recordOp(env.runBurstPurge(ctx, batch, 2, "soak-a-v2"))
 		} else {
-			_, _, _ = env.runAs(ctx, "sublet-runtime", sentinelA2+"\n", env.subletBin, "secret", "set", "--stdin", "soak-a-v2", "API_KEY")
-			_, _, _ = env.runAs(ctx, "sublet-runtime", rawA2,
-				env.subletBin, "_server", "deploy", "--app", "soak-a-v2", "--local", "--image", env.fixtures.imageV1, "--git-sha", fmt.Sprintf("xa2%d", seq))
+			recordOp(env.runBurstSecretSet(ctx, batch, 2, "soak-a-v2", "API_KEY", sentinelA2))
+			recordOp(env.runBurstDeploy(ctx, batch, 2, "soak-a-v2", rawA2, []string{"soak-a-v2.sublet.test"}, env.fixtures.imageV1, fmt.Sprintf("xa2%d", seq)))
 		}
 	})
 	wg.Go(func() {
 		if doSecretB {
-			_, _, _ = env.runAs(ctx, "sublet-runtime", sentinelB+"\n", env.subletBin, "secret", "set", "--stdin", "soak-b", "API_KEY")
+			recordOp(env.runBurstSecretSet(ctx, batch, 3, "soak-b", "API_KEY", sentinelB))
 		} else {
-			_, _, _ = env.runAs(ctx, "sublet-runtime", "", env.subletBin, "_prune", "--role", "runtime")
+			recordOp(env.runBurstPrune(ctx, batch, 3, "soak-b"))
 		}
 	})
 	wg.Wait()
+
+	// Check linearizability on read-only snapshots BEFORE reconcileAppTracker.
+	env.finishBurstLinearizability(ctx, batch, fmt.Sprintf("cross_app(seq=%d)", seq), peers, priorClear, initSnap, burstOps)
 
 	if bOK.Load() && cOK.Load() {
 		env.recordFailure(batch, "cross_app_dup_domain_race",

@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/benalbrecht/sublet/test/soak/soakhist"
 )
 
 const (
@@ -32,55 +34,6 @@ type failureRecord struct {
 	Category  string
 	Message   string
 	BundleDir string
-}
-
-type soakHistoryRecord struct {
-	TS                    string  `json:"ts"`
-	RunID                 string  `json:"run_id"`
-	Host                  string  `json:"host,omitempty"`
-	OS                    string  `json:"os,omitempty"`
-	Profile               string  `json:"profile,omitempty"`
-	GitSHA                string  `json:"git_sha"`
-	Suite                 string  `json:"suite"`
-	Seed                  int64   `json:"seed"`
-	DurationS             float64 `json:"duration_s"`
-	Batches               int64   `json:"batches,omitzero"`
-	Cases                 int64   `json:"cases,omitzero"`
-	OpsTotal              int64   `json:"ops_total"`
-	Deploys               int64   `json:"deploys"`
-	Rollbacks             int64   `json:"rollbacks"`
-	SecretImports         int64   `json:"secret_imports,omitzero"`
-	CrossAppBursts        int64   `json:"cross_app_bursts,omitzero"`
-	BodyAssertions        int64   `json:"body_assertions,omitzero"`
-	AddonChecks           int64   `json:"addon_checks,omitzero"`
-	WorkerChecks          int64   `json:"worker_checks,omitzero"`
-	CronChecks            int64   `json:"cron_checks,omitzero"`
-	VolWritesAcked        int64   `json:"vol_writes_acked,omitzero"`
-	SlowInFlightOK        int64   `json:"slow_inflight_ok,omitzero"`
-	SwapWSReconnects      int64   `json:"swap_ws_reconnects,omitzero"`
-	FaultBootDelayOK      int64   `json:"fault_boot_delay_ok,omitzero"`
-	FaultBootDelayTimeout int64   `json:"fault_boot_delay_timeout,omitzero"`
-	FaultExitOnBoot       int64   `json:"fault_exit_on_boot,omitzero"`
-	FaultCrashRevive      int64   `json:"fault_crash_revive,omitzero"`
-	FaultOOMKill          int64   `json:"fault_oom_kill,omitzero"`
-	FaultIgnoreSIGTERM    int64   `json:"fault_ignore_sigterm,omitzero"`
-	BuildMultiStage       int64   `json:"build_multi_stage,omitzero"`
-	BuildMultiLayer       int64   `json:"build_multi_layer,omitzero"`
-	BuildFail             int64   `json:"build_fail,omitzero"`
-	NemesisTotal          int64   `json:"nemesis_total"`
-	PauseSameApp          int64   `json:"pause_same_app,omitzero"`
-	PauseDomainClaim      int64   `json:"pause_domain_claim,omitzero"`
-	PauseEgress           int64   `json:"pause_egress,omitzero"`
-	AsyncOverlaps         int64   `json:"async_overlaps,omitzero"`
-	IsolationChecks       int64   `json:"isolation_checks"`
-	HTTPReqs              int64   `json:"http_reqs"`
-	HTTP5xx               int64   `json:"http_5xx"`
-	HTTPBodyErrs          int64   `json:"http_body_errs,omitzero"`
-	WSDrops               int64   `json:"ws_drops"`
-	PeakStatsRSSKB        int64   `json:"peak_stats_rss_kb"`
-	Failures              int     `json:"failures"`
-	Result                string  `json:"result"`
-	Drained               bool    `json:"drained,omitzero"`
 }
 
 // soakDrainRequested reports whether soakctl has signaled a graceful drain
@@ -148,8 +101,14 @@ type soakMetrics struct {
 	HegelNemeses            atomic.Int64
 	BuilderRebuilds       atomic.Int64
 	BuilderPrunes         atomic.Int64
-	IsolationChecks       atomic.Int64
-	SecurityChecks        atomic.Int64
+	IsolationChecks             atomic.Int64
+	LinearizabilityChecks       atomic.Int64
+	LinearizabilityDomainChecks atomic.Int64
+	LinearizabilityMetaChecks   atomic.Int64
+	LinearizabilityOps          atomic.Int64
+	LinearizabilityNotChecked   atomic.Int64
+	LinearizabilityInconclusive atomic.Int64
+	SecurityChecks              atomic.Int64
 	AdversarialChecks     atomic.Int64
 	ZeroLeakSweeps        atomic.Int64
 	StatsChecks           atomic.Int64
@@ -192,8 +151,9 @@ type soakEnv struct {
 	binDir    string
 	fixtures  *soakFixtures
 	soakApps  []string
-	wsApp     string
-	events    *eventLog
+	wsApp      string
+	events     *eventLog
+	linWriters *unresolvedWriterTracker
 
 	mu                  sync.Mutex
 	actions             []string
@@ -365,8 +325,9 @@ func newSoakEnv(t *testing.T, suite string, seed int64, soakApps []string, wsApp
 		subletBin: bin,
 		binDir:    binDir,
 		soakApps:  soakApps,
-		wsApp:     wsApp,
-		events:    evLog,
+		wsApp:      wsApp,
+		events:     evLog,
+		linWriters: newUnresolvedWriterTracker(),
 	}
 	t.Cleanup(func() {
 		_ = env.events.Close()
@@ -423,6 +384,12 @@ func (e *soakEnv) trackSentinel(val string) {
 // recordFailure logs an invariant violation without aborting the soak run,
 // captures a forensic bundle (capped at maxFailureBundles), and stores it in the ledger.
 func (e *soakEnv) recordFailure(batch int, category, format string, args ...any) {
+	e.recordFailureWithArtifacts(batch, category, nil, format, args...)
+}
+
+// recordFailureWithArtifacts behaves like recordFailure and writes extra sanitized
+// forensic artifacts (such as lincheck-history.json) into the captured bundle directory.
+func (e *soakEnv) recordFailureWithArtifacts(batch int, category string, artifacts map[string][]byte, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	e.logAction("FAILURE [batch=%d cat=%s]: %s", batch, category, msg)
 	e.events.Record(soakEvent{
@@ -445,6 +412,15 @@ func (e *soakEnv) recordFailure(batch int, category, format string, args ...any)
 	var bundleDir string
 	if shouldBundle {
 		bundleDir = e.captureBundle(bundleIdx, batch, category, msg)
+		if bundleDir != "" {
+			for name, data := range artifacts {
+				base := filepath.Base(name)
+				if base == "" || base == "." || base == ".." {
+					continue
+				}
+				_ = os.WriteFile(filepath.Join(bundleDir, base), data, 0o644)
+			}
+		}
 	}
 
 	e.mu.Lock()
@@ -516,53 +492,59 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 		httpBodyErrs = prober.httpBodyMismatches.Load()
 		wsDrops = prober.wsUnexpectedDrops.Load()
 	}
-	rec := soakHistoryRecord{
-		TS:                    time.Now().UTC().Format(time.RFC3339),
-		RunID:                 e.runID,
-		Host:                  e.host,
-		OS:                    e.osName,
-		Profile:               e.profile,
-		GitSHA:                resolveGitSHA(),
-		Suite:                 suite,
-		Seed:                  e.seed,
-		DurationS:             math.Round(elapsed.Seconds()*100) / 100,
-		Batches:               batches,
-		Cases:                 cases,
-		OpsTotal:              e.metrics.OpsTotal.Load(),
-		Deploys:               e.metrics.Deploys.Load(),
-		Rollbacks:             e.metrics.Rollbacks.Load(),
-		SecretImports:         e.metrics.SecretImports.Load(),
-		CrossAppBursts:        e.metrics.CrossAppBursts.Load(),
-		BodyAssertions:        e.metrics.BodyAssertions.Load(),
-		AddonChecks:           e.metrics.AddonChecks.Load(),
-		WorkerChecks:          e.metrics.WorkerChecks.Load(),
-		CronChecks:            e.metrics.CronChecks.Load(),
-		VolWritesAcked:        e.metrics.VolWritesAcked.Load(),
-		SlowInFlightOK:        e.metrics.SlowInFlightOK.Load(),
-		SwapWSReconnects:      e.metrics.SwapWSReconnects.Load(),
-		FaultBootDelayOK:      e.metrics.FaultBootDelayOK.Load(),
-		FaultBootDelayTimeout: e.metrics.FaultBootDelayTimeout.Load(),
-		FaultExitOnBoot:       e.metrics.FaultExitOnBoot.Load(),
-		FaultCrashRevive:      e.metrics.FaultCrashRevive.Load(),
-		FaultOOMKill:          e.metrics.FaultOOMKill.Load(),
-		FaultIgnoreSIGTERM:    e.metrics.FaultIgnoreSIGTERM.Load(),
-		BuildMultiStage:       e.metrics.BuildMultiStage.Load(),
-		BuildMultiLayer:       e.metrics.BuildMultiLayer.Load(),
-		BuildFail:             e.metrics.BuildFail.Load(),
-		NemesisTotal:          e.metrics.nemesisTotal(),
-		PauseSameApp:          e.metrics.NemesisPauseSameApp.Load(),
-		PauseDomainClaim:      e.metrics.NemesisPauseDomainClaim.Load(),
-		PauseEgress:           e.metrics.NemesisPauseEgress.Load(),
-		AsyncOverlaps:         e.metrics.AsyncOverlaps.Load(),
-		IsolationChecks:       e.metrics.IsolationChecks.Load(),
-		HTTPReqs:              httpReqs,
-		HTTP5xx:               http5xx,
-		HTTPBodyErrs:          httpBodyErrs,
-		WSDrops:               wsDrops,
-		PeakStatsRSSKB:        e.metrics.PeakStatsRSSKB.Load(),
-		Failures:              totalFailures,
-		Result:                result,
-		Drained:               soakDrainRequested(),
+	rec := soakhist.Record{
+		TS:                          time.Now().UTC().Format(time.RFC3339),
+		RunID:                       e.runID,
+		Host:                        e.host,
+		OS:                          e.osName,
+		Profile:                     e.profile,
+		GitSHA:                      resolveGitSHA(),
+		Suite:                       suite,
+		Seed:                        e.seed,
+		DurationS:                   math.Round(elapsed.Seconds()*100) / 100,
+		Batches:                     batches,
+		Cases:                       cases,
+		OpsTotal:                    e.metrics.OpsTotal.Load(),
+		Deploys:                     e.metrics.Deploys.Load(),
+		Rollbacks:                   e.metrics.Rollbacks.Load(),
+		SecretImports:               e.metrics.SecretImports.Load(),
+		CrossAppBursts:              e.metrics.CrossAppBursts.Load(),
+		BodyAssertions:              e.metrics.BodyAssertions.Load(),
+		AddonChecks:                 e.metrics.AddonChecks.Load(),
+		WorkerChecks:                e.metrics.WorkerChecks.Load(),
+		CronChecks:                  e.metrics.CronChecks.Load(),
+		VolWritesAcked:              e.metrics.VolWritesAcked.Load(),
+		SlowInFlightOK:              e.metrics.SlowInFlightOK.Load(),
+		SwapWSReconnects:            e.metrics.SwapWSReconnects.Load(),
+		FaultBootDelayOK:            e.metrics.FaultBootDelayOK.Load(),
+		FaultBootDelayTimeout:       e.metrics.FaultBootDelayTimeout.Load(),
+		FaultExitOnBoot:             e.metrics.FaultExitOnBoot.Load(),
+		FaultCrashRevive:            e.metrics.FaultCrashRevive.Load(),
+		FaultOOMKill:                e.metrics.FaultOOMKill.Load(),
+		FaultIgnoreSIGTERM:          e.metrics.FaultIgnoreSIGTERM.Load(),
+		BuildMultiStage:             e.metrics.BuildMultiStage.Load(),
+		BuildMultiLayer:             e.metrics.BuildMultiLayer.Load(),
+		BuildFail:                   e.metrics.BuildFail.Load(),
+		NemesisTotal:                e.metrics.nemesisTotal(),
+		PauseSameApp:                e.metrics.NemesisPauseSameApp.Load(),
+		PauseDomainClaim:            e.metrics.NemesisPauseDomainClaim.Load(),
+		PauseEgress:                 e.metrics.NemesisPauseEgress.Load(),
+		AsyncOverlaps:               e.metrics.AsyncOverlaps.Load(),
+		IsolationChecks:             e.metrics.IsolationChecks.Load(),
+		LinearizabilityChecks:       e.metrics.LinearizabilityChecks.Load(),
+		LinearizabilityDomainChecks: e.metrics.LinearizabilityDomainChecks.Load(),
+		LinearizabilityMetaChecks:   e.metrics.LinearizabilityMetaChecks.Load(),
+		LinearizabilityOps:          e.metrics.LinearizabilityOps.Load(),
+		LinearizabilityNotChecked:   e.metrics.LinearizabilityNotChecked.Load(),
+		LinearizabilityInconclusive: e.metrics.LinearizabilityInconclusive.Load(),
+		HTTPReqs:                    httpReqs,
+		HTTP5xx:                     http5xx,
+		HTTPBodyErrs:                httpBodyErrs,
+		WSDrops:                     wsDrops,
+		PeakStatsRSSKB:              e.metrics.PeakStatsRSSKB.Load(),
+		Failures:                    totalFailures,
+		Result:                      result,
+		Drained:                     soakDrainRequested(),
 	}
 	if err := os.MkdirAll(e.soakDir, 0o755); err != nil {
 		e.t.Logf("warning: mkdir soak ledger dir %s: %v", e.soakDir, err)
