@@ -54,17 +54,47 @@ type Request struct {
 	StageTransferMS int64
 }
 
-// Result reports the settled state after a committed deploy (clean or with post-commit warnings).
+// MetaEffect reports what a deploy or rollback operation published to meta.toml.
+type MetaEffect string
+
+const (
+	MetaEffectNotAttempted          MetaEffect = "not_attempted"
+	MetaEffectRejected              MetaEffect = "rejected"
+	MetaEffectPurgingRejected       MetaEffect = "purging_rejected"
+	MetaEffectNewReleasePublished   MetaEffect = "new_release_published"
+	MetaEffectFailedStatusPublished MetaEffect = "failed_status_published"
+)
+
+// DomainDisposition reports the domain-claim outcome of a deploy or rollback operation.
+type DomainDisposition string
+
+const (
+	DomainDispositionNotAttempted   DomainDisposition = "not_attempted"
+	DomainDispositionConflict       DomainDisposition = "conflict"
+	DomainDispositionReleased       DomainDisposition = "released"
+	DomainDispositionRetained       DomainDisposition = "retained"
+	DomainDispositionCleanupUnknown DomainDisposition = "cleanup_unknown"
+	DomainDispositionSynced         DomainDisposition = "synced"
+)
+
+// Result reports the settled state and machine-readable write-site dispositions of a deploy or rollback.
 type Result struct {
-	App          string
-	ActiveSlot   state.Slot
-	ActivePort   int
-	ReleaseID    string
-	Strategy     manifest.Strategy
-	Event        telemetry.DeployEvent
-	Warning      string   `json:"Warning,omitempty"`
-	WarningStage string   `json:"WarningStage,omitempty"`
-	Warnings     []string `json:"Warnings,omitempty"`
+	App                       string            `json:"App,omitempty"`
+	ActiveSlot                state.Slot        `json:"ActiveSlot,omitempty"`
+	ActivePort                int               `json:"ActivePort,omitzero"`
+	ReleaseID                 string            `json:"ReleaseID,omitempty"`
+	Strategy                  manifest.Strategy `json:"Strategy,omitempty"`
+	Event                     telemetry.DeployEvent
+	Warning                   string            `json:"Warning,omitempty"`
+	WarningStage              string            `json:"WarningStage,omitempty"`
+	Warnings                  []string          `json:"Warnings,omitempty"`
+	MetaEffect                MetaEffect        `json:"MetaEffect,omitempty"`
+	MetaDurabilityUncertain   bool              `json:"MetaDurabilityUncertain,omitzero"`
+	MetaAllocated             bool              `json:"MetaAllocated,omitzero"`
+	DomainDisposition         DomainDisposition `json:"DomainDisposition,omitempty"`
+	DomainDurabilityUncertain bool              `json:"DomainDurabilityUncertain,omitzero"`
+	ClaimID                   string            `json:"ClaimID,omitempty"`
+	AuthoritativeDomains      []string          `json:"AuthoritativeDomains,omitempty"`
 }
 
 // Engine reconciles Quadlets, Traefik routes, secrets, and systemd lifecycle for deploys.
@@ -154,6 +184,9 @@ type deployPlan struct {
 	warnStage               string
 	warnErrs                []error
 	warnings                []string
+	metaEffect              MetaEffect
+	metaDurabilityUncertain bool
+	publishedReleaseID      string
 }
 
 func (p *deployPlan) willRejoinDisplacedWeb() bool {
@@ -190,6 +223,53 @@ func (e *Engine) resetAndStart(ctx context.Context, sd backend.SystemdTarget, ac
 	return e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd(action, svc))
 }
 
+func earlyFailureResult(app string, strat manifest.Strategy) *Result {
+	return &Result{
+		App:               app,
+		Strategy:          strat,
+		MetaEffect:        MetaEffectNotAttempted,
+		DomainDisposition: DomainDispositionNotAttempted,
+	}
+}
+
+func classifyClaimError(claimID string, err error) (DomainDisposition, bool) {
+	if errors.Is(err, atomicfile.ErrDirSync) && claimID != "" {
+		return DomainDispositionRetained, true
+	}
+	if errors.Is(err, state.ErrDomainConflict) {
+		return DomainDispositionConflict, false
+	}
+	return DomainDispositionNotAttempted, false
+}
+
+func releaseClaimDisposition(store *state.Store, claimID string) (DomainDisposition, bool) {
+	err := store.ReleaseDomainClaim(claimID)
+	if err == nil {
+		return DomainDispositionReleased, false
+	}
+	if errors.Is(err, atomicfile.ErrDirSync) {
+		// Rename already removed the pending claim on this boot; only parent dir sync failed.
+		return DomainDispositionReleased, true
+	}
+	// Known pre-rename failure (lock acquisition or pre-rename I/O): claim remains on disk.
+	return DomainDispositionRetained, false
+}
+
+func applyDomainSyncDisposition(res *Result, authDomains []string, syncErr error) {
+	if syncErr == nil {
+		res.DomainDisposition = DomainDispositionSynced
+		res.AuthoritativeDomains = slices.Clone(authDomains)
+		return
+	}
+	if errors.Is(syncErr, atomicfile.ErrDirSync) {
+		res.DomainDisposition = DomainDispositionSynced
+		res.DomainDurabilityUncertain = true
+		res.AuthoritativeDomains = slices.Clone(authDomains)
+		return
+	}
+	res.DomainDisposition = DomainDispositionRetained
+}
+
 // Deploy executes a locked, phased blue/green or recreate deployment.
 // Domain leases are claimed before acquiring app.lock and committed/notified after app.lock releases.
 func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr error) {
@@ -199,32 +279,41 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 		m, err = manifest.Parse(req.ManifestRaw)
 		if err != nil {
 			e.recordEarlyFailure(req, "", "manifest", err)
-			return nil, err
+			return earlyFailureResult("", ""), err
 		}
 	}
+	strat := m.EffectiveStrategy()
 	if req.Image == "" {
 		err := fmt.Errorf("deploy %q: image is required", m.App)
 		e.recordEarlyFailure(req, m.App, "validate", err)
-		return nil, err
+		return earlyFailureResult(m.App, strat), err
 	}
 	if err := e.Backend.Preflight(ctx); err != nil {
 		e.recordEarlyFailure(req, m.App, "preflight", err)
-		return nil, err
+		return earlyFailureResult(m.App, strat), err
 	}
 	if err := e.ensureBootReconciled(ctx, m.App); err != nil {
 		e.recordEarlyFailure(req, m.App, "reconcile", err)
-		return nil, err
+		return earlyFailureResult(m.App, strat), err
 	}
 
 	claimID, err := e.Store.ClaimDomains(m.App, m.Domains)
 	if err != nil {
 		e.recordEarlyFailure(req, m.App, "domains", err)
-		return nil, err
+		disp, domUncertain := classifyClaimError(claimID, err)
+		return &Result{
+			App:                       m.App,
+			Strategy:                  strat,
+			ClaimID:                   claimID,
+			MetaEffect:                MetaEffectNotAttempted,
+			DomainDisposition:         disp,
+			DomainDurabilityUncertain: domUncertain,
+		}, err
 	}
-	committed := false
+	claimSettled := false
 	uncertainCommit := false
 	defer func() {
-		if !committed && !uncertainCommit {
+		if !claimSettled && !uncertainCommit {
 			_ = e.Store.ReleaseDomainClaim(claimID)
 		}
 	}()
@@ -234,13 +323,13 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 		depErr    error
 		didCommit bool
 	)
-	lockErr := e.Store.WithEnsuredApp(m.App, e.Backend.UIDOffsetForApp, func(tx *state.AppTx) error {
+	allocated, lockErr := e.Store.WithEnsuredAppTracked(m.App, e.Backend.UIDOffsetForApp, func(tx *state.AppTx) error {
 		out, depErr = e.deployLocked(ctx, tx, m, req)
 		if depErr == nil {
 			didCommit = true
 			return nil
 		}
-		if errors.Is(depErr, atomicfile.ErrDirSync) {
+		if out != nil && out.MetaDurabilityUncertain {
 			uncertainCommit = true
 		}
 		if _, isWarn := errors.AsType[*PostCommitWarningError](depErr); isWarn {
@@ -248,12 +337,28 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 		}
 		return depErr
 	})
+	if out == nil {
+		out = earlyFailureResult(m.App, strat)
+	}
+	out.MetaAllocated = allocated
+	out.ClaimID = claimID
+
 	if !didCommit {
-		return nil, lockErr
+		if errors.Is(lockErr, state.ErrAppPurging) && out.MetaEffect == MetaEffectNotAttempted {
+			out.MetaEffect = MetaEffectPurgingRejected
+		}
+		if uncertainCommit {
+			out.DomainDisposition = DomainDispositionRetained
+		} else {
+			out.DomainDisposition, out.DomainDurabilityUncertain = releaseClaimDisposition(e.Store, claimID)
+			claimSettled = true
+		}
+		return out, lockErr
 	}
 
-	committed = true
+	claimSettled = true
 	authDomains, domChanged, cErr := syncAppDomainsWithRetry(ctx, e.Store, m.App, claimID)
+	applyDomainSyncDisposition(out, authDomains, cErr)
 	if cErr != nil {
 		depErr = attachDomainCommitWarning(out, depErr, cErr)
 	} else if e.OnDomainsChanged != nil && (domChanged || sameDomainSet(authDomains, m.Domains)) {
@@ -362,6 +467,7 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 		StageTransferMS: req.StageTransferMS,
 		Result:          "ok",
 	}
+	var plan *deployPlan
 	fail := func(stage string, err error) (*Result, error) {
 		ev.Result = "error"
 		ev.ErrorStage = stage
@@ -370,9 +476,21 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 		} else {
 			ev.Error = err.Error()
 		}
-		return nil, err
+		failRes := &Result{
+			App:        m.App,
+			Strategy:   m.EffectiveStrategy(),
+			MetaEffect: MetaEffectRejected,
+		}
+		if plan != nil {
+			failRes.Strategy = plan.strat
+			if plan.metaEffect != "" {
+				failRes.MetaEffect = plan.metaEffect
+			}
+			failRes.MetaDurabilityUncertain = plan.metaDurabilityUncertain
+			failRes.ReleaseID = plan.publishedReleaseID
+		}
+		return failRes, err
 	}
-	var plan *deployPlan
 	defer func() {
 		ev.DurationMS = time.Since(started).Milliseconds()
 		if plan != nil {
@@ -415,6 +533,7 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 		ReleaseID:  plan.meta.ActiveReleaseID,
 		Strategy:   plan.strat,
 		Warnings:   plan.warnings,
+		MetaEffect: MetaEffectNewReleasePublished,
 	}
 	if warnErr != nil {
 		ev.Result = "warn"
@@ -1037,6 +1156,13 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 		var saveErr error
 		if applyErr == nil {
 			saveErr = tx.SaveMeta(p.meta)
+			switch {
+			case saveErr == nil:
+				p.metaEffect = MetaEffectFailedStatusPublished
+			case errors.Is(saveErr, atomicfile.ErrDirSync):
+				p.metaEffect = MetaEffectFailedStatusPublished
+				p.metaDurabilityUncertain = true
+			}
 		}
 		tdErr := e.teardownRuntime(cleanCtx, p.sd, p.m.App, true)
 		if extra := errors.Join(applyErr, saveErr, tdErr); extra != nil {
@@ -1115,15 +1241,6 @@ func prevHealthcheckConfig(tx *state.AppTx, fallback *manifest.Manifest) (string
 	return fallback.Web.Healthcheck, fallback.DeployTimeoutDuration(), fallback.Web.HealthcheckAllowsRedirect()
 }
 
-func cloneMeta(m *state.Meta) *state.Meta {
-	cp := *m
-	cp.ActiveSecrets = maps.Clone(m.ActiveSecrets)
-	cp.SecretUpdated = maps.Clone(m.SecretUpdated)
-	cp.Releases = slices.Clone(m.Releases)
-	cp.VolumeOwners = maps.Clone(m.VolumeOwners)
-	return &cp
-}
-
 func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *deployPlan) (string, error) {
 	isBlueGreenSwap := p.strat == manifest.StrategyBlueGreen && p.prior != priorNone && p.oldSlot != p.targetSlot
 	prevRoute := p.prevRoute
@@ -1179,7 +1296,7 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 	}
 
 	// Single canonical commit point: persist meta.toml alongside the confirmed live Traefik route.
-	nextMeta := cloneMeta(p.meta)
+	nextMeta := p.meta.Clone()
 	nextMeta.ActiveSlot = p.targetSlot
 	nextMeta.ActiveImage = p.req.Image
 	nextMeta.VolumeOwners = maps.Clone(p.volumeOwners)
@@ -1195,11 +1312,16 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 			// but durability across power loss is uncertain. Retain both previous and new
 			// releases, secrets, and domain reservations, and skip destructive cleanup.
 			*p.meta = *nextMeta
+			p.metaEffect = MetaEffectNewReleasePublished
+			p.metaDurabilityUncertain = true
+			p.publishedReleaseID = nextMeta.ActiveReleaseID
 			return "state", fmt.Errorf("commit meta.toml durability uncertain: %w", err)
 		}
 		return "state", rollbackBeforeCommit(err)
 	}
 	*p.meta = *nextMeta
+	p.metaEffect = MetaEffectNewReleasePublished
+	p.publishedReleaseID = nextMeta.ActiveReleaseID
 
 	// Immediately after SaveMeta commits (before slow old-slot drain in Phase 4):
 	// promote the active web unit to reboot-safe [Install], demote oldWeb on disk,

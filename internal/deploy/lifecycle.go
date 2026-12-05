@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
@@ -66,12 +65,20 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 
 	claimID, err := e.Store.ClaimDomains(app, preManifest.Domains)
 	if err != nil {
-		return nil, err
+		disp, domUncertain := classifyClaimError(claimID, err)
+		return &Result{
+			App:                       app,
+			Strategy:                  preManifest.EffectiveStrategy(),
+			ClaimID:                   claimID,
+			MetaEffect:                MetaEffectNotAttempted,
+			DomainDisposition:         disp,
+			DomainDurabilityUncertain: domUncertain,
+		}, err
 	}
-	committed := false
+	claimSettled := false
 	uncertainCommit := false
 	defer func() {
-		if !committed && !uncertainCommit {
+		if !claimSettled && !uncertainCommit {
 			_ = e.Store.ReleaseDomainClaim(claimID)
 		}
 	}()
@@ -131,7 +138,7 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 			didCommit = true
 			return nil
 		}
-		if errors.Is(depErr, atomicfile.ErrDirSync) {
+		if out != nil && out.MetaDurabilityUncertain {
 			uncertainCommit = true
 		}
 		if _, isWarn := errors.AsType[*PostCommitWarningError](depErr); isWarn {
@@ -139,12 +146,26 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 		}
 		return depErr
 	})
+	if out == nil {
+		out = earlyFailureResult(app, preManifest.EffectiveStrategy())
+	}
+	out.ClaimID = claimID
 	if !didCommit {
-		return nil, lockErr
+		if errors.Is(lockErr, state.ErrAppPurging) && out.MetaEffect == MetaEffectNotAttempted {
+			out.MetaEffect = MetaEffectPurgingRejected
+		}
+		if uncertainCommit {
+			out.DomainDisposition = DomainDispositionRetained
+		} else {
+			out.DomainDisposition, out.DomainDurabilityUncertain = releaseClaimDisposition(e.Store, claimID)
+			claimSettled = true
+		}
+		return out, lockErr
 	}
 
-	committed = true
+	claimSettled = true
 	authDomains, domChanged, cErr := syncAppDomainsWithRetry(ctx, e.Store, app, claimID)
+	applyDomainSyncDisposition(out, authDomains, cErr)
 	if cErr != nil {
 		depErr = attachDomainCommitWarning(out, depErr, cErr)
 	} else if e.OnDomainsChanged != nil && (domChanged || sameDomainSet(authDomains, preManifest.Domains)) {
@@ -260,7 +281,15 @@ func (e *Engine) Stop(ctx context.Context, app string) error {
 		if err := tx.SaveMeta(meta); err != nil {
 			return err
 		}
-		return e.teardownRuntime(ctx, e.Backend.Systemd(), app, false)
+		if err := e.teardownRuntime(ctx, e.Backend.Systemd(), app, false); err != nil {
+			return &PostCommitWarningError{
+				Op:     "stop",
+				Result: &Result{App: app, ActiveSlot: meta.ActiveSlot, ActivePort: meta.ActivePort()},
+				Stage:  "teardown",
+				Err:    err,
+			}
+		}
+		return nil
 	})
 }
 
@@ -360,7 +389,12 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 		}
 
 		if err := e.startWorkersAndCron(ctx, sd, m.App, slices.Sorted(maps.Keys(m.Workers)), slices.Sorted(maps.Keys(m.Cron)), "restart"); err != nil {
-			return err
+			return &PostCommitWarningError{
+				Op:     "start",
+				Result: &Result{App: app, ActiveSlot: meta.ActiveSlot, ActivePort: meta.ActivePort()},
+				Stage:  "workers",
+				Err:    err,
+			}
 		}
 		return nil
 	})

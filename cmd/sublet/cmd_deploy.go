@@ -367,6 +367,11 @@ func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
 			}
 			return wErr
 		}
+		if res != nil {
+			if out, mErr := json.Marshal(res); mErr == nil {
+				fmt.Fprintln(c.stdout, string(out))
+			}
+		}
 		return err
 	}
 

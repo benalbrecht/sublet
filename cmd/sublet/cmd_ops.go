@@ -301,6 +301,7 @@ type rmCmd struct {
 	Dir       string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	PurgeData bool   `name:"purge-data" help:"Permanently delete /var/lib/sublet/apps/<app> including persistent volumes."`
 	Yes       bool   `name:"yes" short:"y" help:"Skip interactive confirmation for --purge-data."`
+	JSON      bool   `name:"json" help:"Emit machine-readable removal disposition as JSON."`
 	App       string `arg:"" name:"app" help:"App name."`
 }
 
@@ -317,7 +318,14 @@ func (cmd *rmCmd) Execute(ctx context.Context, c *cli) error {
 	}
 	defer cleanup()
 
-	if err := eng.Remove(ctx, cmd.App, cmd.PurgeData); err != nil {
+	res, err := eng.RemoveWithResult(ctx, cmd.App, cmd.PurgeData)
+	if cmd.JSON {
+		if out, mErr := json.Marshal(res); mErr == nil {
+			fmt.Fprintln(c.stdout, string(out))
+		}
+		return err
+	}
+	if err != nil {
 		return err
 	}
 	if cmd.PurgeData {
