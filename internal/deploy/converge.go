@@ -23,6 +23,7 @@ import (
 // pruning) failed. Callers must surface both the live cutover in Result and
 // the warning error (non-zero exit).
 type PostCommitWarningError struct {
+	Op     string // optional operation name (defaults to "deploy")
 	Result *Result
 	Stage  string
 	Err    error
@@ -33,6 +34,12 @@ func (e *PostCommitWarningError) Error() string {
 		return ""
 	}
 	stage := cmp.Or(e.Stage, "convergence")
+	if e.Op != "" && e.Op != "deploy" {
+		if e.Result != nil && e.Result.App != "" {
+			return fmt.Sprintf("%s committed state for %s, but post-commit %s failed: %v", e.Op, e.Result.App, stage, e.Err)
+		}
+		return fmt.Sprintf("%s committed state, but post-commit %s failed: %v", e.Op, stage, e.Err)
+	}
 	if e.Result != nil && e.Result.App != "" {
 		return fmt.Sprintf("deploy committed live traffic for %s (slot=%s port=%d), but post-commit %s failed: %v",
 			e.Result.App, e.Result.ActiveSlot, e.Result.ActivePort, stage, e.Err)

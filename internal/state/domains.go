@@ -18,8 +18,12 @@ import (
 	"github.com/BurntSushi/toml"
 	"gopkg.in/yaml.v3"
 
+	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/validate"
 )
+
+// ErrDomainConflict is wrapped by domain claim/commit errors caused by cross-app ownership or pending claims.
+var ErrDomainConflict = errors.New("domain conflict")
 
 // DomainClaim records an in-flight deploy/rollback domain lease held outside .alloc.lock.
 type DomainClaim struct {
@@ -81,6 +85,9 @@ func (s *Store) ClaimDomains(app string, candidateDomains []string) (string, err
 		StartTime: startTime,
 	}
 	if err := s.saveAllocStateLocked(st); err != nil {
+		if errors.Is(err, atomicfile.ErrDirSync) {
+			return claimID, err
+		}
 		return "", err
 	}
 	return claimID, nil
@@ -184,6 +191,9 @@ func (s *Store) SyncAppDomains(app, claimID string) (domains []string, changed b
 		return domains, false, nil
 	}
 	if err := s.saveAllocStateLocked(st); err != nil {
+		if errors.Is(err, atomicfile.ErrDirSync) {
+			return domains, domChanged, err
+		}
 		return nil, false, err
 	}
 	return domains, domChanged, nil
@@ -346,7 +356,7 @@ func (s *Store) reconcileConflictingClaimsLocked(st *allocState, selfApp string,
 func findCommittedConflict(st *allocState, selfApp string, normalized []string) error {
 	for _, d := range normalized {
 		if owner, exists := st.Domains[d]; exists && owner != selfApp {
-			return fmt.Errorf("domain %q is already claimed by app %q", d, owner)
+			return fmt.Errorf("domain %q is already claimed by app %q: %w", d, owner, ErrDomainConflict)
 		}
 	}
 	return nil
@@ -368,9 +378,9 @@ func findPendingClaimConflict(st *allocState, selfApp string, wantSet map[string
 
 func pendingConflictError(domain, app string, inFlightMsg bool) error {
 	if inFlightMsg {
-		return fmt.Errorf("domain %q is currently being claimed by an in-flight deploy of app %q", domain, app)
+		return fmt.Errorf("domain %q is currently being claimed by an in-flight deploy of app %q: %w", domain, app, ErrDomainConflict)
 	}
-	return fmt.Errorf("domain %q is currently being claimed by app %q", domain, app)
+	return fmt.Errorf("domain %q is currently being claimed by app %q: %w", domain, app, ErrDomainConflict)
 }
 
 // reconcileAppDomainsLocked reconciles dead-PID pending claims for targetApp against its

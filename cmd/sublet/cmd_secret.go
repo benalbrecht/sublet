@@ -3,11 +3,13 @@ package main
 import (
 	"cmp"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
 
+	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/registry"
 	"github.com/benalbrecht/sublet/internal/secrets"
@@ -26,8 +28,19 @@ type secretCmd struct {
 type secretSetCmd struct {
 	Dir   string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Stdin bool     `name:"stdin" help:"Read single secret value from stdin (with: secret set --stdin <app> <KEY>)."`
+	JSON  bool     `name:"json" help:"Emit machine-readable disposition as JSON (key names and version tokens only, never secret values)."`
 	App   string   `arg:"" name:"app" help:"App name."`
 	Items []string `arg:"" optional:"" name:"items" help:"KEY=VALUE pairs, or single KEY when --stdin is set."`
+}
+
+type secretSetResult struct {
+	App                 string            `json:"app"`
+	MetaAllocated       bool              `json:"meta_allocated,omitzero"`
+	PurgingRejected     bool              `json:"purging_rejected,omitzero"`
+	MetaSaved           bool              `json:"meta_saved,omitzero"`
+	DurabilityUncertain bool              `json:"durability_uncertain,omitzero"`
+	Keys                []string          `json:"keys,omitempty"`
+	Tokens              map[string]string `json:"tokens,omitempty"`
 }
 
 func (cmd *secretSetCmd) Execute(ctx context.Context, c *cli) error {
@@ -46,7 +59,14 @@ func (cmd *secretSetCmd) Execute(ctx context.Context, c *cli) error {
 		return err
 	}
 	mgr := secrets.NewManager(b, c.runner)
-	return c.applySecretEntries(ctx, store, b, mgr, cmd.App, entries, true)
+	res, err := c.applySecretEntries(ctx, store, b, mgr, cmd.App, entries, true, !cmd.JSON)
+	if cmd.JSON {
+		if out, mErr := json.Marshal(res); mErr == nil {
+			fmt.Fprintln(c.stdout, string(out))
+		}
+		return err
+	}
+	return err
 }
 
 type secretUnsetCmd struct {
@@ -140,7 +160,7 @@ func (cmd *secretImportCmd) Execute(ctx context.Context, c *cli) error {
 		return err
 	}
 	mgr := secrets.NewManager(b, c.runner)
-	if err := c.applySecretEntries(ctx, store, b, mgr, cmd.App, entries, false); err != nil {
+	if _, err := c.applySecretEntries(ctx, store, b, mgr, cmd.App, entries, false, true); err != nil {
 		return err
 	}
 	fmt.Fprintf(c.stdout, "Imported %d secret(s) for %s (run `sublet deploy <app>` to roll containers)\n", len(entries), cmd.App)
@@ -184,28 +204,62 @@ func parseSecretSetEntries(args []string, fromStdin bool, stdin io.Reader) ([]se
 	return entries, nil
 }
 
-func (c *cli) applySecretEntries(ctx context.Context, store *state.Store, b backend.Backend, mgr *secrets.Manager, app string, entries []secrets.Entry, printDeployHint bool) error {
-	return store.WithEnsuredApp(app, b.UIDOffsetForApp, func(tx *state.AppTx) error {
+func (c *cli) applySecretEntries(ctx context.Context, store *state.Store, b backend.Backend, mgr *secrets.Manager, app string, entries []secrets.Entry, printDeployHint, emitText bool) (secretSetResult, error) {
+	res := secretSetResult{App: app}
+	allocated, err := store.WithEnsuredAppTracked(app, b.UIDOffsetForApp, func(tx *state.AppTx) error {
 		meta := tx.Meta()
 		dirty := false
+		tokens := make(map[string]string, len(entries))
+		keys := make([]string, 0, len(entries))
 		for _, e := range entries {
-			if _, _, err := mgr.Set(ctx, meta, e.Key, e.Value); err != nil {
+			verName, _, err := mgr.Set(ctx, meta, e.Key, e.Value)
+			if err != nil {
 				if dirty {
-					if saveErr := tx.SaveMeta(meta); saveErr != nil {
+					saveErr := tx.SaveMeta(meta)
+					if saveErr == nil || errors.Is(saveErr, atomicfile.ErrDirSync) {
+						res.MetaSaved = true
+						res.DurabilityUncertain = errors.Is(saveErr, atomicfile.ErrDirSync)
+						res.Keys = keys
+						res.Tokens = tokens
+					}
+					if saveErr != nil {
 						return errors.Join(err, fmt.Errorf("persist partial secrets: %w", saveErr))
 					}
 				}
 				return err
 			}
 			dirty = true
+			keys = append(keys, e.Key)
+			tokens[e.Key] = verName
+		}
+		if err := tx.SaveMeta(meta); err != nil {
+			if errors.Is(err, atomicfile.ErrDirSync) {
+				res.MetaSaved = true
+				res.DurabilityUncertain = true
+				res.Keys = keys
+				res.Tokens = tokens
+			}
+			return err
+		}
+		res.MetaSaved = true
+		res.Keys = keys
+		res.Tokens = tokens
+		return nil
+	})
+	res.MetaAllocated = allocated
+	if errors.Is(err, state.ErrAppPurging) {
+		res.PurgingRejected = true
+	}
+	if emitText && res.MetaSaved {
+		for _, k := range res.Keys {
 			if printDeployHint {
-				fmt.Fprintf(c.stdout, "Set %s (run `sublet deploy <app>` to roll containers)\n", e.Key)
+				fmt.Fprintf(c.stdout, "Set %s (run `sublet deploy <app>` to roll containers)\n", k)
 			} else {
-				fmt.Fprintf(c.stdout, "Set %s\n", e.Key)
+				fmt.Fprintf(c.stdout, "Set %s\n", k)
 			}
 		}
-		return tx.SaveMeta(meta)
-	})
+	}
+	return res, err
 }
 
 type registryCmd struct {

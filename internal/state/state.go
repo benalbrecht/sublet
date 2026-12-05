@@ -123,6 +123,19 @@ func (m *Meta) InactiveSlot() (Slot, int) {
 	return SlotGreen, m.PortB
 }
 
+// Clone returns a deep copy of Meta so callers can mutate candidate states safely.
+func (m *Meta) Clone() *Meta {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	cp.ActiveSecrets = maps.Clone(m.ActiveSecrets)
+	cp.SecretUpdated = maps.Clone(m.SecretUpdated)
+	cp.Releases = slices.Clone(m.Releases)
+	cp.VolumeOwners = maps.Clone(m.VolumeOwners)
+	return &cp
+}
+
 // Store manages all /var/lib/sublet state strictly through an *os.Root.
 // Mutating operations are exposed only on *AppTx via WithExistingApp / WithEnsuredApp
 // so callers cannot modify app state without holding the per-app exclusive flock.
@@ -353,17 +366,28 @@ func (s *Store) WithAppForPurge(app string, fn func(tx *AppTx) error) error {
 // per-app exclusive flock, reloads the latest Meta, rejects apps in StatusPurging with
 // ErrAppPurging, and runs fn with *AppTx.
 func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func(tx *AppTx) error) error {
+	_, err := s.WithEnsuredAppTracked(app, uidOffsetFn, fn)
+	return err
+}
+
+// WithEnsuredAppTracked behaves like WithEnsuredApp and additionally reports whether
+// ensureApp published an initial meta.toml for app during this call, even if a subsequent
+// write (.alloc.state, uidmap.json) or concurrent StatusPurging rejection fails.
+func (s *Store) WithEnsuredAppTracked(app string, uidOffsetFn func(id int) int, fn func(tx *AppTx) error) (allocated bool, err error) {
 	if err := validate.AppName(app); err != nil {
-		return err
+		return false, err
 	}
 	for {
 		_, created, err := s.ensureApp(app, uidOffsetFn)
+		if created {
+			allocated = true
+		}
 		if err != nil {
-			return err
+			return allocated, err
 		}
 		lock, err := s.acquireLock(appLockRelPath(app))
 		if err != nil {
-			return err
+			return allocated, err
 		}
 		meta, err := s.LoadMeta(app)
 		if err != nil {
@@ -373,14 +397,14 @@ func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func
 				// the per-app lock; loop and re-allocate cleanly.
 				continue
 			}
-			return err
+			return allocated, err
 		}
 		if meta.Status == StatusPurging {
 			_ = lock.unlock()
-			return fmt.Errorf("app %q: %w", app, ErrAppPurging)
+			return allocated, fmt.Errorf("app %q: %w", app, ErrAppPurging)
 		}
 		defer func() { _ = lock.unlock() }()
-		return fn(&AppTx{store: s, app: app, meta: meta, created: created})
+		return allocated, fn(&AppTx{store: s, app: app, meta: meta, created: created})
 	}
 }
 
@@ -442,14 +466,17 @@ func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool
 		return nil, false, fmt.Errorf("create app dirs: %w", err)
 	}
 	if err := s.saveMetaUnlocked(meta); err != nil {
+		if errors.Is(err, atomicfile.ErrDirSync) {
+			return nil, true, err
+		}
 		return nil, false, err
 	}
 	nextAllocSt.UIDGen++
 	if err := s.saveAllocStateLocked(nextAllocSt); err != nil {
-		return nil, false, err
+		return nil, true, err
 	}
 	if err := s.writeUIDMapLocked(nextAllocSt.UIDGen); err != nil {
-		return nil, false, err
+		return nil, true, err
 	}
 	return meta, true, nil
 }
@@ -789,13 +816,28 @@ func (s *Store) FinalizePurge(app string) error {
 	return s.finalizePurgingAppLocked(app)
 }
 
+// PurgeFinalizeResult reports the exact write-site effects of FinalizeOrRecoverPurgeDetailed,
+// including when a trailing write (such as uidmap.json) fails after deletion.
+type PurgeFinalizeResult struct {
+	Cleaned         bool `json:"cleaned,omitzero"`
+	RecoveredAbsent bool `json:"recovered_absent,omitzero"`
+	DomainsCleared  bool `json:"domains_cleared,omitzero"`
+	AppDeleted      bool `json:"app_deleted,omitzero"`
+}
+
 func (s *Store) finalizePurgingAppLocked(app string) error {
+	_, err := s.finalizePurgingAppDetailedLocked(app)
+	return err
+}
+
+func (s *Store) finalizePurgingAppDetailedLocked(app string) (PurgeFinalizeResult, error) {
+	var res PurgeFinalizeResult
 	_, routeExists, routeErr := s.readRouteDomains(app)
 	if routeErr != nil {
-		return fmt.Errorf("read route before finalizing purge for %q: %w", app, routeErr)
+		return res, fmt.Errorf("read route before finalizing purge for %q: %w", app, routeErr)
 	}
 	if routeExists {
-		return fmt.Errorf("cannot finalize purge for %q: traefik route is still present", app)
+		return res, fmt.Errorf("cannot finalize purge for %q: traefik route is still present", app)
 	}
 	if testing.Testing() && s.OnPurgeBarrier != nil {
 		s.OnPurgeBarrier("before_clear_domains", app)
@@ -804,23 +846,29 @@ func (s *Store) finalizePurgingAppLocked(app string) error {
 	// can never leave meta.toml deleted with domains still wedged in .alloc.state.
 	gen, err := s.clearDomainsLocked(app)
 	if err != nil {
-		return fmt.Errorf("clear domains before purging %q: %w", app, err)
+		if errors.Is(err, atomicfile.ErrDirSync) {
+			res.DomainsCleared = true
+		}
+		return res, fmt.Errorf("clear domains before purging %q: %w", app, err)
 	}
+	res.DomainsCleared = true
 	if testing.Testing() && s.OnPurgeBarrier != nil {
 		s.OnPurgeBarrier("after_clear_domains", app)
 		_ = s.root.Remove(filepath.Join("apps", app, "meta.toml"))
 		s.OnPurgeBarrier("mid_remove_app_after_meta", app)
 	}
 	if err := s.root.RemoveAll(filepath.Join("apps", app)); err != nil {
-		return fmt.Errorf("purge app %q: %w", app, err)
+		return res, fmt.Errorf("purge app %q: %w", app, err)
 	}
+	res.AppDeleted = true
 	if testing.Testing() && s.OnPurgeBarrier != nil {
 		s.OnPurgeBarrier("after_remove_app", app)
 	}
 	if err := s.writeUIDMapLocked(gen); err != nil {
-		return fmt.Errorf("update uidmap after purging %q: %w", app, err)
+		return res, fmt.Errorf("update uidmap after purging %q: %w", app, err)
 	}
-	return nil
+	res.Cleaned = true
+	return res, nil
 }
 
 // RecoverPurge cleans up residual state left behind if a prior FinalizePurge was
@@ -858,73 +906,89 @@ func (s *Store) RecoverPurge(app string) (bool, error) {
 // route file still exists on disk. Returns cleaned=true when any directory, domain, or uidmap
 // state was actually removed.
 func (s *Store) FinalizeOrRecoverPurge(app string) (bool, error) {
+	res, err := s.FinalizeOrRecoverPurgeDetailed(app)
+	return res.Cleaned, err
+}
+
+// FinalizeOrRecoverPurgeDetailed runs FinalizeOrRecoverPurge and returns the exact
+// write-site effects even when a post-deletion step (such as uidmap.json) fails.
+func (s *Store) FinalizeOrRecoverPurgeDetailed(app string) (PurgeFinalizeResult, error) {
 	if err := validate.AppName(app); err != nil {
-		return false, err
+		return PurgeFinalizeResult{}, err
 	}
 	allocLock, err := s.acquireLock(filepath.Join("apps", ".alloc.lock"))
 	if err != nil {
-		return false, err
+		return PurgeFinalizeResult{}, err
 	}
 	defer func() { _ = allocLock.unlock() }()
 
 	appLock, err := s.acquireLock(appLockRelPath(app))
 	if err != nil {
-		return false, err
+		return PurgeFinalizeResult{}, err
 	}
 	defer func() { _ = appLock.unlock() }()
 
 	meta, err := s.LoadMeta(app)
 	if err == nil {
 		if meta.Status != StatusPurging {
-			return false, fmt.Errorf("%w: cannot finalize purge for %q: status is %q", ErrNotPurging, app, meta.Status)
+			return PurgeFinalizeResult{}, fmt.Errorf("%w: cannot finalize purge for %q: status is %q", ErrNotPurging, app, meta.Status)
 		}
-		if err := s.finalizePurgingAppLocked(app); err != nil {
-			return false, err
-		}
-		return true, nil
+		return s.finalizePurgingAppDetailedLocked(app)
 	}
 	// Missing or corrupt meta.toml: recover residual app dir, domains, and uidmap (verifying
 	// no live Traefik route remains before releasing domains).
-	return s.recoverMissingAppPurgeLocked(app)
+	return s.recoverMissingAppPurgeDetailedLocked(app)
 }
 
 func (s *Store) recoverMissingAppPurgeLocked(app string) (bool, error) {
+	res, err := s.recoverMissingAppPurgeDetailedLocked(app)
+	return res.Cleaned, err
+}
+
+func (s *Store) recoverMissingAppPurgeDetailedLocked(app string) (PurgeFinalizeResult, error) {
+	res := PurgeFinalizeResult{RecoveredAbsent: true}
 	_, routeExists, routeErr := s.readRouteDomains(app)
 	if routeErr != nil {
-		return false, fmt.Errorf("read route before recovering purge for %q: %w", app, routeErr)
+		return res, fmt.Errorf("read route before recovering purge for %q: %w", app, routeErr)
 	}
 	if routeExists {
-		return false, fmt.Errorf("cannot recover purge for %q: traefik route is still present", app)
+		return res, fmt.Errorf("cannot recover purge for %q: traefik route is still present", app)
 	}
 
 	dirRemoved := false
 	appDir := filepath.Join("apps", app)
 	if _, err := s.root.Stat(appDir); err == nil {
 		if err := s.root.RemoveAll(appDir); err != nil {
-			return false, fmt.Errorf("purge residual app dir %q: %w", app, err)
+			return res, fmt.Errorf("purge residual app dir %q: %w", app, err)
 		}
 		dirRemoved = true
+		res.AppDeleted = true
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("stat residual app dir %q: %w", app, err)
+		return res, fmt.Errorf("stat residual app dir %q: %w", app, err)
 	}
 
 	st, err := s.loadAllocStateLocked()
 	if err != nil {
-		return false, err
+		return res, err
 	}
 	domainsChanged := s.pruneAppDomainsAndDeadClaimsLocked(&st, app)
 	uidMapDirty := s.uidMapNeedsCleanupForApp(app)
 	if !dirRemoved && !domainsChanged && !uidMapDirty {
-		return false, nil
+		return res, nil
 	}
 	st.UIDGen++
 	if err := s.saveAllocStateLocked(st); err != nil {
-		return false, fmt.Errorf("update state after recovering purge for %q: %w", app, err)
+		if errors.Is(err, atomicfile.ErrDirSync) {
+			res.DomainsCleared = domainsChanged
+		}
+		return res, fmt.Errorf("update state after recovering purge for %q: %w", app, err)
 	}
+	res.DomainsCleared = domainsChanged
 	if err := s.writeUIDMapLocked(st.UIDGen); err != nil {
-		return false, fmt.Errorf("write uidmap after recovering purge for %q: %w", app, err)
+		return res, fmt.Errorf("write uidmap after recovering purge for %q: %w", app, err)
 	}
-	return true, nil
+	res.Cleaned = true
+	return res, nil
 }
 
 // PurgeApp deletes apps/<app> (including volumes and state) inside *os.Root under .alloc.lock

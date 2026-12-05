@@ -664,7 +664,7 @@ func (e *Engine) loadCommittedRenderPlan(tx *state.AppTx) (*committedRenderPlan,
 		return nil, fmt.Errorf("build route config: %w", err)
 	}
 
-	renderMeta := cloneMeta(meta)
+	renderMeta := meta.Clone()
 	renderMeta.ActiveSecrets = maps.Clone(snap.DeployedSecrets)
 	if renderMeta.ActiveSecrets == nil {
 		renderMeta.ActiveSecrets = map[string]string{}
