@@ -16,6 +16,7 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| [`REL-020`](#rel-020--addon-connectivity-during-recovery) | `open` | `test/soak` | One-shot addon check during recovery | `c141474` | checker changed; awaiting fleet soak |
 | [`REL-019`](#rel-019--ubuntu-2604-user-5s-stop-timeout-sigkills-podman-mid-teardown--convergeoneunit-lacks-restart-fallback) | `open` | `packaging/deploy` | Ubuntu 26.04 `user@` 5s stop timeout `SIGKILL`s Podman mid-teardown & `convergeOneUnit` lacks `restart` fallback (+ AppArmor `fusermount3` audit denials) | `c141474` | pending (drafted locally) |
 | [`REL-018`](#rel-018--sublet-stats-apistats-24h-query-exceeds-2s-and-244-mb-rss-at-3m-rows-deferred-redesign) | `open` | `stats` | `sublet-stats` `/api/stats` 24h query exceeds 2s & 244 MB RSS at ~3M rows (deferred for stats redesign) | `c141474` | deferred (design round) |
 | [`REL-017`](#rel-017--_heal-dns-toctou-during-concurrent-bridge-container-startup-wipes-aardvark-dns-files) | `verifying` | `backend` | `_heal-dns` TOCTOU during concurrent bridge container startup wipes `aardvark-dns` files | `1e78a46` | `334434f` |
@@ -46,7 +47,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 | :--- | :--- | :--- |
 | `nemesis_stats_recover` | `REL-018` | `sublet-stats.service /api/stats` (default 24h window) exceeding 2s per-request HTTP timeout after ~3M accumulated `http_requests` rows in `stats.duckdb`. |
 | `nemesis_usermgr_converge` | `REL-019` | `sublet-boot-converge.service` failing after `user@<uid>.service` restart when Ubuntu 26.04's 5s `TimeoutStopSec` `SIGKILL`s Podman mid-teardown and `convergeOneUnit` fails on the joined first boot `start` job (`netavark: setns EINVAL`) instead of falling through to `restart`. |
-| `addon_dns_err` | `REL-007` | Private-network DNS (`lookup cache: i/o timeout`) from orphaned `aardvark-dns` / `rootless-netns` split-brain. |
+| `addon_dns_err` | `REL-007`, `REL-020` | Private-network DNS split-brain or addon connectivity not yet restored after restart. |
 | `scale_addon_dns` | `REL-017` | Private-network DNS (`lookup cache on 10.89.1.1:53: server misbehaving`) after `user@<uid>.service` restart at scale when concurrent `_heal-dns` wipes newly written `aardvark-dns` files. |
 | `scale_doctor` | `REL-007` | `sublet doctor --probe` failing `runtime-dns` after `user@<uid>.service` restart at scale. |
 | `worker_unit_inactive` | `REL-007`, `REL-009` | Worker caught in `deactivating` / `activating (start-pre)` after `_rejoin-net` cascade or stale reconcile. |
@@ -75,6 +76,11 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ## 3. Detailed Incidents
 
 ### Rootless Podman Networking, NetNS & `aardvark-dns`
+
+#### `REL-020` — Addon connectivity during recovery
+- **Evidence:** `20261204-215951-sublet-soak-6-hegel` (`sublet-soak-6`, Debian 13, `c141474`, seed `1796421591083988934`): ten `addon_dns_err` bundles. Batch 19: `status=502 body="dial tcp: lookup cache on 10.89.1.1:53: no such host"`. These are real failed requests; a single sample does not establish how long the outage lasted.
+- **Checker change:** Include web and declared addons in the unit settle check. Then allow five seconds from the first loopback `/addon` probe to observe `200 ADDON_OK`. The `addon_recovery` event measures this probe interval, not time since the crash. Failure to converge still raises `addon_dns_err`. Production recovery, hosted apps and continuous availability checks are unchanged.
+- **Regression guard:** `TestAddonRecoveryProbe`. Awaiting fleet soak verification.
 
 #### `REL-017` — `_heal-dns` TOCTOU during concurrent bridge container startup wipes `aardvark-dns` files
 - **Status:** `verifying` (fixed in `334434f`; rolled on `c5e32a6`) · **Subsystem:** `backend`
