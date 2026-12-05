@@ -6,6 +6,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/benalbrecht/sublet/internal/validate"
 )
 
 // SchemaVersion is the current wire version for sanitized lincheck-history.json artifacts.
@@ -121,7 +123,6 @@ type DomainHistory struct {
 	Operations       []DomainOp      `json:"operations"`
 	FinalObservation *DomainSnapshot `json:"final_observation,omitempty"`
 	Verdict          Verdict         `json:"verdict,omitempty"`
-	ViolationDetail  string          `json:"violation_detail,omitempty"`
 }
 
 // MarshalDomainHistory encodes a DomainHistory to JSON using encoding/json/v2.
@@ -147,52 +148,29 @@ func UnmarshalDomainHistory(raw []byte) (DomainHistory, error) {
 	return h, nil
 }
 
-// ValidateCallerContract verifies that an operation's caller-visible exit code agrees with
+// ValidateCallerContract reports whether an operation's caller-visible exit code agrees with
 // its internal metadata and domain dispositions before Porcupine replay.
-func ValidateCallerContract(exitCode int, parentOp int64, metaDisp MetaDisposition, domainDisp DomainDisposition) error {
+func ValidateCallerContract(exitCode int, parentOp int64, metaDisp MetaDisposition, domainDisp DomainDisposition) bool {
 	if exitCode != 0 {
 		// Non-zero exit is legal with post-commit warnings / ErrDirSync (e.g. new_release_published,
 		// failed_status_published, synced, retained, released, cleanup_unknown, conflict, rejected).
-		return nil
+		return true
 	}
 	switch metaDisp {
 	case MetaRejected, MetaPurgingRejected, MetaFailedStatusPublished, MetaAmbiguousPublish:
-		return fmt.Errorf("caller exited 0 despite metadata disposition %q", metaDisp)
+		return false
 	case MetaNotAttempted, MetaNewReleasePublished:
 	}
 	switch domainDisp {
-	case DomainConflict:
-		return fmt.Errorf("caller exited 0 despite domain disposition %q", domainDisp)
-	case DomainReleased, DomainRetained, DomainCleanupUnknown:
+	case DomainConflict, DomainRetained, DomainCleanupUnknown:
+		return false
+	case DomainReleased:
 		if parentOp > 0 {
-			return fmt.Errorf("two-phase caller (parent_op=%d) exited 0 despite domain disposition %q", parentOp, domainDisp)
+			return false
 		}
 	case DomainNotAttempted, DomainSynced:
 	}
-	return nil
-}
-
-// NormalizeDomains returns a lowercased, trimmed, deduplicated, sorted copy of domains,
-// matching internal/state/domains.go's normalizeDomains contract.
-func NormalizeDomains(domains []string) []string {
-	if len(domains) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(domains))
-	out := make([]string, 0, len(domains))
-	for _, raw := range domains {
-		d := strings.ToLower(strings.TrimSpace(raw))
-		if d == "" {
-			continue
-		}
-		if _, dup := seen[d]; dup {
-			continue
-		}
-		seen[d] = struct{}{}
-		out = append(out, d)
-	}
-	slices.Sort(out)
-	return out
+	return true
 }
 
 // CloneDomainSnapshot returns a deep, normalized copy of snap.
@@ -209,7 +187,7 @@ func CloneDomainSnapshot(snap DomainSnapshot) DomainSnapshot {
 	for id, c := range snap.Pending {
 		pending[id] = PendingClaimSnapshot{
 			App:     c.App,
-			Domains: NormalizeDomains(c.Domains),
+			Domains: validate.NormalizeDomains(c.Domains),
 		}
 	}
 	return DomainSnapshot{

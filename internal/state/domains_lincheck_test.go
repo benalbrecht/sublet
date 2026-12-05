@@ -1,6 +1,7 @@
 package state_test
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -149,6 +150,10 @@ func TestStoreDomains_LinearizableConcurrentRace(t *testing.T) {
 					claimID, err := store.ClaimDomains(app, doms)
 					ret := seq.Next()
 					if err != nil {
+						if !errors.Is(err, state.ErrDomainConflict) {
+							t.Errorf("ClaimDomains(%s) unexpected non-conflict error: %v", app, err)
+							return
+						}
 						record(lincheck.DomainOp{
 							ClientID:    clientID,
 							App:         app,
@@ -178,6 +183,10 @@ func TestStoreDomains_LinearizableConcurrentRace(t *testing.T) {
 						cErr := store.CommitDomains(app, claimID, doms)
 						cRet := seq.Next()
 						if cErr != nil {
+							if !errors.Is(cErr, state.ErrDomainConflict) {
+								t.Errorf("CommitDomains(%s) unexpected non-conflict error: %v", app, cErr)
+								return
+							}
 							record(lincheck.DomainOp{
 								ClientID:    clientID,
 								App:         app,

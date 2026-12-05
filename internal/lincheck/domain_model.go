@@ -1,12 +1,13 @@
 package lincheck
 
 import (
-	"fmt"
 	"maps"
 	"slices"
 	"time"
 
 	"github.com/anishathalye/porcupine"
+
+	"github.com/benalbrecht/sublet/internal/validate"
 )
 
 type domainState struct {
@@ -102,23 +103,23 @@ func stepDomainClaim(st domainState, op DomainOp) []any {
 	if op.ParentOp > 0 && st.PhaseProgress[op.ParentOp] != 0 {
 		return nil
 	}
-	domains := NormalizeDomains(op.Domains)
+	domains := validate.NormalizeDomains(op.Domains)
 	hasConflict := hasCrossAppDomainConflict(st, op.App, domains)
-
-	next := st.clone()
-	if op.ParentOp > 0 {
-		next.PhaseProgress[op.ParentOp] = 1
-	}
 
 	if op.Disposition == DomainConflict {
 		if !hasConflict {
 			return nil
 		}
-		return []any{next}
+		// Conflict is a pure stutter: do not advance PhaseProgress.
+		return []any{st}
 	}
 
 	if hasConflict || op.ClaimID == "" {
 		return nil
+	}
+	next := st.clone()
+	if op.ParentOp > 0 {
+		next.PhaseProgress[op.ParentOp] = 1
 	}
 	next.Pending[op.ClaimID] = PendingClaimSnapshot{
 		App:     op.App,
@@ -131,23 +132,23 @@ func stepDomainSync(st domainState, op DomainOp) []any {
 	if op.ParentOp > 0 && st.PhaseProgress[op.ParentOp] != 1 {
 		return nil
 	}
-	domains := NormalizeDomains(op.Domains)
+	domains := validate.NormalizeDomains(op.Domains)
 	hasConflict := hasCrossAppDomainConflict(st, op.App, domains)
-
-	next := st.clone()
-	if op.ParentOp > 0 {
-		next.PhaseProgress[op.ParentOp] = 2
-	}
 
 	if op.Disposition == DomainConflict {
 		if !hasConflict {
 			return nil
 		}
-		return []any{next}
+		// Conflict is a pure stutter: do not advance PhaseProgress.
+		return []any{st}
 	}
 
 	if hasConflict {
 		return nil
+	}
+	next := st.clone()
+	if op.ParentOp > 0 {
+		next.PhaseProgress[op.ParentOp] = 2
 	}
 	if op.ClaimID != "" {
 		delete(next.Pending, op.ClaimID)
@@ -163,7 +164,15 @@ func stepDomainRelease(st domainState, op DomainOp) []any {
 	if op.ParentOp > 0 && st.PhaseProgress[op.ParentOp] != 1 {
 		return nil
 	}
-	if op.Disposition == DomainCleanupUnknown {
+	switch op.Disposition {
+	case DomainRetained:
+		// Known pre-rename release failure never publishes a deletion; claim must remain.
+		next := st.clone()
+		if op.ParentOp > 0 {
+			next.PhaseProgress[op.ParentOp] = 2
+		}
+		return []any{next}
+	case DomainCleanupUnknown:
 		retained := st.clone()
 		released := st.clone()
 		if op.ParentOp > 0 {
@@ -174,16 +183,20 @@ func stepDomainRelease(st domainState, op DomainOp) []any {
 			delete(released.Pending, op.ClaimID)
 		}
 		return []any{retained, released}
+	case DomainReleased, "":
+		next := st.clone()
+		if op.ParentOp > 0 {
+			next.PhaseProgress[op.ParentOp] = 2
+		}
+		if op.ClaimID != "" {
+			delete(next.Pending, op.ClaimID)
+		}
+		return []any{next}
+	case DomainNotAttempted, DomainConflict, DomainSynced:
+		return nil
+	default:
+		return nil
 	}
-
-	next := st.clone()
-	if op.ParentOp > 0 {
-		next.PhaseProgress[op.ParentOp] = 2
-	}
-	if op.ClaimID != "" {
-		delete(next.Pending, op.ClaimID)
-	}
-	return []any{next}
 }
 
 func stepDomainClearCommitted(st domainState, op DomainOp) []any {
@@ -241,9 +254,8 @@ func CheckDomainHistory(h *DomainHistory, timeout time.Duration) (Verdict, error
 		return "", ErrEmptyOperations
 	}
 	for _, op := range h.Operations {
-		if err := ValidateCallerContract(op.ExitCode, op.ParentOp, op.MetaDisposition, op.Disposition); err != nil {
+		if !ValidateCallerContract(op.ExitCode, op.ParentOp, op.MetaDisposition, op.Disposition) {
 			h.Verdict = VerdictIllegal
-			h.ViolationDetail = fmt.Sprintf("op %d (%s): %v", op.OpID, op.Op, err)
 			return VerdictIllegal, nil
 		}
 	}
@@ -282,8 +294,5 @@ func CheckDomainHistory(h *DomainHistory, timeout time.Duration) (Verdict, error
 		return "", err
 	}
 	h.Verdict = verdict
-	if verdict == VerdictLinearizable {
-		h.ViolationDetail = ""
-	}
 	return verdict, nil
 }
