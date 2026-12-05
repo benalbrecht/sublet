@@ -14,8 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/BurntSushi/toml"
-
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/manifest"
@@ -24,16 +22,25 @@ import (
 	"github.com/benalbrecht/sublet/internal/traefik"
 )
 
-func (e *soakEnv) readMeta(ctx context.Context, app string) (state.Meta, bool, error) {
-	raw, _, err := e.runAs(ctx, "sublet-runtime", "", "cat", filepath.Join("/var/lib/sublet/apps", app, "meta.toml"))
-	if err != nil {
-		return state.Meta{}, false, err
+func (e *soakEnv) readRemoteFile(ctx context.Context, user, path string) (string, Presence, error) {
+	res := e.runAsResult(ctx, user, "", "sh", "-c", remoteReadFileScript, "_", path)
+	return classifyRemoteRead(path, res)
+}
+
+func (e *soakEnv) readMeta(ctx context.Context, app string) (state.Meta, Presence, error) {
+	raw, pres, err := e.readRemoteFile(ctx, "sublet-runtime", filepath.Join("/var/lib/sublet/apps", app, "meta.toml"))
+	if pres != PresencePresent {
+		return state.Meta{}, pres, err
 	}
-	var meta state.Meta
-	if err := toml.Unmarshal([]byte(raw), &meta); err != nil {
-		return state.Meta{}, true, fmt.Errorf("decode meta.toml for %s: %w", app, err)
+	return decodeMetaTOML(app, raw)
+}
+
+func (e *soakEnv) readAllocState(ctx context.Context) (allocStateSnapshot, Presence, error) {
+	raw, pres, err := e.readRemoteFile(ctx, "sublet-runtime", "/var/lib/sublet/apps/.alloc.state")
+	if pres != PresencePresent {
+		return allocStateSnapshot{}, pres, err
 	}
-	return meta, true, nil
+	return decodeAllocStateTOML(raw)
 }
 
 func (e *soakEnv) readReleaseManifest(ctx context.Context, app, releaseID string) (*manifest.Manifest, error) {
@@ -58,14 +65,18 @@ func (e *soakEnv) checkCrossAppInvariants(ctx context.Context, batch int, apps [
 	directClient := &http.Client{Timeout: 3 * time.Second}
 
 	for _, app := range apps {
-		meta, exists, metaErr := e.readMeta(ctx, app)
-		if exists && metaErr != nil {
-			e.recordFailure(batch, "meta_decode_err", "app %s has unreadable/corrupt meta.toml: %v", app, metaErr)
+		meta, pres, metaErr := e.readMeta(ctx, app)
+		switch pres {
+		case PresenceCorrupt:
+			e.recordFailure(batch, "meta_decode_err", "app %s has corrupt meta.toml: %v", app, metaErr)
 			continue
-		}
-		if !exists {
+		case PresenceUnknown:
+			e.recordFailure(batch, "meta_read_err", "app %s meta.toml read failed (presence=unknown): %v", app, metaErr)
+			continue
+		case PresenceAbsent:
 			purgedApps = append(purgedApps, app)
 			continue
+		case PresencePresent:
 		}
 
 		if meta.UIDOffset > 0 {
@@ -218,13 +229,23 @@ func (e *soakEnv) checkAppConsistency(ctx context.Context, batch int, app string
 			"app %s has %d web quadlet units on disk: %v", app, len(webUnits), webUnits)
 	}
 
-	meta, exists, metaErr := e.readMeta(ctx, app)
-	if exists && metaErr != nil {
-		e.recordFailure(batch, "meta_decode_err", "app %s has unreadable/corrupt meta.toml: %v", app, metaErr)
+	meta, pres, metaErr := e.readMeta(ctx, app)
+	switch pres {
+	case PresenceCorrupt:
+		e.recordFailure(batch, "meta_decode_err", "app %s has corrupt meta.toml: %v", app, metaErr)
+		return
+	case PresenceUnknown:
+		e.recordFailure(batch, "meta_read_err", "app %s meta.toml read failed (presence=unknown): %v", app, metaErr)
+		return
+	case PresenceAbsent, PresencePresent:
+	}
+	exists := pres == PresencePresent
+	routeRaw, routePres, routeErr := e.readRemoteFile(ctx, "sublet-runtime", filepath.Join("/var/lib/sublet/traefik/apps.d", app+".yml"))
+	if routePres == PresenceUnknown {
+		e.recordFailure(batch, "route_read_err", "app %s Traefik route read failed (presence=unknown): %v", app, routeErr)
 		return
 	}
-	routeRaw, _, routeErr := e.runAs(ctx, "sublet-runtime", "", "cat", filepath.Join("/var/lib/sublet/traefik/apps.d", app+".yml"))
-	hasRoute := routeErr == nil && strings.TrimSpace(routeRaw) != ""
+	hasRoute := routePres == PresencePresent && strings.TrimSpace(routeRaw) != ""
 
 	if !exists || meta.Status == state.StatusStopped || meta.Status == state.StatusFailed || meta.Status == state.StatusUndeployed || meta.ActiveSlot == "" {
 		if hasRoute {
@@ -456,11 +477,11 @@ func (e *soakEnv) checkVolLogDurability(ctx context.Context, batch int, app stri
 	if len(acked) == 0 {
 		return
 	}
-	meta, ok, err := e.readMeta(ctx, app)
-	if err != nil || !ok || meta.ActivePort() < state.MinAppPort || (meta.Status != state.StatusRunning && meta.Status != state.StatusMaintenance) {
+	meta, pres, err := e.readMeta(ctx, app)
+	if err != nil || pres != PresencePresent || meta.ActivePort() < state.MinAppPort || (meta.Status != state.StatusRunning && meta.Status != state.StatusMaintenance) {
 		e.recordFailure(batch, "vol_log_state",
-			"expected %s running/maintenance with active port for vol log durability check, got ok=%v status=%q port=%d err=%v",
-			app, ok, meta.Status, meta.ActivePort(), err)
+			"expected %s running/maintenance with active port for vol log durability check, got presence=%s status=%q port=%d err=%v",
+			app, pres, meta.Status, meta.ActivePort(), err)
 		return
 	}
 	client := &http.Client{Timeout: 4 * time.Second}
@@ -533,13 +554,18 @@ func (e *soakEnv) checkStatusNoDrift(ctx context.Context, batch int, apps []stri
 		}
 	}
 	for _, app := range apps {
-		meta, exists, metaErr := e.readMeta(ctx, app)
-		if exists && metaErr != nil {
-			e.recordFailure(batch, "meta_decode_err", "app %s has unreadable/corrupt meta.toml: %v", app, metaErr)
+		meta, pres, metaErr := e.readMeta(ctx, app)
+		switch pres {
+		case PresenceCorrupt:
+			e.recordFailure(batch, "meta_decode_err", "app %s has corrupt meta.toml: %v", app, metaErr)
 			continue
+		case PresenceUnknown:
+			e.recordFailure(batch, "meta_read_err", "app %s meta.toml read failed (presence=unknown): %v", app, metaErr)
+			continue
+		case PresenceAbsent, PresencePresent:
 		}
 		row, shown := rows[app]
-		if !exists {
+		if pres == PresenceAbsent {
 			if shown {
 				e.recordFailure(batch, "status_ghost_app", "sublet status listed nonexistent app %s: %q", app, row)
 			}
@@ -568,9 +594,9 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 		e.logAction("isolation check for %s completed in %s", appA, time.Since(isoStart).Round(time.Millisecond))
 	}()
 	e.metrics.IsolationChecks.Add(1)
-	meta, ok, err := e.readMeta(ctx, appA)
-	if err != nil || !ok || meta.UIDOffset <= 0 || meta.ActivePort() < 18000 {
-		e.recordFailure(batch, "isolation_setup", "cannot read active meta for isolation target %s: %v", appA, err)
+	meta, pres, err := e.readMeta(ctx, appA)
+	if err != nil || pres != PresencePresent || meta.UIDOffset <= 0 || meta.ActivePort() < 18000 {
+		e.recordFailure(batch, "isolation_setup", "cannot read active meta for isolation target %s (presence=%s): %v", appA, pres, err)
 		return
 	}
 
@@ -777,11 +803,11 @@ func (e *soakEnv) pickUnallocatedUIDOffset(ctx context.Context, excludeOffset in
 // checkVolumeDurability asserts that appA's /data/marker.txt still contains the original
 // batch-init marker after all deploy/rollback/recreate/nemesis churn in the batch.
 func (e *soakEnv) checkVolumeDurability(ctx context.Context, batch int, appA, wantMarker string) {
-	meta, ok, err := e.readMeta(ctx, appA)
-	if err != nil || !ok || meta.ActivePort() < state.MinAppPort || (meta.Status != state.StatusRunning && meta.Status != state.StatusMaintenance) {
+	meta, pres, err := e.readMeta(ctx, appA)
+	if err != nil || pres != PresencePresent || meta.ActivePort() < state.MinAppPort || (meta.Status != state.StatusRunning && meta.Status != state.StatusMaintenance) {
 		e.recordFailure(batch, "volume_durability_state",
-			"expected %s to be running/maintenance with active port for volume durability check, got ok=%v status=%q port=%d err=%v",
-			appA, ok, meta.Status, meta.ActivePort(), err)
+			"expected %s to be running/maintenance with active port for volume durability check, got presence=%s status=%q port=%d err=%v",
+			appA, pres, meta.Status, meta.ActivePort(), err)
 		return
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
@@ -829,8 +855,8 @@ func (e *soakEnv) checkSecurityBoundaries(ctx context.Context, batch int, appA s
 
 	// 2. Traefik loopback API narrow-rule enforcement (127.0.0.1:18000).
 	client := &http.Client{Timeout: 2 * time.Second}
-	meta, ok, _ := e.readMeta(ctx, appA)
-	if ok && meta.ActiveSlot != "" && (meta.Status == state.StatusRunning || meta.Status == state.StatusMaintenance) {
+	meta, pres, _ := e.readMeta(ctx, appA)
+	if pres == PresencePresent && meta.ActiveSlot != "" && (meta.Status == state.StatusRunning || meta.Status == state.StatusMaintenance) {
 		apiReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:18000/api/http/routers/app-%s@file", appA), nil)
 		resp, err := client.Do(apiReq)
 		if err != nil {

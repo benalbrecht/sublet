@@ -296,10 +296,10 @@ func nemesisRestartRuntimeUserManager(ctx context.Context, env *soakEnv, prober 
 		if st == nil || !st.deployed || st.stopped || st.failed || !st.withAddon {
 			continue
 		}
-		meta, ok, mErr := env.readMeta(ctx, app)
-		if mErr != nil || !ok || meta.ActivePort() < 18000 {
+		meta, pres, mErr := env.readMeta(ctx, app)
+		if mErr != nil || pres != PresencePresent || meta.ActivePort() < 18000 {
 			spanResult, spanErr = "error", fmt.Sprintf("readMeta %s failed", app)
-			env.recordFailure(batch, "nemesis_usermgr_addon", "cannot read active port for addon app %s after %s restart: ok=%v err=%v", app, svc, ok, mErr)
+			env.recordFailure(batch, "nemesis_usermgr_addon", "cannot read active port for addon app %s after %s restart: presence=%s err=%v", app, svc, pres, mErr)
 			continue
 		}
 		if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/addon", "ADDON_OK", 15*time.Second); err != nil {
@@ -490,8 +490,8 @@ func nemesisKillSecret(ctx context.Context, env *soakEnv, rng *rand.Rand, batch,
 	}
 
 	// Verify meta.toml is intact and no dangling atomic temp files were left behind.
-	if _, ok, err := env.readMeta(ctx, app); err != nil || !ok {
-		env.recordFailure(batch, "nemesis_secret_meta_corrupt", "meta.toml unreadable for %s after SIGKILL secret set: ok=%v err=%v", app, ok, err)
+	if _, pres, err := env.readMeta(ctx, app); err != nil || pres != PresencePresent {
+		env.recordFailure(batch, "nemesis_secret_meta_corrupt", "meta.toml unreadable for %s after SIGKILL secret set: presence=%s err=%v", app, pres, err)
 		return true
 	}
 	tmpOut, _, _ := env.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
