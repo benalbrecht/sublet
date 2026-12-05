@@ -280,9 +280,9 @@ func verifyAllScaleBodies(ctx context.Context, env *soakEnv, batch int, apps []s
 
 func verifyScaleAddons(ctx context.Context, env *soakEnv, batch int, addonApps map[string]bool, hasO11y bool) {
 	for app := range addonApps {
-		meta, ok, err := env.readMeta(ctx, app)
-		if err != nil || !ok || meta.ActivePort() < 18000 {
-			env.recordFailure(batch, "scale_addon_meta", "cannot read active port for addon app %s: ok=%v err=%v", app, ok, err)
+		meta, pres, err := env.readMeta(ctx, app)
+		if err != nil || pres != PresencePresent || meta.ActivePort() < 18000 {
+			env.recordFailure(batch, "scale_addon_meta", "cannot read active port for addon app %s: presence=%s err=%v", app, pres, err)
 			continue
 		}
 		if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/addon", "ADDON_OK", 15*time.Second); err != nil {

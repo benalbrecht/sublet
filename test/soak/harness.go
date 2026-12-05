@@ -3,7 +3,6 @@
 package soak_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json/v2"
 	"fmt"
@@ -17,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -328,6 +328,9 @@ func resolveProfile() string {
 
 func newSoakEnv(t *testing.T, suite string, seed int64, soakApps []string, wsApp string) *soakEnv {
 	t.Helper()
+	if _, err := exec.LookPath("pgrep"); err != nil {
+		t.Fatalf("soak harness requires pgrep: %v", err)
+	}
 	binDir, err := os.MkdirTemp("", "sublet-soak-bin-*")
 	if err != nil {
 		t.Fatal(err)
@@ -584,7 +587,62 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 	e.t.Logf("Appended soak history record to %s (suite=%s result=%s run_id=%s)", histPath, suite, result, e.runID)
 }
 
-func (e *soakEnv) runAs(ctx context.Context, user, stdin string, args ...string) (string, string, error) {
+// killSudoProcessTree freezes and SIGKILLs pid and all of its descendants (including
+// children placed in a separate PTY session by sudo's use_pty) as root, then polls
+// /proc/<pid>/stat until every collected PID is gone or in Z/X state. Returns
+// confirmed=true only when termination of the full tree is verified.
+func killSudoProcessTree(pid int) (bool, error) {
+	if pid <= 0 {
+		return true, nil
+	}
+	killCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	const script = `
+set -u
+pids=()
+collect_and_stop() {
+	local p="$1"
+	kill -STOP "$p" 2>/dev/null || true
+	pids+=("$p")
+	local kids
+	kids=$(pgrep -P "$p" 2>/dev/null || true)
+	for k in $kids; do
+		collect_and_stop "$k"
+	done
+}
+collect_and_stop "$1"
+for (( i=${#pids[@]}-1; i>=0; i-- )); do
+	p="${pids[$i]}"
+	kill -KILL -- "-$p" 2>/dev/null || true
+	kill -KILL "$p" 2>/dev/null || true
+done
+for _ in $(seq 1 40); do
+	alive=0
+	for p in "${pids[@]}"; do
+		if [ -r "/proc/$p/stat" ]; then
+			st=$(awk '{sub(/^.*\) /, ""); print $1}' "/proc/$p/stat" 2>/dev/null || true)
+			if [ -n "$st" ] && [ "$st" != "Z" ] && [ "$st" != "X" ]; then
+				alive=1
+				break
+			fi
+		fi
+	done
+	if [ "$alive" -eq 0 ]; then
+		exit 0
+	fi
+	sleep 0.05
+done
+exit 1
+`
+	err := exec.CommandContext(killCtx, "sudo", "-n", "--", "bash", "-c", script, "_", strconv.Itoa(pid)).Run()
+	if err == nil {
+		return true, nil
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	return false, err
+}
+
+func (e *soakEnv) runAsResult(ctx context.Context, user, stdin string, args ...string) runResult {
 	// Bound every subprocess so a hung command can never wedge an 8-hour soak run.
 	cmdCtx := ctx
 	var cancel context.CancelFunc
@@ -603,18 +661,19 @@ func (e *soakEnv) runAs(ctx context.Context, user, stdin string, args ...string)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	outStr, errStr := stdout.String(), stderr.String()
+	res := runCmdWithProcessGroup(cmdCtx, cmd, killSudoProcessTree, defaultRunWaitDelay)
 
 	// Check every CLI output immediately for accidental secret plaintext leakage (O(1) fixed-prefix check).
-	if e.hasSentinels.Load() && (strings.Contains(outStr, soakSentinelPrefix) || strings.Contains(errStr, soakSentinelPrefix)) {
+	if e.hasSentinels.Load() && (strings.Contains(res.Stdout, soakSentinelPrefix) || strings.Contains(res.Stderr, soakSentinelPrefix)) {
 		e.recordFailure(int(e.metrics.Batches.Load()), "secret_leak_cli",
 			"sentinel secret leaked in output of `sudo -u %s %v`", user, args)
 	}
-	return outStr, errStr, err
+	return res
+}
+
+func (e *soakEnv) runAs(ctx context.Context, user, stdin string, args ...string) (string, string, error) {
+	res := e.runAsResult(ctx, user, stdin, args...)
+	return res.Stdout, res.Stderr, res.Err
 }
 
 func (e *soakEnv) allManagedApps() []string {

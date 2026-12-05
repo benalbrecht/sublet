@@ -383,9 +383,9 @@ func TestSoakRebootVerify(t *testing.T) {
 	for _, a := range snap.Apps {
 		switch {
 		case a.Stopped:
-			meta, ok, err := env.readMeta(ctx, a.App)
-			if err != nil || !ok || meta.Status != state.StatusStopped {
-				t.Errorf("post-reboot %s: expected status=stopped, got ok=%v status=%q err=%v", a.App, ok, meta.Status, err)
+			meta, pres, err := env.readMeta(ctx, a.App)
+			if err != nil || pres != PresencePresent || meta.Status != state.StatusStopped {
+				t.Errorf("post-reboot %s: expected status=stopped, got presence=%s status=%q err=%v", a.App, pres, meta.Status, err)
 			}
 		case a.Maintenance:
 			if err := waitTraefikStatus(ctx, a.App+".sublet.test", http.StatusServiceUnavailable, 30*time.Second); err != nil {

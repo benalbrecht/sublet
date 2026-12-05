@@ -395,10 +395,17 @@ func (a *appTracker) resetUndeployed() {
 // reconcileAppTracker syncs an appTracker from on-disk state.Meta, release manifests,
 // and live loopback GET / after concurrent contention bursts.
 func reconcileAppTracker(ctx context.Context, env *soakEnv, app string, st *appTracker, secretHint string) {
-	meta, exists, metaErr := env.readMeta(ctx, app)
-	if !exists || metaErr != nil {
+	meta, pres, metaErr := env.readMeta(ctx, app)
+	switch pres {
+	case PresenceAbsent:
 		st.resetUndeployed()
 		return
+	case PresenceUnknown, PresenceCorrupt:
+		// Never reset an app as purged when meta.toml could not be read or decoded;
+		// leave tracker state untouched so checkAppConsistency surfaces the failure.
+		env.logAction("warning: reconcileAppTracker(%s) skipped: presence=%s err=%v", app, pres, metaErr)
+		return
+	case PresencePresent:
 	}
 	prevPending := st.pendingSecretHash
 	syncPendingSecret := func() {
@@ -818,7 +825,7 @@ func (m *liveHegelSM) RuleNemesis(tc hegel.TestCase) {
 			if m.prober != nil {
 				m.prober.SetStrictHTTPBodies(app, wantBody)
 			}
-		} else if meta, ok, err := m.env.readMeta(m.ctx, app); err == nil && ok && meta.ActivePort() >= 18000 {
+		} else if meta, pres, err := m.env.readMeta(m.ctx, app); err == nil && pres == PresencePresent && meta.ActivePort() >= 18000 {
 			if err := waitDirectHealth(m.ctx, meta.ActivePort(), 10*time.Second); err != nil {
 				tc.Errorf("hegel nemesis kill-ctr: maintenance-mode %s did not revive: %v", app, err)
 			}
@@ -828,8 +835,8 @@ func (m *liveHegelSM) RuleNemesis(tc hegel.TestCase) {
 		app := hegel.Draw(tc, hegel.SampledFrom(m.apps))
 		st := m.states[app]
 		tc.Assume(st.deployed && !st.stopped && !st.failed)
-		meta, ok, err := m.env.readMeta(m.ctx, app)
-		if err != nil || !ok || meta.ActiveSlot == "" {
+		meta, pres, err := m.env.readMeta(m.ctx, app)
+		if err != nil || pres != PresencePresent || meta.ActiveSlot == "" {
 			return
 		}
 		m.env.metrics.HegelNemeses.Add(1)
@@ -1957,7 +1964,7 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 			} else {
 				prober.SetStrictHTTPBodies(app, wantBody)
 			}
-		} else if meta, ok, err := env.readMeta(ctx, app); err == nil && ok && meta.ActivePort() >= 18000 {
+		} else if meta, pres, err := env.readMeta(ctx, app); err == nil && pres == PresencePresent && meta.ActivePort() >= 18000 {
 			if err := waitDirectHealth(ctx, meta.ActivePort(), 10*time.Second); err != nil {
 				env.recordFailure(batch, "nemesis_ctr_revive", "maintenance-mode container for %s did not revive after podman kill: %v", app, err)
 			}
@@ -2047,8 +2054,8 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 			bag.Requeue(choice)
 			return
 		}
-		meta, ok, err := env.readMeta(ctx, app)
-		if err != nil || !ok || meta.ActiveSlot == "" {
+		meta, pres, err := env.readMeta(ctx, app)
+		if err != nil || pres != PresencePresent || meta.ActiveSlot == "" {
 			return
 		}
 		env.metrics.NemesisDriftCheck.Add(1)
