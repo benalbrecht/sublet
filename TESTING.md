@@ -150,3 +150,23 @@ Because Sublet is a single-host PaaS with a ~0.5–2s deploy loop, an overnight 
 5. **Local run tracking (`.soak/history.jsonl`):** Every soak run appends a structured JSON record (tagged with `host`, `os`, `profile`, `git_sha`, and collision-free `<ts>-<host>-<suite>` `run_id`) to `.soak/history.jsonl` (gitignored, merged and deduplicated by `run_id` when collected, excluded from `make vm-sync`). Run `make soak-stats` to inspect totals, per-host/OS/SHA breakdown, and recent runs.
 6. **Always-on multi-VM fleet (`test/soak/cmd/soakctl`):** Copy `test/soak/fleet.conf.example` to `.soak/fleet.conf` (`<name> <ssh_target> <profile>`, profiles `chaos|hegel|scale|default`). Use `make fleet-roll` (zero-gap sequential stop → collect → `.deb` install → `doctor` → `SOAK_LOOP=1` start), `make fleet-status`, `make fleet-collect`, `make fleet-stop`, and `make fleet-doctor`. Loops check root disk headroom before each slice (`SOAK_MAX_DISK_PCT`, default `85%`) and stop cleanly instead of deleting uncollected artifacts; `collect` / `fleet-collect` uses whitelist-based remote cleanup after verified rsync + history merge (opt out with `SOAK_KEEP_REMOTE=1`). Opt-in destructive/scale host tests run via `make vm-soak-enospc` (`SOAK_DISK_FULL=1` loopback ext4 `ENOSPC`), `make vm-soak-reboot` (`TestSoakRebootPrep` → `sudo reboot` → `TestSoakRebootVerify`), and `make vm-soak-scale` (`SOAK_SCALE_APPS=25..50` live multi-app scale + `user@<uid>.service` restart convergence; enabled by default on the `scale` fleet profile).
 7. **Reliability ledger & commit trailers for soak-found fixes:** Record soak-uncovered bugs, regressions, and verification status in [`docs/RELIABILITY_LEDGER.md`](./docs/RELIABILITY_LEDGER.md), and include `Soak-Found: suite=... seed=... batch=... category=...` and `Soak-Repro: SOAK_SEED=... make vm-soak` commit trailers so git history tracks regressions caught by soaking.
+
+---
+
+## 7. Test Suite Pruning & Maintenance Audit
+
+When pruning redundant or obsolete tests, follow this four-step gate before deleting anything:
+
+1. **Lock a protected set first:**
+   - Cross-reference [`docs/RELIABILITY_LEDGER.md`](./docs/RELIABILITY_LEDGER.md) (`Regression Guards`) and `Soak-Found:` commits so small targeted regression tests (e.g., `TestConcurrentFirstRollbackRaceFree`) are never mistaken for dead code.
+   - Keep soundness guards for test infrastructure (`SetSkipSyncForTesting` cleanup, crash-observer predicate tests, fake-systemd state-machine tests) unless breaking the helper would immediately fail multiple real tests without silently corrupting sibling tests.
+2. **Target high-ROI seams (skip micro-surgery):**
+   - Prioritize whole files, whole tests, or `≥ 25`-line blocks with clear redundancy signals: test-double CRUD already exercised by package tests, legacy single-step checks superseded by `*_hegel_test.go`, and phase-named leftovers (`phase2_test.go`, `phase3_test.go`) overlapping domain test files.
+   - Skip partial trims inside parameterized loops or shared setup steps where removal saves `< 20` lines while reducing clarity or dropping an end-to-end assertion.
+3. **Run an assertion-by-assertion subsumption proof:**
+   - Map every individual assertion in candidate `A` to a specific line in replacement `B` that fails if that behavior regresses (e.g., exact truncation length, case normalization, non-secret field preservation, unknown-command rejection).
+   - Verify `A` and `B` exercise the **same execution seam** (e.g., `Runner.Run` panics vs. `atomicfile` `SIGKILL` barriers are orthogonal), the **same integration level** (two separate unit helpers do not replace an end-to-end multi-step flow), and **guaranteed coverage** when `B` is randomized (`hegel.Test`).
+4. **Apply a mutation sanity check:**
+   - Before deleting, ask: *"What plausible production bug would pass the remaining suite if this test were removed?"*
+   - Delete directly when the answer is **none**, migrate 1–3 unique lines into an adjacent edge-case test first when only a tiny assertion is unmapped, and keep otherwise.
+
