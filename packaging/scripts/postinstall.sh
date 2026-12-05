@@ -78,18 +78,23 @@ EOF
 fi
 chown -R sublet-runtime:sublet-runtime /var/lib/sublet/runtime/.config
 
-# 4. Install per-UID restart drop-ins strictly for sublet-builder and sublet-runtime
-#    (never mutating global user@.service.d/ for interactive users).
+# 4. Install per-UID restart & stop-timeout drop-ins strictly for sublet-builder and
+#    sublet-runtime (never mutating global user@.service.d/ for interactive users).
+#    The zz- prefix ensures lexicographic precedence over vendor template drop-ins such as
+#    Ubuntu 26.04's /usr/lib/systemd/system/user@.service.d/timeout.conf (TimeoutStopSec=5),
+#    so container teardown is not SIGKILLed mid-removal during user@ restart/shutdown.
 for u in sublet-builder sublet-runtime; do
   uid="$(id -u "$u")"
   dropin_dir="/etc/systemd/system/user@${uid}.service.d"
   install -d -m 0755 "$dropin_dir"
-  cat >"${dropin_dir}/sublet-restart.conf" <<'EOF'
+  cat >"${dropin_dir}/zz-sublet-restart.conf" <<'EOF'
 [Service]
 Restart=on-failure
 RestartSec=2s
+TimeoutStopSec=120s
 EOF
-  chmod 0644 "${dropin_dir}/sublet-restart.conf"
+  chmod 0644 "${dropin_dir}/zz-sublet-restart.conf"
+  rm -f "${dropin_dir}/sublet-restart.conf"
 done
 
 # 4b. If sublet-stats is already installed (e.g. installed before or alongside sublet),
@@ -168,4 +173,25 @@ fi
 #    /etc/apparmor.d/abstractions/base.d/sublet-podman-signal.
 if [ -d /sys/kernel/security/apparmor ] && [ -f /etc/apparmor.d/usr.bin.pasta ] && command -v apparmor_parser >/dev/null 2>&1; then
   apparmor_parser -r /etc/apparmor.d/usr.bin.pasta >/dev/null 2>&1 || true
+fi
+
+# 7b. Permit fusermount3 to unmount sublet-runtime's fuse-overlayfs container rootfs
+#     mounts under /var/lib/sublet/runtime/ (Ubuntu 26.04's fusermount3 profile only
+#     allows @{HOME} = /home/*/ and /root/, generating audit denials on every teardown).
+if [ -f /etc/apparmor.d/fusermount3 ]; then
+  install -d -m 0755 /etc/apparmor.d/local
+  fusermount_local="/etc/apparmor.d/local/fusermount3"
+  fusermount_tmp="${fusermount_local}.sublet.tmp"
+  fusermount_rule='umount /var/lib/sublet/runtime/.local/share/containers/storage/overlay/*/merged/, # sublet-managed'
+  if [ -f "$fusermount_local" ]; then
+    awk 'index($0, "# sublet-managed") == 0 { print }' "$fusermount_local" > "$fusermount_tmp"
+  else
+    : > "$fusermount_tmp"
+  fi
+  printf '%s\n' "$fusermount_rule" >> "$fusermount_tmp"
+  chmod 0644 "$fusermount_tmp"
+  mv "$fusermount_tmp" "$fusermount_local"
+  if [ -d /sys/kernel/security/apparmor ] && command -v apparmor_parser >/dev/null 2>&1; then
+    apparmor_parser -r /etc/apparmor.d/fusermount3 >/dev/null 2>&1 || true
+  fi
 fi

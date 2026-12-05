@@ -172,10 +172,16 @@ assert_base_install() {
   grep -Fq 'counter reject' /etc/nftables.d/sublet-egress.nft
   nft -c -f /etc/nftables.d/sublet-egress.nft
 
-  # Verify per-UID restart drop-ins exist for builder and runtime.
+  # Verify per-UID restart & stop-timeout drop-ins exist for builder and runtime
+  # under zz-sublet-restart.conf (and legacy sublet-restart.conf is cleaned up).
   for u in sublet-builder sublet-runtime; do
     uid="$(id -u "$u")"
-    test -f "/etc/systemd/system/user@${uid}.service.d/sublet-restart.conf"
+    test -f "/etc/systemd/system/user@${uid}.service.d/zz-sublet-restart.conf"
+    grep -Fq 'TimeoutStopSec=120s' "/etc/systemd/system/user@${uid}.service.d/zz-sublet-restart.conf"
+    if [ -e "/etc/systemd/system/user@${uid}.service.d/sublet-restart.conf" ]; then
+      echo "FAIL: legacy sublet-restart.conf should be removed for ${u}" >&2
+      exit 1
+    fi
   done
 
   # Verify sublet binary runs and reports expected version.
@@ -242,10 +248,17 @@ case "$scenario" in
     apt_install_debs /debs/sublet_0.1.0_*.deb
     assert_base_install 0.1.0 6553600
 
-    # Operator edits conffiles and storage.conf before upgrading to v0.1.1.
+    # Operator edits conffiles, storage.conf, and AppArmor local/fusermount3 (without
+    # trailing newline + stale # sublet-managed rule), plus a legacy sublet-restart.conf
+    # drop-in, before upgrading to v0.1.1.
     printf '# custom operator logrotate edit\n' >> /etc/logrotate.d/sublet-deploys
     printf '# custom operator egress edit\n' >> /etc/sublet/egress.toml
     printf '# custom operator storage edit\n' >> /var/lib/sublet/runtime/.config/containers/storage.conf
+    rt_uid="$(id -u sublet-runtime)"
+    printf '[Service]\nRestart=on-failure\n' > "/etc/systemd/system/user@${rt_uid}.service.d/sublet-restart.conf"
+    mkdir -p /etc/apparmor.d/local
+    touch /etc/apparmor.d/fusermount3
+    printf 'umount /var/lib/sublet/old/*/merged/, # sublet-managed\numount /srv/custom/, # operator-rule' > /etc/apparmor.d/local/fusermount3
 
     apt_install_debs /debs/sublet_0.1.1_*.deb
     assert_base_install 0.1.1 6553600
@@ -256,6 +269,17 @@ case "$scenario" in
     grep -Fq '# custom operator logrotate edit' /etc/logrotate.d/sublet-deploys
     grep -Fq '# custom operator egress edit' /etc/sublet/egress.toml
     grep -Fq '# custom operator storage edit' /var/lib/sublet/runtime/.config/containers/storage.conf
+    grep -Fxq 'umount /srv/custom/, # operator-rule' /etc/apparmor.d/local/fusermount3
+    fm_count="$(grep -Fc '# sublet-managed' /etc/apparmor.d/local/fusermount3)"
+    if [ "$fm_count" -ne 1 ]; then
+      echo "FAIL: expected 1 sublet-managed fusermount3 rule after upgrade, got ${fm_count}" >&2
+      exit 1
+    fi
+    fm_mode="$(stat -c '%a' /etc/apparmor.d/local/fusermount3)"
+    if [ "$fm_mode" != "644" ]; then
+      echo "FAIL: /etc/apparmor.d/local/fusermount3 mode=${fm_mode}, want 644" >&2
+      exit 1
+    fi
     count="$(grep -Fc 'include "/etc/nftables.d/sublet-egress.nft"' /etc/nftables.conf)"
     if [ "$count" -ne 1 ]; then
       echo "FAIL: duplicate nftables include after upgrade (count=${count})" >&2
@@ -265,6 +289,9 @@ case "$scenario" in
 
   remove-purge-reinstall)
     printf '#!/usr/sbin/nft -f\nflush ruleset\n' > /etc/nftables.conf
+    mkdir -p /etc/apparmor.d/local
+    touch /etc/apparmor.d/fusermount3
+    printf 'umount /srv/custom/, # operator-rule\n' > /etc/apparmor.d/local/fusermount3
     apt_install_debs /debs/sublet_0.1.0_*.deb
     mkdir -p /var/lib/sublet/apps/keepme
     printf 'keep\n' > /var/lib/sublet/apps/keepme/marker
@@ -286,12 +313,37 @@ case "$scenario" in
       echo "FAIL: nftables include should be removed on purge" >&2
       exit 1
     fi
+    if grep -Fq '# sublet-managed' /etc/apparmor.d/local/fusermount3; then
+      echo "FAIL: sublet-managed fusermount3 rule should be removed on purge" >&2
+      exit 1
+    fi
+    grep -Fxq 'umount /srv/custom/, # operator-rule' /etc/apparmor.d/local/fusermount3
+    for u in sublet-builder sublet-runtime; do
+      uid="$(id -u "$u")"
+      if [ -e "/etc/systemd/system/user@${uid}.service.d/zz-sublet-restart.conf" ]; then
+        echo "FAIL: zz-sublet-restart.conf should be removed on purge for ${u}" >&2
+        exit 1
+      fi
+    done
     test -f /var/lib/sublet/apps/keepme/marker
     grep -q '^sublet-runtime:' /etc/subuid
 
     # Reinstall after purge must restore rules cleanly.
     apt_install_debs /debs/sublet_0.1.0_*.deb
     assert_base_install 0.1.0 65536000
+    grep -Fq '# sublet-managed' /etc/apparmor.d/local/fusermount3
+
+    # Verify purge deletes an unowned /etc/apparmor.d/local/fusermount3 when it only
+    # contained sublet-managed rules (empty after stripping).
+    rm -f /etc/apparmor.d/local/fusermount3
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --no-install-recommends /debs/sublet_0.1.0_*.deb >/dev/null
+    test -f /etc/apparmor.d/local/fusermount3
+    grep -Fq '# sublet-managed' /etc/apparmor.d/local/fusermount3
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq sublet
+    if [ -e /etc/apparmor.d/local/fusermount3 ]; then
+      echo "FAIL: empty unowned /etc/apparmor.d/local/fusermount3 should be deleted on purge" >&2
+      exit 1
+    fi
     ;;
 
   *)

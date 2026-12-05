@@ -1,11 +1,13 @@
 package deploy
 
 import (
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -312,19 +314,21 @@ func TestReconcileConvergeIdempotentAfterStartFailure(t *testing.T) {
 	// Simulate host reboot (web-blue not running yet).
 	fr.DropAllContainers()
 
-	failFirstStart := true
+	failFirstConverge := true
 	fr.failWhen = func(cmd backend.Cmd) error {
-		if failFirstStart && cmd.Name == "systemctl" && strings.Contains(strings.Join(cmd.Args, " "), "start app_demo_web-blue.service") {
-			failFirstStart = false
+		if failFirstConverge && cmd.Name == "systemctl" &&
+			slices.Contains(cmd.Args, "app_demo_web-blue.service") &&
+			(slices.Contains(cmd.Args, "start") || slices.Contains(cmd.Args, "restart")) {
 			return errors.New("injected transient start failure")
 		}
 		return nil
 	}
 
-	// First converge writes/checks files and fails starting web-blue.
+	// First converge writes/checks files and fails starting web-blue (both initial start and restart fallback).
 	if err := eng.ReconcileConverge(t.Context()); err == nil {
 		t.Fatal("expected first ReconcileConverge to return injected start failure")
 	}
+	failFirstConverge = false
 
 	// Second converge sees NO file changes and must STILL start, health-check, and confirm route.
 	fr.cmds = nil
@@ -648,6 +652,111 @@ func TestConvergeOneUnitFallsThroughToRestartOnExitedContainer(t *testing.T) {
 	}
 	if !sawStart || !sawRestart {
 		t.Fatalf("expected start followed by restart fallback when container exited after start, cmds=%v", fr.cmds)
+	}
+}
+
+func TestConvergeOneUnitFallsThroughToRestartOnStartError(t *testing.T) {
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	eng.Store.RouteDomains = eng.Traefik.ReadDomains
+
+	manifestRaw := []byte("app = \"flaky\"\ndomains = [\"flaky.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-flaky:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("initial deploy: %v", err)
+	}
+
+	fr.DropAllContainers()
+	sd := eng.Backend.Systemd()
+	unitFile := quadlet.WebUnitFile("flaky", state.SlotBlue)
+	units, err := quadlet.ReadAllTargetUnits(sd, "flaky")
+	if err != nil {
+		t.Fatalf("ReadAllTargetUnits: %v", err)
+	}
+	desired := units[unitFile]
+
+	fr.cmds = nil
+	origFailWhen := fr.failWhen
+	fr.failWhen = func(cmd backend.Cmd) error {
+		args := strings.Join(cmd.Args, " ")
+		if cmd.Name == "systemctl" && strings.Contains(args, "start app_flaky_web-blue.service") && !strings.Contains(args, "restart") {
+			return errors.New("exit status 1 (stderr: Job for app_flaky_web-blue.service failed because the control process exited with error code.)")
+		}
+		if origFailWhen != nil {
+			return origFailWhen(cmd)
+		}
+		return nil
+	}
+
+	if err := eng.convergeOneUnit(t.Context(), sd, unitFile, desired, "app_flaky_web-blue.service", false); err != nil {
+		t.Fatalf("convergeOneUnit should recover via restart after transient start error: %v", err)
+	}
+	startIdx, restartIdx, restartCount := -1, -1, 0
+	for i, c := range fr.cmds {
+		if strings.Contains(c, "restart app_flaky_web-blue.service") {
+			if restartIdx == -1 {
+				restartIdx = i
+			}
+			restartCount++
+		} else if strings.Contains(c, "start app_flaky_web-blue.service") && startIdx == -1 {
+			startIdx = i
+		}
+	}
+	if startIdx == -1 || restartIdx == -1 || startIdx >= restartIdx || restartCount != 1 {
+		t.Fatalf("expected start followed by single restart fallback on start error (startIdx=%d restartIdx=%d restartCount=%d), cmds=%v", startIdx, restartIdx, restartCount, fr.cmds)
+	}
+
+	// Verify both errors are preserved when both start and restart fail.
+	fr.DropAllContainers()
+	fr.cmds = nil
+	startFailure := errors.New("start failed: netavark setns EINVAL")
+	restartFailure := errors.New("restart failed: unit start limit hit")
+	fr.failWhen = func(cmd backend.Cmd) error {
+		args := strings.Join(cmd.Args, " ")
+		if cmd.Name == "systemctl" && strings.Contains(args, "restart app_flaky_web-blue.service") {
+			return restartFailure
+		}
+		if cmd.Name == "systemctl" && strings.Contains(args, "start app_flaky_web-blue.service") {
+			return startFailure
+		}
+		if origFailWhen != nil {
+			return origFailWhen(cmd)
+		}
+		return nil
+	}
+	err = eng.convergeOneUnit(t.Context(), sd, unitFile, desired, "app_flaky_web-blue.service", false)
+	if !errors.Is(err, startFailure) || !errors.Is(err, restartFailure) {
+		t.Fatalf("expected error wrapping both start and restart failures, got %v", err)
+	}
+
+	// Verify canceled context aborts after start error without attempting restart.
+	fr.DropAllContainers()
+	fr.cmds = nil
+	ctx, cancel := context.WithCancel(t.Context())
+	fr.failWhen = func(cmd backend.Cmd) error {
+		args := strings.Join(cmd.Args, " ")
+		if cmd.Name == "systemctl" && strings.Contains(args, "start app_flaky_web-blue.service") && !strings.Contains(args, "restart") {
+			cancel()
+			return context.Canceled
+		}
+		if origFailWhen != nil {
+			return origFailWhen(cmd)
+		}
+		return nil
+	}
+	err = eng.convergeOneUnit(ctx, sd, unitFile, desired, "app_flaky_web-blue.service", false)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from start error, got %v", err)
+	}
+	for _, c := range fr.cmds {
+		if strings.Contains(c, "restart app_flaky_web-blue.service") {
+			t.Fatalf("canceled context must not fall through to restart, cmds=%v", fr.cmds)
+		}
 	}
 }
 
