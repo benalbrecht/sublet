@@ -479,3 +479,29 @@ func good(s Store) error {
 		t.Fatalf("permitted fixture unexpectedly flagged: %v", gotGood)
 	}
 }
+
+func TestNoLincheckInProductionPackages(t *testing.T) {
+	const (
+		lincheckPkg  = "github.com/benalbrecht/sublet/internal/lincheck"
+		porcupinePkg = "github.com/anishathalye/porcupine"
+	)
+	for _, dir := range []string{"cmd", "internal", "stats/cmd", "stats/internal"} {
+		walkProdGoFiles(t, dir, func(rel string, fset *token.FileSet, file *ast.File) {
+			normRel := filepath.ToSlash(rel)
+			if strings.HasPrefix(normRel, "internal/lincheck/") {
+				return
+			}
+			for _, imp := range file.Imports {
+				path, err := strconv.Unquote(imp.Path.Value)
+				if err != nil {
+					continue
+				}
+				if path == lincheckPkg || strings.HasPrefix(path, lincheckPkg+"/") ||
+					path == porcupinePkg || strings.HasPrefix(path, porcupinePkg+"/") {
+					pos := fset.Position(imp.Pos())
+					t.Errorf("%s:%d: production package must not import test-only checker dependency %q", rel, pos.Line, path)
+				}
+			}
+		})
+	}
+}
