@@ -4,10 +4,14 @@ package soak_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -294,26 +298,32 @@ func verifyScaleAddons(ctx context.Context, env *soakEnv, batch int, addonApps m
 	}
 }
 
-func pollLocalEndpoint(ctx context.Context, port int, path, wantBody string, timeout time.Duration) error {
-	client := &http.Client{Timeout: 5 * time.Second}
-	var lastErr error
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d%s", port, path), nil)
-		resp, rErr := client.Do(req)
-		if rErr == nil {
-			var buf [64]byte
-			n, _ := resp.Body.Read(buf[:])
-			_ = resp.Body.Close()
-			got := strings.TrimSpace(string(buf[:n]))
-			if resp.StatusCode == http.StatusOK && got == wantBody {
-				return nil
-			}
-			lastErr = fmt.Errorf("status=%d body=%q", resp.StatusCode, got)
-		} else {
-			lastErr = rErr
+func TestAddonRecoveryProbe(t *testing.T) {
+	t.Parallel()
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/stalled" {
+			<-r.Context().Done()
+			return
 		}
-		time.Sleep(250 * time.Millisecond)
+		switch attempts.Add(1) {
+		case 1:
+			w.WriteHeader(http.StatusBadGateway)
+			fmt.Fprint(w, "ADDON_OK")
+		case 2:
+			fmt.Fprint(w, "not the addon")
+		default:
+			fmt.Fprint(w, "ADDON_OK")
+		}
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	if err := pollLocalEndpoint(t.Context(), port, "/addon", "ADDON_OK", 3*time.Second); err != nil || attempts.Load() != 3 {
+		t.Fatalf("addon recovery: attempts=%d err=%v", attempts.Load(), err)
 	}
-	return lastErr
+	start := time.Now()
+	err := pollLocalEndpoint(t.Context(), port, "/stalled", "ADDON_OK", 100*time.Millisecond)
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
+		t.Fatalf("stalled probe: elapsed=%s err=%v", time.Since(start), err)
+	}
 }

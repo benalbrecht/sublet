@@ -363,22 +363,6 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 		}
 	}
 
-	// Verify live systemd active state for all declared workers and cron timers in one batched call.
-	if len(liveUnits) > 0 {
-		states := e.waitLiveUnitsSettle(ctx, liveUnits, 5*time.Second)
-		for i, u := range liveUnits {
-			got := states[i]
-			if got != "active" {
-				cat := "worker_unit_inactive"
-				if liveRoles[i] == "cron" {
-					cat = "cron_timer_inactive"
-				}
-				diag := e.describeInactiveUnit(ctx, u)
-				e.recordFailure(batch, cat, "app %s declared %s unit %s is %q, want active%s", app, liveRoles[i], u, got, diag)
-			}
-		}
-	}
-
 	wantAddons := make(map[string]struct{}, len(m.Addons))
 	for name := range m.Addons {
 		f := quadlet.AddonUnitFile(app, name)
@@ -386,6 +370,8 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 		if _, ok := actualAddons[f]; !ok {
 			e.recordFailure(batch, "addon_unit_missing", "app %s missing declared addon unit %s", app, f)
 		}
+		liveUnits = append(liveUnits, quadlet.AddonServiceName(app, name))
+		liveRoles = append(liveRoles, "addon")
 	}
 	for f := range actualAddons {
 		if _, ok := wantAddons[f]; !ok {
@@ -393,24 +379,75 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 		}
 	}
 
+	if meta.ActiveSlot != "" && len(liveUnits) > 0 {
+		liveUnits = append(liveUnits, quadlet.WebServiceName(app, meta.ActiveSlot))
+		liveRoles = append(liveRoles, "web")
+	}
+
+	// Verify live systemd active state for all declared workers, cron timers, addons,
+	// and the active web unit (when companion units exist) in one batched call so
+	// transitional activating states from async _rejoin-net restarts settle first.
+	if len(liveUnits) > 0 {
+		states := e.waitLiveUnitsSettle(ctx, liveUnits, 5*time.Second)
+		for i, u := range liveUnits {
+			got := states[i]
+			if got != "active" {
+				cat := "worker_unit_inactive"
+				switch liveRoles[i] {
+				case "cron":
+					cat = "cron_timer_inactive"
+				case "addon":
+					cat = "addon_unit_inactive"
+				case "web":
+					cat = "web_unit_inactive"
+				}
+				diag := e.describeInactiveUnit(ctx, u)
+				e.recordFailure(batch, cat, "app %s declared %s unit %s is %q, want active%s", app, liveRoles[i], u, got, diag)
+			}
+		}
+	}
+
 	// Verify live private-network DNS and addon connectivity via GET /addon -> 200 ADDON_OK.
 	if len(m.Addons) > 0 && meta.ActivePort() >= state.MinAppPort {
 		e.metrics.AddonChecks.Add(1)
-		client := &http.Client{Timeout: 4 * time.Second}
-		url := fmt.Sprintf("http://127.0.0.1:%d/addon", meta.ActivePort())
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		resp, err := client.Do(req)
-		if err != nil {
-			e.recordFailure(batch, "addon_dns_err", "GET %s for %s failed: %v", url, app, err)
+		span := e.events.Begin(soakEvent{Actor: "checker", Op: "addon_recovery", App: app, Batch: batch})
+		if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/addon", "ADDON_OK", 5*time.Second); err != nil {
+			span.End("error", err.Error())
+			e.recordFailure(batch, "addon_dns_err", "addon check for %s: %v", app, err)
 			return
 		}
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		got := strings.TrimSpace(string(b))
-		if resp.StatusCode != http.StatusOK || got != "ADDON_OK" {
-			e.recordFailure(batch, "addon_dns_err", "GET %s for %s returned status=%d body=%q, want 200 ADDON_OK", url, app, resp.StatusCode, got)
+		span.End("ok", "")
+	}
+}
+
+func pollLocalEndpoint(ctx context.Context, port int, path, wantBody string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, path)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var lastErr error
+	for ctx.Err() == nil {
+		resp, err := client.Do(req)
+		if err == nil {
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4097))
+			_ = resp.Body.Close()
+			got := strings.TrimSpace(string(body))
+			if readErr == nil && len(body) <= 4096 && resp.StatusCode == http.StatusOK && got == wantBody {
+				return nil
+			}
+			err = fmt.Errorf("status=%d body=%q (read error: %v)", resp.StatusCode, got, readErr)
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+		case <-time.After(250 * time.Millisecond):
 		}
 	}
+	return fmt.Errorf("GET %s: %w; last probe: %v; want 200 %s", url, ctx.Err(), lastErr, wantBody)
 }
 
 // checkVolLogDurability asserts that every acknowledged sequence ID written to /vol/append
