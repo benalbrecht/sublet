@@ -2,17 +2,27 @@ package ui
 
 import (
 	"fmt"
+	"net/url"
 
 	"github.com/benalbrecht/sublet/stats/internal/store"
 )
 
-templ Page(tabID string, view *store.DashboardView) {
+// PageMeta holds shell metadata rendered outside the morphed <main id="dashboard">.
+type PageMeta struct {
+	Title       string
+	ActiveNav   string // "overview", "app", "deploys", "events", "o11y"
+	AppName     string
+	FeedURL     string
+	SignalsJSON string
+}
+
+templ LayoutPage(meta PageMeta, mainHTML string) {
 	<!DOCTYPE html>
 	<html lang="en">
 		<head>
 			<meta charset="utf-8"/>
 			<meta name="viewport" content="width=device-width, initial-scale=1"/>
-			<title>sublet-stats</title>
+			<title>{ meta.Title }</title>
 			<script type="module" src="/assets/datastar.js"></script>
 			<style>
 				:root {
@@ -64,8 +74,15 @@ templ Page(tabID string, view *store.DashboardView) {
 					display: flex;
 					align-items: center;
 					justify-content: space-between;
+					flex-wrap: wrap;
 					gap: 12px;
 					margin-bottom: 18px;
+				}
+				.brand-nav {
+					display: flex;
+					align-items: center;
+					flex-wrap: wrap;
+					gap: 18px;
 				}
 				.brand {
 					display: flex;
@@ -78,9 +95,34 @@ templ Page(tabID string, view *store.DashboardView) {
 					font-weight: 700;
 					letter-spacing: -0.02em;
 				}
-				.brand .sub {
+				.brand a {
+					color: inherit;
+					text-decoration: none;
+				}
+				nav.topnav {
+					display: flex;
+					align-items: center;
+					gap: 4px;
+					background: var(--surface);
+					border: 1px solid var(--border);
+					border-radius: 8px;
+					padding: 3px;
+				}
+				nav.topnav a {
 					color: var(--muted);
+					text-decoration: none;
 					font-size: 12px;
+					font-weight: 600;
+					padding: 4px 10px;
+					border-radius: 6px;
+				}
+				nav.topnav a:hover {
+					color: var(--text);
+					background: var(--surface-alt);
+				}
+				nav.topnav a.active {
+					background: var(--accent);
+					color: #ffffff;
 				}
 				.live-pill {
 					display: inline-flex;
@@ -100,6 +142,23 @@ templ Page(tabID string, view *store.DashboardView) {
 					background: var(--ok);
 					display: inline-block;
 				}
+				.live-dot.dot-warn { background: var(--warn); }
+				.live-dot.dot-err { background: var(--err); }
+				.breadcrumb {
+					display: flex;
+					align-items: center;
+					gap: 8px;
+					margin-bottom: 14px;
+					font-size: 13px;
+					color: var(--muted);
+				}
+				.breadcrumb a {
+					color: var(--accent);
+					text-decoration: none;
+					font-weight: 600;
+				}
+				.breadcrumb a:hover { text-decoration: underline; }
+				.breadcrumb strong { color: var(--text); font-size: 15px; }
 				.controls {
 					display: flex;
 					flex-wrap: wrap;
@@ -213,6 +272,12 @@ templ Page(tabID string, view *store.DashboardView) {
 					gap: 14px;
 					margin-bottom: 18px;
 				}
+				.stack {
+					display: flex;
+					flex-direction: column;
+					gap: 14px;
+					margin-bottom: 18px;
+				}
 				table {
 					width: 100%;
 					border-collapse: collapse;
@@ -252,16 +317,12 @@ templ Page(tabID string, view *store.DashboardView) {
 				.badge-warn { background: var(--warn-soft); color: var(--warn); }
 				.badge-err { background: var(--err-soft); color: var(--err); }
 				.badge-info { background: var(--accent-soft); color: var(--accent); }
-				.link-btn {
-					background: none;
-					border: none;
-					padding: 0;
+				.app-link {
 					color: var(--accent);
-					font: inherit;
+					text-decoration: none;
 					font-weight: 600;
-					cursor: pointer;
 				}
-				.link-btn:hover { text-decoration: underline; }
+				.app-link:hover { text-decoration: underline; }
 				.empty {
 					color: var(--muted);
 					font-size: 12px;
@@ -271,7 +332,7 @@ templ Page(tabID string, view *store.DashboardView) {
 				.err-text { color: var(--err); font-weight: 600; }
 				.muted { color: var(--muted); }
 				.truncate {
-					max-width: 280px;
+					max-width: 320px;
 					overflow: hidden;
 					text-overflow: ellipsis;
 					white-space: nowrap;
@@ -287,25 +348,47 @@ templ Page(tabID string, view *store.DashboardView) {
 				}
 			</style>
 		</head>
-		<body data-signals:tab-id__ifmissing={ fmt.Sprintf("'%s'", tabID) } data-1p-ignore>
-			<div class="wrap" data-init="@get('/stream')">
+		<body
+			data-signals={ meta.SignalsJSON }
+			data-signals:_controller="new AbortController()"
+			data-signals:_sse-state="'connecting'"
+			data-1p-ignore
+		>
+			<div class="wrap">
 				<header class="topbar">
-					<div class="brand">
-						<h1>sublet-stats</h1>
-						<span class="sub">DuckDB telemetry · Datastar SSE</span>
+					<div class="brand-nav">
+						<div class="brand">
+							<h1><a href="/">sublet-stats</a></h1>
+						</div>
+						<nav class="topnav" aria-label="Primary">
+							<a href="/" class={ navLinkClass("overview", meta.ActiveNav) }>Overview</a>
+							<a href="/deploys" class={ navLinkClass("deploys", meta.ActiveNav) }>Deploys</a>
+							<a href="/events" class={ navLinkClass("events", meta.ActiveNav) }>Events</a>
+							<a href="/o11y" class={ navLinkClass("o11y", meta.ActiveNav) }>O11y</a>
+						</nav>
 					</div>
-					<div class="live-pill">
-						<span class="live-dot"></span>
-						<span>Live SSE</span>
+					<div
+						id="sse-status"
+						class="live-pill"
+						data-init={ feedInitAction(meta.FeedURL) }
+						data-on:datastar-fetch="evt.detail.type === 'started' ? ($_sseState = 'live') : (evt.detail.type === 'retrying' ? ($_sseState = 'reconnecting') : (evt.detail.type === 'error' || evt.detail.type === 'retries-failed' ? ($_sseState = 'offline') : null))"
+						data-on:beforeunload__window="$_controller.abort();"
+					>
+						<span
+							class="live-dot"
+							data-class:dot-warn="$_sseState === 'reconnecting' || $_sseState === 'connecting'"
+							data-class:dot-err="$_sseState === 'offline'"
+						></span>
+						<span data-text="$_sseState === 'live' ? 'Live SSE' : ($_sseState === 'reconnecting' ? 'Reconnecting…' : ($_sseState === 'offline' ? 'Disconnected' : 'Connecting…'))">Connecting…</span>
 					</div>
 				</header>
-				@DashboardMain(view)
+				@templ.Raw(mainHTML)
 			</div>
 		</body>
 	</html>
 }
 
-templ DashboardMain(view *store.DashboardView) {
+templ OverviewMain(view *store.DashboardView) {
 	<main id="dashboard">
 		<div class="controls">
 			<div class="pill-group">
@@ -313,7 +396,7 @@ templ DashboardMain(view *store.DashboardView) {
 				<button
 					type="button"
 					class={ windowBtnClass("", view.Filter.App) }
-					data-on:click="@post('/filter?app=')"
+					data-on:click={ setViewSignalAction("app", "") }
 				>
 					All
 				</button>
@@ -321,7 +404,7 @@ templ DashboardMain(view *store.DashboardView) {
 					<button
 						type="button"
 						class={ windowBtnClass(app, view.Filter.App) }
-						data-on:click={ filterPostAction("app", app) }
+						data-on:click={ setViewSignalAction("app", app) }
 					>
 						{ app }
 					</button>
@@ -333,7 +416,7 @@ templ DashboardMain(view *store.DashboardView) {
 					<button
 						type="button"
 						class={ windowBtnClass(w, view.Filter.Window) }
-						data-on:click={ filterPostAction("window", w) }
+						data-on:click={ setViewSignalAction("window", w) }
 					>
 						{ w }
 					</button>
@@ -341,7 +424,7 @@ templ DashboardMain(view *store.DashboardView) {
 				<button
 					type="button"
 					class={ boolBtnClass(view.Filter.HideBots) }
-					data-on:click="@post('/filter?toggleBots=1')"
+					data-on:click="$view.hide_bots = !$view.hide_bots; @post('/filter')"
 				>
 					if view.Filter.HideBots {
 						Bots hidden
@@ -352,56 +435,14 @@ templ DashboardMain(view *store.DashboardView) {
 			</div>
 		</div>
 
-		<section class="kpis">
-			<div class="card">
-				<div class="kpi-label">Requests</div>
-				<div class="kpi-val">{ fmtCompactInt(view.Summary.TotalRequests) }</div>
-				<div class="kpi-sub">{ fmtPct(view.Summary.BotPct) } bots</div>
-			</div>
-			<div class="card">
-				<div class="kpi-label">Unique Visitors</div>
-				<div class="kpi-val">{ fmtCompactInt(view.Summary.UniqueVisitors) }</div>
-				<div class="kpi-sub">daily rotating hash</div>
-			</div>
-			<div class="card">
-				<div class="kpi-label">5xx Errors</div>
-				<div class="kpi-val">{ fmtCompactInt(view.Summary.Error5xx) }</div>
-				<div class="kpi-sub">{ fmtPct(view.Summary.ErrorRatePct) } error rate</div>
-			</div>
-			<div class="card">
-				<div class="kpi-label">Latency p95</div>
-				<div class="kpi-val">{ fmtMS(view.Summary.P95MS) }</div>
-				<div class="kpi-sub">p50 { fmtMS(view.Summary.P50MS) } · p99 { fmtMS(view.Summary.P99MS) }</div>
-			</div>
-			<div class="card">
-				<div class="kpi-label">Deploys</div>
-				<div class="kpi-val">{ fmtCompactInt(view.Summary.DeployCount) }</div>
-				<div class="kpi-sub">in last { view.Filter.Window }</div>
-			</div>
-		</section>
-
-		<section class="charts-grid">
-			<div class="card">
-				<div class="card-head">
-					<h2 class="card-title">Traffic &amp; 5xx Errors</h2>
-					<span class="card-meta">blue = requests · red = 5xx · dashed = deploy</span>
-				</div>
-				@trafficSVG(BuildTrafficChart(view))
-			</div>
-			<div class="card">
-				<div class="card-head">
-					<h2 class="card-title">p95 Latency</h2>
-					<span class="card-meta">ms per bucket · dashed = deploy</span>
-				</div>
-				@latencySVG(BuildLatencyChart(view))
-			</div>
-		</section>
+		@kpiRow(view)
+		@chartsRow(view)
 
 		<section class="tables-grid">
 			<div class="card">
 				<div class="card-head">
 					<h2 class="card-title">Fleet</h2>
-					<span class="card-meta">{ fmt.Sprintf("%d apps", len(view.AppStats)) }</span>
+					<span class="card-meta">{ fmt.Sprintf("%d apps · click app for drill-down", len(view.AppStats)) }</span>
 				</div>
 				if len(view.AppStats) == 0 {
 					<div class="empty">No app telemetry recorded yet.</div>
@@ -422,13 +463,7 @@ templ DashboardMain(view *store.DashboardView) {
 							for _, a := range view.AppStats {
 								<tr>
 									<td>
-										<button
-											type="button"
-											class="link-btn"
-											data-on:click={ filterPostAction("app", a.App) }
-										>
-											{ a.App }
-										</button>
+										<a class="app-link" href={ templ.SafeURL("/apps/" + url.PathEscape(a.App)) }>{ a.App }</a>
 									</td>
 									<td class="mono muted">
 										if a.ActiveSlot != "" {
@@ -463,6 +498,77 @@ templ DashboardMain(view *store.DashboardView) {
 
 			<div class="card">
 				<div class="card-head">
+					<h2 class="card-title">Recent Deploys</h2>
+					<span class="card-meta"><a class="app-link" href="/deploys">View all →</a></span>
+				</div>
+				@deploysTable(view.RecentDeploys)
+			</div>
+		</section>
+
+		@footerNote(view.GeneratedAt, view.WindowStart, view.WindowEnd)
+	</main>
+}
+
+templ AppDetailMain(appName string, view *store.DashboardView) {
+	<main id="dashboard">
+		<div class="breadcrumb">
+			<a href="/">Overview</a>
+			<span>/</span>
+			<strong>{ appName }</strong>
+			if len(view.AppStats) > 0 {
+				<span class="badge badge-info">
+					if view.AppStats[0].ActiveSlot != "" {
+						slot { view.AppStats[0].ActiveSlot }
+					} else {
+						no active slot
+					}
+				</span>
+				<span class="mono muted">{ fmtMB(view.AppStats[0].MemoryMB) } RAM</span>
+				if view.AppStats[0].OOMKills > 0 {
+					<span class="badge badge-err">{ fmt.Sprintf("%d OOM", view.AppStats[0].OOMKills) }</span>
+				}
+			}
+		</div>
+
+		<div class="controls">
+			<div class="pill-group">
+				<span class="pill-label">Window</span>
+				for _, w := range []string{"1h", "6h", "24h", "7d"} {
+					<button
+						type="button"
+						class={ windowBtnClass(w, view.Filter.Window) }
+						data-on:click={ setViewSignalAction("window", w) }
+					>
+						{ w }
+					</button>
+				}
+				<button
+					type="button"
+					class={ boolBtnClass(view.Filter.HideBots) }
+					data-on:click="$view.hide_bots = !$view.hide_bots; @post('/filter')"
+				>
+					if view.Filter.HideBots {
+						Bots hidden
+					} else {
+						Hide bots
+					}
+				</button>
+			</div>
+			<div class="pill-group">
+				<a class="app-link" href={ templ.SafeURL("/deploys?app=" + url.QueryEscape(appName)) }>Deploys</a>
+				<span class="muted">·</span>
+				<a class="app-link" href={ templ.SafeURL("/events?app=" + url.QueryEscape(appName)) }>Events</a>
+				<span class="muted">·</span>
+				<a class="app-link" href={ templ.SafeURL("/o11y?app=" + url.QueryEscape(appName)) }>O11y</a>
+			</div>
+		</div>
+
+		@kpiRow(view)
+		@chartsRow(view)
+
+		<section class="tables-grid">
+			<div class="card">
+				<div class="card-head">
 					<h2 class="card-title">Top Paths</h2>
 					<span class="card-meta">query strings stripped</span>
 				</div>
@@ -472,7 +578,6 @@ templ DashboardMain(view *store.DashboardView) {
 					<table>
 						<thead>
 							<tr>
-								<th>App</th>
 								<th>Path</th>
 								<th class="num">Reqs</th>
 								<th class="num">5xx</th>
@@ -482,7 +587,6 @@ templ DashboardMain(view *store.DashboardView) {
 						<tbody>
 							for _, p := range view.TopPaths {
 								<tr>
-									<td class="mono muted">{ p.App }</td>
 									<td class="mono truncate" title={ p.Path }>{ p.Path }</td>
 									<td class="num">{ fmtCompactInt(p.Requests) }</td>
 									<td class="num">
@@ -499,84 +603,226 @@ templ DashboardMain(view *store.DashboardView) {
 					</table>
 				}
 			</div>
-		</section>
 
-		<section class="tables-grid">
 			<div class="card">
 				<div class="card-head">
 					<h2 class="card-title">Recent Deploys</h2>
-					<span class="card-meta">from deploys.jsonl</span>
+					<span class="card-meta">{ appName }</span>
 				</div>
-				if len(view.RecentDeploys) == 0 {
-					<div class="empty">No deploys recorded yet.</div>
-				} else {
-					<table>
-						<thead>
-							<tr>
-								<th>Time (UTC)</th>
-								<th>App</th>
-								<th>Event</th>
-								<th>Slot</th>
-								<th>Result</th>
-								<th class="num">Duration</th>
-							</tr>
-						</thead>
-						<tbody>
-							for _, d := range view.RecentDeploys {
-								<tr>
-									<td class="mono muted">{ d.Timestamp.UTC().Format("01-02 15:04:05") }</td>
-									<td class="mono">
-										{ d.App }
-										if d.GitSHA != "" {
-											<span class="muted">{ " @" + shortSHA(d.GitSHA) }</span>
-										}
-									</td>
-									<td class="mono muted">{ d.Event }</td>
-									<td class="mono muted">{ slotTransition(d.SlotFrom, d.SlotTo) }</td>
-									<td>
-										<span class={ resultClass(d.Result) }>{ d.Result }</span>
-									</td>
-									<td class="num">{ fmtDurationMS(d.DurationMS) }</td>
-								</tr>
-							}
-						</tbody>
-					</table>
-				}
+				@deploysTable(view.RecentDeploys)
 			</div>
+		</section>
 
+		<section class="stack">
 			<div class="card">
 				<div class="card-head">
 					<h2 class="card-title">Recent App Events</h2>
 					<span class="card-meta">structured JSON wide events</span>
 				</div>
-				if len(view.RecentEvents) == 0 {
-					<div class="empty">No structured app events in selected window.</div>
+				@eventsTable(view.RecentEvents)
+			</div>
+		</section>
+
+		@footerNote(view.GeneratedAt, view.WindowStart, view.WindowEnd)
+	</main>
+}
+
+templ DeploysPageMain(view *store.DeploysPageView) {
+	<main id="dashboard">
+		<div class="controls">
+			<div class="pill-group">
+				<span class="pill-label">App</span>
+				<button type="button" class={ windowBtnClass("", view.Filter.App) } data-on:click={ setViewSignalAction("app", "") }>All</button>
+				for _, app := range view.KnownApps {
+					<button type="button" class={ windowBtnClass(app, view.Filter.App) } data-on:click={ setViewSignalAction("app", app) }>{ app }</button>
+				}
+			</div>
+			<div class="pill-group">
+				<span class="pill-label">Result</span>
+				for _, res := range []string{"", "ok", "failed", "warn"} {
+					<button type="button" class={ windowBtnClass(res, view.Filter.Result) } data-on:click={ setViewSignalAction("result", res) }>
+						if res == "" {
+							All
+						} else {
+							{ res }
+						}
+					</button>
+				}
+			</div>
+			<div class="pill-group">
+				<span class="pill-label">Window</span>
+				for _, w := range []string{"1h", "6h", "24h", "7d"} {
+					<button type="button" class={ windowBtnClass(w, view.Filter.Window) } data-on:click={ setViewSignalAction("window", w) }>{ w }</button>
+				}
+			</div>
+		</div>
+
+		<section class="kpis">
+			<div class="card">
+				<div class="kpi-label">Deploys</div>
+				<div class="kpi-val">{ fmtCompactInt(view.TotalCount) }</div>
+				<div class="kpi-sub">in last { view.Filter.Window }</div>
+			</div>
+			<div class="card">
+				<div class="kpi-label">Failed</div>
+				<div class="kpi-val">{ fmtCompactInt(view.FailedCount) }</div>
+				<div class="kpi-sub">showing latest { fmt.Sprintf("%d", len(view.Deploys)) }</div>
+			</div>
+		</section>
+
+		<section class="stack">
+			<div class="card">
+				<div class="card-head">
+					<h2 class="card-title">Deploy History</h2>
+					<span class="card-meta">from deploys.jsonl (limit 100)</span>
+				</div>
+				@deploysTable(view.Deploys)
+			</div>
+		</section>
+
+		@footerNote(view.GeneratedAt, view.WindowStart, view.WindowEnd)
+	</main>
+}
+
+templ EventsPageMain(view *store.EventsPageView) {
+	<main id="dashboard">
+		<div class="controls">
+			<div class="pill-group">
+				<span class="pill-label">App</span>
+				<button type="button" class={ windowBtnClass("", view.Filter.App) } data-on:click={ setViewSignalAction("app", "") }>All</button>
+				for _, app := range view.KnownApps {
+					<button type="button" class={ windowBtnClass(app, view.Filter.App) } data-on:click={ setViewSignalAction("app", app) }>{ app }</button>
+				}
+			</div>
+			<div class="pill-group">
+				<span class="pill-label">Level</span>
+				for _, lvl := range []string{"", "error", "warn", "info"} {
+					<button type="button" class={ windowBtnClass(lvl, view.Filter.Level) } data-on:click={ setViewSignalAction("level", lvl) }>
+						if lvl == "" {
+							All
+						} else {
+							{ lvl }
+						}
+					</button>
+				}
+			</div>
+			<div class="pill-group">
+				<span class="pill-label">Window</span>
+				for _, w := range []string{"1h", "6h", "24h", "7d"} {
+					<button type="button" class={ windowBtnClass(w, view.Filter.Window) } data-on:click={ setViewSignalAction("window", w) }>{ w }</button>
+				}
+			</div>
+		</div>
+
+		<section class="stack">
+			<div class="card">
+				<div class="card-head">
+					<h2 class="card-title">Structured App Events</h2>
+					<span class="card-meta">{ fmt.Sprintf("%d shown (limit 100)", len(view.Events)) }</span>
+				</div>
+				@eventsTable(view.Events)
+			</div>
+		</section>
+
+		@footerNote(view.GeneratedAt, view.WindowStart, view.WindowEnd)
+	</main>
+}
+
+templ O11yPageMain(view *store.O11yPageView) {
+	<main id="dashboard">
+		<div class="controls">
+			<div class="pill-group">
+				<span class="pill-label">App</span>
+				<button type="button" class={ windowBtnClass("", view.Filter.App) } data-on:click={ setViewSignalAction("app", "") }>All</button>
+				for _, app := range view.KnownApps {
+					<button type="button" class={ windowBtnClass(app, view.Filter.App) } data-on:click={ setViewSignalAction("app", app) }>{ app }</button>
+				}
+			</div>
+			<div class="pill-group">
+				<span class="pill-label">Window</span>
+				for _, w := range []string{"1h", "6h", "24h", "7d"} {
+					<button type="button" class={ windowBtnClass(w, view.Filter.Window) } data-on:click={ setViewSignalAction("window", w) }>{ w }</button>
+				}
+			</div>
+		</div>
+
+		<section class="kpis">
+			<div class="card">
+				<div class="kpi-label">OTLP Spans</div>
+				<div class="kpi-val">{ fmtCompactInt(view.SpanCount) }</div>
+				<div class="kpi-sub">{ fmtCompactInt(view.ErrorSpanCount) } error spans</div>
+			</div>
+			<div class="card">
+				<div class="kpi-label">App Metrics</div>
+				<div class="kpi-val">{ fmtCompactInt(view.MetricCount) }</div>
+				<div class="kpi-sub">{ fmt.Sprintf("%d latest series", len(view.LatestMetrics)) }</div>
+			</div>
+		</section>
+
+		<section class="tables-grid">
+			<div class="card">
+				<div class="card-head">
+					<h2 class="card-title">Recent OTLP Spans</h2>
+					<span class="card-meta">limit 50</span>
+				</div>
+				if len(view.RecentSpans) == 0 {
+					<div class="empty">No OTLP spans ingested in selected window.</div>
 				} else {
 					<table>
 						<thead>
 							<tr>
 								<th>Time (UTC)</th>
 								<th>App</th>
-								<th>Level</th>
-								<th>Event / Message</th>
+								<th>Span</th>
+								<th>Status</th>
+								<th class="num">Duration</th>
 							</tr>
 						</thead>
 						<tbody>
-							for _, ev := range view.RecentEvents {
+							for _, sp := range view.RecentSpans {
 								<tr>
-									<td class="mono muted">{ ev.Timestamp.UTC().Format("15:04:05") }</td>
-									<td class="mono">{ ev.App }<span class="muted">/{ ev.Role }</span></td>
-									<td><span class={ levelClass(ev.Level) }>{ ev.Level }</span></td>
-									<td class="mono truncate" title={ ev.Attrs }>
-										if ev.Event != "" {
-											<strong>{ ev.Event }</strong>
-											if ev.Message != "" {
-												<span> · { ev.Message }</span>
-											}
+									<td class="mono muted">{ sp.Timestamp.UTC().Format("15:04:05") }</td>
+									<td class="mono"><a class="app-link" href={ templ.SafeURL("/apps/" + url.PathEscape(sp.App)) }>{ sp.App }</a></td>
+									<td class="mono truncate" title={ sp.TraceID }>{ sp.Name }</td>
+									<td>
+										if sp.StatusCode == 2 {
+											<span class="badge badge-err">error</span>
 										} else {
-											{ ev.Message }
+											<span class="badge badge-ok">ok</span>
 										}
 									</td>
+									<td class="num">{ fmtMS(sp.DurationMS) }</td>
+								</tr>
+							}
+						</tbody>
+					</table>
+				}
+			</div>
+
+			<div class="card">
+				<div class="card-head">
+					<h2 class="card-title">Latest App Metrics</h2>
+					<span class="card-meta">OTLP &amp; Prometheus</span>
+				</div>
+				if len(view.LatestMetrics) == 0 {
+					<div class="empty">No app metrics ingested in selected window.</div>
+				} else {
+					<table>
+						<thead>
+							<tr>
+								<th>App</th>
+								<th>Metric</th>
+								<th>Source</th>
+								<th class="num">Value</th>
+							</tr>
+						</thead>
+						<tbody>
+							for _, m := range view.LatestMetrics {
+								<tr>
+									<td class="mono"><a class="app-link" href={ templ.SafeURL("/apps/" + url.PathEscape(m.App)) }>{ m.App }</a></td>
+									<td class="mono truncate" title={ m.Labels }>{ m.Name }</td>
+									<td class="mono muted">{ m.Source }</td>
+									<td class="num">{ fmt.Sprintf("%.2f", m.Value) }</td>
 								</tr>
 							}
 						</tbody>
@@ -585,11 +831,138 @@ templ DashboardMain(view *store.DashboardView) {
 			</div>
 		</section>
 
-		<div class="footer-note">
-			<span>Updated { view.GeneratedAt.UTC().Format("2006-01-02 15:04:05 UTC") }</span>
-			<span>Window { view.WindowStart.UTC().Format("15:04") }–{ view.WindowEnd.UTC().Format("15:04 UTC") } · JSON API at /api/stats</span>
-		</div>
+		@footerNote(view.GeneratedAt, view.WindowStart, view.WindowEnd)
 	</main>
+}
+
+templ kpiRow(view *store.DashboardView) {
+	<section class="kpis">
+		<div class="card">
+			<div class="kpi-label">Requests</div>
+			<div class="kpi-val">{ fmtCompactInt(view.Summary.TotalRequests) }</div>
+			<div class="kpi-sub">{ fmtPct(view.Summary.BotPct) } bots</div>
+		</div>
+		<div class="card">
+			<div class="kpi-label">Unique Visitors</div>
+			<div class="kpi-val">{ fmtCompactInt(view.Summary.UniqueVisitors) }</div>
+			<div class="kpi-sub">daily rotating hash</div>
+		</div>
+		<div class="card">
+			<div class="kpi-label">5xx Errors</div>
+			<div class="kpi-val">{ fmtCompactInt(view.Summary.Error5xx) }</div>
+			<div class="kpi-sub">{ fmtPct(view.Summary.ErrorRatePct) } error rate</div>
+		</div>
+		<div class="card">
+			<div class="kpi-label">Latency p95</div>
+			<div class="kpi-val">{ fmtMS(view.Summary.P95MS) }</div>
+			<div class="kpi-sub">p50 { fmtMS(view.Summary.P50MS) } · p99 { fmtMS(view.Summary.P99MS) }</div>
+		</div>
+		<div class="card">
+			<div class="kpi-label">Deploys</div>
+			<div class="kpi-val">{ fmtCompactInt(view.Summary.DeployCount) }</div>
+			<div class="kpi-sub">in last { view.Filter.Window }</div>
+		</div>
+	</section>
+}
+
+templ chartsRow(view *store.DashboardView) {
+	<section class="charts-grid">
+		<div class="card">
+			<div class="card-head">
+				<h2 class="card-title">Traffic &amp; 5xx Errors</h2>
+				<span class="card-meta">blue = requests · red = 5xx · dashed = deploy</span>
+			</div>
+			@trafficSVG(BuildTrafficChart(view))
+		</div>
+		<div class="card">
+			<div class="card-head">
+				<h2 class="card-title">p95 Latency</h2>
+				<span class="card-meta">ms per bucket · dashed = deploy</span>
+			</div>
+			@latencySVG(BuildLatencyChart(view))
+		</div>
+	</section>
+}
+
+templ deploysTable(deploys []store.DeployRow) {
+	if len(deploys) == 0 {
+		<div class="empty">No deploys recorded in selected window.</div>
+	} else {
+		<table>
+			<thead>
+				<tr>
+					<th>Time (UTC)</th>
+					<th>App</th>
+					<th>Event</th>
+					<th>Slot</th>
+					<th>Result</th>
+					<th class="num">Duration</th>
+				</tr>
+			</thead>
+			<tbody>
+				for _, d := range deploys {
+					<tr>
+						<td class="mono muted">{ d.Timestamp.UTC().Format("01-02 15:04:05") }</td>
+						<td class="mono">
+							<a class="app-link" href={ templ.SafeURL("/apps/" + url.PathEscape(d.App)) }>{ d.App }</a>
+							if d.GitSHA != "" {
+								<span class="muted">{ " @" + shortSHA(d.GitSHA) }</span>
+							}
+						</td>
+						<td class="mono muted">{ d.Event }</td>
+						<td class="mono muted">{ slotTransition(d.SlotFrom, d.SlotTo) }</td>
+						<td>
+							<span class={ resultClass(d.Result) }>{ d.Result }</span>
+						</td>
+						<td class="num">{ fmtDurationMS(d.DurationMS) }</td>
+					</tr>
+				}
+			</tbody>
+		</table>
+	}
+}
+
+templ eventsTable(events []store.AppEventRow) {
+	if len(events) == 0 {
+		<div class="empty">No structured app events in selected window.</div>
+	} else {
+		<table>
+			<thead>
+				<tr>
+					<th>Time (UTC)</th>
+					<th>App</th>
+					<th>Level</th>
+					<th>Event / Message</th>
+				</tr>
+			</thead>
+			<tbody>
+				for _, ev := range events {
+					<tr>
+						<td class="mono muted">{ ev.Timestamp.UTC().Format("15:04:05") }</td>
+						<td class="mono"><a class="app-link" href={ templ.SafeURL("/apps/" + url.PathEscape(ev.App)) }>{ ev.App }</a><span class="muted">/{ ev.Role }</span></td>
+						<td><span class={ levelClass(ev.Level) }>{ ev.Level }</span></td>
+						<td class="mono truncate" title={ ev.Attrs }>
+							if ev.Event != "" {
+								<strong>{ ev.Event }</strong>
+								if ev.Message != "" {
+									<span> · { ev.Message }</span>
+								}
+							} else {
+								{ ev.Message }
+							}
+						</td>
+					</tr>
+				}
+			</tbody>
+		</table>
+	}
+}
+
+templ footerNote(generatedAt, winStart, winEnd any) {
+	<div class="footer-note">
+		<span>Updated { fmtFooterTime(generatedAt) }</span>
+		<span>Window { fmtFooterWindow(winStart, winEnd) } · JSON API at /api/stats</span>
+	</div>
 }
 
 templ trafficSVG(spec TrafficChartSpec) {
