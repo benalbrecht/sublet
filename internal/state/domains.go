@@ -220,34 +220,39 @@ func (s *Store) ClearAppDomains(app string) error {
 	return err
 }
 
-// CommittedDomains returns a copy of the current committed domain -> app map from .alloc.state.
-func (s *Store) CommittedDomains() (map[string]string, error) {
+// DomainSnapshot returns a single-read copy of both committed domains and in-flight
+// pending domain claims from .alloc.state so callers never observe a torn pair.
+func (s *Store) DomainSnapshot() (committed map[string]string, pending map[string]DomainClaim, err error) {
 	st, err := s.readAllocState()
 	if errors.Is(err, os.ErrNotExist) {
-		return map[string]string{}, nil
+		return map[string]string{}, map[string]DomainClaim{}, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return maps.Clone(st.Domains), nil
+	committed = maps.Clone(st.Domains)
+	if committed == nil {
+		committed = map[string]string{}
+	}
+	pending = make(map[string]DomainClaim, len(st.PendingClaims))
+	for id, c := range st.PendingClaims {
+		cp := c
+		cp.Domains = slices.Clone(c.Domains)
+		pending[id] = cp
+	}
+	return committed, pending, nil
+}
+
+// CommittedDomains returns a copy of the current committed domain -> app map from .alloc.state.
+func (s *Store) CommittedDomains() (map[string]string, error) {
+	committed, _, err := s.DomainSnapshot()
+	return committed, err
 }
 
 // PendingClaims returns a read-only copy of the current in-flight pending domain claims from .alloc.state.
 func (s *Store) PendingClaims() (map[string]DomainClaim, error) {
-	st, err := s.readAllocState()
-	if errors.Is(err, os.ErrNotExist) {
-		return map[string]DomainClaim{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]DomainClaim, len(st.PendingClaims))
-	for id, c := range st.PendingClaims {
-		cp := c
-		cp.Domains = slices.Clone(c.Domains)
-		out[id] = cp
-	}
-	return out, nil
+	_, pending, err := s.DomainSnapshot()
+	return pending, err
 }
 
 // checkAndReconcileConflictsLocked verifies that none of normalized are owned by another app's

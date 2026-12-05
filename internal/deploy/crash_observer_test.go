@@ -201,9 +201,8 @@ func observeRuntime(obs *CrashObservation, runner *backendtest.Runner, app strin
 }
 
 func observeReserved(obs *CrashObservation, store *state.Store) {
-	committed, cErr := store.CommittedDomains()
-	claims, pErr := store.PendingClaims()
-	if cErr != nil || pErr != nil {
+	committed, claims, err := store.DomainSnapshot()
+	if err != nil {
 		obs.AllocCorrupt = true
 	} else {
 		obs.CommittedDomains = committed
