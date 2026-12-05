@@ -5,7 +5,7 @@ Sublet is a zero-daemon, SSH-first, rootless-first Podman PaaS engine (Traefik v
 ## Source of Truth
 
 - [`docs/SPEC.md`](./docs/SPEC.md) — Normative behavioral contract and system map (lifecycle, state/secrets, manifest/Quadlet semantics, security & diagnostics). Update in lockstep with behavioral changes.
-- [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md) — Architecture, privilege separation, security invariants, package layout, and roadmap.
+- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — Architecture, privilege separation, security invariants, package layout, and roadmap.
 - [`TESTING.md`](./TESTING.md) — Three-tier testing strategy (Tier 1 pure-Go, Tier 2 Linux Podman/Quadlet/Traefik, Tier 3 isolation & recovery).
 
 ## Commands
@@ -28,8 +28,8 @@ make soak-stats             # summarize local .soak/history.jsonl soak runs
 ## Invariants & Gotchas
 
 - **Path sandboxing (`os.Root`):** All filesystem access under `/var/lib/sublet/apps/<app>/`, `/var/lib/sublet/traefik/apps.d/`, and Quadlet unit directories must go through `*os.Root` (`os.OpenRoot`) with strict identifier validation — never raw concatenated host paths.
-- **Secret hygiene:** Never print secret values in CLI output, logs, or errors. Versioned `podman secret` naming and digest verification rules live in `IMPLEMENTATION_PLAN.md`.
+- **Secret hygiene:** Never print secret values in CLI output, logs, or errors. Versioned `podman secret` naming and digest verification rules live in `docs/ARCHITECTURE.md`.
 - **Lock ordering & ports:** In `internal/state`, `.alloc.lock` must strictly precede per-app `apps/.locks/<app>.lock` (never acquire `.alloc.lock` inside an `AppTx` callback). Control-plane loopback ports (`18000`, `17443`) must stay outside `[18002..20001]` (enforced by `internal/archtest`).
-- **Build & privilege boundaries:** `sublet-builder` builds on native kernel `overlayfs` (never `fuse-overlayfs`, no registry daemon) and hands off via ephemeral `/var/lib/sublet/oci-stage/<app>-<sha>` cleaned up immediately after pull. Keep rootless/rootful details behind `internal/backend.Backend` — never leak `XDG_RUNTIME_DIR`, `podman unshare`, or `pasta` into `internal/deploy` or `internal/quadlet`. See `IMPLEMENTATION_PLAN.md` for full user/permission boundaries (`sublet-builder`, `sublet-runtime`, `sublet-ingress`, `sublet-egress`, `sublet-stats`).
+- **Build & privilege boundaries:** `sublet-builder` builds on native kernel `overlayfs` (never `fuse-overlayfs`, no registry daemon) and hands off via ephemeral `/var/lib/sublet/oci-stage/<app>-<sha>` cleaned up immediately after pull. Keep rootless/rootful details behind `internal/backend.Backend` — never leak `XDG_RUNTIME_DIR`, `podman unshare`, or `pasta` into `internal/deploy` or `internal/quadlet`. See `docs/ARCHITECTURE.md` for full user/permission boundaries (`sublet-builder`, `sublet-runtime`, `sublet-ingress`, `sublet-egress`, `sublet-stats`).
 - **Verification:** Run `make test-unit`, `make vet`, and `make lint` after Go changes (0 lint issues across root and `stats`). `make lint` warns on cognitive complexity `> 29` and fails at `> 35` (`cccc.toml`); split warned functions when editing them. Keep Tier 1 tests pure-Go and runnable on macOS without Podman or root.
 - **Linux verification:** Before reporting completion on runtime/Quadlet/network changes, run `make vm-test` on the Debian 13 VM. If the VM is unreachable or a tier fails, report that clearly.

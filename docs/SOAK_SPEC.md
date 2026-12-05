@@ -4,7 +4,7 @@
 > - **Product behavioral contract:** [`docs/SPEC.md`](./SPEC.md)
 > - **Three-tier testing guide:** [`TESTING.md`](../TESTING.md)
 > - **Soak incident history:** [`docs/RELIABILITY_LEDGER.md`](./RELIABILITY_LEDGER.md)
-> - **Architecture & privilege boundaries:** [`IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md)
+> - **Architecture & privilege boundaries:** [`ARCHITECTURE.md`](./ARCHITECTURE.md)
 >
 > All soak tests live under `test/soak/` (build tag `linux && podman && soak`) and are orchestrated across Debian/Ubuntu VMs by `test/soak/cmd/soakctl`.
 

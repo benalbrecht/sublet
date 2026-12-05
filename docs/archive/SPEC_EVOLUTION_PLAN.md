@@ -1,6 +1,8 @@
 # Sublet Spec Evolution & Code Review Remediation Plan
 
-> **Principle:** Keep [`docs/SPEC.md`](./SPEC.md) truthful to the running codebase. Each phase below lands **code + tests + the corresponding `docs/SPEC.md` update** together, so the spec never drifts ahead of what is implemented and verified.
+> **Archived 2026-12-05.** All phases are Done (see Implementation Baseline). Open follow-ups moved to [../ROADMAP.md](../ROADMAP.md).
+
+> **Principle:** Keep [`docs/SPEC.md`](../SPEC.md) truthful to the running codebase. Each phase below lands **code + tests + the corresponding `docs/SPEC.md` update** together, so the spec never drifts ahead of what is implemented and verified.
 >
 > **Compatibility & Reprovisioning Policy:** No backwards-compatibility shims or migrations for old claims, manifests, or release snapshots. For incompatible phases (Phases 1, 3, and 4), **reprovision dev/test VMs from a clean image**, install packages built from the changed revision, and redeploy fixtures — never partially delete `.alloc.state` on an otherwise intact VM (it also holds committed domain ownership, UID-map generation, and subuid/subgid starts).
 >
@@ -64,7 +66,7 @@ Closes **Review #1–4, #10, #11, #14–16, #27–30** *(Review #6 already resol
   - Do not stop healthy running production units when an inactive prestart gate fails to load.
   - Add production app-domain recovery in boot reconcile (`ReconcileConverge`, which currently only syncs `uidmap.json`): run domain sync **outside** `WithExistingApp` (after route reconciliation completes and `app.lock` is released, respecting `.alloc.lock -> app.lock` ordering) with bounded busy handling if `app.lock` is contended.
   - Ensure `SyncAppDomains(app, "")` / `syncAppDomainsFromDiskLocked` also prunes confirmed-dead pending claims for a running/committed app (while preserving live or unreadable claims).
-  - Make `assertReconciledParity` in `internal/deploy/crash_reconcile_test.go` strictly read-only (remove its `SyncAppDomains` repair call, per [`docs/VERIFICATION_PLAN.md`](./VERIFICATION_PLAN.md) §3.3). Add a post-`SaveMeta`, pre-`SyncAppDomains` recovery test seeding an `old -> new` hostname move with a dead pending claim and an unrelated live pending claim, invoke production boot recovery, and assert **without mutation** (using `Store.CommittedDomains()` and read-only pending-claim inspection): new owner present, old owner absent, dead claim gone, unrelated live claim preserved.
+  - Make `assertReconciledParity` in `internal/deploy/crash_reconcile_test.go` strictly read-only (remove its `SyncAppDomains` repair call, per [`docs/VERIFICATION_PLAN.md`](../VERIFICATION_PLAN.md) §3.3). Add a post-`SaveMeta`, pre-`SyncAppDomains` recovery test seeding an `old -> new` hostname move with a dead pending claim and an unrelated live pending claim, invoke production boot recovery, and assert **without mutation** (using `Store.CommittedDomains()` and read-only pending-claim inspection): new owner present, old owner absent, dead claim gone, unrelated live claim preserved.
   - **Repeated-interruption safety:** add a recovery-interruption case that stops recovery itself *after* route repair and *before* allocator repair, observes read-only that neither hostname was reassigned prematurely, then restarts recovery with no further faults and asserts ownership converges while the unrelated live claim survives.
 - **`atomicfile` post-rename vs. durable commit (#16, `internal/atomicfile/atomicfile.go`, `internal/state/releases.go`, `internal/state/domains.go`, `internal/deploy/deploy.go`, `internal/prune/prune.go`):**
   - **Release-directory durability (`internal/state/releases.go`):** `StageRelease` must explicitly `fsync` the parent `apps/<app>/releases` directory after creating `releases/<id>` and writing its files so the new `<id>` directory entry is durable before `SaveMeta` can point to it. Acceptance test: failure at that parent-directory sync aborts before `SaveMeta` and leaves the previous release authoritative.
@@ -74,7 +76,7 @@ Closes **Review #1–4, #10, #11, #14–16, #27–30** *(Review #6 already resol
   - **Conflict-directed scheduling & distinct reboot branches:** using explicit barriers (no sleeps), test both meaningful orderings for (a) a sibling claiming the old hostname *before* vs. *after* B becomes durable and ownership is reconciled, and (b) `_prune` running *before* vs. *after* B's durability is established. Keep reboot branches distinct: while the durability gate fails, model **either** A or B surviving (verifying both candidates' releases/secrets remain intact); once the durability gate succeeds and establishes B's durability, expect **B** (not A, absent another write).
 
 ### Spec Update (at end of Phase 1c)
-- Verify and tighten [`docs/SPEC.md`](./SPEC.md) §§3.1–3.3 and §§4.1–4.2 so every rule matches the implemented code, including the `ef2ab3a` invariant in §3.3, explicit Traefik 404/refused/error rules, boot reconcile domain recovery, the post-rename directory-fsync durability contract, and the Rely–Guarantee actor contract table (from [`docs/VERIFICATION_PLAN.md`](./VERIFICATION_PLAN.md) §1), explicitly wording **"unknown is not absent"** (e.g. an unreadable claimant is *unknown* and therefore still fenced, not known alive).
+- Verify and tighten [`docs/SPEC.md`](../SPEC.md) §§3.1–3.3 and §§4.1–4.2 so every rule matches the implemented code, including the `ef2ab3a` invariant in §3.3, explicit Traefik 404/refused/error rules, boot reconcile domain recovery, the post-rename directory-fsync durability contract, and the Rely–Guarantee actor contract table (from [`docs/VERIFICATION_PLAN.md`](../VERIFICATION_PLAN.md) §1), explicitly wording **"unknown is not absent"** (e.g. an unreadable claimant is *unknown* and therefore still fenced, not known alive).
 
 ### Verification (Phase 1c Gate)
 - `make test-unit && make vet && make lint`
@@ -94,7 +96,7 @@ Resolves **Review #7** (locking in code-only rollback as intended behavior) and 
   - `sublet status` shows a pending-secrets hint when `active_secrets` differs from the active release's `deployed_secrets`.
 
 ### Spec Update
-- Update [`docs/SPEC.md`](./SPEC.md) §4.3 (and the reconcile/prune row of the §§3–4 Rely–Guarantee actor contract table) to lock in code-only `rollback` (running the target image with current `active_secrets`, warning on staged/changed secrets, boot reconcile preserving the rolled-back release's `deployed_secrets`, and prune protecting `active_secrets` + active release + on-disk units rather than historical releases) and remove §7 Open Decision #1.
+- Update [`docs/SPEC.md`](../SPEC.md) §4.3 (and the reconcile/prune row of the §§3–4 Rely–Guarantee actor contract table) to lock in code-only `rollback` (running the target image with current `active_secrets`, warning on staged/changed secrets, boot reconcile preserving the rolled-back release's `deployed_secrets`, and prune protecting `active_secrets` + active release + on-disk units rather than historical releases) and remove §7 Open Decision #1.
 
 ### Verification
 - `make test-unit && make vet && make lint`
@@ -121,8 +123,8 @@ Closes **Review #5, #12, #23, #24, #26** and **SPEC §7 #2**.
 - **Live runtime & soak fixture updates (`test/podman`, `test/soak`):** add a Tier 2 test using a fixture image that defines **both** `ENTRYPOINT` and `CMD`, asserting the actual `argv` received by the running process for command-only, entrypoint-only, and a distinguishable **omitted `entrypoint` vs. explicit `entrypoint = ""`** pair holding the same explicit `command` constant (omission preserves image `ENTRYPOINT`; `""` runs `command` directly); update `test/soak/` manifest generators for the new Compose `command`/`entrypoint` semantics.
 
 ### Spec Update
-- Update [`docs/SPEC.md`](./SPEC.md) §5.1–5.2 with unified Compose command/entrypoint rules, `PORT` auto-injection, `deploy.release` contract, and remove §7 Open Decision #2.
-- Update the cron sample in [`IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md) (and [`README.md`](../README.md) / sample manifests) to lead with 5-field `schedule` instead of systemd `on_calendar` (keeping `on_calendar` documented as the escape hatch).
+- Update [`docs/SPEC.md`](../SPEC.md) §5.1–5.2 with unified Compose command/entrypoint rules, `PORT` auto-injection, `deploy.release` contract, and remove §7 Open Decision #2.
+- Update the cron sample in [`IMPLEMENTATION_PLAN.md`](../ARCHITECTURE.md) (and [`README.md`](../../README.md) / sample manifests) to lead with 5-field `schedule` instead of systemd `on_calendar` (keeping `on_calendar` documented as the escape hatch).
 
 ### Verification
 - `make test-unit && make vet && make lint`
@@ -147,12 +149,12 @@ Closes **Review #8, #9, #13, #17–22, #25** and **SPEC §7 #3, #4**.
   - `stats/internal/ingest/parsers.go`, `internal/telemetry/telemetry.go`, `internal/deploy/deploy.go`: redact compound secret-shaped JSON keys (`*_PASSWORD`, `*_SECRET*`, `*_TOKEN`, `DATABASE_URL`) and scrub/bound stderr stored in `deploys.jsonl`.
 - **Fail-closed `doctor` & `diagnose` + privilege-aware egress diagnostics (#8, #9, #17, #18):**
   - `internal/doctor/probe.go`: distinguish actual `nftables` rejection from `ENETUNREACH` / sandbox `EPERM`.
-  - `internal/hostsync/nftables.go`: track table/chain block scope (preserving `{`/`}` boundaries instead of discarding closing braces) and verify rule evaluation order **strictly inside** `table inet sublet_egress` → base chain `chain output` with `type filter hook output` (distinguishing unordered sets from ordered rules): allow the canonical early UID guard (`meta skuid`) plus loopback and DNS `:53` exceptions while rejecting any other `accept` before the RFC1918/link-local/ULA rejects. Run this semantic check **before** `SyncNFTables` writes the policy file or invokes apply (as well as in `doctor`, retaining `nft` syntax checks, per [`docs/VERIFICATION_PLAN.md`](./VERIFICATION_PLAN.md) §2.3), and add a wrong-chain fixture asserting that rejection leaves the previous policy file unchanged and never invokes apply. Keep the existing separate rate-limited `log prefix "sublet-egress-drop: "` rules before unconditional `counter reject` (matching `test/packaging/container_matrix.sh`).
+  - `internal/hostsync/nftables.go`: track table/chain block scope (preserving `{`/`}` boundaries instead of discarding closing braces) and verify rule evaluation order **strictly inside** `table inet sublet_egress` → base chain `chain output` with `type filter hook output` (distinguishing unordered sets from ordered rules): allow the canonical early UID guard (`meta skuid`) plus loopback and DNS `:53` exceptions while rejecting any other `accept` before the RFC1918/link-local/ULA rejects. Run this semantic check **before** `SyncNFTables` writes the policy file or invokes apply (as well as in `doctor`, retaining `nft` syntax checks, per [`docs/VERIFICATION_PLAN.md`](../VERIFICATION_PLAN.md) §2.3), and add a wrong-chain fixture asserting that rejection leaves the previous policy file unchanged and never invokes apply. Keep the existing separate rate-limited `log prefix "sublet-egress-drop: "` rules before unconditional `counter reject` (matching `test/packaging/container_matrix.sh`).
   - `internal/doctor/doctor.go`, `cmd/sublet/doctor.go`: promote unreadable `storage.conf`, unreadable `egress.toml`, stopped `sublet-traefik.service`, and unreadable runtime storage ACLs from `warn` to `fail`; fail closed on empty/unparseable `doctor --host` output.
   - `internal/diagnose/diagnose.go`: mark any unrun/errored **app-scoped** check `OK: false` and exit non-zero. Explicitly separate **required app-scoped checks** (which must pass when invoked unprivileged as `sublet-runtime`, matching `test/packaging/vm_upgrade_reboot.sh`) from **host-wide privileged evidence** (`nftables` counters / kernel logs): when running unprivileged, report host-wide `nftables` evidence as visibly `unavailable (requires root)` without either faking `OK: true` or failing a healthy app for an expected privilege boundary (privileged verification runs via `sudo sublet doctor --probe` or privileged `diagnose`). Only attribute a kernel reject log line to an app when `UID=<host_uid>` is present and verified against that app's 65k subuid slice; otherwise label it host-wide.
 
 ### Spec Update
-- Update [`docs/SPEC.md`](./SPEC.md) §§4.4, 5.2, 6.1–6.3 (including the app-scoped vs. privileged host-wide `diagnose` boundary, wording **"unknown is not absent"** so unavailable privileged evidence is explicitly *unknown*, never a passed check) and remove §7 Open Decisions #3 and #4 (retiring §7 completely).
+- Update [`docs/SPEC.md`](../SPEC.md) §§4.4, 5.2, 6.1–6.3 (including the app-scoped vs. privileged host-wide `diagnose` boundary, wording **"unknown is not absent"** so unavailable privileged evidence is explicitly *unknown*, never a passed check) and remove §7 Open Decisions #3 and #4 (retiring §7 completely).
 
 ### Verification
 - `make test-unit && make test-stats && make vet && make lint`
@@ -176,7 +178,7 @@ Applies the objectively useful PaaS UX improvements without compromising isolati
 
 ### Phase 5c — `.dockerignore` `!` Negation, Docs & Phase 5 VM Gate
 - **`.dockerignore` `!` negation support (`internal/sshclient/sshclient.go`):** evaluate Docker last-match-wins `.dockerignore` rules locally in Go and pass the resulting file list via `rsync --files-from=-` (still excluding `.git/` and honoring `.gitignore`), so allowlist-style `.dockerignore` files never upload ignored files to `sublet-builder`.
-- **Spec & README update:** document CLI & diagnostics contract in [`docs/SPEC.md`](./SPEC.md) and update [`README.md`](../README.md) as a projection of the spec.
+- **Spec & README update:** document CLI & diagnostics contract in [`docs/SPEC.md`](../SPEC.md) and update [`README.md`](../../README.md) as a projection of the spec.
 
 ### Verification
 - Per slice (`5a`, `5b`, `5c`): `make test-unit && make vet && make lint`.
@@ -191,7 +193,7 @@ Closes `CODE_REVIEW.md` **Missing Tests #7–12** and reconciles `TESTING.md` cl
 
 ### Changes
 - **Tier 1:**
-  - Add lock-order verification (`.alloc.lock` → per-app lock, per [`docs/VERIFICATION_PLAN.md`](./VERIFICATION_PLAN.md) §1): a targeted `internal/archtest` guard for allocator-taking calls from app-transaction callbacks (with forbidden and permitted fixtures) plus a bounded contention test in `internal/state` covering indirect helpers (keeping `_rejoin-net` hook serialization distinct from the outer deploy lock).
+  - Add lock-order verification (`.alloc.lock` → per-app lock, per [`docs/VERIFICATION_PLAN.md`](../VERIFICATION_PLAN.md) §1): a targeted `internal/archtest` guard for allocator-taking calls from app-transaction callbacks (with forbidden and permitted fixtures) plus a bounded contention test in `internal/state` covering indirect helpers (keeping `_rejoin-net` hook serialization distinct from the outer deploy lock).
   - Assert `GIDMap=` and absence of `Network=host`/`Privileged=true`/`PublishPort=0.0.0.0` in `quadlet_test.go`.
   - Fix `TestCrashMatrixBootReconcile` so every crash-injection step must panic (no silent skip), **after** making step counts deterministic (scripting healthcheck polling outcomes or targeting stable side-effect boundaries so wall-clock ticks in `internal/deploy/diagnostics.go` cannot shift `Runner.Run` ordinals).
   - Expand Hegel store/deploy fault injection (`SaveMeta`, persistent domain claims, recreate `faultDrain`).
@@ -199,7 +201,7 @@ Closes `CODE_REVIEW.md` **Missing Tests #7–12** and reconciles `TESTING.md` cl
   - Inspect live container `uid_map` and cross-app volume `EACCES` on deployed units.
   - Cover full CIDR/IPv6/DNS `:53` matrix (`10/8`, `172.16/12`, `fe80::`, `fd00::`, `:53`).
   - Assert `[Install]` presence/absence on active vs. inactive web slots.
-- **Docs alignment:** update [`TESTING.md`](../TESTING.md) and [`docs/SPEC.md`](./SPEC.md) §1 System Map so every claim matches an actual test.
+- **Docs alignment:** update [`TESTING.md`](../../TESTING.md) and [`docs/SPEC.md`](../SPEC.md) §1 System Map so every claim matches an actual test.
 
 ### Verification
 - `make test-unit && make test-stats && make vet && make lint`
@@ -211,7 +213,7 @@ Closes `CODE_REVIEW.md` **Missing Tests #7–12** and reconciles `TESTING.md` cl
 
 Scheduled after Phase 6 once state, manifest, and packaging contracts have stabilized:
 
-### Verification Hardening ([`docs/VERIFICATION_PLAN.md`](./VERIFICATION_PLAN.md))
+### Verification Hardening ([`docs/VERIFICATION_PLAN.md`](../VERIFICATION_PLAN.md))
 - **Pre-publication translation validators (§2.1–2.2) — Done:** Independent Quadlet effective-directive validator (`internal/quadlet/validate.go`, wired into deploy/rollback/reconcile chokepoints) and strict Traefik YAML intent validator (`internal/traefik/validate.go`, wired into `Writer.WriteApp`), plus Tier 1 mutation property tests and Tier 2 live generated-service inspection (`TestGeneratedSystemdUnitMatchesManifestIntent`).
 - **Stuttering-simulation crash matrix (§3) — Done:** Root-scoped void `atomicfile`/purge/route-delete barrier hooks, strictly read-only `CrashObservation` + per-operation transition predicates (`crash_observer_test.go`), file-backed `backendtest.Runner` runtime snapshots with `sublet.unit_hash`, unified trace-then-`SIGKILL` subprocess sweep across `EnsureApp`, blue-green domain move, recreate, stopped-app deploy, and two-phase purge (`stuttering_sigkill_test.go`), and root-scoped post-rename `ErrDirSync` durability matrix (`stuttering_durability_test.go`).
 - **Offline linearizability checker & soak history integration (§4):** Independent domain-claim and same-app metadata models (e.g. Porcupine) wired into `test/soak/` contention bursts.
