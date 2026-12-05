@@ -12,6 +12,8 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -839,11 +841,17 @@ func (e *Engine) checkO11yReady() error {
 	if e.CheckO11ySocket == nil && sockDir == "" {
 		return nil
 	}
-	sockPath := filepath.Join(cmp.Or(sockDir, o11y.DefaultSocketDir), o11y.DefaultSocketName)
+	dir := cmp.Or(sockDir, o11y.DefaultSocketDir)
+	sockPath := filepath.Join(dir, o11y.DefaultSocketName)
 	if e.CheckO11ySocket != nil {
 		return e.CheckO11ySocket(sockPath)
 	}
-	if _, err := os.Stat(sockPath); err != nil {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("[telemetry] requires sublet-stats.service (%s unavailable: %w); install/start sublet-stats or disable [telemetry]", sockPath, err)
+	}
+	defer func() { _ = root.Close() }()
+	if _, err := root.Stat(o11y.DefaultSocketName); err != nil {
 		return fmt.Errorf("[telemetry] requires sublet-stats.service (%s unavailable: %w); install/start sublet-stats or disable [telemetry]", sockPath, err)
 	}
 	return nil
@@ -1370,10 +1378,36 @@ const (
 	routerFallback
 )
 
+func parseTraefikLoopbackEndpoint(apiURL, app string) (endpoint string, port int, pinIPv4 bool, err error) {
+	u, err := url.Parse(apiURL)
+	if err != nil || u.Scheme != "http" || u.Host == "" {
+		return "", 0, false, fmt.Errorf("invalid traefik API URL %q", apiURL)
+	}
+	host := u.Hostname()
+	addr, addrErr := netip.ParseAddr(host)
+	if host != "localhost" && (addrErr != nil || !addr.IsLoopback()) {
+		return "", 0, false, fmt.Errorf("traefik API URL %q must use a loopback host", apiURL)
+	}
+	port = 80
+	if p := u.Port(); p != "" {
+		port, err = strconv.Atoi(p)
+		if err != nil || port <= 0 || port > 65535 {
+			return "", 0, false, fmt.Errorf("invalid traefik API port in %q", apiURL)
+		}
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/api/http/routers/app-" + url.PathEscape(app) + "@file"
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String(), port, host == "127.0.0.1", nil
+}
+
 func (e *Engine) pollTraefikRouter(ctx context.Context, apiURL string, cfg traefik.RouteConfig) (confirmed bool, fallback bool, err error) {
-	// Only the configured API endpoint can confirm this router, never a redirect target.
-	client := probe.NewLoopbackClient(0, e.HTTPClient, false)
-	endpoint := fmt.Sprintf("%s/api/http/routers/app-%s@file", strings.TrimRight(apiURL, "/"), cfg.App)
+	endpoint, port, pinIPv4, err := parseTraefikLoopbackEndpoint(apiURL, cfg.App)
+	if err != nil {
+		return false, false, err
+	}
+	// Only the configured loopback API endpoint can confirm this router, never a redirect target.
+	client := probe.NewLoopbackClient(port, e.HTTPClient, pinIPv4)
 	wantService := traefik.ServiceName(cfg.App, cfg.Slot, cfg.Maintenance)
 	wantRule := traefik.HostRule(cfg.Domains)
 	wantRetryMW := cfg.Retry && !cfg.Maintenance

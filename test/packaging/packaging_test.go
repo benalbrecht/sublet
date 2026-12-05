@@ -540,3 +540,54 @@ func TestStatsServiceSeccompAndPostinstallDropIn(t *testing.T) {
 		t.Error("postinstall.sh missing systemctl try-restart sublet-stats.service")
 	}
 }
+
+func TestPostinstallRestartTimeoutAndAppArmorFusermount3(t *testing.T) {
+	root := repoRoot(t)
+	postRaw, err := os.ReadFile(filepath.Join(root, "packaging", "scripts", "postinstall.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := string(postRaw)
+	for _, want := range []string{
+		`zz-sublet-restart.conf`,
+		`rm -f "${dropin_dir}/sublet-restart.conf"`,
+		"TimeoutStopSec=120s",
+		`fusermount_local="/etc/apparmor.d/local/fusermount3"`,
+		`fusermount_tmp="${fusermount_local}.sublet.tmp"`,
+		`awk 'index($0, "# sublet-managed") == 0 { print }'`,
+		`chmod 0644 "$fusermount_tmp"`,
+		`mv "$fusermount_tmp" "$fusermount_local"`,
+		`apparmor_parser -r /etc/apparmor.d/fusermount3`,
+	} {
+		if !strings.Contains(post, want) {
+			t.Errorf("postinstall.sh missing %q", want)
+		}
+	}
+	if strings.Index(post, `chmod 0644 "$fusermount_tmp"`) > strings.Index(post, `mv "$fusermount_tmp" "$fusermount_local"`) {
+		t.Error("postinstall.sh must chmod 0644 temp file before mv")
+	}
+
+	postrmRaw, err := os.ReadFile(filepath.Join(root, "packaging", "scripts", "postrm.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	postrm := string(postrmRaw)
+	for _, want := range []string{
+		`zz-sublet-restart.conf`,
+		`sublet-restart.conf`,
+		`fusermount_local="/etc/apparmor.d/local/fusermount3"`,
+		`fusermount_tmp="${fusermount_local}.sublet.tmp"`,
+		`awk 'index($0, "# sublet-managed") == 0 { print }'`,
+		`dpkg-query -S "$fusermount_local"`,
+		`chmod 0644 "$fusermount_tmp"`,
+		`mv "$fusermount_tmp" "$fusermount_local"`,
+		`apparmor_parser -r /etc/apparmor.d/fusermount3`,
+	} {
+		if !strings.Contains(postrm, want) {
+			t.Errorf("postrm.sh missing %q", want)
+		}
+	}
+	if strings.Index(postrm, `chmod 0644 "$fusermount_tmp"`) > strings.Index(postrm, `mv "$fusermount_tmp" "$fusermount_local"`) {
+		t.Error("postrm.sh must chmod 0644 temp file before mv")
+	}
+}

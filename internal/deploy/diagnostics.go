@@ -393,9 +393,14 @@ func (e *Engine) volumeOwnerHint(p *deployPlan) string {
 	if !uok || !gok {
 		return ""
 	}
-	statOwner := e.StatOwner
-	if statOwner == nil {
-		statOwner = defaultStatOwner
+	var volRoot *os.Root
+	if e.StatOwner == nil {
+		var openErr error
+		volRoot, openErr = os.OpenRoot(p.volDir)
+		if openErr != nil {
+			return ""
+		}
+		defer func() { _ = volRoot.Close() }()
 	}
 
 	var hints []string
@@ -403,8 +408,13 @@ func (e *Engine) volumeOwnerHint(p *deployPlan) string {
 		if vm.UID != nil || vm.GID != nil {
 			continue
 		}
-		hostPath := filepath.Join(p.volDir, vm.Name)
-		gotUID, gotGID, ok := statOwner(hostPath)
+		var gotUID, gotGID uint32
+		var ok bool
+		if e.StatOwner != nil {
+			gotUID, gotGID, ok = e.StatOwner(filepath.Join(p.volDir, vm.Name))
+		} else {
+			gotUID, gotGID, ok = statRootOwner(volRoot, vm.Name)
+		}
 		if !ok {
 			continue
 		}
@@ -419,8 +429,8 @@ func (e *Engine) volumeOwnerHint(p *deployPlan) string {
 	return strings.Join(hints, "; ")
 }
 
-func defaultStatOwner(path string) (uid, gid uint32, ok bool) {
-	fi, err := os.Stat(path)
+func statRootOwner(root *os.Root, name string) (uid, gid uint32, ok bool) {
+	fi, err := root.Stat(name)
 	if err != nil {
 		return 0, 0, false
 	}

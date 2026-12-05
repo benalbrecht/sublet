@@ -1807,13 +1807,15 @@ func TestTraefikRouterConfirmationExplicitCases(t *testing.T) {
 	})
 
 	t.Run("malformed_url_and_timeout_fail_closed", func(t *testing.T) {
-		engBadURL := &Engine{
-			TraefikAPIURL:         "http://[::1",
-			CutoverConfirmTimeout: 50 * time.Millisecond,
-			CutoverDelay:          time.Millisecond,
-		}
-		if err := engBadURL.confirmTraefikRoute(t.Context(), cfg, false); err == nil {
-			t.Fatal("expected malformed Traefik API URL to fail closed")
+		for _, badURL := range []string{"http://[::1", "http://169.254.169.254:18000", "https://127.0.0.1:18000"} {
+			engBadURL := &Engine{
+				TraefikAPIURL:         badURL,
+				CutoverConfirmTimeout: 50 * time.Millisecond,
+				CutoverDelay:          time.Millisecond,
+			}
+			if err := engBadURL.confirmTraefikRoute(t.Context(), cfg, false); err == nil {
+				t.Fatalf("expected invalid/non-loopback Traefik API URL %q to fail closed", badURL)
+			}
 		}
 
 		engTimeout := &Engine{
