@@ -260,6 +260,196 @@ func TestMetaGate6_AmbiguousDisconnectSecretSet(t *testing.T) {
 	}
 }
 
+// A first deploy can publish meta.toml, lose it to a purge, and publish again
+// before returning. All phases share one ParentOp in strict intra-call order.
+func TestMetaReallocateAfterPurge(t *testing.T) {
+	t.Parallel()
+
+	published := MetaSnapshot{
+		Exists:          true,
+		Status:          state.StatusRunning,
+		ActiveReleaseID: "000001",
+		Releases:        []string{"000001"},
+		ActiveSecrets:   map[string]string{},
+	}
+	h := MetaHistory{
+		SchemaVersion: SchemaVersion,
+		Model:         ModelAppMeta,
+		Eligibility:   EligibilityEligible,
+		App:           "app-a",
+		InitialState:  MetaSnapshot{Exists: false},
+		Operations: []MetaOp{
+			{OpID: 1, ParentOp: 10, Phase: 1, ClientID: 0, App: "app-a", Op: OpMetaAllocate, Call: 1, Return: 6},
+			{OpID: 2, ParentOp: 10, Phase: 2, ClientID: 0, App: "app-a", Op: OpMetaAllocate, Call: 1, Return: 6},
+			{
+				OpID: 3, ParentOp: 10, Phase: 3, ClientID: 0, App: "app-a", Op: OpMetaDeploy,
+				Call: 1, Return: 6, Disposition: MetaNewReleasePublished, ReleaseID: "000001",
+			},
+			{OpID: 4, ParentOp: 20, Phase: 1, ClientID: 1, App: "app-a", Op: OpMetaPurgeAdmit, Call: 2, Return: 5},
+			{OpID: 5, ParentOp: 20, Phase: 2, ClientID: 1, App: "app-a", Op: OpMetaPurgeFinalize, Call: 2, Return: 5},
+		},
+		FinalObservation: &published,
+	}
+	if v, err := CheckMetaHistory(&h, DefaultTimeout); err != nil || v != VerdictLinearizable {
+		t.Fatalf("second generation after purge: got (%q, %v), want %q", v, err, VerdictLinearizable)
+	}
+
+	// Phase inversion forbidden: alloc2 -> deploy -> purge -> alloc1 cannot explain StatusUndeployed.
+	lostRelease := h
+	lostRelease.FinalObservation = &MetaSnapshot{
+		Exists:        true,
+		Status:        state.StatusUndeployed,
+		ActiveSecrets: map[string]string{},
+	}
+	if v, err := CheckMetaHistory(&lostRelease, DefaultTimeout); err != nil || v != VerdictIllegal {
+		t.Fatalf("phase inversion losing published release: got (%q, %v), want %q", v, err, VerdictIllegal)
+	}
+
+	// One allocate cannot sit on both sides of purge_finalize.
+	h.Operations = []MetaOp{
+		{OpID: 1, ParentOp: 10, Phase: 1, ClientID: 0, App: "app-a", Op: OpMetaAllocate, Call: 1, Return: 6},
+		{
+			OpID: 2, ParentOp: 10, Phase: 2, ClientID: 0, App: "app-a", Op: OpMetaDeploy,
+			Call: 1, Return: 6, Disposition: MetaNewReleasePublished, ReleaseID: "000001",
+		},
+		{OpID: 3, ParentOp: 20, Phase: 1, ClientID: 1, App: "app-a", Op: OpMetaPurgeAdmit, Call: 2, Return: 5},
+		{OpID: 4, ParentOp: 20, Phase: 2, ClientID: 1, App: "app-a", Op: OpMetaPurgeFinalize, Call: 2, Return: 5},
+	}
+	if v, err := CheckMetaHistory(&h, DefaultTimeout); err != nil || v != VerdictIllegal {
+		t.Fatalf("single allocate republished after purge: got (%q, %v), want %q", v, err, VerdictIllegal)
+	}
+}
+
+func TestMetaSecretReallocateAfterPurge(t *testing.T) {
+	t.Parallel()
+
+	const token = "sublet-app-a-API_KEY-deadbeef"
+	final := MetaSnapshot{
+		Exists:        true,
+		Status:        state.StatusUndeployed,
+		ActiveSecrets: map[string]string{"API_KEY": token},
+	}
+	h := MetaHistory{
+		SchemaVersion: SchemaVersion,
+		Model:         ModelAppMeta,
+		Eligibility:   EligibilityEligible,
+		App:           "app-a",
+		InitialState:  MetaSnapshot{Exists: false},
+		Operations: []MetaOp{
+			{OpID: 1, ParentOp: 10, Phase: 1, ClientID: 0, App: "app-a", Op: OpMetaAllocate, Call: 1, Return: 6},
+			{OpID: 2, ParentOp: 10, Phase: 2, ClientID: 0, App: "app-a", Op: OpMetaAllocate, Call: 1, Return: 6},
+			{
+				OpID: 3, ParentOp: 10, Phase: 3, ClientID: 0, App: "app-a", Op: OpMetaSecretSet,
+				Call: 1, Return: 6, SecretKey: "API_KEY", SecretVersionToken: token,
+			},
+			{OpID: 4, ParentOp: 20, Phase: 1, ClientID: 1, App: "app-a", Op: OpMetaPurgeAdmit, Call: 2, Return: 5},
+			{OpID: 5, ParentOp: 20, Phase: 2, ClientID: 1, App: "app-a", Op: OpMetaPurgeFinalize, Call: 2, Return: 5},
+		},
+		FinalObservation: &final,
+	}
+	if v, err := CheckMetaHistory(&h, DefaultTimeout); err != nil || v != VerdictLinearizable {
+		t.Fatalf("secret set second generation: got (%q, %v), want %q", v, err, VerdictLinearizable)
+	}
+
+	// Phase inversion forbidden: alloc2 -> secret_set -> purge -> alloc1 cannot explain missing key.
+	lostKey := h
+	lostKey.FinalObservation = &MetaSnapshot{
+		Exists:        true,
+		Status:        state.StatusUndeployed,
+		ActiveSecrets: map[string]string{},
+	}
+	if v, err := CheckMetaHistory(&lostKey, DefaultTimeout); err != nil || v != VerdictIllegal {
+		t.Fatalf("secret phase inversion losing key: got (%q, %v), want %q", v, err, VerdictIllegal)
+	}
+
+	// One allocate cannot sit on both sides of purge_finalize (secret_set must not silently re-allocate).
+	singleAlloc := h
+	singleAlloc.Operations = []MetaOp{
+		{OpID: 1, ParentOp: 10, Phase: 1, ClientID: 0, App: "app-a", Op: OpMetaAllocate, Call: 1, Return: 6},
+		{
+			OpID: 2, ParentOp: 10, Phase: 2, ClientID: 0, App: "app-a", Op: OpMetaSecretSet,
+			Call: 1, Return: 6, SecretKey: "API_KEY", SecretVersionToken: token,
+		},
+		{OpID: 3, ParentOp: 20, Phase: 1, ClientID: 1, App: "app-a", Op: OpMetaPurgeAdmit, Call: 2, Return: 5},
+		{OpID: 4, ParentOp: 20, Phase: 2, ClientID: 1, App: "app-a", Op: OpMetaPurgeFinalize, Call: 2, Return: 5},
+	}
+	if v, err := CheckMetaHistory(&singleAlloc, DefaultTimeout); err != nil || v != VerdictIllegal {
+		t.Fatalf("single allocate secret_set after purge: got (%q, %v), want %q", v, err, VerdictIllegal)
+	}
+
+	// Standalone secret_set starting absent without OpMetaAllocate must fail.
+	noAlloc := MetaHistory{
+		SchemaVersion: SchemaVersion,
+		Model:         ModelAppMeta,
+		Eligibility:   EligibilityEligible,
+		App:           "app-a",
+		InitialState:  MetaSnapshot{Exists: false},
+		Operations: []MetaOp{
+			{
+				OpID: 1, ClientID: 0, App: "app-a", Op: OpMetaSecretSet,
+				Call: 1, Return: 2, SecretKey: "API_KEY", SecretVersionToken: token,
+			},
+		},
+		FinalObservation: &final,
+	}
+	if v, err := CheckMetaHistory(&noAlloc, DefaultTimeout); err != nil || v != VerdictIllegal {
+		t.Fatalf("secret_set without OpMetaAllocate from absent: got (%q, %v), want %q", v, err, VerdictIllegal)
+	}
+}
+
+func TestMetaCallerContractValidation(t *testing.T) {
+	t.Parallel()
+
+	initial := MetaSnapshot{
+		Exists:          true,
+		Status:          state.StatusRunning,
+		ActiveReleaseID: "000001",
+		Releases:        []string{"000001"},
+		ActiveSecrets:   map[string]string{},
+	}
+	cases := []struct {
+		name string
+		op   MetaOp
+	}{
+		{
+			name: "exit_0_with_durability_uncertain",
+			op: MetaOp{
+				OpID: 1, App: "app-a", Op: OpMetaDeploy, Call: 1, Return: 2,
+				ExitCode: 0, Disposition: MetaNewReleasePublished, DurabilityUncertain: true, ReleaseID: "000002",
+			},
+		},
+		{
+			name: "exit_0_with_not_attempted",
+			op: MetaOp{
+				OpID: 1, App: "app-a", Op: OpMetaDeploy, Call: 1, Return: 2,
+				ExitCode: 0, Disposition: MetaNotAttempted,
+			},
+		},
+		{
+			name: "parent_op_without_phase",
+			op: MetaOp{
+				OpID: 1, ParentOp: 10, Phase: 0, App: "app-a", Op: OpMetaDeploy, Call: 1, Return: 2,
+				ExitCode: 0, Disposition: MetaNewReleasePublished, ReleaseID: "000002",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := MetaHistory{
+				SchemaVersion: SchemaVersion,
+				Model:         ModelAppMeta,
+				Eligibility:   EligibilityEligible,
+				App:           "app-a",
+				InitialState:  initial,
+				Operations:    []MetaOp{tc.op},
+			}
+			if v, err := CheckMetaHistory(&h, DefaultTimeout); err != nil || v != VerdictIllegal {
+				t.Fatalf("%s: got (%q, %v), want %q", tc.name, v, err, VerdictIllegal)
+			}
+		})
+	}
+}
+
 // Acceptance Gate #7: Post-deletion uidmap.json failure & recovery purge starting absent.
 func TestMetaGate7_PostDeleteUIDMapFailureAndRecoveryPurge(t *testing.T) {
 	t.Parallel()

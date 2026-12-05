@@ -90,7 +90,7 @@ type Result struct {
 	Warnings                  []string          `json:"Warnings,omitempty"`
 	MetaEffect                MetaEffect        `json:"MetaEffect,omitempty"`
 	MetaDurabilityUncertain   bool              `json:"MetaDurabilityUncertain,omitzero"`
-	MetaAllocated             bool              `json:"MetaAllocated,omitzero"`
+	MetaAllocations           int               `json:"MetaAllocations,omitzero"`
 	DomainDisposition         DomainDisposition `json:"DomainDisposition,omitempty"`
 	DomainDurabilityUncertain bool              `json:"DomainDurabilityUncertain,omitzero"`
 	ClaimID                   string            `json:"ClaimID,omitempty"`
@@ -323,7 +323,7 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 		depErr    error
 		didCommit bool
 	)
-	allocated, lockErr := e.Store.WithEnsuredAppTracked(m.App, e.Backend.UIDOffsetForApp, func(tx *state.AppTx) error {
+	allocations, lockErr := e.Store.WithEnsuredAppTracked(m.App, e.Backend.UIDOffsetForApp, func(tx *state.AppTx) error {
 		out, depErr = e.deployLocked(ctx, tx, m, req)
 		if depErr == nil {
 			didCommit = true
@@ -340,7 +340,7 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 	if out == nil {
 		out = earlyFailureResult(m.App, strat)
 	}
-	out.MetaAllocated = allocated
+	out.MetaAllocations = allocations
 	out.ClaimID = claimID
 
 	if !didCommit {

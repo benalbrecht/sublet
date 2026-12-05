@@ -388,6 +388,46 @@ func TestDomainGate2_CallerContractValidation(t *testing.T) {
 			t.Fatalf("conflict advancing phase to enable release: got (%q, %v), want %q", v, err, VerdictIllegal)
 		}
 	})
+
+	t.Run("exit_0_durability_uncertain_meta_not_attempted_and_zero_phase_rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			op   DomainOp
+		}{
+			{
+				name: "exit_0_durability_uncertain",
+				op: DomainOp{
+					OpID: 1, App: "app-a", Op: OpDomainRelease, Call: 1, Return: 2,
+					ExitCode: 0, Disposition: DomainReleased, DurabilityUncertain: true, ClaimID: "c1",
+				},
+			},
+			{
+				name: "exit_0_meta_not_attempted",
+				op: DomainOp{
+					OpID: 1, App: "app-a", Op: OpDomainClaim, Call: 1, Return: 2,
+					ExitCode: 0, Disposition: DomainSynced, MetaDisposition: MetaNotAttempted, ClaimID: "c1", Domains: []string{"a.example.com"},
+				},
+			},
+			{
+				name: "parent_op_without_phase",
+				op: DomainOp{
+					OpID: 1, ParentOp: 7, Phase: 0, App: "app-a", Op: OpDomainClaim, Call: 1, Return: 2,
+					ExitCode: 0, Disposition: DomainSynced, ClaimID: "c1", Domains: []string{"a.example.com"},
+				},
+			},
+		} {
+			h := DomainHistory{
+				SchemaVersion: SchemaVersion,
+				Model:         ModelDomainClaim,
+				Eligibility:   EligibilityEligible,
+				InitialState:  DomainSnapshot{},
+				Operations:    []DomainOp{tc.op},
+			}
+			if v, err := CheckDomainHistory(&h, DefaultTimeout); err != nil || v != VerdictIllegal {
+				t.Fatalf("%s: got (%q, %v), want %q", tc.name, v, err, VerdictIllegal)
+			}
+		}
+	})
 }
 
 // Acceptance Gate #3: Old/new hostname rejection sequence (must PASS) + negative twin (must FAIL)

@@ -20,8 +20,10 @@ import (
 // PostCommitWarningError is returned when live traffic and meta.toml committed
 // successfully, but one or more post-commit convergence steps (old-slot drain,
 // worker/cron sync, obsolete unit cleanup, domain registry commit, or secret
-// pruning) failed. Callers must surface both the live cutover in Result and
-// the warning error (non-zero exit).
+// pruning) failed. Stop, Start, and SetMaintenance also return it when SaveMeta
+// fails with atomicfile.ErrDirSync: the rename is already visible, and
+// Result.MetaDurabilityUncertain is set. Callers must surface both the committed
+// state in Result and the warning error.
 type PostCommitWarningError struct {
 	Op     string // optional operation name (defaults to "deploy")
 	Result *Result
@@ -52,6 +54,22 @@ func (e *PostCommitWarningError) Unwrap() error {
 		return nil
 	}
 	return e.Err
+}
+
+// committedMetaWarning reports a lifecycle SaveMeta whose rename is already visible
+// while directory fsync failed.
+func committedMetaWarning(op, app string, meta *state.Meta, err error) *PostCommitWarningError {
+	return &PostCommitWarningError{
+		Op:    op,
+		Stage: "state",
+		Result: &Result{
+			App:                     app,
+			ActiveSlot:              meta.ActiveSlot,
+			ActivePort:              meta.ActivePort(),
+			MetaDurabilityUncertain: true,
+		},
+		Err: fmt.Errorf("commit meta.toml durability uncertain: %w", err),
+	}
 }
 
 // desiredRoute constructs the canonical Traefik RouteConfig for an app slot/port.

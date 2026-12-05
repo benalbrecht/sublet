@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -61,26 +62,30 @@ func appendDeployLincheckOps(
 	}
 	exitCode := exitCodeForErr(err)
 
-	// Emit metadata ops.
-	metaParent := int64(0)
-	if res.MetaAllocated {
+	// Emit one meta_allocate per published generation under a single ParentOp so
+	// intra-call order (alloc_1 < ... < alloc_n < deploy) is strictly enforced.
+	nAlloc := res.MetaAllocations
+	var metaParent int64
+	if nAlloc > 0 {
 		metaParent = nextID()
-		*metaOps = append(*metaOps, lincheck.MetaOp{
-			OpID:     nextID(),
-			ParentOp: metaParent,
-			Phase:    1,
-			ClientID: clientID,
-			App:      app,
-			Op:       lincheck.OpMetaAllocate,
-			Call:     call,
-			Return:   ret,
-			ExitCode: exitCode,
-		})
+		for i := range nAlloc {
+			*metaOps = append(*metaOps, lincheck.MetaOp{
+				OpID:     nextID(),
+				ParentOp: metaParent,
+				Phase:    uint8(i + 1),
+				ClientID: clientID,
+				App:      app,
+				Op:       lincheck.OpMetaAllocate,
+				Call:     call,
+				Return:   ret,
+				ExitCode: exitCode,
+			})
+		}
 	}
 	if res.MetaEffect != "" && res.MetaEffect != MetaEffectNotAttempted || metaParent > 0 {
 		phase := uint8(0)
 		if metaParent > 0 {
-			phase = 2
+			phase = uint8(nAlloc + 1)
 		}
 		*metaOps = append(*metaOps, lincheck.MetaOp{
 			OpID:                nextID(),
@@ -205,6 +210,39 @@ func appendDeployLincheckOps(
 	}
 }
 
+func appendLifecycleLincheckOp(
+	nextID func() int64,
+	clientID int,
+	app string,
+	kind lincheck.MetaOpKind,
+	call, ret int64,
+	err error,
+	metaOps *[]lincheck.MetaOp,
+) {
+	var disp lincheck.MetaDisposition
+	var uncertain bool
+	if err != nil {
+		if wErr, published := errors.AsType[*PostCommitWarningError](err); published {
+			uncertain = wErr.Result != nil && wErr.Result.MetaDurabilityUncertain
+		} else if errors.Is(err, state.ErrAppPurging) {
+			disp = lincheck.MetaPurgingRejected
+		} else {
+			disp = lincheck.MetaRejected
+		}
+	}
+	*metaOps = append(*metaOps, lincheck.MetaOp{
+		OpID:                nextID(),
+		ClientID:            clientID,
+		App:                 app,
+		Op:                  kind,
+		Call:                call,
+		Return:              ret,
+		ExitCode:            exitCodeForErr(err),
+		Disposition:         disp,
+		DurabilityUncertain: uncertain,
+	})
+}
+
 func TestDeployLinearizability_SameAppContention(t *testing.T) {
 	fr := &fakeRunner{}
 	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
@@ -246,21 +284,23 @@ func TestDeployLinearizability_SameAppContention(t *testing.T) {
 		call := seq.Next()
 		err := eng.SetMaintenance(t.Context(), "linapp", true)
 		ret := seq.Next()
-		disp := lincheck.MetaDisposition("")
-		if err != nil {
-			disp = lincheck.MetaRejected
-		}
 		mu.Lock()
-		metaOps = append(metaOps, lincheck.MetaOp{
-			OpID:        nextID(),
-			ClientID:    2,
-			App:         "linapp",
-			Op:          lincheck.OpMetaMaintenanceOn,
-			Call:        call,
-			Return:      ret,
-			ExitCode:    exitCodeForErr(err),
-			Disposition: disp,
-		})
+		appendLifecycleLincheckOp(nextID, 2, "linapp", lincheck.OpMetaMaintenanceOn, call, ret, err, &metaOps)
+		mu.Unlock()
+	})
+	wg.Go(func() {
+		call := seq.Next()
+		err := eng.Stop(t.Context(), "linapp")
+		ret := seq.Next()
+		mu.Lock()
+		appendLifecycleLincheckOp(nextID, 3, "linapp", lincheck.OpMetaStop, call, ret, err, &metaOps)
+		mu.Unlock()
+
+		sCall := seq.Next()
+		sErr := eng.Start(t.Context(), "linapp")
+		sRet := seq.Next()
+		mu.Lock()
+		appendLifecycleLincheckOp(nextID, 3, "linapp", lincheck.OpMetaStart, sCall, sRet, sErr, &metaOps)
 		mu.Unlock()
 	})
 	wg.Wait()
@@ -471,5 +511,35 @@ func TestDeployLinearizability_DeployVsPurgeRace(t *testing.T) {
 	// Ensure state.StatusPurging is never leaked at rest after both finish.
 	if finalObs.Exists && finalObs.Status == state.StatusPurging {
 		t.Fatalf("unexpected residual StatusPurging after quiescence: %+v", finalObs)
+	}
+}
+
+func TestAppendDeployLincheckOpsOrdersAllocationGenerations(t *testing.T) {
+	var id int64
+	nextID := func() int64 {
+		id++
+		return id
+	}
+	res := &Result{
+		MetaAllocations:   2,
+		MetaEffect:        MetaEffectNewReleasePublished,
+		ReleaseID:         "000001",
+		DomainDisposition: DomainDispositionNotAttempted,
+	}
+	var metaOps []lincheck.MetaOp
+	var domainOps []lincheck.DomainOp
+	appendDeployLincheckOps(nextID, 0, "retryapp", nil, 1, 4, res, nil, &metaOps, &domainOps)
+	if len(metaOps) != 3 {
+		t.Fatalf("ops = %d, want allocate, allocate, deploy", len(metaOps))
+	}
+	if metaOps[0].Op != lincheck.OpMetaAllocate || metaOps[1].Op != lincheck.OpMetaAllocate || metaOps[2].Op != lincheck.OpMetaDeploy {
+		t.Fatalf("op kinds = %s, %s, %s", metaOps[0].Op, metaOps[1].Op, metaOps[2].Op)
+	}
+	parent := metaOps[0].ParentOp
+	if parent <= 0 || metaOps[1].ParentOp != parent || metaOps[2].ParentOp != parent {
+		t.Fatalf("expected shared parent > 0, got %d, %d, %d", metaOps[0].ParentOp, metaOps[1].ParentOp, metaOps[2].ParentOp)
+	}
+	if metaOps[0].Phase != 1 || metaOps[1].Phase != 2 || metaOps[2].Phase != 3 {
+		t.Fatalf("phases = %d, %d, %d, want 1, 2, 3", metaOps[0].Phase, metaOps[1].Phase, metaOps[2].Phase)
 	}
 }
