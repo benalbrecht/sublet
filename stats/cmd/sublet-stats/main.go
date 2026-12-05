@@ -114,17 +114,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		"cgroup_dir", resolvedCgroup,
 	)
 
-	// Immediate initial ingest + archive sweep before opening the HTTP listener.
-	if _, err := tailer.PollOnce(ctx); err != nil {
-		slog.Warn("initial log poll error", "err", err)
-	}
-	if resolvedCgroup != "" {
-		if rows := ingest.PollCgroups(resolvedCgroup, time.Now()); len(rows) > 0 {
-			if err := st.IngestBatch(ctx, store.IngestBatch{CgroupSamples: rows}); err != nil {
-				slog.Warn("initial cgroup append error", "err", err)
-			}
-		}
-	}
 	runArchivePass := func(passCtx context.Context) {
 		if *archiveDir == "" || *hotRetention <= 0 {
 			return
@@ -144,7 +133,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			}
 		}
 	}
-	runArchivePass(ctx)
 
 	uiSrv := ui.NewServer(st)
 	httpSrv := &http.Server{
@@ -158,8 +146,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 
 	var wg sync.WaitGroup
 
-	// 1. Tailer micro-batch loop.
+	// 1. Tailer micro-batch loop (runs an immediate async pass so startup never blocks HTTP).
 	wg.Go(func() {
+		pollOnce := func() {
+			changed, err := tailer.PollOnce(loopCtx)
+			if err != nil {
+				slog.Warn("tailer poll failed", "err", err)
+				return
+			}
+			if changed {
+				uiSrv.Notify()
+			}
+		}
+		if loopCtx.Err() == nil {
+			pollOnce()
+		}
 		ticker := time.NewTicker(*pollInterval)
 		defer ticker.Stop()
 		for {
@@ -167,21 +168,28 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			case <-loopCtx.Done():
 				return
 			case <-ticker.C:
-				changed, err := tailer.PollOnce(loopCtx)
-				if err != nil {
-					slog.Warn("tailer poll failed", "err", err)
-					continue
-				}
-				if changed {
-					uiSrv.Notify()
-				}
+				pollOnce()
 			}
 		}
 	})
 
-	// 2. Cgroup v2 resource poller loop.
+	// 2. Cgroup v2 resource poller loop (runs an immediate async pass).
 	if resolvedCgroup != "" {
 		wg.Go(func() {
+			pollCgroup := func() {
+				rows := ingest.PollCgroups(resolvedCgroup, time.Now())
+				if len(rows) == 0 {
+					return
+				}
+				if err := st.IngestBatch(loopCtx, store.IngestBatch{CgroupSamples: rows}); err != nil {
+					slog.Warn("cgroup append failed", "err", err)
+					return
+				}
+				uiSrv.Notify()
+			}
+			if loopCtx.Err() == nil {
+				pollCgroup()
+			}
 			ticker := time.NewTicker(*cgInterval)
 			defer ticker.Stop()
 			for {
@@ -189,23 +197,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 				case <-loopCtx.Done():
 					return
 				case <-ticker.C:
-					rows := ingest.PollCgroups(resolvedCgroup, time.Now())
-					if len(rows) == 0 {
-						continue
-					}
-					if err := st.IngestBatch(loopCtx, store.IngestBatch{CgroupSamples: rows}); err != nil {
-						slog.Warn("cgroup append failed", "err", err)
-						continue
-					}
-					uiSrv.Notify()
+					pollCgroup()
 				}
 			}
 		})
 	}
 
-	// 3. Periodic Parquet archive + retention loop.
+	// 3. Periodic Parquet archive + retention loop (initial sweep runs asynchronously).
 	if *archiveDir != "" && *hotRetention > 0 && *archiveEvery > 0 {
 		wg.Go(func() {
+			if loopCtx.Err() == nil {
+				runArchivePass(loopCtx)
+			}
 			ticker := time.NewTicker(*archiveEvery)
 			defer ticker.Stop()
 			for {

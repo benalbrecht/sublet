@@ -123,6 +123,9 @@ type Store struct {
 	writeConn        driver.Conn
 	archiveDir       string
 	beforeCommitHook func() error // test-only fault injection hook before tx.Commit()
+
+	cacheMu sync.RWMutex
+	cache   *rollupCache
 }
 
 // SetArchiveDir configures the root directory containing archived UTC-day Parquet files
@@ -215,8 +218,13 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		connector: connector,
 		db:        db,
 		writeConn: writeConn,
+		cache:     newRollupCache(),
 	}
 	if err := s.initSchema(ctx); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err := s.hydrateRollupCache(ctx); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
@@ -329,6 +337,21 @@ func (s *Store) initSchema(ctx context.Context) error {
 			day VARCHAR PRIMARY KEY,
 			salt BLOB NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS http_rollups (
+			tier VARCHAR NOT NULL,
+			bucket_ts TIMESTAMP NOT NULL,
+			app VARCHAR NOT NULL,
+			ua_class VARCHAR NOT NULL,
+			requests BIGINT NOT NULL,
+			error_5xx BIGINT NOT NULL,
+			latency_hist BLOB NOT NULL,
+			visitors_hll BLOB NOT NULL,
+			last_slot VARCHAR NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS rollup_meta (
+			key VARCHAR PRIMARY KEY,
+			val VARCHAR NOT NULL
+		)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -351,6 +374,10 @@ func (s *Store) IngestBatch(ctx context.Context, batch IngestBatch) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.cacheMu.RLock()
+	rollupRows, newOpen2m, newFlushed2m := s.cache.preparePersistRollups(batch.HTTPRequests)
+	s.cacheMu.RUnlock()
+
 	beginner, ok := s.writeConn.(driver.ConnBeginTx)
 	if !ok {
 		return fmt.Errorf("duckdb writeConn does not support BeginTx")
@@ -372,6 +399,12 @@ func (s *Store) IngestBatch(ctx context.Context, batch IngestBatch) error {
 	}()
 
 	if err := s.appendHTTPRequestsLocked(batch.HTTPRequests); err != nil {
+		return err
+	}
+	if err := s.appendPersistedRollupsLocked(rollupRows); err != nil {
+		return err
+	}
+	if err := upsertRollupMetaOnConn(ctx, execer, newFlushed2m); err != nil {
 		return err
 	}
 	if err := s.appendDeploysLocked(batch.Deploys); err != nil {
@@ -404,6 +437,15 @@ func (s *Store) IngestBatch(ctx context.Context, batch IngestBatch) error {
 		return fmt.Errorf("commit ingest tx: %w", err)
 	}
 	committed = true
+
+	// Update in-memory rolling cache strictly AFTER DuckDB commit succeeds.
+	s.cacheMu.Lock()
+	if newOpen2m != nil {
+		s.cache.open2m = newOpen2m
+	}
+	s.cache.flushed2mThrough = newFlushed2m
+	s.cache.ingestBatchLocked(batch)
+	s.cacheMu.Unlock()
 	return nil
 }
 
@@ -737,6 +779,7 @@ func (s *Store) ArchiveBefore(ctx context.Context, archiveDir string, cutoff tim
 		}
 	}
 	if archived > 0 {
+		s.compactAndPruneRollupsLocked(ctx, cutoffUTC.Add(48*time.Hour))
 		_, _ = s.db.ExecContext(ctx, `CHECKPOINT`)
 	}
 	return archived, nil
