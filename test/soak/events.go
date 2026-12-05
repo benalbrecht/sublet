@@ -37,6 +37,8 @@ type soakEvent struct {
 	Batch         int       `json:"batch,omitzero"`
 	OpID          int64     `json:"op_id,omitzero"`
 	ParentOp      int64     `json:"parent_op,omitzero"`
+	ExitCode      int       `json:"exit_code,omitzero"`
+	Disposition   string    `json:"disposition,omitempty"`
 	Impact        string    `json:"impact,omitempty"` // none | app | ingress | runtime
 	Strategy      string    `json:"strategy,omitempty"`
 	Version       string    `json:"version,omitempty"`
@@ -81,9 +83,10 @@ func sameBodyTransition(start, end probeWindowState) bool {
 }
 
 type opSpan struct {
-	log   *eventLog
-	opID  int64
-	ended atomic.Bool
+	log      *eventLog
+	opID     int64
+	startSeq int64
+	ended    atomic.Bool
 }
 
 func (s *opSpan) OpID() int64 {
@@ -93,12 +96,24 @@ func (s *opSpan) OpID() int64 {
 	return s.opID
 }
 
+func (s *opSpan) StartSeq() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.startSeq
+}
+
 // End finalizes the span, writing a single completed wide event to events.jsonl.
 func (s *opSpan) End(result, errMsg string, opts ...func(*soakEvent)) {
+	_ = s.EndSeq(result, errMsg, opts...)
+}
+
+// EndSeq finalizes the span and returns the monotonic end sequence assigned by eventLog.
+func (s *opSpan) EndSeq(result, errMsg string, opts ...func(*soakEvent)) int64 {
 	if s == nil || s.log == nil || !s.ended.CompareAndSwap(false, true) {
-		return
+		return 0
 	}
-	s.log.endSpan(s.opID, result, errMsg, opts...)
+	return s.log.endSpan(s.opID, result, errMsg, opts...)
 }
 
 type eventLog struct {
@@ -148,6 +163,17 @@ func (l *eventLog) Path() string {
 	return l.path
 }
 
+// NextSeq advances and returns the monotonic sequence counter shared with Begin/End spans.
+func (l *eventLog) NextSeq() int64 {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.nextSeq++
+	return l.nextSeq
+}
+
 // Begin registers an in-flight operation and, if it is a disruptive nemesis,
 // immediately opens a live nemesisWindow so live probers use the same overlap
 // rule as the offline checker.
@@ -180,16 +206,16 @@ func (l *eventLog) Begin(ev soakEvent) *opSpan {
 			StartSeq: ev.StartSeq,
 		})
 	}
-	return &opSpan{log: l, opID: ev.OpID}
+	return &opSpan{log: l, opID: ev.OpID, startSeq: ev.StartSeq}
 }
 
-func (l *eventLog) endSpan(opID int64, result, errMsg string, opts ...func(*soakEvent)) {
+func (l *eventLog) endSpan(opID int64, result, errMsg string, opts ...func(*soakEvent)) int64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	ev, ok := l.inFlight[opID]
 	if !ok {
-		return
+		return 0
 	}
 	delete(l.inFlight, opID)
 
@@ -233,6 +259,7 @@ func (l *eventLog) endSpan(opID int64, result, errMsg string, opts ...func(*soak
 	}
 
 	l.appendLocked(ev)
+	return ev.Seq
 }
 
 // Record appends a point-in-time event (such as a prober anomaly or invariant failure).
