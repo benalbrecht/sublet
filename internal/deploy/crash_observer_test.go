@@ -38,6 +38,8 @@ type CrashObservation struct {
 	Exists          bool
 	Status          state.AppStatus
 	ActiveReleaseID string
+	Releases        []string
+	ActiveSecrets   map[string]string
 	ActiveSlot      state.Slot
 	ActivePort      int
 	PortA           int
@@ -142,6 +144,8 @@ func observeMeta(obs *CrashObservation, store *state.Store, app string) {
 	obs.Exists = true
 	obs.Status = meta.Status
 	obs.ActiveReleaseID = meta.ActiveReleaseID
+	obs.Releases = slices.Clone(meta.Releases)
+	obs.ActiveSecrets = maps.Clone(meta.ActiveSecrets)
 	obs.ActiveSlot = meta.ActiveSlot
 	obs.ActivePort = meta.ActivePort()
 	obs.PortA = meta.PortA
