@@ -1577,11 +1577,11 @@ func probeTraefikRouterOnce(ctx context.Context, client *http.Client, endpoint, 
 	reqCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil) // #nosec G704 -- endpoint is validated loopback Traefik API URL
 	if err != nil {
 		return routerPending, fmt.Errorf("invalid traefik API URL %q: %w", endpoint, err)
 	}
-	resp, err := client.Do(req)
+	resp, err := client.Do(req) // #nosec G704 -- endpoint is validated loopback Traefik API URL
 	if err != nil {
 		if ctx.Err() != nil {
 			return routerPending, ctx.Err()

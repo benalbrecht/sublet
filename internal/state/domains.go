@@ -545,20 +545,15 @@ func clearAppDomainsFromState(st *allocState, app string, clearPending bool) boo
 }
 
 func normalizeDomains(domains []string) ([]string, error) {
-	seen := make(map[string]struct{}, len(domains))
-	out := make([]string, 0, len(domains))
 	for _, raw := range domains {
-		d := strings.ToLower(strings.TrimSpace(raw))
-		if err := validate.Domain(d); err != nil {
+		if err := validate.Domain(strings.ToLower(strings.TrimSpace(raw))); err != nil {
 			return nil, err
 		}
-		if _, dup := seen[d]; dup {
-			continue
-		}
-		seen[d] = struct{}{}
-		out = append(out, d)
 	}
-	slices.Sort(out)
+	out := validate.NormalizeDomains(domains)
+	if out == nil {
+		return []string{}, nil
+	}
 	return out, nil
 }
 

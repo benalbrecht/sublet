@@ -126,7 +126,6 @@ type MetaHistory struct {
 	Operations       []MetaOp      `json:"operations"`
 	FinalObservation *MetaSnapshot `json:"final_observation,omitempty"`
 	Verdict          Verdict       `json:"verdict,omitempty"`
-	ViolationDetail  string        `json:"violation_detail,omitempty"`
 }
 
 // MarshalMetaHistory encodes a MetaHistory to JSON using encoding/json/v2.
@@ -531,9 +530,8 @@ func CheckMetaHistory(h *MetaHistory, timeout time.Duration) (Verdict, error) {
 		return "", ErrEmptyOperations
 	}
 	for _, op := range h.Operations {
-		if err := ValidateCallerContract(op.ExitCode, op.ParentOp, op.Disposition, ""); err != nil {
+		if !ValidateCallerContract(op.ExitCode, op.ParentOp, op.Disposition, "") {
 			h.Verdict = VerdictIllegal
-			h.ViolationDetail = fmt.Sprintf("op %d (%s): %v", op.OpID, op.Op, err)
 			return VerdictIllegal, nil
 		}
 	}
@@ -573,8 +571,5 @@ func CheckMetaHistory(h *MetaHistory, timeout time.Duration) (Verdict, error) {
 		return "", err
 	}
 	h.Verdict = verdict
-	if verdict == VerdictLinearizable {
-		h.ViolationDetail = ""
-	}
 	return verdict, nil
 }

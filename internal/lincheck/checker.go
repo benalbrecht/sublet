@@ -47,7 +47,6 @@ func CheckModel(model *porcupine.NondeterministicModel, ops []porcupine.Operatio
 
 // ModelRun summarizes one model's execution inside a burst.
 type ModelRun struct {
-	Kind    ModelKind
 	OpCount int
 	Verdict Verdict
 }
@@ -58,7 +57,6 @@ type BurstCheckResult struct {
 	IneligibleReason string      `json:"ineligible_reason,omitempty"`
 	Verdict          Verdict     `json:"verdict,omitempty"`
 	ModelsChecked    int         `json:"models_checked"`
-	TotalOps         int         `json:"total_ops"`
 }
 
 // AggregateBurst combines verdicts across checked models.
@@ -74,7 +72,6 @@ func AggregateBurst(runs []ModelRun) BurstCheckResult {
 			continue
 		}
 		res.ModelsChecked++
-		res.TotalOps += run.OpCount
 		switch run.Verdict {
 		case VerdictIllegal:
 			hasIllegal = true

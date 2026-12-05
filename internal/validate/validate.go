@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -79,6 +80,28 @@ func Domain(s string) error {
 		}
 	}
 	return nil
+}
+
+// NormalizeDomains returns a lowercased, trimmed, deduplicated, sorted copy of domains.
+func NormalizeDomains(domains []string) []string {
+	if len(domains) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(domains))
+	out := make([]string, 0, len(domains))
+	for _, raw := range domains {
+		d := strings.ToLower(strings.TrimSpace(raw))
+		if d == "" {
+			continue
+		}
+		if _, dup := seen[d]; dup {
+			continue
+		}
+		seen[d] = struct{}{}
+		out = append(out, d)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // ContainerPath validates an absolute mount target inside a container.

@@ -2,6 +2,7 @@ package lincheck
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -169,9 +170,6 @@ func TestDomainGate2_CallerContractValidation(t *testing.T) {
 		if verdict != VerdictIllegal {
 			t.Fatalf("exit 0 + meta rejected: got %q, want %q", verdict, VerdictIllegal)
 		}
-		if h.ViolationDetail == "" {
-			t.Fatal("expected non-empty ViolationDetail for caller-contract failure")
-		}
 	})
 
 	t.Run("exit_0_with_domain_conflict_fails_pre_replay", func(t *testing.T) {
@@ -278,6 +276,116 @@ func TestDomainGate2_CallerContractValidation(t *testing.T) {
 		}
 		if verdict != VerdictLinearizable {
 			t.Fatalf("standalone release exit 0: got %q, want %q", verdict, VerdictLinearizable)
+		}
+	})
+
+	t.Run("standalone_release_retained_and_cleanup_unknown_reject_exit_0", func(t *testing.T) {
+		for _, disp := range []DomainDisposition{DomainRetained, DomainCleanupUnknown} {
+			h := DomainHistory{
+				SchemaVersion: SchemaVersion,
+				Model:         ModelDomainClaim,
+				Eligibility:   EligibilityEligible,
+				InitialState:  DomainSnapshot{},
+				Operations: []DomainOp{
+					{
+						OpID:        1,
+						ParentOp:    0,
+						App:         "app-a",
+						Op:          OpDomainRelease,
+						Call:        1,
+						Return:      2,
+						ExitCode:    0,
+						Disposition: disp,
+						ClaimID:     "unknown-claim",
+					},
+				},
+				FinalObservation: &DomainSnapshot{},
+			}
+			verdict, err := CheckDomainHistory(&h, DefaultTimeout)
+			if err != nil {
+				t.Fatalf("CheckDomainHistory(%s): %v", disp, err)
+			}
+			if verdict != VerdictIllegal {
+				t.Fatalf("standalone %s with exit 0: got %q, want %q", disp, verdict, VerdictIllegal)
+			}
+		}
+	})
+
+	t.Run("standalone_retained_release_preserves_pending_claim", func(t *testing.T) {
+		initSnap := DomainSnapshot{
+			Pending: map[string]PendingClaimSnapshot{
+				"c1": {App: "app-a", Domains: []string{"a.example.com"}},
+			},
+		}
+		kept := DomainHistory{
+			SchemaVersion: SchemaVersion,
+			Model:         ModelDomainClaim,
+			Eligibility:   EligibilityEligible,
+			InitialState:  initSnap,
+			Operations: []DomainOp{
+				{
+					OpID:        1,
+					ParentOp:    0,
+					App:         "app-a",
+					Op:          OpDomainRelease,
+					Call:        1,
+					Return:      2,
+					ExitCode:    1,
+					Disposition: DomainRetained,
+					ClaimID:     "c1",
+				},
+			},
+			FinalObservation: &initSnap,
+		}
+		if v, err := CheckDomainHistory(&kept, DefaultTimeout); err != nil || v != VerdictLinearizable {
+			t.Fatalf("retained release keeping claim: got (%q, %v), want %q", v, err, VerdictLinearizable)
+		}
+
+		dropped := kept
+		dropped.FinalObservation = &DomainSnapshot{}
+		if v, err := CheckDomainHistory(&dropped, DefaultTimeout); err != nil || v != VerdictIllegal {
+			t.Fatalf("retained release dropping claim: got (%q, %v), want %q", v, err, VerdictIllegal)
+		}
+	})
+
+	t.Run("conflict_does_not_advance_phase_progress", func(t *testing.T) {
+		initSnap := DomainSnapshot{
+			Committed: map[string]string{"a.example.com": "app-b"},
+		}
+		h := DomainHistory{
+			SchemaVersion: SchemaVersion,
+			Model:         ModelDomainClaim,
+			Eligibility:   EligibilityEligible,
+			InitialState:  initSnap,
+			Operations: []DomainOp{
+				{
+					OpID:        1,
+					ParentOp:    7,
+					Phase:       1,
+					App:         "app-a",
+					Op:          OpDomainClaim,
+					Call:        1,
+					Return:      2,
+					ExitCode:    1,
+					Disposition: DomainConflict,
+					Domains:     []string{"a.example.com"},
+				},
+				{
+					OpID:        2,
+					ParentOp:    7,
+					Phase:       2,
+					App:         "app-a",
+					Op:          OpDomainRelease,
+					Call:        1,
+					Return:      2,
+					ExitCode:    1,
+					Disposition: DomainReleased,
+				},
+			},
+			FinalObservation: &initSnap,
+		}
+		if v, err := CheckDomainHistory(&h, DefaultTimeout); err != nil || v != VerdictIllegal {
+			t.Fatalf("conflict advancing phase to enable release: got (%q, %v), want %q", v, err, VerdictIllegal)
 		}
 	})
 }
@@ -434,8 +542,8 @@ func TestDomainGate8_ZeroModelsAndJSONRoundTrip(t *testing.T) {
 
 	t.Run("aggregate_burst_zero_models_is_not_checked", func(t *testing.T) {
 		res := AggregateBurst([]ModelRun{
-			{Kind: ModelDomainClaim, OpCount: 0},
-			{Kind: ModelAppMeta, OpCount: 0},
+			{OpCount: 0},
+			{OpCount: 0},
 		})
 		if res.Eligibility != EligibilityNotChecked {
 			t.Fatalf("Eligibility = %q, want %q", res.Eligibility, EligibilityNotChecked)
@@ -450,15 +558,15 @@ func TestDomainGate8_ZeroModelsAndJSONRoundTrip(t *testing.T) {
 
 	t.Run("aggregate_burst_verdict_precedence", func(t *testing.T) {
 		res := AggregateBurst([]ModelRun{
-			{Kind: ModelDomainClaim, OpCount: 3, Verdict: VerdictLinearizable},
-			{Kind: ModelAppMeta, OpCount: 2, Verdict: VerdictInconclusive},
+			{OpCount: 3, Verdict: VerdictLinearizable},
+			{OpCount: 2, Verdict: VerdictInconclusive},
 		})
 		if res.Verdict != VerdictInconclusive {
 			t.Fatalf("linearizable + inconclusive: got %q, want %q", res.Verdict, VerdictInconclusive)
 		}
 		res = AggregateBurst([]ModelRun{
-			{Kind: ModelDomainClaim, OpCount: 3, Verdict: VerdictInconclusive},
-			{Kind: ModelAppMeta, OpCount: 2, Verdict: VerdictIllegal},
+			{OpCount: 3, Verdict: VerdictInconclusive},
+			{OpCount: 2, Verdict: VerdictIllegal},
 		})
 		if res.Verdict != VerdictIllegal {
 			t.Fatalf("inconclusive + illegal: got %q, want %q", res.Verdict, VerdictIllegal)
@@ -466,6 +574,11 @@ func TestDomainGate8_ZeroModelsAndJSONRoundTrip(t *testing.T) {
 	})
 
 	t.Run("json_v2_round_trip_preserves_multiphase_illegal", func(t *testing.T) {
+		obsSnap := DomainSnapshot{
+			Pending: map[string]PendingClaimSnapshot{
+				"c42": {App: "app-a", Domains: []string{"rt.example.com"}},
+			},
+		}
 		orig := DomainHistory{
 			SchemaVersion: SchemaVersion,
 			Model:         ModelDomainClaim,
@@ -480,14 +593,13 @@ func TestDomainGate8_ZeroModelsAndJSONRoundTrip(t *testing.T) {
 				{
 					OpID: 2, ParentOp: 42, Phase: 2, App: "app-a",
 					Op: OpDomainRelease, Call: 1, Return: 2, ExitCode: 1,
-					Disposition: DomainReleased, ClaimID: "c42",
+					Disposition: DomainReleased, DurabilityUncertain: true, ClaimID: "c42",
+				},
+				{
+					OpID: 3, Op: OpDomainObserve, Call: 3, Return: 3, Observed: &obsSnap,
 				},
 			},
-			FinalObservation: &DomainSnapshot{
-				Pending: map[string]PendingClaimSnapshot{
-					"c42": {App: "app-a", Domains: []string{"rt.example.com"}},
-				},
-			},
+			FinalObservation: &obsSnap,
 		}
 
 		v1, err := CheckDomainHistory(&orig, DefaultTimeout)
@@ -505,6 +617,9 @@ func TestDomainGate8_ZeroModelsAndJSONRoundTrip(t *testing.T) {
 		decoded, err := UnmarshalDomainHistory(raw)
 		if err != nil {
 			t.Fatalf("UnmarshalDomainHistory: %v", err)
+		}
+		if !reflect.DeepEqual(decoded, orig) {
+			t.Fatalf("JSON round-trip lost fields:\ngot:  %+v\nwant: %+v", decoded, orig)
 		}
 		decoded.Verdict = ""
 		v2, err := CheckDomainHistory(&decoded, DefaultTimeout)
