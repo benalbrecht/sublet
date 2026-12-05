@@ -294,7 +294,7 @@ func stepMetaState(st metaState, op MetaOp) []any {
 }
 
 func stepMetaAllocate(st metaState, op MetaOp) []any {
-	if op.ParentOp > 0 && st.PhaseProgress[op.ParentOp] != 0 {
+	if !phaseReady(st.PhaseProgress, op.ParentOp, op.Phase) {
 		return nil
 	}
 	if st.Exists {
@@ -307,20 +307,16 @@ func stepMetaAllocate(st metaState, op MetaOp) []any {
 		Status:        state.StatusUndeployed,
 		ActiveSecrets: map[string]string{},
 	}
-	if op.ParentOp > 0 {
-		next.PhaseProgress[op.ParentOp] = 1
-	}
+	advancePhase(next.PhaseProgress, op.ParentOp, op.Phase)
 	return []any{next}
 }
 
 func stepMetaDeploy(st metaState, op MetaOp) []any {
-	if op.ParentOp > 0 && st.PhaseProgress[op.ParentOp] != 1 {
+	if !phaseReady(st.PhaseProgress, op.ParentOp, op.Phase) {
 		return nil
 	}
 	next := st.clone()
-	if op.ParentOp > 0 {
-		next.PhaseProgress[op.ParentOp] = 2
-	}
+	advancePhase(next.PhaseProgress, op.ParentOp, op.Phase)
 
 	switch op.Disposition {
 	case MetaNotAttempted, MetaRejected:
@@ -382,16 +378,14 @@ func stepMetaLifecycle(st metaState, op MetaOp, ev state.LifecycleEvent) []any {
 }
 
 func stepMetaSecretSet(st metaState, op MetaOp) []any {
-	if op.ParentOp > 0 && st.PhaseProgress[op.ParentOp] != 1 {
+	if !phaseReady(st.PhaseProgress, op.ParentOp, op.Phase) {
 		return nil
 	}
 	if op.Disposition == MetaAmbiguousPublish {
 		return stepMetaSecretSetAmbiguous(st, op)
 	}
 	next := st.clone()
-	if op.ParentOp > 0 {
-		next.PhaseProgress[op.ParentOp] = 2
-	}
+	advancePhase(next.PhaseProgress, op.ParentOp, op.Phase)
 	switch op.Disposition {
 	case MetaNotAttempted, MetaRejected:
 		return []any{next}
@@ -407,15 +401,7 @@ func stepMetaSecretSet(st metaState, op MetaOp) []any {
 	if op.SecretKey == "" || op.SecretVersionToken == "" {
 		return nil
 	}
-	if !next.Exists {
-		next.Exists = true
-		next.Meta = state.Meta{
-			App:           op.App,
-			Status:        state.StatusUndeployed,
-			ActiveSecrets: map[string]string{},
-		}
-	}
-	if next.Meta.Status == state.StatusPurging {
+	if !next.Exists || next.Meta.Status == state.StatusPurging {
 		return nil
 	}
 	next.Meta.ActiveSecrets[op.SecretKey] = op.SecretVersionToken
@@ -427,9 +413,7 @@ func stepMetaSecretSetAmbiguous(st metaState, op MetaOp) []any {
 		return nil
 	}
 	unchanged := st.clone()
-	if op.ParentOp > 0 {
-		unchanged.PhaseProgress[op.ParentOp] = 2
-	}
+	advancePhase(unchanged.PhaseProgress, op.ParentOp, op.Phase)
 	if st.Exists {
 		if st.Meta.Status == state.StatusPurging {
 			return []any{unchanged}
@@ -473,7 +457,7 @@ func stepMetaSecretUnset(st metaState, op MetaOp) []any {
 }
 
 func stepMetaPurgeAdmit(st metaState, op MetaOp) []any {
-	if op.ParentOp > 0 && st.PhaseProgress[op.ParentOp] != 0 {
+	if !phaseReady(st.PhaseProgress, op.ParentOp, op.Phase) {
 		return nil
 	}
 	if !st.Exists {
@@ -483,14 +467,12 @@ func stepMetaPurgeAdmit(st metaState, op MetaOp) []any {
 	if err := next.Meta.Apply(state.EventPurgeBegin); err != nil {
 		return nil
 	}
-	if op.ParentOp > 0 {
-		next.PhaseProgress[op.ParentOp] = 1
-	}
+	advancePhase(next.PhaseProgress, op.ParentOp, op.Phase)
 	return []any{next}
 }
 
 func stepMetaPurgeFinalize(st metaState, op MetaOp) []any {
-	if op.ParentOp > 0 && st.PhaseProgress[op.ParentOp] != 1 {
+	if !phaseReady(st.PhaseProgress, op.ParentOp, op.Phase) {
 		return nil
 	}
 	if !st.Exists || st.Meta.Status != state.StatusPurging {
@@ -500,9 +482,7 @@ func stepMetaPurgeFinalize(st metaState, op MetaOp) []any {
 	next.Exists = false
 	next.Meta = state.Meta{}
 	next.MaxReleaseNum = 0
-	if op.ParentOp > 0 {
-		next.PhaseProgress[op.ParentOp] = 2
-	}
+	advancePhase(next.PhaseProgress, op.ParentOp, op.Phase)
 	return []any{next}
 }
 
@@ -530,7 +510,7 @@ func CheckMetaHistory(h *MetaHistory, timeout time.Duration) (Verdict, error) {
 		return "", ErrEmptyOperations
 	}
 	for _, op := range h.Operations {
-		if !ValidateCallerContract(op.ExitCode, op.ParentOp, op.Disposition, "") {
+		if !ValidateMetaOpContract(op) {
 			h.Verdict = VerdictIllegal
 			return VerdictIllegal, nil
 		}

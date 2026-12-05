@@ -165,6 +165,10 @@ type Store struct {
 	// OnPurgeBarrier is a test-only void callback invoked at named boundaries inside
 	// finalizePurgingAppLocked when testing.Testing() is true.
 	OnPurgeBarrier func(stage string, app string)
+	// BeforeAppLock is a test-only callback invoked after a successful ensureApp
+	// and before the per-app lock acquisition. Tests use it to delete the just
+	// published app so WithEnsuredAppTracked's retry allocates again.
+	BeforeAppLock func(app string)
 }
 
 // AppTx is a lock-capability handle representing a held per-app exclusive flock.
@@ -370,24 +374,29 @@ func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func
 	return err
 }
 
-// WithEnsuredAppTracked behaves like WithEnsuredApp and additionally reports whether
-// ensureApp published an initial meta.toml for app during this call, even if a subsequent
-// write (.alloc.state, uidmap.json) or concurrent StatusPurging rejection fails.
-func (s *Store) WithEnsuredAppTracked(app string, uidOffsetFn func(id int) int, fn func(tx *AppTx) error) (allocated bool, err error) {
+// WithEnsuredAppTracked behaves like WithEnsuredApp and reports how many times
+// ensureApp published an initial meta.toml during this call. The count stays
+// accurate when a later write fails, when the app is StatusPurging, and when a
+// concurrent purge deletes the app before the per-app lock is acquired: the
+// retry publishes another file and increments the count again.
+func (s *Store) WithEnsuredAppTracked(app string, uidOffsetFn func(id int) int, fn func(tx *AppTx) error) (allocations int, err error) {
 	if err := validate.AppName(app); err != nil {
-		return false, err
+		return 0, err
 	}
 	for {
 		_, created, err := s.ensureApp(app, uidOffsetFn)
 		if created {
-			allocated = true
+			allocations++
 		}
 		if err != nil {
-			return allocated, err
+			return allocations, err
+		}
+		if testing.Testing() && s.BeforeAppLock != nil {
+			s.BeforeAppLock(app)
 		}
 		lock, err := s.acquireLock(appLockRelPath(app))
 		if err != nil {
-			return allocated, err
+			return allocations, err
 		}
 		meta, err := s.LoadMeta(app)
 		if err != nil {
@@ -397,14 +406,14 @@ func (s *Store) WithEnsuredAppTracked(app string, uidOffsetFn func(id int) int, 
 				// the per-app lock; loop and re-allocate cleanly.
 				continue
 			}
-			return allocated, err
+			return allocations, err
 		}
 		if meta.Status == StatusPurging {
 			_ = lock.unlock()
-			return allocated, fmt.Errorf("app %q: %w", app, ErrAppPurging)
+			return allocations, fmt.Errorf("app %q: %w", app, ErrAppPurging)
 		}
 		defer func() { _ = lock.unlock() }()
-		return allocated, fn(&AppTx{store: s, app: app, meta: meta, created: created})
+		return allocations, fn(&AppTx{store: s, app: app, meta: meta, created: created})
 	}
 }
 
@@ -937,16 +946,16 @@ func (s *Store) FinalizeOrRecoverPurgeDetailed(app string) (PurgeFinalizeResult,
 	}
 	// Missing or corrupt meta.toml: recover residual app dir, domains, and uidmap (verifying
 	// no live Traefik route remains before releasing domains).
-	return s.recoverMissingAppPurgeDetailedLocked(app)
+	return s.recoverMissingAppPurgeDetailedLocked(app, errors.Is(err, os.ErrNotExist))
 }
 
 func (s *Store) recoverMissingAppPurgeLocked(app string) (bool, error) {
-	res, err := s.recoverMissingAppPurgeDetailedLocked(app)
+	res, err := s.recoverMissingAppPurgeDetailedLocked(app, true)
 	return res.Cleaned, err
 }
 
-func (s *Store) recoverMissingAppPurgeDetailedLocked(app string) (PurgeFinalizeResult, error) {
-	res := PurgeFinalizeResult{RecoveredAbsent: true}
+func (s *Store) recoverMissingAppPurgeDetailedLocked(app string, metaAbsent bool) (PurgeFinalizeResult, error) {
+	var res PurgeFinalizeResult
 	_, routeExists, routeErr := s.readRouteDomains(app)
 	if routeErr != nil {
 		return res, fmt.Errorf("read route before recovering purge for %q: %w", app, routeErr)
@@ -954,6 +963,7 @@ func (s *Store) recoverMissingAppPurgeDetailedLocked(app string) (PurgeFinalizeR
 	if routeExists {
 		return res, fmt.Errorf("cannot recover purge for %q: traefik route is still present", app)
 	}
+	res.RecoveredAbsent = metaAbsent
 
 	dirRemoved := false
 	appDir := filepath.Join("apps", app)

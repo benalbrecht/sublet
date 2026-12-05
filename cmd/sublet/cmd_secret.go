@@ -35,7 +35,7 @@ type secretSetCmd struct {
 
 type secretSetResult struct {
 	App                 string            `json:"app"`
-	MetaAllocated       bool              `json:"meta_allocated,omitzero"`
+	MetaAllocations     int               `json:"meta_allocations,omitzero"`
 	PurgingRejected     bool              `json:"purging_rejected,omitzero"`
 	MetaSaved           bool              `json:"meta_saved,omitzero"`
 	DurabilityUncertain bool              `json:"durability_uncertain,omitzero"`
@@ -206,7 +206,7 @@ func parseSecretSetEntries(args []string, fromStdin bool, stdin io.Reader) ([]se
 
 func (c *cli) applySecretEntries(ctx context.Context, store *state.Store, b backend.Backend, mgr *secrets.Manager, app string, entries []secrets.Entry, printDeployHint, emitText bool) (secretSetResult, error) {
 	res := secretSetResult{App: app}
-	allocated, err := store.WithEnsuredAppTracked(app, b.UIDOffsetForApp, func(tx *state.AppTx) error {
+	allocations, err := store.WithEnsuredAppTracked(app, b.UIDOffsetForApp, func(tx *state.AppTx) error {
 		meta := tx.Meta()
 		dirty := false
 		tokens := make(map[string]string, len(entries))
@@ -246,7 +246,7 @@ func (c *cli) applySecretEntries(ctx context.Context, store *state.Store, b back
 		res.Tokens = tokens
 		return nil
 	})
-	res.MetaAllocated = allocated
+	res.MetaAllocations = allocations
 	if errors.Is(err, state.ErrAppPurging) {
 		res.PurgingRejected = true
 	}

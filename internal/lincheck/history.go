@@ -148,27 +148,71 @@ func UnmarshalDomainHistory(raw []byte) (DomainHistory, error) {
 	return h, nil
 }
 
-// ValidateCallerContract reports whether an operation's caller-visible exit code agrees with
-// its internal metadata and domain dispositions before Porcupine replay.
-func ValidateCallerContract(exitCode int, parentOp int64, metaDisp MetaDisposition, domainDisp DomainDisposition) bool {
-	if exitCode != 0 {
-		// Non-zero exit is legal with post-commit warnings / ErrDirSync (e.g. new_release_published,
-		// failed_status_published, synced, retained, released, cleanup_unknown, conflict, rejected).
+func phaseReady(progress map[int64]uint8, parentOp int64, phase uint8) bool {
+	if parentOp <= 0 {
 		return true
 	}
-	switch metaDisp {
-	case MetaRejected, MetaPurgingRejected, MetaFailedStatusPublished, MetaAmbiguousPublish:
-		return false
-	case MetaNotAttempted, MetaNewReleasePublished:
+	return phase > 0 && progress[parentOp] == phase-1
+}
+
+func advancePhase(progress map[int64]uint8, parentOp int64, phase uint8) {
+	if parentOp > 0 {
+		progress[parentOp] = phase
 	}
-	switch domainDisp {
+}
+
+func metaDispositionAllowsZeroExit(metaDisp MetaDisposition) bool {
+	switch metaDisp {
+	case MetaNotAttempted, MetaRejected, MetaPurgingRejected, MetaFailedStatusPublished, MetaAmbiguousPublish:
+		return false
+	case "", MetaNewReleasePublished:
+		return true
+	default:
+		return true
+	}
+}
+
+// ValidateMetaOpContract reports whether a recorded MetaOp's caller-visible exit code,
+// durability flag, disposition, and phase numbering are internally consistent before
+// Porcupine replay.
+func ValidateMetaOpContract(op MetaOp) bool {
+	if op.ParentOp > 0 && op.Phase == 0 {
+		return false
+	}
+	if op.ExitCode != 0 {
+		// Non-zero exit is legal with post-commit warnings / ErrDirSync (e.g. new_release_published,
+		// failed_status_published, rejected, purging_rejected, ambiguous_publish).
+		return true
+	}
+	if op.DurabilityUncertain {
+		return false
+	}
+	return metaDispositionAllowsZeroExit(op.Disposition)
+}
+
+// ValidateDomainOpContract reports whether a recorded DomainOp's caller-visible exit code,
+// durability flag, dispositions, and phase numbering are internally consistent before
+// Porcupine replay.
+func ValidateDomainOpContract(op DomainOp) bool {
+	if op.ParentOp > 0 && op.Phase == 0 {
+		return false
+	}
+	if op.ExitCode != 0 {
+		// Non-zero exit is legal with post-commit warnings / ErrDirSync (e.g. synced,
+		// retained, released, cleanup_unknown, conflict).
+		return true
+	}
+	if op.DurabilityUncertain || !metaDispositionAllowsZeroExit(op.MetaDisposition) {
+		return false
+	}
+	switch op.Disposition {
 	case DomainConflict, DomainRetained, DomainCleanupUnknown:
 		return false
 	case DomainReleased:
-		if parentOp > 0 {
+		if op.ParentOp > 0 {
 			return false
 		}
-	case DomainNotAttempted, DomainSynced:
+	case "", DomainNotAttempted, DomainSynced:
 	}
 	return true
 }

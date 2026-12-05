@@ -983,3 +983,37 @@ func TestLockOrderContentionBounded(t *testing.T) {
 		}
 	}
 }
+
+func TestWithEnsuredAppTrackedCountsPurgeRetry(t *testing.T) {
+	store, err := openTestStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.PortAvailable = func(int) bool { return true }
+
+	var purged atomic.Bool
+	store.BeforeAppLock = func(app string) {
+		if purged.Swap(true) {
+			return
+		}
+		if err := store.PurgeApp(app); err != nil {
+			t.Errorf("PurgeApp(%s): %v", app, err)
+		}
+	}
+	n, err := store.WithEnsuredAppTracked("retryapp", func(id int) int { return (id-1)*65536 + 1 }, func(tx *AppTx) error {
+		if !tx.Created() {
+			return fmt.Errorf("surviving generation should be the one this call published")
+		}
+		if tx.Meta().Status != StatusUndeployed {
+			return fmt.Errorf("status = %s", tx.Meta().Status)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("allocations = %d, want 2", n)
+	}
+}

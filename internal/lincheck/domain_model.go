@@ -100,7 +100,7 @@ func stepDomainClaim(st domainState, op DomainOp) []any {
 	if op.Disposition == DomainNotAttempted {
 		return []any{st}
 	}
-	if op.ParentOp > 0 && st.PhaseProgress[op.ParentOp] != 0 {
+	if !phaseReady(st.PhaseProgress, op.ParentOp, op.Phase) {
 		return nil
 	}
 	domains := validate.NormalizeDomains(op.Domains)
@@ -118,9 +118,7 @@ func stepDomainClaim(st domainState, op DomainOp) []any {
 		return nil
 	}
 	next := st.clone()
-	if op.ParentOp > 0 {
-		next.PhaseProgress[op.ParentOp] = 1
-	}
+	advancePhase(next.PhaseProgress, op.ParentOp, op.Phase)
 	next.Pending[op.ClaimID] = PendingClaimSnapshot{
 		App:     op.App,
 		Domains: domains,
@@ -129,7 +127,7 @@ func stepDomainClaim(st domainState, op DomainOp) []any {
 }
 
 func stepDomainSync(st domainState, op DomainOp) []any {
-	if op.ParentOp > 0 && st.PhaseProgress[op.ParentOp] != 1 {
+	if !phaseReady(st.PhaseProgress, op.ParentOp, op.Phase) {
 		return nil
 	}
 	domains := validate.NormalizeDomains(op.Domains)
@@ -147,9 +145,7 @@ func stepDomainSync(st domainState, op DomainOp) []any {
 		return nil
 	}
 	next := st.clone()
-	if op.ParentOp > 0 {
-		next.PhaseProgress[op.ParentOp] = 2
-	}
+	advancePhase(next.PhaseProgress, op.ParentOp, op.Phase)
 	if op.ClaimID != "" {
 		delete(next.Pending, op.ClaimID)
 	}
@@ -161,33 +157,27 @@ func stepDomainSync(st domainState, op DomainOp) []any {
 }
 
 func stepDomainRelease(st domainState, op DomainOp) []any {
-	if op.ParentOp > 0 && st.PhaseProgress[op.ParentOp] != 1 {
+	if !phaseReady(st.PhaseProgress, op.ParentOp, op.Phase) {
 		return nil
 	}
 	switch op.Disposition {
 	case DomainRetained:
 		// Known pre-rename release failure never publishes a deletion; claim must remain.
 		next := st.clone()
-		if op.ParentOp > 0 {
-			next.PhaseProgress[op.ParentOp] = 2
-		}
+		advancePhase(next.PhaseProgress, op.ParentOp, op.Phase)
 		return []any{next}
 	case DomainCleanupUnknown:
 		retained := st.clone()
 		released := st.clone()
-		if op.ParentOp > 0 {
-			retained.PhaseProgress[op.ParentOp] = 2
-			released.PhaseProgress[op.ParentOp] = 2
-		}
+		advancePhase(retained.PhaseProgress, op.ParentOp, op.Phase)
+		advancePhase(released.PhaseProgress, op.ParentOp, op.Phase)
 		if op.ClaimID != "" {
 			delete(released.Pending, op.ClaimID)
 		}
 		return []any{retained, released}
 	case DomainReleased, "":
 		next := st.clone()
-		if op.ParentOp > 0 {
-			next.PhaseProgress[op.ParentOp] = 2
-		}
+		advancePhase(next.PhaseProgress, op.ParentOp, op.Phase)
 		if op.ClaimID != "" {
 			delete(next.Pending, op.ClaimID)
 		}
@@ -254,7 +244,7 @@ func CheckDomainHistory(h *DomainHistory, timeout time.Duration) (Verdict, error
 		return "", ErrEmptyOperations
 	}
 	for _, op := range h.Operations {
-		if !ValidateCallerContract(op.ExitCode, op.ParentOp, op.MetaDisposition, op.Disposition) {
+		if !ValidateDomainOpContract(op) {
 			h.Verdict = VerdictIllegal
 			return VerdictIllegal, nil
 		}

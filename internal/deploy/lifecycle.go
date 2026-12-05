@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
@@ -259,6 +260,11 @@ func (e *Engine) SetMaintenance(ctx context.Context, app string, on bool) error 
 			return err
 		}
 		if err := tx.SaveMeta(meta); err != nil {
+			if errors.Is(err, atomicfile.ErrDirSync) {
+				// The rename is already the visible meta.toml. Restoring the previous
+				// route would disagree with it for the rest of this boot.
+				return committedMetaWarning("maintenance", m.App, meta, err)
+			}
 			restorePrevRoute()
 			return err
 		}
@@ -276,9 +282,13 @@ func (e *Engine) Stop(ctx context.Context, app string) error {
 		if err := meta.Apply(state.EventStop); err != nil {
 			return err
 		}
-		// Persist EventStop BEFORE teardown so a crash mid-teardown converges to stopped on reboot,
-		// and a SaveMeta error leaves the app untouched in its prior state.
+		// Persist EventStop before teardown so a crash mid-teardown converges to stopped.
+		// A pre-rename SaveMeta failure leaves the previous status. ErrDirSync means the
+		// rename is already visible, so skip destructive teardown and report a post-commit warning.
 		if err := tx.SaveMeta(meta); err != nil {
+			if errors.Is(err, atomicfile.ErrDirSync) {
+				return committedMetaWarning("stop", app, meta, err)
+			}
 			return err
 		}
 		if err := e.teardownRuntime(ctx, e.Backend.Systemd(), app, false); err != nil {
@@ -385,6 +395,9 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 			return err
 		}
 		if err := tx.SaveMeta(meta); err != nil {
+			if errors.Is(err, atomicfile.ErrDirSync) {
+				return committedMetaWarning("start", app, meta, err)
+			}
 			return err
 		}
 
