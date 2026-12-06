@@ -805,14 +805,200 @@ func isPIDStopped(pid int) bool {
 //
 // forceMode=0 chooses randomly between Mode A and Mode B.
 // Coverage counters are incremented ONLY when the exact lock/claim state is observed.
+func endSpanWithErr(span *opSpan, err error) {
+	if err != nil {
+		span.End("error", err.Error())
+		return
+	}
+	span.End("ok", "")
+}
+
+func reconcilePostPauseApp(ctx context.Context, env *soakEnv, prober *liveProber, batch int, app string, st *appTracker, label string) {
+	reconcileAppTracker(ctx, env, app, st, "")
+	env.checkAppConsistency(ctx, batch, app)
+	if !st.isLive() {
+		if label == "" {
+			prober.SetStrictHTTP(app, false)
+		}
+		return
+	}
+	wantBody := st.expectedBody()
+	if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
+		env.recordFailure(batch, "nemesis_pause_body", "post-SIGCONT Traefik check for %s%s failed: %v", label, app, err)
+		prober.SetStrictHTTP(app, false)
+		return
+	}
+	prober.SetStrictHTTPBodies(app, wantBody)
+}
+
+func waitForLockHolderPID(ctx context.Context, env *soakEnv, sudoPID int, lockPath string, pausedDone <-chan error) (holderPID int, exitedEarly bool, exitErr error) {
+	pollDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(pollDeadline) {
+		select {
+		case err := <-pausedDone:
+			return 0, true, err
+		default:
+		}
+		descendants := findDescendantPIDs(ctx, env, sudoPID)
+		if holders, _, lErr := inspectLockInode(ctx, env, lockPath); lErr == nil {
+			for _, h := range holders {
+				if slices.Contains(descendants, h) {
+					return h, false, nil
+				}
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return 0, false, nil
+}
+
+func runPauseContentionModeA(
+	ctx context.Context,
+	env *soakEnv,
+	batch int,
+	app, contVer, lockPath string,
+	parentOpID int64,
+	holderPID int,
+	resumeNow func(),
+	pausedDone <-chan error,
+	pausedSpan *opSpan,
+	pausedStderr *bytes.Buffer,
+) (observed bool, detail, parentResult, parentErr string) {
+	// Mode A: launch contending deploy on the SAME app and verify it appears as a
+	// blocked waiter ("-> FLOCK") on the exact same filesystem major:minor:ino in /proc/locks.
+	contRaw := renderManifest(manifestOpts{
+		App:        app,
+		Version:    contVer,
+		Strategy:   "blue-green",
+		WithVolume: app == "soak-a",
+	})
+	contSpan := env.events.Begin(soakEvent{
+		Actor: "client", Op: "deploy", App: app, Batch: batch, ParentOp: parentOpID,
+		Strategy: "blue-green", Version: contVer,
+	})
+	var contStdout, contStderr bytes.Buffer
+	contCmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--",
+		env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV1, "--git-sha", contVer)
+	contCmd.Dir = "/tmp"
+	contCmd.Stdin = strings.NewReader(contRaw)
+	contCmd.Stdout = &contStdout
+	contCmd.Stderr = &contStderr
+	if err := contCmd.Start(); err != nil {
+		contSpan.End("error", err.Error())
+		resumeNow()
+		<-pausedDone
+		pausedSpan.End("ok", "")
+		return false, "", "error", err.Error()
+	}
+	contDone := make(chan error, 1)
+	go func() {
+		contDone <- contCmd.Wait()
+	}()
+
+	observed, contExited, cErr := awaitContenderOrWaiter(
+		time.Now().Add(4*time.Second),
+		40*time.Millisecond,
+		contDone,
+		func() bool {
+			contDesc := findDescendantPIDs(ctx, env, contCmd.Process.Pid)
+			hList, wList, wErr := inspectLockInode(ctx, env, lockPath)
+			if wErr != nil || !slices.Contains(hList, holderPID) || !isPIDStopped(holderPID) {
+				return false
+			}
+			for _, w := range wList {
+				if slices.Contains(contDesc, w) {
+					return true
+				}
+			}
+			return false
+		},
+	)
+
+	// Resume holder and wait for both deploys to serialize and complete cleanly (joining contDone once).
+	resumeNow()
+	pErr := <-pausedDone
+	endSpanWithErr(pausedSpan, pErr)
+	if pErr != nil {
+		env.recordFailure(batch, "nemesis_pause_holder_err", "SIGCONT-resumed deploy on %s failed: %v (%s)", app, pErr, pausedStderr.String())
+	}
+	if !contExited {
+		cErr = <-contDone
+	}
+	endSpanWithErr(contSpan, cErr)
+	if cErr != nil {
+		env.recordFailure(batch, "nemesis_pause_contender_err", "contending deploy on %s after SIGCONT failed: %v (%s)", app, cErr, contStderr.String())
+	}
+
+	if observed && pErr == nil && cErr == nil {
+		env.metrics.NemesisPauseSameApp.Add(1)
+		return true, fmt.Sprintf("holder_pid=%d waiter_observed=true", holderPID), "ok", ""
+	}
+	if !observed {
+		return false, "missed_waiter_in_proc_locks", "ok", ""
+	}
+	return observed, "", "ok", ""
+}
+
+func runPauseContentionModeB(
+	ctx context.Context,
+	env *soakEnv,
+	batch int,
+	app, appB, contVer, sharedDomain string,
+	parentOpID int64,
+	holderPID int,
+	resumeNow func(),
+	pausedDone <-chan error,
+	pausedSpan *opSpan,
+	pausedStderr *bytes.Buffer,
+) (observed bool, detail string) {
+	// Mode B: launch sibling appB deploy with the exact same sharedDomain while app is paused
+	// and assert it is rejected BEFORE SIGCONT with the exact in-flight pending-claim error.
+	sibRaw := renderManifest(manifestOpts{
+		App:          appB,
+		ExtraDomains: []string{sharedDomain},
+		Version:      contVer,
+		Strategy:     "blue-green",
+		WithVolume:   appB == "soak-a",
+	})
+	contSpan := env.events.Begin(soakEvent{
+		Actor: "client", Op: "deploy", App: appB, Batch: batch, ParentOp: parentOpID,
+		Strategy: "blue-green", Version: contVer, Detail: "shared_domain=" + sharedDomain,
+	})
+	sibCtx, sibCancel := context.WithTimeout(ctx, 10*time.Second)
+	_, sibStderr, sibErr := env.runAs(sibCtx, "sublet-runtime", sibRaw,
+		env.subletBin, "_server", "deploy", "--app", appB, "--local", "--image", env.fixtures.imageV1, "--git-sha", contVer)
+	sibCancel()
+	if sibErr == nil {
+		contSpan.End("ok", "")
+		env.recordFailure(batch, "nemesis_pause_claim_stolen",
+			"sibling %s stole shared domain %s while %s was paused holding in-flight claim", appB, sharedDomain, app)
+	} else if !strings.Contains(sibStderr, "currently being claimed by an in-flight deploy") {
+		contSpan.End("error", sibStderr)
+		env.recordFailure(batch, "nemesis_pause_claim_wrong_err",
+			"sibling %s rejected on %s with unexpected error (want pending-claim error): %v (%s)", appB, sharedDomain, sibErr, sibStderr)
+	} else {
+		contSpan.End("error", "expected_in_flight_claim_rejection")
+		observed = true
+	}
+
+	// Resume holder and verify it completes cleanly.
+	resumeNow()
+	pErr := <-pausedDone
+	endSpanWithErr(pausedSpan, pErr)
+	if pErr != nil {
+		env.recordFailure(batch, "nemesis_pause_holder_err", "SIGCONT-resumed deploy on %s (mode B) failed: %v (%s)", app, pErr, pausedStderr.String())
+	}
+	if observed && pErr == nil {
+		env.metrics.NemesisPauseDomainClaim.Add(1)
+		detail = fmt.Sprintf("holder_pid=%d shared_domain=%s pending_claim_rejected=true", holderPID, sharedDomain)
+	}
+	return observed, detail
+}
+
 func nemesisPauseDeployContention(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, states map[string]*appTracker, forceMode int) bool {
 	mode := forceMode
 	if mode == 0 {
-		if rng.IntN(2) == 0 {
-			mode = 1
-		} else {
-			mode = 2
-		}
+		mode = 1 + rng.IntN(2)
 	}
 	st := states[app]
 	if st == nil {
@@ -850,8 +1036,7 @@ func nemesisPauseDeployContention(ctx context.Context, env *soakEnv, prober *liv
 	sharedDomain := fmt.Sprintf("claim-%d.sublet.test", seq)
 
 	// Only enable multi-body strict probing if app was already live beforehand (matching runChaosDeploy).
-	wasLive := st.isLive()
-	if wasLive {
+	if st.isLive() {
 		allowed := []string{st.expectedBody(), st.expectedBodyFor(pausedVer)}
 		if mode == 1 {
 			allowed = append(allowed, st.expectedBodyFor(contVer))
@@ -896,75 +1081,23 @@ func nemesisPauseDeployContention(ctx context.Context, env *soakEnv, prober *liv
 	}()
 
 	reconcileAndRepin := func() {
-		reconcileAppTracker(ctx, env, app, st, "")
-		env.checkAppConsistency(ctx, batch, app)
-		if st.isLive() {
-			wantBody := st.expectedBody()
-			if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
-				env.recordFailure(batch, "nemesis_pause_body", "post-SIGCONT Traefik check for %s failed: %v", app, err)
-				prober.SetStrictHTTP(app, false)
-			} else {
-				prober.SetStrictHTTPBodies(app, wantBody)
-			}
-		} else {
-			prober.SetStrictHTTP(app, false)
-		}
+		reconcilePostPauseApp(ctx, env, prober, batch, app, st, "")
 		if appB != "" {
-			stB := states[appB]
-			reconcileAppTracker(ctx, env, appB, stB, "")
-			env.checkAppConsistency(ctx, batch, appB)
-			if stB.isLive() {
-				wantBodyB := stB.expectedBody()
-				if err := checkTraefikBody(ctx, appB+".sublet.test", wantBodyB); err != nil {
-					env.recordFailure(batch, "nemesis_pause_body", "post-SIGCONT Traefik check for sibling %s failed: %v", appB, err)
-					prober.SetStrictHTTP(appB, false)
-				} else {
-					prober.SetStrictHTTPBodies(appB, wantBodyB)
-				}
-			}
+			reconcilePostPauseApp(ctx, env, prober, batch, appB, states[appB], "sibling ")
 		}
 	}
 
 	lockPath := fmt.Sprintf("/var/lib/sublet/apps/.locks/%s.lock", app)
-	holderPID := 0
-	pollDeadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(pollDeadline) {
-		select {
-		case err := <-pausedDone:
-			// Deploy finished before we caught the lock.
-			if err != nil {
-				pausedSpan.End("error", err.Error())
-			} else {
-				pausedSpan.End("ok", "")
-			}
-			parentDetail = "missed_lock_window_before_stop"
-			reconcileAndRepin()
-			return false
-		default:
-		}
-		descendants := findDescendantPIDs(ctx, env, pausedCmd.Process.Pid)
-		holders, _, lErr := inspectLockInode(ctx, env, lockPath)
-		if lErr == nil {
-			for _, h := range holders {
-				if slices.Contains(descendants, h) {
-					holderPID = h
-					break
-				}
-			}
-		}
-		if holderPID > 0 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	sudoPID := pausedCmd.Process.Pid
+	holderPID, exitedEarly, earlyErr := waitForLockHolderPID(ctx, env, sudoPID, lockPath, pausedDone)
+	if exitedEarly {
+		endSpanWithErr(pausedSpan, earlyErr)
+		parentDetail = "missed_lock_window_before_stop"
+		reconcileAndRepin()
+		return false
 	}
-
 	if holderPID == 0 {
-		err := <-pausedDone
-		if err != nil {
-			pausedSpan.End("error", err.Error())
-		} else {
-			pausedSpan.End("ok", "")
-		}
+		endSpanWithErr(pausedSpan, <-pausedDone)
 		parentDetail = "missed_lock_window"
 		reconcileAndRepin()
 		return false
@@ -973,16 +1106,10 @@ func nemesisPauseDeployContention(ctx context.Context, env *soakEnv, prober *liv
 	// Arm independent systemd-run resume watchdog BEFORE sending SIGSTOP (fail closed).
 	// Include pausedCmd.Process.Pid (the sudo wrapper) because sudo stops itself when its
 	// child receives SIGSTOP; resuming only holderPID leaves sudo stopped and unable to reap.
-	sudoPID := pausedCmd.Process.Pid
 	resumeCmd := fmt.Sprintf("kill -CONT %d %d 2>/dev/null || true", sudoPID, holderPID)
 	_, cancelWatchdog, armed := armResumeWatchdog(ctx, env, fmt.Sprintf("pid-%d", holderPID), 15, resumeCmd)
 	if !armed {
-		err := <-pausedDone
-		if err != nil {
-			pausedSpan.End("error", err.Error())
-		} else {
-			pausedSpan.End("ok", "")
-		}
+		endSpanWithErr(pausedSpan, <-pausedDone)
 		parentDetail = "watchdog_arm_failed"
 		reconcileAndRepin()
 		return false
@@ -1002,12 +1129,7 @@ func nemesisPauseDeployContention(ctx context.Context, env *soakEnv, prober *liv
 	defer resumeNow()
 
 	if _, _, err := env.runAs(ctx, "root", "", "kill", "-STOP", strconv.Itoa(holderPID)); err != nil {
-		errWait := <-pausedDone
-		if errWait != nil {
-			pausedSpan.End("error", errWait.Error())
-		} else {
-			pausedSpan.End("ok", "")
-		}
+		endSpanWithErr(pausedSpan, <-pausedDone)
 		parentDetail = "sigstop_send_failed"
 		reconcileAndRepin()
 		return false
@@ -1018,144 +1140,21 @@ func nemesisPauseDeployContention(ctx context.Context, env *soakEnv, prober *liv
 	holdersAfter, _, lErr := inspectLockInode(ctx, env, lockPath)
 	if lErr != nil || !isPIDStopped(holderPID) || !slices.Contains(holdersAfter, holderPID) {
 		resumeNow()
-		errWait := <-pausedDone
-		if errWait != nil {
-			pausedSpan.End("error", errWait.Error())
-		} else {
-			pausedSpan.End("ok", "")
-		}
+		endSpanWithErr(pausedSpan, <-pausedDone)
 		parentDetail = "missed_lock_window_after_stop"
 		reconcileAndRepin()
 		return false
 	}
 
-	observed := false
+	var observed bool
 	if mode == 1 {
-		// Mode A: launch contending deploy on the SAME app and verify it appears as a
-		// blocked waiter ("-> FLOCK") on the exact same filesystem major:minor:ino in /proc/locks.
-		contRaw := renderManifest(manifestOpts{
-			App:        app,
-			Version:    contVer,
-			Strategy:   "blue-green",
-			WithVolume: app == "soak-a",
-		})
-		contSpan := env.events.Begin(soakEvent{
-			Actor: "client", Op: "deploy", App: app, Batch: batch, ParentOp: parentSpan.OpID(),
-			Strategy: "blue-green", Version: contVer,
-		})
-		var contStdout, contStderr bytes.Buffer
-		contCmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--",
-			env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV1, "--git-sha", contVer)
-		contCmd.Dir = "/tmp"
-		contCmd.Stdin = strings.NewReader(contRaw)
-		contCmd.Stdout = &contStdout
-		contCmd.Stderr = &contStderr
-		if err := contCmd.Start(); err != nil {
-			contSpan.End("error", err.Error())
-			resumeNow()
-			<-pausedDone
-			pausedSpan.End("ok", "")
-			parentResult, parentErr = "error", err.Error()
-			reconcileAndRepin()
-			return false
-		}
-		contDone := make(chan error, 1)
-		go func() {
-			contDone <- contCmd.Wait()
-		}()
-
-		var contExited bool
-		var cErr error
-		observed, contExited, cErr = awaitContenderOrWaiter(
-			time.Now().Add(4*time.Second),
-			40*time.Millisecond,
-			contDone,
-			func() bool {
-				contDesc := findDescendantPIDs(ctx, env, contCmd.Process.Pid)
-				hList, wList, wErr := inspectLockInode(ctx, env, lockPath)
-				if wErr != nil || !slices.Contains(hList, holderPID) || !isPIDStopped(holderPID) {
-					return false
-				}
-				for _, w := range wList {
-					if slices.Contains(contDesc, w) {
-						return true
-					}
-				}
-				return false
-			},
+		observed, parentDetail, parentResult, parentErr = runPauseContentionModeA(
+			ctx, env, batch, app, contVer, lockPath, parentSpan.OpID(), holderPID, resumeNow, pausedDone, pausedSpan, &pausedStderr,
 		)
-
-		// Resume holder and wait for both deploys to serialize and complete cleanly (joining contDone once).
-		resumeNow()
-		pErr := <-pausedDone
-		if pErr != nil {
-			pausedSpan.End("error", pErr.Error())
-			env.recordFailure(batch, "nemesis_pause_holder_err", "SIGCONT-resumed deploy on %s failed: %v (%s)", app, pErr, pausedStderr.String())
-		} else {
-			pausedSpan.End("ok", "")
-		}
-		if !contExited {
-			cErr = <-contDone
-		}
-		if cErr != nil {
-			contSpan.End("error", cErr.Error())
-			env.recordFailure(batch, "nemesis_pause_contender_err", "contending deploy on %s after SIGCONT failed: %v (%s)", app, cErr, contStderr.String())
-		} else {
-			contSpan.End("ok", "")
-		}
-
-		if observed && pErr == nil && cErr == nil {
-			env.metrics.NemesisPauseSameApp.Add(1)
-			parentDetail = fmt.Sprintf("holder_pid=%d waiter_observed=true", holderPID)
-		} else if !observed {
-			parentDetail = "missed_waiter_in_proc_locks"
-		}
 	} else {
-		// Mode B: launch sibling appB deploy with the exact same sharedDomain while app is paused
-		// and assert it is rejected BEFORE SIGCONT with the exact in-flight pending-claim error.
-		stB := states[appB]
-		sibRaw := renderManifest(manifestOpts{
-			App:          appB,
-			ExtraDomains: []string{sharedDomain},
-			Version:      contVer,
-			Strategy:     "blue-green",
-			WithVolume:   appB == "soak-a",
-		})
-		contSpan := env.events.Begin(soakEvent{
-			Actor: "client", Op: "deploy", App: appB, Batch: batch, ParentOp: parentSpan.OpID(),
-			Strategy: "blue-green", Version: contVer, Detail: "shared_domain=" + sharedDomain,
-		})
-		sibCtx, sibCancel := context.WithTimeout(ctx, 10*time.Second)
-		_, sibStderr, sibErr := env.runAs(sibCtx, "sublet-runtime", sibRaw,
-			env.subletBin, "_server", "deploy", "--app", appB, "--local", "--image", env.fixtures.imageV1, "--git-sha", contVer)
-		sibCancel()
-		if sibErr == nil {
-			contSpan.End("ok", "")
-			env.recordFailure(batch, "nemesis_pause_claim_stolen",
-				"sibling %s stole shared domain %s while %s was paused holding in-flight claim", appB, sharedDomain, app)
-		} else if !strings.Contains(sibStderr, "currently being claimed by an in-flight deploy") {
-			contSpan.End("error", sibStderr)
-			env.recordFailure(batch, "nemesis_pause_claim_wrong_err",
-				"sibling %s rejected on %s with unexpected error (want pending-claim error): %v (%s)", appB, sharedDomain, sibErr, sibStderr)
-		} else {
-			contSpan.End("error", "expected_in_flight_claim_rejection")
-			observed = true
-		}
-
-		// Resume holder and verify it completes cleanly.
-		resumeNow()
-		pErr := <-pausedDone
-		if pErr != nil {
-			pausedSpan.End("error", pErr.Error())
-			env.recordFailure(batch, "nemesis_pause_holder_err", "SIGCONT-resumed deploy on %s (mode B) failed: %v (%s)", app, pErr, pausedStderr.String())
-		} else {
-			pausedSpan.End("ok", "")
-		}
-		_ = stB
-		if observed && pErr == nil {
-			env.metrics.NemesisPauseDomainClaim.Add(1)
-			parentDetail = fmt.Sprintf("holder_pid=%d shared_domain=%s pending_claim_rejected=true", holderPID, sharedDomain)
-		}
+		observed, parentDetail = runPauseContentionModeB(
+			ctx, env, batch, app, appB, contVer, sharedDomain, parentSpan.OpID(), holderPID, resumeNow, pausedDone, pausedSpan, &pausedStderr,
+		)
 	}
 
 	reconcileAndRepin()

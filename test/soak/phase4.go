@@ -180,18 +180,7 @@ func queryDiagnoseWebRestarts(ctx context.Context, env *soakEnv, app string) (di
 //   - oom-kill (ALLOC_MB=96 + MemoryMax=64M -> fails fast with Result=oom-kill when host has no swap)
 //   - crash-revive (on-demand GET /crash -> systemd Restart=always revives & diagnose reports NRestarts >= 1)
 //   - ignore-sigterm (IGNORE_SIGTERM=1 on soak-b max once/batch -> exercises drain_timeout SIGKILL fallback)
-func runChaosMisbehavingApp(
-	ctx context.Context,
-	env *soakEnv,
-	prober *liveProber,
-	rng *rand.Rand,
-	batch, seq int,
-	app string,
-	st *appTracker,
-	states map[string]*appTracker,
-	hostHasSwap bool,
-	batchIgnoreSIGTERM *bool,
-) {
+func pickMisbehavingMode(env *soakEnv, rng *rand.Rand, hostHasSwap, batchIgnoreSIGTERM bool) string {
 	// Prioritize any unhit fault mode first so 5m runs reliably cover every mode; then randomize.
 	type candidate struct {
 		mode  string
@@ -206,347 +195,373 @@ func runChaosMisbehavingApp(
 	if !hostHasSwap {
 		cands = append(cands, candidate{"oom-kill", env.metrics.FaultOOMKill.Load()})
 	}
-	if !*batchIgnoreSIGTERM {
+	if !batchIgnoreSIGTERM {
 		cands = append(cands, candidate{"ignore-sigterm", env.metrics.FaultIgnoreSIGTERM.Load()})
 	}
-
-	var mode string
 	for _, c := range cands {
 		if c.count == 0 {
-			mode = c.mode
+			return c.mode
+		}
+	}
+	return cands[rng.IntN(len(cands))].mode
+}
+
+func runChaosMisbehavingApp(
+	ctx context.Context,
+	env *soakEnv,
+	prober *liveProber,
+	rng *rand.Rand,
+	batch, seq int,
+	app string,
+	st *appTracker,
+	states map[string]*appTracker,
+	hostHasSwap bool,
+	batchIgnoreSIGTERM *bool,
+) {
+	switch pickMisbehavingMode(env, rng, hostHasSwap, *batchIgnoreSIGTERM) {
+	case "boot-delay-ok":
+		runFaultBootDelayOK(ctx, env, prober, batch, seq, app, st)
+	case "boot-delay-timeout":
+		runFaultBootDelayTimeout(ctx, env, prober, batch, seq, app, st, states)
+	case "exit-on-boot":
+		runFaultExitOnBoot(ctx, env, prober, batch, seq, app, st, states)
+	case "oom-kill":
+		runFaultOOMKill(ctx, env, prober, batch, seq, app, st, states)
+	case "crash-revive":
+		runFaultCrashRevive(ctx, env, prober, batch, app, st, states)
+	case "ignore-sigterm":
+		*batchIgnoreSIGTERM = true
+		runFaultIgnoreSIGTERM(ctx, env, prober, batch, seq, states)
+	}
+}
+
+func runFaultBootDelayOK(ctx context.Context, env *soakEnv, prober *liveProber, batch, seq int, app string, st *appTracker) {
+	env.metrics.FaultBootDelayOK.Add(1)
+	ver := fmt.Sprintf("p4bdok%d", seq)
+	withVol := app == "soak-a"
+	raw := renderManifest(manifestOpts{
+		App:           app,
+		Version:       ver,
+		Strategy:      "blue-green",
+		WithVolume:    withVol,
+		DeployTimeout: "15s",
+		BootDelay:     "1500ms",
+	})
+	oldBody := st.expectedBody()
+	candBody := ver + ":" + st.pendingSecretHash
+	if st.isLive() {
+		prober.SetStrictHTTPBodies(app, oldBody, candBody)
+	} else {
+		prober.SetStrictHTTP(app, false)
+	}
+	env.logAction("op: phase4 boot-delay-ok deploy %s (BOOT_DELAY=1500ms < 15s)", app)
+	if _, stderr, err := env.runAs(ctx, "sublet-runtime", raw,
+		env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV1, "--git-sha", ver); err != nil {
+		env.recordFailure(batch, "fault_boot_delay_ok_err", "slow-but-healthy deploy %s failed: %v (%s)", app, err, stderr)
+		prober.SetStrictHTTP(app, false)
+		return
+	}
+	st.recordDeployOK(ver, "blue-green", withVol, false, false, false)
+	if !st.maintenance {
+		wantBody := st.expectedBody()
+		if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
+			env.recordFailure(batch, "fault_boot_delay_ok_body", "boot-delay-ok deploy %s immediate Traefik check failed: %v", app, err)
+			prober.SetStrictHTTP(app, false)
+		} else {
+			prober.SetStrictHTTPBodies(app, wantBody)
+		}
+	}
+	env.checkAppConsistency(ctx, batch, app)
+}
+
+func runFaultBootDelayTimeout(ctx context.Context, env *soakEnv, prober *liveProber, batch, seq int, app string, st *appTracker, states map[string]*appTracker) {
+	target, targetSt := pickLiveTarget(app, st, states)
+	env.metrics.FaultBootDelayTimeout.Add(1)
+	ver := fmt.Sprintf("p4bdto%d", seq)
+	withVol := target == "soak-a"
+	raw := renderManifest(manifestOpts{
+		App:           target,
+		Version:       ver,
+		Strategy:      "blue-green",
+		WithVolume:    withVol,
+		DeployTimeout: "3s",
+		BootDelay:     "8s",
+	})
+	oldBody := targetSt.expectedBody()
+	wasLiveBG := targetSt.isLive()
+	var bgGateTok uint64
+	if wasLiveBG {
+		prober.SetStrictHTTPBodies(target, oldBody)
+		bgGateTok = prober.BeginBlueGreenDeploy(target)
+	} else {
+		prober.SetStrictHTTP(target, false)
+	}
+	env.logAction("op: phase4 boot-delay-timeout deploy %s (BOOT_DELAY=8s > 3s)", target)
+	deploySpan := env.events.Begin(soakEvent{
+		Actor: "client", Op: "deploy", App: target, Batch: batch,
+		Strategy: "blue-green", Version: ver, Detail: "fault=boot_delay_timeout",
+	})
+	_, stderr, err := env.runAs(ctx, "sublet-runtime", raw,
+		env.subletBin, "_server", "deploy", "--app", target, "--local", "--image", env.fixtures.imageV2, "--git-sha", ver)
+	finishBlueGreenDeployGate(ctx, env, prober, deploySpan, target, ver, err, bgGateTok)
+	if err == nil {
+		env.recordFailure(batch, "fault_boot_timeout_succeeded", "slow-boot timeout deploy on %s unexpectedly succeeded", target)
+	} else {
+		lower := strings.ToLower(stderr)
+		if !strings.Contains(lower, "timed out") && !strings.Contains(lower, "timeout") {
+			env.recordFailure(batch, "fault_boot_timeout_diag", "slow-boot timeout deploy on %s missing timeout diagnostic: %s", target, stderr)
+		}
+	}
+	if wasLiveBG {
+		if err := checkTraefikBody(ctx, target+".sublet.test", oldBody); err != nil {
+			env.recordFailure(batch, "fault_boot_timeout_clobbered", "boot-delay-timeout deploy on %s clobbered live slot: %v", target, err)
+		}
+	}
+	env.checkAppConsistency(ctx, batch, target)
+}
+
+func runFaultExitOnBoot(ctx context.Context, env *soakEnv, prober *liveProber, batch, seq int, app string, st *appTracker, states map[string]*appTracker) {
+	target, targetSt := pickLiveTarget(app, st, states)
+	env.metrics.FaultExitOnBoot.Add(1)
+	ver := fmt.Sprintf("p4exit%d", seq)
+	withVol := target == "soak-a"
+	raw := renderManifest(manifestOpts{
+		App:           target,
+		Version:       ver,
+		Strategy:      "blue-green",
+		WithVolume:    withVol,
+		DeployTimeout: "25s",
+		ExitOnBoot:    true,
+	})
+	oldBody := targetSt.expectedBody()
+	wasLiveBG := targetSt.isLive()
+	var bgGateTok uint64
+	if wasLiveBG {
+		prober.SetStrictHTTPBodies(target, oldBody)
+		bgGateTok = prober.BeginBlueGreenDeploy(target)
+	} else {
+		prober.SetStrictHTTP(target, false)
+	}
+	attemptedSlot := state.SlotBlue
+	if meta, pres, mErr := env.readMeta(ctx, target); mErr == nil && pres == PresencePresent && meta.ActiveSlot.Valid() {
+		attemptedSlot = meta.ActiveSlot.Other()
+	}
+	candidateSvc := quadlet.WebServiceName(target, attemptedSlot)
+	env.logAction("op: phase4 exit-on-boot deploy %s (expect fail-fast via NRestarts ceiling, candidate=%s)", target, candidateSvc)
+	deploySpan := env.events.Begin(soakEvent{
+		Actor: "client", Op: "deploy", App: target, Batch: batch,
+		Strategy: "blue-green", Version: ver, Detail: "fault=exit_on_boot",
+	})
+	t0 := time.Now().UTC()
+	_, stderr, err := env.runAs(ctx, "sublet-runtime", raw,
+		env.subletBin, "_server", "deploy", "--app", target, "--local", "--image", env.fixtures.imageV2, "--git-sha", ver)
+	t1 := time.Now().UTC()
+	elapsed := t1.Sub(t0)
+	finishBlueGreenDeployGate(ctx, env, prober, deploySpan, target, ver, err, bgGateTok)
+	if err == nil {
+		env.recordFailure(batch, "fault_exit_boot_succeeded", "EXIT_ON_BOOT=1 deploy on %s unexpectedly succeeded", target)
+	} else {
+		if elapsed >= 18*time.Second {
+			artifacts := map[string][]byte{
+				"candidate-unit-journal.txt": captureCandidateUnitJournal(ctx, env, candidateSvc, attemptedSlot, t0, t1),
+			}
+			env.recordFailureWithArtifacts(batch, "fault_exit_boot_slow", artifacts,
+				"EXIT_ON_BOOT=1 deploy on %s took %s (expected fail-fast well under 25s deploy_timeout): %s",
+				target, elapsed.Round(time.Millisecond), stderr)
+		}
+		lower := strings.ToLower(stderr)
+		if !strings.Contains(lower, "crash-looping") &&
+			!strings.Contains(lower, "exit=42") &&
+			!strings.Contains(lower, "start-limit-hit") &&
+			!strings.Contains(lower, "candidate unit failed") {
+			env.recordFailure(batch, "fault_exit_boot_diag", "EXIT_ON_BOOT=1 deploy on %s missing crash-loop/exit diagnostic: %s", target, stderr)
+		}
+	}
+	if wasLiveBG {
+		if err := checkTraefikBody(ctx, target+".sublet.test", oldBody); err != nil {
+			env.recordFailure(batch, "fault_exit_boot_clobbered", "EXIT_ON_BOOT=1 deploy on %s clobbered live slot: %v", target, err)
+		}
+	}
+	env.checkAppConsistency(ctx, batch, target)
+}
+
+func runFaultOOMKill(ctx context.Context, env *soakEnv, prober *liveProber, batch, seq int, app string, st *appTracker, states map[string]*appTracker) {
+	target, targetSt := pickLiveTarget(app, st, states)
+	env.metrics.FaultOOMKill.Add(1)
+	ver := fmt.Sprintf("p4oom%d", seq)
+	withVol := target == "soak-a"
+	raw := renderManifest(manifestOpts{
+		App:             target,
+		Version:         ver,
+		Strategy:        "blue-green",
+		WithVolume:      withVol,
+		DeployTimeout:   "25s",
+		ResourcesMemory: "64M",
+		AllocMB:         96,
+	})
+	oldBody := targetSt.expectedBody()
+	wasLiveBG := targetSt.isLive()
+	var bgGateTok uint64
+	if wasLiveBG {
+		prober.SetStrictHTTPBodies(target, oldBody)
+		bgGateTok = prober.BeginBlueGreenDeploy(target)
+	} else {
+		prober.SetStrictHTTP(target, false)
+	}
+	env.logAction("op: phase4 oom-kill deploy %s (ALLOC_MB=96 > MemoryMax=64M)", target)
+	deploySpan := env.events.Begin(soakEvent{
+		Actor: "client", Op: "deploy", App: target, Batch: batch,
+		Strategy: "blue-green", Version: ver, Detail: "fault=oom_kill",
+	})
+	t0 := time.Now()
+	_, stderr, err := env.runAs(ctx, "sublet-runtime", raw,
+		env.subletBin, "_server", "deploy", "--app", target, "--local", "--image", env.fixtures.imageV2, "--git-sha", ver)
+	elapsed := time.Since(t0)
+	finishBlueGreenDeployGate(ctx, env, prober, deploySpan, target, ver, err, bgGateTok)
+	if err == nil {
+		env.recordFailure(batch, "fault_oom_succeeded", "ALLOC_MB=96 with MemoryMax=64M deploy on %s unexpectedly succeeded", target)
+	} else {
+		if elapsed >= 18*time.Second {
+			env.recordFailure(batch, "fault_oom_slow", "OOM deploy on %s took %s (expected fail-fast well under 25s deploy_timeout): %s",
+				target, elapsed.Round(time.Millisecond), stderr)
+		}
+		if !strings.Contains(strings.ToLower(stderr), "oom-kill") {
+			env.recordFailure(batch, "fault_oom_diag", "OOM deploy on %s did not report Result=oom-kill: %s", target, stderr)
+		}
+	}
+	if wasLiveBG {
+		if err := checkTraefikBody(ctx, target+".sublet.test", oldBody); err != nil {
+			env.recordFailure(batch, "fault_oom_clobbered", "OOM deploy on %s clobbered live slot: %v", target, err)
+		}
+	}
+	env.checkAppConsistency(ctx, batch, target)
+}
+
+func runFaultCrashRevive(ctx context.Context, env *soakEnv, prober *liveProber, batch int, app string, st *appTracker, states map[string]*appTracker) {
+	target, targetSt := pickLiveTarget(app, st, states)
+	if targetSt == nil || !targetSt.isLive() {
+		return
+	}
+	env.metrics.FaultCrashRevive.Add(1)
+	wantBody := targetSt.expectedBody()
+	host := target + ".sublet.test"
+	prober.SetStrictHTTP(target, false)
+	env.logAction("op: phase4 on-demand GET /crash on %s -> verify Restart=always + diagnose", target)
+
+	_, preRestarts, preErr := queryDiagnoseWebRestarts(ctx, env, target)
+	if preErr != nil {
+		env.recordFailure(batch, "fault_crash_diagnose_pre", "pre-crash diagnose failed for %s: %v", target, preErr)
+		return
+	}
+
+	client := traefikHTTPClient(host)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/crash", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		env.recordFailure(batch, "fault_crash_req_err", "GET https://%s/crash failed: %v", host, err)
+		return
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		env.recordFailure(batch, "fault_crash_status", "GET https://%s/crash returned HTTP %d, want 202", host, resp.StatusCode)
+		return
+	}
+
+	// Poll diagnose until systemd Restart=always has actually restarted the unit
+	// (NRestarts > preRestarts) and the app is healthy again, avoiding any race
+	// where Traefik responds from the pre-exit process before os.Exit(13) runs.
+	diagDeadline := time.Now().Add(12 * time.Second)
+	var lastRep diagnose.Report
+	var lastRestarts int
+	var lastDiagErr error
+	revived := false
+	for time.Now().Before(diagDeadline) && ctx.Err() == nil {
+		time.Sleep(250 * time.Millisecond)
+		rep, restarts, dErr := queryDiagnoseWebRestarts(ctx, env, target)
+		lastRep, lastRestarts, lastDiagErr = rep, restarts, dErr
+		if dErr == nil && rep.OK && restarts > preRestarts {
+			revived = true
 			break
 		}
 	}
-	if mode == "" {
-		mode = cands[rng.IntN(len(cands))].mode
+	if !revived {
+		if lastDiagErr != nil {
+			env.recordFailure(batch, "fault_crash_diagnose_err", "post-crash diagnose failed for %s: %v", target, lastDiagErr)
+		} else {
+			env.recordFailure(batch, "fault_crash_diagnose_restarts",
+				"sublet diagnose %s after GET /crash reported ok=%v web_restarts=%d (want ok=true, >%d)",
+				target, lastRep.OK, lastRestarts, preRestarts)
+		}
+		return
 	}
+	if err := waitTraefikBody(ctx, host, wantBody, 5*time.Second); err != nil {
+		env.recordFailure(batch, "fault_crash_revive_err", "app %s did not serve expected body after crash revival: %v", target, err)
+		return
+	}
+	prober.SetStrictHTTPBodies(target, wantBody)
+}
 
-	switch mode {
-	case "boot-delay-ok":
-		env.metrics.FaultBootDelayOK.Add(1)
-		ver := fmt.Sprintf("p4bdok%d", seq)
-		withVol := app == "soak-a"
-		raw := renderManifest(manifestOpts{
-			App:           app,
-			Version:       ver,
-			Strategy:      "blue-green",
-			WithVolume:    withVol,
-			DeployTimeout: "15s",
-			BootDelay:     "1500ms",
-		})
-		oldBody := st.expectedBody()
-		candBody := ver + ":" + st.pendingSecretHash
-		wasLiveBG := st.isLive()
-		if wasLiveBG {
-			prober.SetStrictHTTPBodies(app, oldBody, candBody)
-		} else {
-			prober.SetStrictHTTP(app, false)
-		}
-		env.logAction("op: phase4 boot-delay-ok deploy %s (BOOT_DELAY=1500ms < 15s)", app)
-		if _, stderr, err := env.runAs(ctx, "sublet-runtime", raw,
-			env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV1, "--git-sha", ver); err != nil {
-			env.recordFailure(batch, "fault_boot_delay_ok_err", "slow-but-healthy deploy %s failed: %v (%s)", app, err, stderr)
-			prober.SetStrictHTTP(app, false)
-			return
-		}
-		st.recordDeployOK(ver, "blue-green", withVol, false, false, false)
-		if !st.maintenance {
-			wantBody := st.expectedBody()
-			if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
-				env.recordFailure(batch, "fault_boot_delay_ok_body", "boot-delay-ok deploy %s immediate Traefik check failed: %v", app, err)
-				prober.SetStrictHTTP(app, false)
-			} else {
-				prober.SetStrictHTTPBodies(app, wantBody)
-			}
-		}
-		env.checkAppConsistency(ctx, batch, app)
+func runFaultIgnoreSIGTERM(ctx context.Context, env *soakEnv, prober *liveProber, batch, seq int, states map[string]*appTracker) {
+	// Confined to soak-b at most once per batch so 5s drain_timeout SIGKILL fallback
+	// never exhausts cleanupApps's 45s budget.
+	env.metrics.FaultIgnoreSIGTERM.Add(1)
+	target := "soak-b"
+	targetSt := states[target]
+	if targetSt == nil {
+		return
+	}
+	prober.SetStrictHTTP(target, false)
+	ver1 := fmt.Sprintf("p4ign%d", seq)
+	raw1 := renderManifest(manifestOpts{
+		App:           target,
+		Version:       ver1,
+		Strategy:      "blue-green",
+		IgnoreSIGTERM: true,
+	})
+	env.logAction("op: phase4 ignore-sigterm deploy+replace on %s (exercises 5s drain_timeout SIGKILL)", target)
+	if _, stderr, err := env.runAs(ctx, "sublet-runtime", raw1,
+		env.subletBin, "_server", "deploy", "--app", target, "--local", "--image", env.fixtures.imageV1, "--git-sha", ver1); err != nil {
+		env.recordFailure(batch, "fault_ignore_sigterm_init", "IGNORE_SIGTERM=1 deploy on %s failed: %v (%s)", target, err, stderr)
+		return
+	}
+	targetSt.recordDeployOK(ver1, "blue-green", false, false, false, false)
 
-	case "boot-delay-timeout":
-		target, targetSt := pickLiveTarget(app, st, states)
-		env.metrics.FaultBootDelayTimeout.Add(1)
-		ver := fmt.Sprintf("p4bdto%d", seq)
-		withVol := target == "soak-a"
-		raw := renderManifest(manifestOpts{
-			App:           target,
-			Version:       ver,
-			Strategy:      "blue-green",
-			WithVolume:    withVol,
-			DeployTimeout: "3s",
-			BootDelay:     "8s",
-		})
+	// Immediately swap in a normal container so systemd must SIGKILL the IGNORE_SIGTERM=1 old slot after drain_timeout=5s.
+	ver2 := fmt.Sprintf("p4ignok%d", seq)
+	raw2 := renderManifest(manifestOpts{
+		App:      target,
+		Version:  ver2,
+		Strategy: "blue-green",
+	})
+	if !targetSt.maintenance {
 		oldBody := targetSt.expectedBody()
-		wasLiveBG := targetSt.isLive()
-		var bgGateTok uint64
-		if wasLiveBG {
-			prober.SetStrictHTTPBodies(target, oldBody)
-			bgGateTok = prober.BeginBlueGreenDeploy(target)
-		} else {
-			prober.SetStrictHTTP(target, false)
+		candBody := ver2 + ":" + targetSt.pendingSecretHash
+		if err := checkTraefikBody(ctx, target+".sublet.test", oldBody); err == nil {
+			prober.SetStrictHTTPBodies(target, oldBody, candBody)
 		}
-		env.logAction("op: phase4 boot-delay-timeout deploy %s (BOOT_DELAY=8s > 3s)", target)
-		deploySpan := env.events.Begin(soakEvent{
-			Actor: "client", Op: "deploy", App: target, Batch: batch,
-			Strategy: "blue-green", Version: ver, Detail: "fault=boot_delay_timeout",
-		})
-		_, stderr, err := env.runAs(ctx, "sublet-runtime", raw,
-			env.subletBin, "_server", "deploy", "--app", target, "--local", "--image", env.fixtures.imageV2, "--git-sha", ver)
-		finishBlueGreenDeployGate(ctx, env, prober, deploySpan, target, ver, err, bgGateTok)
-		if err == nil {
-			env.recordFailure(batch, "fault_boot_timeout_succeeded", "slow-boot timeout deploy on %s unexpectedly succeeded", target)
-		} else {
-			lower := strings.ToLower(stderr)
-			if !strings.Contains(lower, "timed out") && !strings.Contains(lower, "timeout") {
-				env.recordFailure(batch, "fault_boot_timeout_diag", "slow-boot timeout deploy on %s missing timeout diagnostic: %s", target, stderr)
-			}
-		}
-		if wasLiveBG {
-			if err := checkTraefikBody(ctx, target+".sublet.test", oldBody); err != nil {
-				env.recordFailure(batch, "fault_boot_timeout_clobbered", "boot-delay-timeout deploy on %s clobbered live slot: %v", target, err)
-			}
-		}
-		env.checkAppConsistency(ctx, batch, target)
-
-	case "exit-on-boot":
-		target, targetSt := pickLiveTarget(app, st, states)
-		env.metrics.FaultExitOnBoot.Add(1)
-		ver := fmt.Sprintf("p4exit%d", seq)
-		withVol := target == "soak-a"
-		raw := renderManifest(manifestOpts{
-			App:           target,
-			Version:       ver,
-			Strategy:      "blue-green",
-			WithVolume:    withVol,
-			DeployTimeout: "25s",
-			ExitOnBoot:    true,
-		})
-		oldBody := targetSt.expectedBody()
-		wasLiveBG := targetSt.isLive()
-		var bgGateTok uint64
-		if wasLiveBG {
-			prober.SetStrictHTTPBodies(target, oldBody)
-			bgGateTok = prober.BeginBlueGreenDeploy(target)
-		} else {
-			prober.SetStrictHTTP(target, false)
-		}
-		attemptedSlot := state.SlotBlue
-		if meta, pres, mErr := env.readMeta(ctx, target); mErr == nil && pres == PresencePresent && meta.ActiveSlot.Valid() {
-			attemptedSlot = meta.ActiveSlot.Other()
-		}
-		candidateSvc := quadlet.WebServiceName(target, attemptedSlot)
-		env.logAction("op: phase4 exit-on-boot deploy %s (expect fail-fast via NRestarts ceiling, candidate=%s)", target, candidateSvc)
-		deploySpan := env.events.Begin(soakEvent{
-			Actor: "client", Op: "deploy", App: target, Batch: batch,
-			Strategy: "blue-green", Version: ver, Detail: "fault=exit_on_boot",
-		})
-		t0 := time.Now().UTC()
-		_, stderr, err := env.runAs(ctx, "sublet-runtime", raw,
-			env.subletBin, "_server", "deploy", "--app", target, "--local", "--image", env.fixtures.imageV2, "--git-sha", ver)
-		t1 := time.Now().UTC()
-		elapsed := t1.Sub(t0)
-		finishBlueGreenDeployGate(ctx, env, prober, deploySpan, target, ver, err, bgGateTok)
-		if err == nil {
-			env.recordFailure(batch, "fault_exit_boot_succeeded", "EXIT_ON_BOOT=1 deploy on %s unexpectedly succeeded", target)
-		} else {
-			if elapsed >= 18*time.Second {
-				artifacts := map[string][]byte{
-					"candidate-unit-journal.txt": captureCandidateUnitJournal(ctx, env, candidateSvc, attemptedSlot, t0, t1),
-				}
-				env.recordFailureWithArtifacts(batch, "fault_exit_boot_slow", artifacts,
-					"EXIT_ON_BOOT=1 deploy on %s took %s (expected fail-fast well under 25s deploy_timeout): %s",
-					target, elapsed.Round(time.Millisecond), stderr)
-			}
-			lower := strings.ToLower(stderr)
-			if !strings.Contains(lower, "crash-looping") &&
-				!strings.Contains(lower, "exit=42") &&
-				!strings.Contains(lower, "start-limit-hit") &&
-				!strings.Contains(lower, "candidate unit failed") {
-				env.recordFailure(batch, "fault_exit_boot_diag", "EXIT_ON_BOOT=1 deploy on %s missing crash-loop/exit diagnostic: %s", target, stderr)
-			}
-		}
-		if wasLiveBG {
-			if err := checkTraefikBody(ctx, target+".sublet.test", oldBody); err != nil {
-				env.recordFailure(batch, "fault_exit_boot_clobbered", "EXIT_ON_BOOT=1 deploy on %s clobbered live slot: %v", target, err)
-			}
-		}
-		env.checkAppConsistency(ctx, batch, target)
-
-	case "oom-kill":
-		target, targetSt := pickLiveTarget(app, st, states)
-		env.metrics.FaultOOMKill.Add(1)
-		ver := fmt.Sprintf("p4oom%d", seq)
-		withVol := target == "soak-a"
-		raw := renderManifest(manifestOpts{
-			App:             target,
-			Version:         ver,
-			Strategy:        "blue-green",
-			WithVolume:      withVol,
-			DeployTimeout:   "25s",
-			ResourcesMemory: "64M",
-			AllocMB:         96,
-		})
-		oldBody := targetSt.expectedBody()
-		wasLiveBG := targetSt.isLive()
-		var bgGateTok uint64
-		if wasLiveBG {
-			prober.SetStrictHTTPBodies(target, oldBody)
-			bgGateTok = prober.BeginBlueGreenDeploy(target)
-		} else {
-			prober.SetStrictHTTP(target, false)
-		}
-		env.logAction("op: phase4 oom-kill deploy %s (ALLOC_MB=96 > MemoryMax=64M)", target)
-		deploySpan := env.events.Begin(soakEvent{
-			Actor: "client", Op: "deploy", App: target, Batch: batch,
-			Strategy: "blue-green", Version: ver, Detail: "fault=oom_kill",
-		})
-		t0 := time.Now()
-		_, stderr, err := env.runAs(ctx, "sublet-runtime", raw,
-			env.subletBin, "_server", "deploy", "--app", target, "--local", "--image", env.fixtures.imageV2, "--git-sha", ver)
-		elapsed := time.Since(t0)
-		finishBlueGreenDeployGate(ctx, env, prober, deploySpan, target, ver, err, bgGateTok)
-		if err == nil {
-			env.recordFailure(batch, "fault_oom_succeeded", "ALLOC_MB=96 with MemoryMax=64M deploy on %s unexpectedly succeeded", target)
-		} else {
-			if elapsed >= 18*time.Second {
-				env.recordFailure(batch, "fault_oom_slow", "OOM deploy on %s took %s (expected fail-fast well under 25s deploy_timeout): %s",
-					target, elapsed.Round(time.Millisecond), stderr)
-			}
-			if !strings.Contains(strings.ToLower(stderr), "oom-kill") {
-				env.recordFailure(batch, "fault_oom_diag", "OOM deploy on %s did not report Result=oom-kill: %s", target, stderr)
-			}
-		}
-		if wasLiveBG {
-			if err := checkTraefikBody(ctx, target+".sublet.test", oldBody); err != nil {
-				env.recordFailure(batch, "fault_oom_clobbered", "OOM deploy on %s clobbered live slot: %v", target, err)
-			}
-		}
-		env.checkAppConsistency(ctx, batch, target)
-
-	case "crash-revive":
-		target, targetSt := pickLiveTarget(app, st, states)
-		if targetSt == nil || !targetSt.isLive() {
-			return
-		}
-		env.metrics.FaultCrashRevive.Add(1)
+	}
+	t0 := time.Now()
+	if _, stderr, err := env.runAs(ctx, "sublet-runtime", raw2,
+		env.subletBin, "_server", "deploy", "--app", target, "--local", "--image", env.fixtures.imageV2, "--git-sha", ver2); err != nil {
+		env.recordFailure(batch, "fault_ignore_sigterm_swap", "replacement deploy over IGNORE_SIGTERM=1 on %s failed: %v (%s)", target, err, stderr)
+		prober.SetStrictHTTP(target, false)
+		return
+	}
+	if elapsed := time.Since(t0); elapsed < 4*time.Second {
+		env.recordFailure(batch, "fault_ignore_sigterm_fast", "replacement deploy over IGNORE_SIGTERM=1 on %s finished in %s (expected >=4s drain_timeout wait)", target, elapsed.Round(time.Millisecond))
+	}
+	targetSt.recordDeployOK(ver2, "blue-green", false, false, false, false)
+	if !targetSt.maintenance {
 		wantBody := targetSt.expectedBody()
-		host := target + ".sublet.test"
-		prober.SetStrictHTTP(target, false)
-		env.logAction("op: phase4 on-demand GET /crash on %s -> verify Restart=always + diagnose", target)
-
-		_, preRestarts, preErr := queryDiagnoseWebRestarts(ctx, env, target)
-		if preErr != nil {
-			env.recordFailure(batch, "fault_crash_diagnose_pre", "pre-crash diagnose failed for %s: %v", target, preErr)
-			return
-		}
-
-		client := traefikHTTPClient(host)
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/crash", nil)
-		resp, err := client.Do(req)
-		if err != nil {
-			env.recordFailure(batch, "fault_crash_req_err", "GET https://%s/crash failed: %v", host, err)
-			return
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusAccepted {
-			env.recordFailure(batch, "fault_crash_status", "GET https://%s/crash returned HTTP %d, want 202", host, resp.StatusCode)
-			return
-		}
-
-		// Poll diagnose until systemd Restart=always has actually restarted the unit
-		// (NRestarts > preRestarts) and the app is healthy again, avoiding any race
-		// where Traefik responds from the pre-exit process before os.Exit(13) runs.
-		diagDeadline := time.Now().Add(12 * time.Second)
-		var lastRep diagnose.Report
-		var lastRestarts int
-		var lastDiagErr error
-		revived := false
-		for time.Now().Before(diagDeadline) && ctx.Err() == nil {
-			time.Sleep(250 * time.Millisecond)
-			rep, restarts, dErr := queryDiagnoseWebRestarts(ctx, env, target)
-			lastRep, lastRestarts, lastDiagErr = rep, restarts, dErr
-			if dErr == nil && rep.OK && restarts > preRestarts {
-				revived = true
-				break
-			}
-		}
-		if !revived {
-			if lastDiagErr != nil {
-				env.recordFailure(batch, "fault_crash_diagnose_err", "post-crash diagnose failed for %s: %v", target, lastDiagErr)
-			} else {
-				env.recordFailure(batch, "fault_crash_diagnose_restarts",
-					"sublet diagnose %s after GET /crash reported ok=%v web_restarts=%d (want ok=true, >%d)",
-					target, lastRep.OK, lastRestarts, preRestarts)
-			}
-			return
-		}
-		if err := waitTraefikBody(ctx, host, wantBody, 5*time.Second); err != nil {
-			env.recordFailure(batch, "fault_crash_revive_err", "app %s did not serve expected body after crash revival: %v", target, err)
-			return
-		}
-		prober.SetStrictHTTPBodies(target, wantBody)
-
-	case "ignore-sigterm":
-		// Confined to soak-b at most once per batch so 5s drain_timeout SIGKILL fallback
-		// never exhausts cleanupApps's 45s budget.
-		*batchIgnoreSIGTERM = true
-		env.metrics.FaultIgnoreSIGTERM.Add(1)
-		target := "soak-b"
-		targetSt := states[target]
-		if targetSt == nil {
-			return
-		}
-		prober.SetStrictHTTP(target, false)
-		ver1 := fmt.Sprintf("p4ign%d", seq)
-		raw1 := renderManifest(manifestOpts{
-			App:           target,
-			Version:       ver1,
-			Strategy:      "blue-green",
-			IgnoreSIGTERM: true,
-		})
-		env.logAction("op: phase4 ignore-sigterm deploy+replace on %s (exercises 5s drain_timeout SIGKILL)", target)
-		if _, stderr, err := env.runAs(ctx, "sublet-runtime", raw1,
-			env.subletBin, "_server", "deploy", "--app", target, "--local", "--image", env.fixtures.imageV1, "--git-sha", ver1); err != nil {
-			env.recordFailure(batch, "fault_ignore_sigterm_init", "IGNORE_SIGTERM=1 deploy on %s failed: %v (%s)", target, err, stderr)
-			return
-		}
-		targetSt.recordDeployOK(ver1, "blue-green", false, false, false, false)
-
-		// Immediately swap in a normal container so systemd must SIGKILL the IGNORE_SIGTERM=1 old slot after drain_timeout=5s.
-		ver2 := fmt.Sprintf("p4ignok%d", seq)
-		raw2 := renderManifest(manifestOpts{
-			App:      target,
-			Version:  ver2,
-			Strategy: "blue-green",
-		})
-		if !targetSt.maintenance {
-			oldBody := targetSt.expectedBody()
-			candBody := ver2 + ":" + targetSt.pendingSecretHash
-			if err := checkTraefikBody(ctx, target+".sublet.test", oldBody); err == nil {
-				prober.SetStrictHTTPBodies(target, oldBody, candBody)
-			}
-		}
-		t0 := time.Now()
-		if _, stderr, err := env.runAs(ctx, "sublet-runtime", raw2,
-			env.subletBin, "_server", "deploy", "--app", target, "--local", "--image", env.fixtures.imageV2, "--git-sha", ver2); err != nil {
-			env.recordFailure(batch, "fault_ignore_sigterm_swap", "replacement deploy over IGNORE_SIGTERM=1 on %s failed: %v (%s)", target, err, stderr)
+		if err := checkTraefikBody(ctx, target+".sublet.test", wantBody); err != nil {
+			env.recordFailure(batch, "fault_ignore_sigterm_body", "post-IGNORE_SIGTERM replacement immediate Traefik check for %s failed: %v", target, err)
 			prober.SetStrictHTTP(target, false)
-			return
+		} else {
+			prober.SetStrictHTTPBodies(target, wantBody)
 		}
-		if elapsed := time.Since(t0); elapsed < 4*time.Second {
-			env.recordFailure(batch, "fault_ignore_sigterm_fast", "replacement deploy over IGNORE_SIGTERM=1 on %s finished in %s (expected >=4s drain_timeout wait)", target, elapsed.Round(time.Millisecond))
-		}
-		targetSt.recordDeployOK(ver2, "blue-green", false, false, false, false)
-		if !targetSt.maintenance {
-			wantBody := targetSt.expectedBody()
-			if err := checkTraefikBody(ctx, target+".sublet.test", wantBody); err != nil {
-				env.recordFailure(batch, "fault_ignore_sigterm_body", "post-IGNORE_SIGTERM replacement immediate Traefik check for %s failed: %v", target, err)
-				prober.SetStrictHTTP(target, false)
-			} else {
-				prober.SetStrictHTTPBodies(target, wantBody)
-			}
-		}
-		env.checkAppConsistency(ctx, batch, target)
 	}
+	env.checkAppConsistency(ctx, batch, target)
 }
 
 func captureCandidateUnitJournal(ctx context.Context, env *soakEnv, unit string, attemptedSlot state.Slot, t0, t1 time.Time) []byte {

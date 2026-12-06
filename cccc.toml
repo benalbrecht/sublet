@@ -18,5 +18,4 @@ exclude = [
   "test/isolation/**",
   "test/client/**",
   "test/packaging/**",
-  "test/soak/*.go",
 ]

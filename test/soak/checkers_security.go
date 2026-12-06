@@ -50,55 +50,13 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 		return
 	}
 
-	// Positive control: host reaches appA's published 127.0.0.1:<port>/healthz
-	// (short 3-attempt retry absorbs single-packet transient TCP resets while logging if a retry occurred).
 	healthClient := &http.Client{Timeout: 3 * time.Second}
-	healthURL := fmt.Sprintf("http://127.0.0.1:%d/healthz", meta.ActivePort())
-	var posErr error
-	var posStatus int
-	for attempt := 1; attempt <= 3; attempt++ {
-		resp, err := healthClient.Get(healthURL)
-		if err == nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			posStatus = resp.StatusCode
-			if resp.StatusCode == http.StatusOK {
-				posErr = nil
-				if attempt > 1 {
-					e.logAction("note: isolation_pos_ctrl for %s succeeded on attempt %d", appA, attempt)
-				}
-				break
-			}
-			posErr = fmt.Errorf("HTTP %d", resp.StatusCode)
-		} else {
-			posErr = err
-		}
-		if attempt < 3 {
-			time.Sleep(250 * time.Millisecond)
-		}
-	}
-	if posErr != nil {
-		if posStatus != 0 && posStatus != http.StatusOK {
-			e.recordFailure(batch, "isolation_pos_ctrl", "host healthcheck for %s returned %d", appA, posStatus)
-		} else {
-			e.recordFailure(batch, "isolation_pos_ctrl", "host failed to reach %s on 127.0.0.1:%d/healthz: %v", appA, meta.ActivePort(), posErr)
-		}
+	if !e.checkIsolationPositiveControl(batch, appA, meta.ActivePort(), healthClient) {
 		return
 	}
 
 	// 1. Live container hardening check: NoNewPrivs=1 and CapEff=0 inside the deployed web container.
-	capsReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/caps", meta.ActivePort()), nil)
-	capsResp, capsErr := healthClient.Do(capsReq)
-	if capsErr != nil {
-		e.recordFailure(batch, "hardening_caps_err", "failed to fetch /caps on %s: %v", appA, capsErr)
-	} else {
-		capsBody, _ := io.ReadAll(capsResp.Body)
-		_ = capsResp.Body.Close()
-		capsStr := strings.TrimSpace(string(capsBody))
-		if capsResp.StatusCode != http.StatusOK || !strings.Contains(capsStr, "NoNewPrivs=1") || !strings.Contains(capsStr, "CapEff=0000000000000000") {
-			e.recordFailure(batch, "hardening_caps", "live container %s failed NoNewPrivs/CapEff check: status=%d body=%q", appA, capsResp.StatusCode, capsStr)
-		}
-	}
+	e.checkContainerHardeningCaps(ctx, batch, appA, meta.ActivePort(), healthClient)
 
 	// Pick a genuinely unallocated UID slice within [1, state.MaxAppID] (disjoint from
 	// appA and every app currently listed in /var/lib/sublet/egress/uidmap.json) so the
@@ -115,13 +73,71 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 		e.recordFailure(batch, "isolation_volume", "cross-app volume read was not denied (err=%v): %s %s", err, volOut, volErr)
 	}
 
-	// 3 & 4. Blocked network targets (loopback SSRF, Traefik API, host gw, RFC1918 LAN, IPv6 ULA & link-local)
-	// plus positive UDP/TCP port-53 DNS control — all executed inside a single `probe-net` container.
+	// 3 & 4. Blocked network targets + positive UDP/TCP port-53 DNS control.
+	e.checkBlockedNetAndDNS(ctx, batch, meta.ActivePort(), otherOffset, img)
+
+	// 5. Egress UDS SO_PEERCRED check.
+	e.checkEgressUDSSOPeercred(ctx, batch, otherOffset, img)
+
+	// 6. O11y UDS SO_PEERCRED check.
+	e.checkO11yUDSSOPeercred(ctx, batch, otherOffset, img)
+}
+
+func (e *soakEnv) checkIsolationPositiveControl(batch int, appA string, activePort int, healthClient *http.Client) bool {
+	// Positive control: host reaches appA's published 127.0.0.1:<port>/healthz
+	// (short 3-attempt retry absorbs single-packet transient TCP resets while logging if a retry occurred).
+	healthURL := fmt.Sprintf("http://127.0.0.1:%d/healthz", activePort)
+	var posErr error
+	var posStatus int
+	for attempt := 1; attempt <= 3; attempt++ {
+		resp, err := healthClient.Get(healthURL)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			posStatus = resp.StatusCode
+			if resp.StatusCode == http.StatusOK {
+				if attempt > 1 {
+					e.logAction("note: isolation_pos_ctrl for %s succeeded on attempt %d", appA, attempt)
+				}
+				return true
+			}
+			posErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+		} else {
+			posErr = err
+		}
+		if attempt < 3 {
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+	if posStatus != 0 && posStatus != http.StatusOK {
+		e.recordFailure(batch, "isolation_pos_ctrl", "host healthcheck for %s returned %d", appA, posStatus)
+	} else {
+		e.recordFailure(batch, "isolation_pos_ctrl", "host failed to reach %s on 127.0.0.1:%d/healthz: %v", appA, activePort, posErr)
+	}
+	return false
+}
+
+func (e *soakEnv) checkContainerHardeningCaps(ctx context.Context, batch int, appA string, activePort int, healthClient *http.Client) {
+	capsReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/caps", activePort), nil)
+	capsResp, capsErr := healthClient.Do(capsReq)
+	if capsErr != nil {
+		e.recordFailure(batch, "hardening_caps_err", "failed to fetch /caps on %s: %v", appA, capsErr)
+		return
+	}
+	capsBody, _ := io.ReadAll(capsResp.Body)
+	_ = capsResp.Body.Close()
+	capsStr := strings.TrimSpace(string(capsBody))
+	if capsResp.StatusCode != http.StatusOK || !strings.Contains(capsStr, "NoNewPrivs=1") || !strings.Contains(capsStr, "CapEff=0000000000000000") {
+		e.recordFailure(batch, "hardening_caps", "live container %s failed NoNewPrivs/CapEff check: status=%d body=%q", appA, capsResp.StatusCode, capsStr)
+	}
+}
+
+func (e *soakEnv) checkBlockedNetAndDNS(ctx context.Context, batch, activePort, otherOffset int, img string) {
 	targets := []struct {
 		name string
 		addr string
 	}{
-		{"loopback_ssrf", fmt.Sprintf("127.0.0.1:%d", meta.ActivePort())},
+		{"loopback_ssrf", fmt.Sprintf("127.0.0.1:%d", activePort)},
 		{"traefik_api", "127.0.0.1:18000"},
 		{"host_gw", "169.254.1.2:22"},
 		{"rfc1918_lan", "192.168.0.1:80"},
@@ -164,70 +180,81 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 	if err != nil && !recordedProbeFail {
 		e.recordFailure(batch, "isolation_probe_net", "probe-net exited non-zero (%v): out=%q stderr=%q", err, probeOut, probeErr)
 	}
+}
 
-	// 5. Egress UDS SO_PEERCRED check: when sublet-egress.service is active, check /etc/sublet/egress.toml
-	// to determine whether TLS SNI routing is configured. If any TLS service is configured,
+func (e *soakEnv) checkEgressUDSSOPeercred(ctx context.Context, batch, otherOffset int, img string) {
+	// When sublet-egress.service is active, check /etc/sublet/egress.toml to determine
+	// whether TLS SNI routing is configured. If any TLS service is configured,
 	// /run/sublet-egress/sni/sni.sock MUST exist and reject unauthorized UID slices via kernel SO_PEERCRED;
 	// if 0 TLS services are configured, no stale sni.sock may linger.
 	egState, _, egErr := e.runAs(ctx, "root", "", "systemctl", "is-active", "sublet-egress.service")
-	if egErr == nil && strings.TrimSpace(egState) == "active" {
-		needSNISock := false
-		cfgOK := false
-		if cfgRaw, cfgErrOut, cfgErr := e.runAs(ctx, "root", "", "cat", egress.DefaultConfigPath); cfgErr != nil {
-			e.recordFailure(batch, "isolation_egress_config",
-				"failed reading %s while sublet-egress.service is active: err=%v stderr=%s", egress.DefaultConfigPath, cfgErr, cfgErrOut)
-		} else if cfg, parseErr := egress.ParseConfig([]byte(cfgRaw)); parseErr != nil {
-			e.recordFailure(batch, "isolation_egress_config",
-				"failed parsing %s while sublet-egress.service is active: %v", egress.DefaultConfigPath, parseErr)
-		} else {
-			cfgOK = true
-			for svc := range maps.Values(cfg.Services) {
-				if len(svc.SNI) > 0 {
-					needSNISock = true
-					break
-				}
-			}
+	if egErr != nil || strings.TrimSpace(egState) != "active" {
+		if _, _, catErr := e.runAs(ctx, "root", "", "systemctl", "cat", "sublet-egress.service"); catErr == nil {
+			e.recordFailure(batch, "isolation_egress_inactive",
+				"sublet-egress.service is installed but not active (state=%q err=%v)", strings.TrimSpace(egState), egErr)
 		}
-
-		if cfgOK {
-			sockOut, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-egress/sni/sni.sock && echo yes || true`)
-			hasSNISock := strings.TrimSpace(sockOut) == "yes"
-			switch {
-			case needSNISock && !hasSNISock:
-				e.recordFailure(batch, "isolation_egress_missing_sock",
-					"sublet-egress.service is active with TLS SNI services configured, but /run/sublet-egress/sni/sni.sock is missing")
-			case !needSNISock && hasSNISock:
-				e.recordFailure(batch, "isolation_egress_stale_sock",
-					"sublet-egress.service has 0 TLS SNI services configured, but stale /run/sublet-egress/sni/sni.sock exists")
-			case needSNISock && hasSNISock:
-				udsOut, udsErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
-					`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /run/sublet-egress/sni:/sni:rw %s uds-dial /sni/sni.sock`,
-					otherOffset, otherOffset, img,
-				))
-				if err == nil || !strings.Contains(udsOut+udsErr, "UDS_DENIED:") {
-					e.recordFailure(batch, "isolation_egress_sopeercred",
-						"unauthorized UID slice was not denied on /run/sublet-egress/sni/sni.sock (err=%v): %s %s", err, udsOut, udsErr)
-				}
-			}
-		}
-	} else if _, _, catErr := e.runAs(ctx, "root", "", "systemctl", "cat", "sublet-egress.service"); catErr == nil {
-		e.recordFailure(batch, "isolation_egress_inactive",
-			"sublet-egress.service is installed but not active (state=%q err=%v)", strings.TrimSpace(egState), egErr)
+		return
 	}
 
-	// 6. O11y UDS SO_PEERCRED check: when sublet-stats.service is active and /run/sublet-o11y/otlp.sock
-	// exists, an unauthorized UID slice must be denied by kernel SO_PEERCRED.
-	if stOut, _, stErr := e.runAs(ctx, "root", "", "systemctl", "is-active", "sublet-stats.service"); stErr == nil && strings.TrimSpace(stOut) == "active" {
-		if sockOut, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-o11y/otlp.sock && echo yes || true`); strings.TrimSpace(sockOut) == "yes" {
-			udsOut, udsErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
-				`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /run/sublet-o11y:/o11y:rw %s uds-dial /o11y/otlp.sock`,
-				otherOffset, otherOffset, img,
-			))
-			if err == nil || !strings.Contains(udsOut+udsErr, "UDS_DENIED:") {
-				e.recordFailure(batch, "isolation_o11y_sopeercred",
-					"unauthorized UID slice was not denied on /run/sublet-o11y/otlp.sock (err=%v): %s %s", err, udsOut, udsErr)
-			}
+	cfgRaw, cfgErrOut, cfgErr := e.runAs(ctx, "root", "", "cat", egress.DefaultConfigPath)
+	if cfgErr != nil {
+		e.recordFailure(batch, "isolation_egress_config",
+			"failed reading %s while sublet-egress.service is active: err=%v stderr=%s", egress.DefaultConfigPath, cfgErr, cfgErrOut)
+		return
+	}
+	cfg, parseErr := egress.ParseConfig([]byte(cfgRaw))
+	if parseErr != nil {
+		e.recordFailure(batch, "isolation_egress_config",
+			"failed parsing %s while sublet-egress.service is active: %v", egress.DefaultConfigPath, parseErr)
+		return
+	}
+	needSNISock := false
+	for svc := range maps.Values(cfg.Services) {
+		if len(svc.SNI) > 0 {
+			needSNISock = true
+			break
 		}
+	}
+
+	sockOut, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-egress/sni/sni.sock && echo yes || true`)
+	hasSNISock := strings.TrimSpace(sockOut) == "yes"
+	switch {
+	case needSNISock && !hasSNISock:
+		e.recordFailure(batch, "isolation_egress_missing_sock",
+			"sublet-egress.service is active with TLS SNI services configured, but /run/sublet-egress/sni/sni.sock is missing")
+	case !needSNISock && hasSNISock:
+		e.recordFailure(batch, "isolation_egress_stale_sock",
+			"sublet-egress.service has 0 TLS SNI services configured, but stale /run/sublet-egress/sni/sni.sock exists")
+	case needSNISock && hasSNISock:
+		udsOut, udsErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /run/sublet-egress/sni:/sni:rw %s uds-dial /sni/sni.sock`,
+			otherOffset, otherOffset, img,
+		))
+		if err == nil || !strings.Contains(udsOut+udsErr, "UDS_DENIED:") {
+			e.recordFailure(batch, "isolation_egress_sopeercred",
+				"unauthorized UID slice was not denied on /run/sublet-egress/sni/sni.sock (err=%v): %s %s", err, udsOut, udsErr)
+		}
+	}
+}
+
+func (e *soakEnv) checkO11yUDSSOPeercred(ctx context.Context, batch, otherOffset int, img string) {
+	// When sublet-stats.service is active and /run/sublet-o11y/otlp.sock exists,
+	// an unauthorized UID slice must be denied by kernel SO_PEERCRED.
+	stOut, _, stErr := e.runAs(ctx, "root", "", "systemctl", "is-active", "sublet-stats.service")
+	if stErr != nil || strings.TrimSpace(stOut) != "active" {
+		return
+	}
+	sockOut, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-o11y/otlp.sock && echo yes || true`)
+	if strings.TrimSpace(sockOut) != "yes" {
+		return
+	}
+	udsOut, udsErr, err := e.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman run --rm --uidmap 0:%d:65536 --gidmap 0:%d:65536 --network=pasta:--no-map-gw -v /run/sublet-o11y:/o11y:rw %s uds-dial /o11y/otlp.sock`,
+		otherOffset, otherOffset, img,
+	))
+	if err == nil || !strings.Contains(udsOut+udsErr, "UDS_DENIED:") {
+		e.recordFailure(batch, "isolation_o11y_sopeercred",
+			"unauthorized UID slice was not denied on /run/sublet-o11y/otlp.sock (err=%v): %s %s", err, udsOut, udsErr)
 	}
 }
 

@@ -74,135 +74,157 @@ func (e *soakEnv) checkCrossAppInvariants(ctx context.Context, batch int, apps [
 		case PresencePresent:
 		}
 
-		if meta.UIDOffset > 0 {
-			if prev, dup := uidOwner[meta.UIDOffset]; dup {
-				e.recordFailure(batch, "cross_app_uid_collision",
-					"apps %s and %s share uid_offset %d", prev, app, meta.UIDOffset)
-			} else {
-				uidOwner[meta.UIDOffset] = app
-			}
-			if meta.Status != state.StatusPurging {
-				activeUIDs[app] = meta.UIDOffset
-			}
-		}
-
-		if meta.PortA > 0 || meta.PortB > 0 {
-			if meta.PortA == meta.PortB {
-				e.recordFailure(batch, "cross_app_port_collision",
-					"app %s has identical port_a and port_b (%d)", app, meta.PortA)
-			}
-			for _, port := range []int{meta.PortA, meta.PortB} {
-				if port < state.MinAppPort || port > state.MaxAppPort {
-					e.recordFailure(batch, "cross_app_port_range",
-						"app %s port %d outside [%d..%d]", app, port, state.MinAppPort, state.MaxAppPort)
-					continue
-				}
-				if prev, dup := portOwner[port]; dup {
-					e.recordFailure(batch, "cross_app_port_collision",
-						"apps %s and %s share loopback port %d", prev, app, port)
-				} else {
-					portOwner[port] = app
-				}
-			}
-		}
-
-		if meta.ActiveReleaseID != "" {
-			m, err := e.readReleaseManifest(ctx, app, meta.ActiveReleaseID)
-			if err != nil {
-				e.recordFailure(batch, "cross_app_manifest_read",
-					"failed to read active release %s manifest for %s: %v", meta.ActiveReleaseID, app, err)
-			} else {
-				for _, d := range m.Domains {
-					norm := strings.ToLower(strings.TrimSpace(d))
-					if prev, dup := domainOwner[norm]; dup {
-						e.recordFailure(batch, "cross_app_domain_collision",
-							"apps %s and %s both claim domain %q", prev, app, norm)
-					} else {
-						domainOwner[norm] = app
-					}
-				}
-			}
-		}
-
+		e.checkAppAllocDisjoint(ctx, batch, app, meta, uidOwner, portOwner, domainOwner, activeUIDs)
 		if meta.ActiveSlot == "" || (meta.Status != state.StatusRunning && meta.Status != state.StatusMaintenance) {
 			continue
 		}
+		e.checkAppRouteMatchesBackend(ctx, batch, app, meta, directClient)
+	}
 
-		routeRaw, _, routeErr := e.runAs(ctx, "sublet-runtime", "", "cat", filepath.Join("/var/lib/sublet/traefik/apps.d", app+".yml"))
-		if routeErr != nil || strings.TrimSpace(routeRaw) == "" {
-			e.recordFailure(batch, "cross_app_missing_route",
-				"active app %s (status=%q slot=%s) is missing Traefik route", app, meta.Status, meta.ActiveSlot)
-			continue
-		}
-		if meta.Maintenance {
-			continue
-		}
+	e.checkUIDMapParity(ctx, batch, activeUIDs, purgedApps)
+}
 
-		wantURL := fmt.Sprintf("http://127.0.0.1:%d", meta.ActivePort())
-		if !strings.Contains(routeRaw, wantURL) {
-			e.recordFailure(batch, "cross_app_route_port",
-				"app %s Traefik route does not point to active port URL %s", app, wantURL)
-			continue
+func (e *soakEnv) checkAppAllocDisjoint(
+	ctx context.Context,
+	batch int,
+	app string,
+	meta state.Meta,
+	uidOwner map[int]string,
+	portOwner map[int]string,
+	domainOwner map[string]string,
+	activeUIDs map[string]int,
+) {
+	if meta.UIDOffset > 0 {
+		if prev, dup := uidOwner[meta.UIDOffset]; dup {
+			e.recordFailure(batch, "cross_app_uid_collision",
+				"apps %s and %s share uid_offset %d", prev, app, meta.UIDOffset)
+		} else {
+			uidOwner[meta.UIDOffset] = app
 		}
-
-		// Verify live Traefik response body matches the app's own direct loopback backend.
-		directReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, wantURL+"/", nil)
-		directResp, dErr := directClient.Do(directReq)
-		if dErr != nil {
-			e.recordFailure(batch, "cross_app_direct_err", "direct GET %s/ for %s failed: %v", wantURL, app, dErr)
-			continue
-		}
-		directBodyBytes, _ := io.ReadAll(io.LimitReader(directResp.Body, 4096))
-		_ = directResp.Body.Close()
-		directBody := strings.TrimSpace(string(directBodyBytes))
-		if directResp.StatusCode != http.StatusOK || directBody == "" {
-			e.recordFailure(batch, "cross_app_direct_status",
-				"direct GET %s/ for %s returned status=%d body=%q", wantURL, app, directResp.StatusCode, directBody)
-			continue
-		}
-
-		host := app + ".sublet.test"
-		traefikClient := traefikHTTPClient(host)
-		tReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/", nil)
-		tResp, tErr := traefikClient.Do(tReq)
-		if tErr != nil {
-			e.recordFailure(batch, "cross_app_traefik_err", "Traefik GET https://%s/ failed: %v", host, tErr)
-			continue
-		}
-		tBodyBytes, _ := io.ReadAll(io.LimitReader(tResp.Body, 4096))
-		_ = tResp.Body.Close()
-		tBody := strings.TrimSpace(string(tBodyBytes))
-		e.metrics.BodyAssertions.Add(1)
-		if tResp.StatusCode != http.StatusOK || tBody != directBody {
-			e.recordFailure(batch, "cross_app_route_body_mismatch",
-				"Traefik route for %s served status=%d body=%q, want status=200 body=%q (direct %s)",
-				app, tResp.StatusCode, tBody, directBody, wantURL)
+		if meta.Status != state.StatusPurging {
+			activeUIDs[app] = meta.UIDOffset
 		}
 	}
 
-	if existsOut, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -f /var/lib/sublet/egress/uidmap.json && echo yes || true`); strings.TrimSpace(existsOut) == "yes" {
-		raw, stderr, err := e.runAs(ctx, "root", "", "cat", "/var/lib/sublet/egress/uidmap.json")
-		if err != nil {
-			e.recordFailure(batch, "cross_app_uidmap_read", "failed to read /var/lib/sublet/egress/uidmap.json: %v (%s)", err, stderr)
-			return
+	if meta.PortA > 0 || meta.PortB > 0 {
+		if meta.PortA == meta.PortB {
+			e.recordFailure(batch, "cross_app_port_collision",
+				"app %s has identical port_a and port_b (%d)", app, meta.PortA)
 		}
-		var um state.UIDMapFile
-		if uErr := json.Unmarshal([]byte(raw), &um); uErr != nil {
-			e.recordFailure(batch, "cross_app_uidmap_invalid", "invalid JSON in /var/lib/sublet/egress/uidmap.json: %v", uErr)
-			return
-		}
-		for app, wantOff := range activeUIDs {
-			gotOff, ok := um.Apps[app]
-			if !ok || gotOff != wantOff {
-				e.recordFailure(batch, "cross_app_uidmap_mismatch",
-					"uidmap.json for active app %s has present=%v uid_offset=%d, want %d", app, ok, gotOff, wantOff)
+		for _, port := range []int{meta.PortA, meta.PortB} {
+			if port < state.MinAppPort || port > state.MaxAppPort {
+				e.recordFailure(batch, "cross_app_port_range",
+					"app %s port %d outside [%d..%d]", app, port, state.MinAppPort, state.MaxAppPort)
+				continue
+			}
+			if prev, dup := portOwner[port]; dup {
+				e.recordFailure(batch, "cross_app_port_collision",
+					"apps %s and %s share loopback port %d", prev, app, port)
+			} else {
+				portOwner[port] = app
 			}
 		}
-		for _, app := range purgedApps {
-			if off, stillPresent := um.Apps[app]; stillPresent {
-				e.recordFailure(batch, "cross_app_uidmap_stale",
-					"purged app %s still present in uidmap.json (uid_offset=%d)", app, off)
-			}
+	}
+
+	if meta.ActiveReleaseID == "" {
+		return
+	}
+	m, err := e.readReleaseManifest(ctx, app, meta.ActiveReleaseID)
+	if err != nil {
+		e.recordFailure(batch, "cross_app_manifest_read",
+			"failed to read active release %s manifest for %s: %v", meta.ActiveReleaseID, app, err)
+		return
+	}
+	for _, d := range m.Domains {
+		norm := strings.ToLower(strings.TrimSpace(d))
+		if prev, dup := domainOwner[norm]; dup {
+			e.recordFailure(batch, "cross_app_domain_collision",
+				"apps %s and %s both claim domain %q", prev, app, norm)
+		} else {
+			domainOwner[norm] = app
+		}
+	}
+}
+
+func (e *soakEnv) checkAppRouteMatchesBackend(ctx context.Context, batch int, app string, meta state.Meta, directClient *http.Client) {
+	routeRaw, _, routeErr := e.runAs(ctx, "sublet-runtime", "", "cat", filepath.Join("/var/lib/sublet/traefik/apps.d", app+".yml"))
+	if routeErr != nil || strings.TrimSpace(routeRaw) == "" {
+		e.recordFailure(batch, "cross_app_missing_route",
+			"active app %s (status=%q slot=%s) is missing Traefik route", app, meta.Status, meta.ActiveSlot)
+		return
+	}
+	if meta.Maintenance {
+		return
+	}
+
+	wantURL := fmt.Sprintf("http://127.0.0.1:%d", meta.ActivePort())
+	if !strings.Contains(routeRaw, wantURL) {
+		e.recordFailure(batch, "cross_app_route_port",
+			"app %s Traefik route does not point to active port URL %s", app, wantURL)
+		return
+	}
+
+	// Verify live Traefik response body matches the app's own direct loopback backend.
+	directReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, wantURL+"/", nil)
+	directResp, dErr := directClient.Do(directReq)
+	if dErr != nil {
+		e.recordFailure(batch, "cross_app_direct_err", "direct GET %s/ for %s failed: %v", wantURL, app, dErr)
+		return
+	}
+	directBodyBytes, _ := io.ReadAll(io.LimitReader(directResp.Body, 4096))
+	_ = directResp.Body.Close()
+	directBody := strings.TrimSpace(string(directBodyBytes))
+	if directResp.StatusCode != http.StatusOK || directBody == "" {
+		e.recordFailure(batch, "cross_app_direct_status",
+			"direct GET %s/ for %s returned status=%d body=%q", wantURL, app, directResp.StatusCode, directBody)
+		return
+	}
+
+	host := app + ".sublet.test"
+	traefikClient := traefikHTTPClient(host)
+	tReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/", nil)
+	tResp, tErr := traefikClient.Do(tReq)
+	if tErr != nil {
+		e.recordFailure(batch, "cross_app_traefik_err", "Traefik GET https://%s/ failed: %v", host, tErr)
+		return
+	}
+	tBodyBytes, _ := io.ReadAll(io.LimitReader(tResp.Body, 4096))
+	_ = tResp.Body.Close()
+	tBody := strings.TrimSpace(string(tBodyBytes))
+	e.metrics.BodyAssertions.Add(1)
+	if tResp.StatusCode != http.StatusOK || tBody != directBody {
+		e.recordFailure(batch, "cross_app_route_body_mismatch",
+			"Traefik route for %s served status=%d body=%q, want status=200 body=%q (direct %s)",
+			app, tResp.StatusCode, tBody, directBody, wantURL)
+	}
+}
+
+func (e *soakEnv) checkUIDMapParity(ctx context.Context, batch int, activeUIDs map[string]int, purgedApps []string) {
+	existsOut, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -f /var/lib/sublet/egress/uidmap.json && echo yes || true`)
+	if strings.TrimSpace(existsOut) != "yes" {
+		return
+	}
+	raw, stderr, err := e.runAs(ctx, "root", "", "cat", "/var/lib/sublet/egress/uidmap.json")
+	if err != nil {
+		e.recordFailure(batch, "cross_app_uidmap_read", "failed to read /var/lib/sublet/egress/uidmap.json: %v (%s)", err, stderr)
+		return
+	}
+	var um state.UIDMapFile
+	if uErr := json.Unmarshal([]byte(raw), &um); uErr != nil {
+		e.recordFailure(batch, "cross_app_uidmap_invalid", "invalid JSON in /var/lib/sublet/egress/uidmap.json: %v", uErr)
+		return
+	}
+	for app, wantOff := range activeUIDs {
+		gotOff, ok := um.Apps[app]
+		if !ok || gotOff != wantOff {
+			e.recordFailure(batch, "cross_app_uidmap_mismatch",
+				"uidmap.json for active app %s has present=%v uid_offset=%d, want %d", app, ok, gotOff, wantOff)
+		}
+	}
+	for _, app := range purgedApps {
+		if off, stillPresent := um.Apps[app]; stillPresent {
+			e.recordFailure(batch, "cross_app_uidmap_stale",
+				"purged app %s still present in uidmap.json (uid_offset=%d)", app, off)
 		}
 	}
 }
@@ -282,21 +304,25 @@ func (e *soakEnv) checkAppConsistency(ctx context.Context, batch int, app string
 // checkAppUnitAndAddonParity verifies that declared [workers.*], [cron.*], and [addons.*]
 // match the exact Quadlet/systemd unit files on disk (present when declared, absent when
 // removed) and queries GET /addon -> 200 ADDON_OK when addons are active.
-func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app string, meta state.Meta) {
-	m, err := e.readReleaseManifest(ctx, app, meta.ActiveReleaseID)
-	if err != nil {
-		e.recordFailure(batch, "unit_parity_manifest", "failed to read active release %s manifest for %s: %v", meta.ActiveReleaseID, app, err)
-		return
-	}
+type appUnitInventory struct {
+	workers map[string]struct{}
+	crons   map[string]struct{}
+	addons  map[string]struct{}
+	timers  map[string]struct{}
+}
 
+func (e *soakEnv) listAppActualUnits(ctx context.Context, app string) appUnitInventory {
 	ctrOut, _, _ := e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
 		fmt.Sprintf(`ls -1 /var/lib/sublet/runtime/.config/containers/systemd/app_%s_*.container 2>/dev/null || true`, app))
 	timerOut, _, _ := e.runAs(ctx, "sublet-runtime", "", "bash", "-c",
 		fmt.Sprintf(`ls -1 /var/lib/sublet/runtime/.config/systemd/user/app_%s_*.timer 2>/dev/null || true`, app))
 
-	actualWorkers := map[string]struct{}{}
-	actualCrons := map[string]struct{}{}
-	actualAddons := map[string]struct{}{}
+	inv := appUnitInventory{
+		workers: map[string]struct{}{},
+		crons:   map[string]struct{}{},
+		addons:  map[string]struct{}{},
+		timers:  map[string]struct{}{},
+	}
 	for line := range strings.SplitSeq(strings.TrimSpace(ctrOut), "\n") {
 		base := filepath.Base(strings.TrimSpace(line))
 		if base == "" || base == "." {
@@ -308,14 +334,13 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 		}
 		switch um.Role {
 		case "worker":
-			actualWorkers[base] = struct{}{}
+			inv.workers[base] = struct{}{}
 		case "cron":
-			actualCrons[base] = struct{}{}
+			inv.crons[base] = struct{}{}
 		case "addon":
-			actualAddons[base] = struct{}{}
+			inv.addons[base] = struct{}{}
 		}
 	}
-	actualTimers := map[string]struct{}{}
 	for line := range strings.SplitSeq(strings.TrimSpace(timerOut), "\n") {
 		base := filepath.Base(strings.TrimSpace(line))
 		if base == "" || base == "." {
@@ -325,75 +350,92 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 		if !ok || um.App != app || um.Role != "cron" {
 			continue
 		}
-		actualTimers[base] = struct{}{}
+		inv.timers[base] = struct{}{}
+	}
+	return inv
+}
+
+func (e *soakEnv) checkUnitSetParity(batch int, app, kind, missingCat, staleCat string, want, actual map[string]struct{}) {
+	for f := range want {
+		if _, ok := actual[f]; !ok {
+			e.recordFailure(batch, missingCat, "app %s missing declared %s %s", app, kind, f)
+		}
+	}
+	for f := range actual {
+		if _, ok := want[f]; !ok {
+			e.recordFailure(batch, staleCat, "app %s has stale %s %s not in active manifest", app, kind, f)
+		}
+	}
+}
+
+func (e *soakEnv) checkLiveUnitsActive(ctx context.Context, batch int, app string, liveUnits, liveRoles []string) {
+	if len(liveUnits) == 0 {
+		return
+	}
+	states := e.waitLiveUnitsSettle(ctx, liveUnits, 5*time.Second)
+	for i, u := range liveUnits {
+		got := states[i]
+		if got == "active" {
+			continue
+		}
+		cat := "worker_unit_inactive"
+		switch liveRoles[i] {
+		case "cron":
+			cat = "cron_timer_inactive"
+		case "addon":
+			cat = "addon_unit_inactive"
+		case "web":
+			cat = "web_unit_inactive"
+		}
+		diag := e.describeInactiveUnit(ctx, u)
+		e.recordFailure(batch, cat, "app %s declared %s unit %s is %q, want active%s", app, liveRoles[i], u, got, diag)
+	}
+}
+
+func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app string, meta state.Meta) {
+	m, err := e.readReleaseManifest(ctx, app, meta.ActiveReleaseID)
+	if err != nil {
+		e.recordFailure(batch, "unit_parity_manifest", "failed to read active release %s manifest for %s: %v", meta.ActiveReleaseID, app, err)
+		return
 	}
 
+	inv := e.listAppActualUnits(ctx, app)
+
 	wantWorkers := make(map[string]struct{}, len(m.Workers))
-	var liveUnits []string
-	var liveRoles []string
+	wantCrons := make(map[string]struct{}, len(m.Cron))
+	wantTimers := make(map[string]struct{}, len(m.Cron))
+	wantAddons := make(map[string]struct{}, len(m.Addons))
+	var liveUnits, liveRoles []string
+
 	for name := range m.Workers {
-		f := quadlet.WorkerUnitFile(app, name)
-		wantWorkers[f] = struct{}{}
-		if _, ok := actualWorkers[f]; !ok {
-			e.recordFailure(batch, "worker_unit_missing", "app %s missing declared worker unit %s", app, f)
-		}
+		wantWorkers[quadlet.WorkerUnitFile(app, name)] = struct{}{}
 		liveUnits = append(liveUnits, quadlet.WorkerServiceName(app, name))
 		liveRoles = append(liveRoles, "worker")
 	}
 	if len(m.Workers) > 0 {
 		e.metrics.WorkerChecks.Add(1)
 	}
-	for f := range actualWorkers {
-		if _, ok := wantWorkers[f]; !ok {
-			e.recordFailure(batch, "worker_unit_stale", "app %s has stale worker unit %s not in active manifest", app, f)
-		}
-	}
+	e.checkUnitSetParity(batch, app, "worker unit", "worker_unit_missing", "worker_unit_stale", wantWorkers, inv.workers)
 
-	wantCrons := make(map[string]struct{}, len(m.Cron))
-	wantTimers := make(map[string]struct{}, len(m.Cron))
 	for name := range m.Cron {
-		cf := quadlet.CronUnitFile(app, name)
+		wantCrons[quadlet.CronUnitFile(app, name)] = struct{}{}
 		tf := quadlet.CronTimerName(app, name)
-		wantCrons[cf] = struct{}{}
 		wantTimers[tf] = struct{}{}
-		if _, ok := actualCrons[cf]; !ok {
-			e.recordFailure(batch, "cron_unit_missing", "app %s missing declared cron container unit %s", app, cf)
-		}
-		if _, ok := actualTimers[tf]; !ok {
-			e.recordFailure(batch, "cron_timer_missing", "app %s missing declared cron timer unit %s", app, tf)
-		}
 		liveUnits = append(liveUnits, tf)
 		liveRoles = append(liveRoles, "cron")
 	}
 	if len(m.Cron) > 0 {
 		e.metrics.CronChecks.Add(1)
 	}
-	for f := range actualCrons {
-		if _, ok := wantCrons[f]; !ok {
-			e.recordFailure(batch, "cron_unit_stale", "app %s has stale cron container unit %s not in active manifest", app, f)
-		}
-	}
-	for f := range actualTimers {
-		if _, ok := wantTimers[f]; !ok {
-			e.recordFailure(batch, "cron_timer_stale", "app %s has stale cron timer unit %s not in active manifest", app, f)
-		}
-	}
+	e.checkUnitSetParity(batch, app, "cron container unit", "cron_unit_missing", "cron_unit_stale", wantCrons, inv.crons)
+	e.checkUnitSetParity(batch, app, "cron timer unit", "cron_timer_missing", "cron_timer_stale", wantTimers, inv.timers)
 
-	wantAddons := make(map[string]struct{}, len(m.Addons))
 	for name := range m.Addons {
-		f := quadlet.AddonUnitFile(app, name)
-		wantAddons[f] = struct{}{}
-		if _, ok := actualAddons[f]; !ok {
-			e.recordFailure(batch, "addon_unit_missing", "app %s missing declared addon unit %s", app, f)
-		}
+		wantAddons[quadlet.AddonUnitFile(app, name)] = struct{}{}
 		liveUnits = append(liveUnits, quadlet.AddonServiceName(app, name))
 		liveRoles = append(liveRoles, "addon")
 	}
-	for f := range actualAddons {
-		if _, ok := wantAddons[f]; !ok {
-			e.recordFailure(batch, "addon_unit_stale", "app %s has stale addon unit %s not in active manifest", app, f)
-		}
-	}
+	e.checkUnitSetParity(batch, app, "addon unit", "addon_unit_missing", "addon_unit_stale", wantAddons, inv.addons)
 
 	if meta.ActiveSlot != "" && len(liveUnits) > 0 {
 		liveUnits = append(liveUnits, quadlet.WebServiceName(app, meta.ActiveSlot))
@@ -403,25 +445,7 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 	// Verify live systemd active state for all declared workers, cron timers, addons,
 	// and the active web unit (when companion units exist) in one batched call so
 	// transitional activating states from async _rejoin-net restarts settle first.
-	if len(liveUnits) > 0 {
-		states := e.waitLiveUnitsSettle(ctx, liveUnits, 5*time.Second)
-		for i, u := range liveUnits {
-			got := states[i]
-			if got != "active" {
-				cat := "worker_unit_inactive"
-				switch liveRoles[i] {
-				case "cron":
-					cat = "cron_timer_inactive"
-				case "addon":
-					cat = "addon_unit_inactive"
-				case "web":
-					cat = "web_unit_inactive"
-				}
-				diag := e.describeInactiveUnit(ctx, u)
-				e.recordFailure(batch, cat, "app %s declared %s unit %s is %q, want active%s", app, liveRoles[i], u, got, diag)
-			}
-		}
-	}
+	e.checkLiveUnitsActive(ctx, batch, app, liveUnits, liveRoles)
 
 	// Verify live private-network DNS and addon connectivity via GET /addon -> 200 ADDON_OK.
 	if len(m.Addons) > 0 && meta.ActivePort() >= state.MinAppPort {
