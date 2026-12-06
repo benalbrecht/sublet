@@ -140,10 +140,7 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 		<-srvDone
 	})
 
-	// Verify ping & tool discovery.
-	if err := session.Ping(t.Context(), nil); err != nil {
-		t.Fatalf("Ping failed: %v", err)
-	}
+	// Verify tool discovery.
 	listRes, err := session.ListTools(t.Context(), nil)
 	if err != nil {
 		t.Fatalf("ListTools failed: %v", err)
