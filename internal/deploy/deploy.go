@@ -189,8 +189,11 @@ type deployPlan struct {
 	publishedReleaseID      string
 }
 
-func (p *deployPlan) willRejoinDisplacedWeb() bool {
-	return p.prior == priorRunning && p.strat == manifest.StrategyBlueGreen && p.displacedOldWeb && p.restartedDisplacedInfra
+func blueGreenRollbackSlotNote(rejoined bool) string {
+	if rejoined {
+		return "previous slot restarted for rootless-netns-split-brain-recovery"
+	}
+	return "previous slot untouched"
 }
 
 func (p *deployPlan) addWarning(stage string, err error) {
@@ -877,13 +880,12 @@ func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
 	var restartErrs []error
 	if p.prior == priorRunning {
 		restartErrs = e.restartModifiedInfraUnits(ctx, p, modified)
-		// If a blue-green deploy restarted a displaced addon/egress/o11y unit into
-		// the live rootless-netns (where _rejoin-net skipped web-<oldSlot> to protect
-		// cutover traffic) and the candidate then failed, restart web-<oldSlot> now
-		// so it rejoins the live rootless-netns instead of staying permanently unable
-		// to reach its addon/egress/o11y over the bridge network.
-		if p.willRejoinDisplacedWeb() {
-			p.rejoinedDisplacedWeb = true
+		// After restoring infra units, inspect surviving units: if a blue-green
+		// rollback leaves web-<oldSlot> displaced in an old rootless-netns while at
+		// least one surviving addon/egress/o11y unit is in the live rootless-netns,
+		// restart web-<oldSlot> now so it rejoins instead of staying permanently
+		// split-brained. Report rejoinedDisplacedWeb only after a successful restart.
+		if e.shouldRejoinDisplacedOldWeb(ctx, p) {
 			oldWebSvc := quadlet.WebServiceName(p.m.App, p.oldSlot)
 			if e.Logger != nil {
 				e.Logger.Warn("restarting live web slot on blue-green rollback to rejoin live rootless-netns",
@@ -895,10 +897,73 @@ func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
 			}
 			if err := e.resetAndStart(ctx, p.sd, "restart", oldWebSvc); err != nil {
 				restartErrs = append(restartErrs, fmt.Errorf("rejoin displaced %s after rollback: %w", oldWebSvc, err))
+			} else {
+				p.rejoinedDisplacedWeb = true
 			}
 		}
 	}
 	return errors.Join(append([]error{detachErr, stopErr, syncErr, reloadErr, netErr}, restartErrs...)...)
+}
+
+func (e *Engine) displacedUnitsMap(ctx context.Context, app string) (map[string]bool, error) {
+	displacedSlice, err := e.Backend.DisplacedAppUnits(ctx, app)
+	if err != nil {
+		return nil, err
+	}
+	if len(displacedSlice) == 0 {
+		return nil, nil
+	}
+	displaced := make(map[string]bool, len(displacedSlice))
+	for _, svc := range displacedSlice {
+		displaced[svc] = true
+	}
+	return displaced, nil
+}
+
+func infraServicesFromUnitFiles(app string, units map[string]string) []string {
+	var svcs []string
+	for _, name := range slices.Sorted(maps.Keys(units)) {
+		u, ok := quadlet.ParseUnitFile(name)
+		if !ok {
+			continue
+		}
+		switch u.Role {
+		case "egress":
+			svcs = append(svcs, quadlet.EgressServiceName(app))
+		case "o11y":
+			svcs = append(svcs, quadlet.O11yServiceName(app))
+		case "addon":
+			svcs = append(svcs, quadlet.AddonServiceName(app, u.Name))
+		}
+	}
+	return svcs
+}
+
+func (e *Engine) shouldRejoinDisplacedOldWeb(ctx context.Context, p *deployPlan) bool {
+	if p.prior != priorRunning || p.strat != manifest.StrategyBlueGreen {
+		return false
+	}
+	survivingInfra := infraServicesFromUnitFiles(p.m.App, p.prevUnits)
+	if len(survivingInfra) == 0 {
+		return false
+	}
+	oldWebSvc := quadlet.WebServiceName(p.m.App, p.oldSlot)
+	displacedNow, err := e.displacedUnitsMap(ctx, p.m.App)
+	if err != nil {
+		return p.displacedOldWeb && p.restartedDisplacedInfra
+	}
+	if !displacedNow[oldWebSvc] {
+		return false
+	}
+	if p.restartedDisplacedInfra {
+		return true
+	}
+	for _, svc := range survivingInfra {
+		if !displacedNow[svc] {
+			return true
+		}
+	}
+	return false
 }
 
 func classifyPriorState(firstDeploy bool, app string, oldSlot state.Slot, meta *state.Meta, prevUnits map[string]string) priorState {
@@ -1038,13 +1103,55 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 	ev.HealthcheckMS = time.Since(hcStart).Milliseconds()
 	ev.HealthcheckAttempts = attempts
 	if err != nil {
-		slotNote := "previous slot untouched"
-		if p.willRejoinDisplacedWeb() {
-			slotNote = "previous slot restarted for rootless-netns-split-brain-recovery"
-		}
-		wrapped := e.wrapCandidateFailure(ctx, p, targetSvc, fmt.Sprintf("healthcheck failed for %s (%s)", targetSvc, slotNote), err)
+		diag := e.captureCandidateFailure(ctx, p, targetSvc, err)
 		e.rollbackStagedUnits(ctx, p)
-		return "healthcheck", wrapped
+		slotNote := blueGreenRollbackSlotNote(p.rejoinedDisplacedWeb)
+		return "healthcheck", diag.errorWithPrefix(fmt.Sprintf("healthcheck failed for %s (%s)", targetSvc, slotNote))
+	}
+	if stage, err := e.verifyCandidateInfraNetNS(ctx, p); err != nil {
+		return stage, err
+	}
+	return "", nil
+}
+
+// verifyCandidateInfraNetNS checks before Traefik cutover that none of the
+// candidate's declared infra dependencies (addons, egress, o11y) became
+// displaced into an old rootless-netns after startStageInfraUnits ran.
+// When a prior slot is serving, moving a shared infra unit mid-deploy would
+// split the serving slot; aborting before cutover preserves the live route.
+func (e *Engine) verifyCandidateInfraNetNS(ctx context.Context, p *deployPlan) (string, error) {
+	candInfra := infraServicesFromUnitFiles(p.m.App, p.candidateUnits)
+	if len(candInfra) == 0 {
+		return "", nil
+	}
+	displacedNow, err := e.displacedUnitsMap(ctx, p.m.App)
+	if err != nil {
+		e.rollbackStagedUnits(ctx, p)
+		return "network", fmt.Errorf("check candidate dependencies before cutover: %w", err)
+	}
+	var displacedCandInfra []string
+	for _, svc := range candInfra {
+		if displacedNow[svc] {
+			displacedCandInfra = append(displacedCandInfra, svc)
+		}
+	}
+	if len(displacedCandInfra) == 0 {
+		return "", nil
+	}
+	if p.prior == priorRunning {
+		e.rollbackStagedUnits(ctx, p)
+		slotNote := blueGreenRollbackSlotNote(p.rejoinedDisplacedWeb)
+		return "network", fmt.Errorf(
+			"candidate dependency %s displaced in an old rootless-netns before traffic cutover (%s)",
+			strings.Join(displacedCandInfra, ", "),
+			slotNote,
+		)
+	}
+	for _, svc := range displacedCandInfra {
+		if err := e.resetAndStart(ctx, p.sd, "restart", svc); err != nil {
+			e.rollbackStagedUnits(ctx, p)
+			return "network", fmt.Errorf("rejoin displaced candidate dependency %s: %w", svc, err)
+		}
 	}
 	return "", nil
 }

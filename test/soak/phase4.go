@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/diagnose"
+	"github.com/benalbrecht/sublet/internal/quadlet"
+	"github.com/benalbrecht/sublet/internal/state"
 )
 
 // runChaosBuildVariant exercises Phase 4.2 offline build pipeline diversity:
@@ -326,21 +328,31 @@ func runChaosMisbehavingApp(
 		} else {
 			prober.SetStrictHTTP(target, false)
 		}
-		env.logAction("op: phase4 exit-on-boot deploy %s (expect fail-fast via NRestarts ceiling)", target)
+		attemptedSlot := state.SlotBlue
+		if meta, pres, mErr := env.readMeta(ctx, target); mErr == nil && pres == PresencePresent && meta.ActiveSlot.Valid() {
+			attemptedSlot = meta.ActiveSlot.Other()
+		}
+		candidateSvc := quadlet.WebServiceName(target, attemptedSlot)
+		env.logAction("op: phase4 exit-on-boot deploy %s (expect fail-fast via NRestarts ceiling, candidate=%s)", target, candidateSvc)
 		deploySpan := env.events.Begin(soakEvent{
 			Actor: "client", Op: "deploy", App: target, Batch: batch,
 			Strategy: "blue-green", Version: ver, Detail: "fault=exit_on_boot",
 		})
-		t0 := time.Now()
+		t0 := time.Now().UTC()
 		_, stderr, err := env.runAs(ctx, "sublet-runtime", raw,
 			env.subletBin, "_server", "deploy", "--app", target, "--local", "--image", env.fixtures.imageV2, "--git-sha", ver)
-		elapsed := time.Since(t0)
+		t1 := time.Now().UTC()
+		elapsed := t1.Sub(t0)
 		finishBlueGreenDeployGate(ctx, env, prober, deploySpan, target, ver, err, bgGateTok)
 		if err == nil {
 			env.recordFailure(batch, "fault_exit_boot_succeeded", "EXIT_ON_BOOT=1 deploy on %s unexpectedly succeeded", target)
 		} else {
 			if elapsed >= 18*time.Second {
-				env.recordFailure(batch, "fault_exit_boot_slow", "EXIT_ON_BOOT=1 deploy on %s took %s (expected fail-fast well under 25s deploy_timeout): %s",
+				artifacts := map[string][]byte{
+					"candidate-unit-journal.txt": captureCandidateUnitJournal(ctx, env, candidateSvc, attemptedSlot, t0, t1),
+				}
+				env.recordFailureWithArtifacts(batch, "fault_exit_boot_slow", artifacts,
+					"EXIT_ON_BOOT=1 deploy on %s took %s (expected fail-fast well under 25s deploy_timeout): %s",
 					target, elapsed.Round(time.Millisecond), stderr)
 			}
 			lower := strings.ToLower(stderr)
@@ -535,4 +547,28 @@ func runChaosMisbehavingApp(
 		}
 		env.checkAppConsistency(ctx, batch, target)
 	}
+}
+
+func captureCandidateUnitJournal(ctx context.Context, env *soakEnv, unit string, attemptedSlot state.Slot, t0, t1 time.Time) []byte {
+	jCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	since := t0.Add(-2 * time.Second).UTC().Format("2006-01-02 15:04:05 UTC")
+	until := t1.Add(2 * time.Second).UTC().Format("2006-01-02 15:04:05 UTC")
+	stdout, stderr, err := env.runAs(jCtx, "sublet-runtime", "",
+		"journalctl", "--user", "-u", unit,
+		"--since", since,
+		"--until", until,
+		"--no-pager", "-o", "short-iso-precise",
+	)
+	var b strings.Builder
+	fmt.Fprintf(&b, "unit=%s\nattempted_slot=%s\nsince=%s\nuntil=%s\n", unit, attemptedSlot, since, until)
+	if err != nil {
+		fmt.Fprintf(&b, "journalctl_err=%v\n", err)
+	}
+	if strings.TrimSpace(stderr) != "" {
+		fmt.Fprintf(&b, "journalctl_stderr=%s\n", strings.TrimSpace(stderr))
+	}
+	b.WriteString("---\n")
+	b.WriteString(stdout)
+	return []byte(b.String())
 }

@@ -1081,6 +1081,36 @@ func TestInternalRejoinNetSkipsWebDuringBlueGreenStaging(t *testing.T) {
 		}
 	}
 
+	// When both web-blue and web-green are staged on disk (active blue-green deploy),
+	// candidate web-* _rejoin-net hooks must skip ALL displaced siblings (including
+	// old-release-only addons, egress, o11y, workers, and live web-blue) so candidate
+	// startup never splits the live serving slot from its dependencies before cutover.
+	for _, phase := range []struct {
+		name     string
+		hasLive  bool
+		refCount int
+	}{
+		{name: "pre", hasLive: false, refCount: 0},
+		{name: "post", hasLive: true, refCount: 6},
+	} {
+		cWeb, runnerWeb := newCLIWithUnits(phase.hasLive, phase.refCount,
+			[]string{
+				"app_demo_web-blue.service",
+				"app_demo_addon-cache.service",
+				"app_demo_egress.service",
+				"app_demo_o11y.service",
+				"app_demo_worker-bg.service",
+			},
+			"app_demo_web-blue.container", "app_demo_web-green.container",
+		)
+		if err := cWeb.run(t.Context(), []string{"_rejoin-net", "--phase", phase.name, "--app", "demo", "--exclude", "app_demo_web-green.service"}); err != nil {
+			t.Fatalf("%s candidate web during blue-green staging failed: %v", phase.name, err)
+		}
+		if cmds := runnerWeb.SnapshotCmds(); len(cmds) != 0 {
+			t.Fatalf("%s candidate web during blue-green staging must skip all displaced siblings, got %+v", phase.name, cmds)
+		}
+	}
+
 	// Outside blue-green staging (only web-blue on disk), addon-cache still heals displaced web-blue.
 	c, runner := newCLIWithUnits(true, 4,
 		[]string{"app_demo_web-blue.service"},

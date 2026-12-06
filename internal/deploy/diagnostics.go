@@ -277,19 +277,39 @@ func (e *Engine) waitCandidateReady(ctx context.Context, sd backend.SystemdTarge
 	}
 }
 
-// wrapCandidateFailure captures unit status, volume ownership hints, and trailing
+type candidateFailureDiag struct {
+	cause       error
+	unitSummary string
+	oomDetected bool
+	details     string
+}
+
+func (d candidateFailureDiag) errorWithPrefix(prefix string) error {
+	summary := fmt.Sprintf("%s: %v", prefix, d.cause)
+	if d.unitSummary != "" {
+		summary = fmt.Sprintf("%s [%s]", summary, d.unitSummary)
+	}
+	if d.oomDetected && !strings.Contains(strings.ToLower(summary), "oom-kill") {
+		summary = fmt.Sprintf("%s (OOM-killed; increase [resources] memory)", summary)
+	}
+	return &CandidateFailureError{
+		Summary: summary,
+		Detail:  d.details,
+		Cause:   d.cause,
+	}
+}
+
+// captureCandidateFailure captures unit status, volume ownership hints, and trailing
 // container logs BEFORE restoreUnitSnapshot removes the failed candidate unit.
-func (e *Engine) wrapCandidateFailure(ctx context.Context, p *deployPlan, targetSvc, prefix string, cause error) error {
+func (e *Engine) captureCandidateFailure(ctx context.Context, p *deployPlan, targetSvc string, cause error) candidateFailureDiag {
 	diagCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
-	summary := fmt.Sprintf("%s: %v", prefix, cause)
 	var uh unitHealth
+	var unitSummary string
 	if queried, ok := e.queryUnitHealth(diagCtx, p.sd, targetSvc, p.candidateOOMBaseline); ok {
 		uh = queried
-		if s := uh.formatSummary(); s != "" {
-			summary = fmt.Sprintf("%s [%s]", summary, s)
-		}
+		unitSummary = uh.formatSummary()
 	}
 
 	var details []string
@@ -298,23 +318,27 @@ func (e *Engine) wrapCandidateFailure(ctx context.Context, p *deployPlan, target
 	}
 	lines, fromJournal := e.readCandidateLogTail(diagCtx, p, targetSvc)
 	oomDetected := uh.OOMKills > 0 || logsIndicateOOM(lines)
-	if !oomDetected && !fromJournal && !strings.Contains(strings.ToLower(summary), "oom-kill") {
+	if !oomDetected && !fromJournal {
 		// Container k8s-file logs never record kernel cgroup OOM kills; when the cgroup
 		// has already been torn down during auto-restart and container stdout/stderr exists,
 		// also inspect systemd's journal scoped to this deploy attempt.
 		oomDetected = logsIndicateOOM(e.readUnitJournalTail(diagCtx, p.sd, targetSvc, p.candidateStartAt))
 	}
-	if oomDetected && !strings.Contains(strings.ToLower(summary), "oom-kill") {
-		summary = fmt.Sprintf("%s (OOM-killed; increase [resources] memory)", summary)
-	}
 	if len(lines) > 0 {
 		details = append(details, fmt.Sprintf("recent logs (%s):\n  %s", targetSvc, strings.Join(lines, "\n  ")))
 	}
-	return &CandidateFailureError{
-		Summary: summary,
-		Detail:  strings.Join(details, "\n"),
-		Cause:   cause,
+	return candidateFailureDiag{
+		cause:       cause,
+		unitSummary: unitSummary,
+		oomDetected: oomDetected,
+		details:     strings.Join(details, "\n"),
 	}
+}
+
+// wrapCandidateFailure captures unit status, volume ownership hints, and trailing
+// container logs BEFORE restoreUnitSnapshot removes the failed candidate unit.
+func (e *Engine) wrapCandidateFailure(ctx context.Context, p *deployPlan, targetSvc, prefix string, cause error) error {
+	return e.captureCandidateFailure(ctx, p, targetSvc, cause).errorWithPrefix(prefix)
 }
 
 func logsIndicateOOM(lines []string) bool {
