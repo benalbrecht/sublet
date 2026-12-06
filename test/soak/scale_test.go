@@ -237,6 +237,7 @@ func checkScaleUserManagerRestart(
 	}
 	verifyAllScaleBodies(ctx, env, round, apps, expectedBody, convergeTimeout)
 	verifyScaleAddons(ctx, env, round, addonApps, hasO11y)
+	verifyScaleNetNSParity(ctx, env, round, addonApps)
 	t.Logf("Scale round %d %s restart -> 100%% convergence (%d apps, %d addons) in %s",
 		round, userSvc, nApps, len(addonApps), time.Since(restartStart).Round(time.Millisecond))
 	env.checkStatusNoDrift(ctx, round, apps)
@@ -295,6 +296,21 @@ func verifyScaleAddons(ctx context.Context, env *soakEnv, batch int, addonApps m
 				env.recordFailure(batch, "scale_o11y_emit", "o11y /otlp-emit failed for %s: %v", app, err)
 			}
 		}
+	}
+}
+
+func verifyScaleNetNSParity(ctx context.Context, env *soakEnv, batch int, addonApps map[string]bool) {
+	for app := range addonApps {
+		meta, pres, err := env.readMeta(ctx, app)
+		if err != nil || pres != PresencePresent || meta.ActiveSlot == "" || meta.ActiveReleaseID == "" {
+			continue
+		}
+		m, err := env.readReleaseManifest(ctx, app, meta.ActiveReleaseID)
+		if err != nil {
+			continue
+		}
+		hasEgress := env.appHasHostEgress(ctx, app)
+		env.checkAppNetNSParity(ctx, batch, app, meta.ActiveSlot, m, hasEgress)
 	}
 }
 
