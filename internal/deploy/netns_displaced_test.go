@@ -432,7 +432,7 @@ func TestBlueGreenRollbackInspectsSurvivingUnitsAndReportsOnlyOnSuccessfulRestar
 		}
 		return httpResp(http.StatusOK), nil
 	})
-	db := &displacedUnitsBackend{Backend: eng.Backend}
+	db := &displacedUnitsBackend{Backend: eng.Backend, runner: fr}
 	eng.Backend = db
 	telStore, err := telemetry.Open(t.TempDir())
 	if err != nil {
@@ -647,5 +647,262 @@ image = "redis:7-alpine"
 		return strings.Contains(c, "restart app_multiapp_web-blue.service")
 	}) {
 		t.Fatalf("expected restart of displaced web-blue when stopped addon is started; cmds=%v", fr.cmds)
+	}
+}
+
+func TestBlueGreenPostCommitWorkersBeforeDrainAndObsoleteAfterDrain(t *testing.T) {
+	t.Parallel()
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+
+	v1Manifest := []byte(`
+app = "worder"
+domains = ["worder.example.com"]
+[deploy]
+strategy = "blue-green"
+[web]
+port = 3000
+healthcheck = "/healthz"
+[workers.bg]
+command = ["worker", "--v1"]
+[workers.old]
+command = ["old-worker"]
+`)
+	v2Manifest := []byte(`
+app = "worder"
+domains = ["worder.example.com"]
+[deploy]
+strategy = "blue-green"
+[web]
+port = 3000
+healthcheck = "/healthz"
+[workers.bg]
+command = ["worker", "--v2"]
+[cron.tick]
+schedule = "@hourly"
+command = ["cron"]
+`)
+
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: v1Manifest,
+		Image:       "localhost/sublet-worder:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+
+	// 1. Committed worker restart must happen BEFORE draining old web-blue, while
+	// obsolete worker stop and cron timer activation happen AFTER draining old web-blue.
+	fr.cmds = nil
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: v2Manifest,
+		Image:       "localhost/sublet-worder:v2",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy v2: %v", err)
+	}
+
+	idxOf := func(substr string) int {
+		for i, c := range fr.cmds {
+			if strings.Contains(c, substr) {
+				return i
+			}
+		}
+		return -1
+	}
+	idxWorkerRestart := idxOf("restart app_worder_worker-bg.service")
+	idxDrainOldWeb := idxOf("stop app_worder_web-blue.service")
+	idxObsoleteStop := idxOf("stop app_worder_worker-old.service")
+	idxCronEnable := idxOf("enable --now app_worder_cron-tick.timer")
+	if idxWorkerRestart < 0 || idxDrainOldWeb < 0 || idxObsoleteStop < 0 || idxCronEnable < 0 {
+		t.Fatalf("missing expected post-commit commands: worker=%d drain=%d obsolete=%d cron=%d\ncmds=%v",
+			idxWorkerRestart, idxDrainOldWeb, idxObsoleteStop, idxCronEnable, fr.cmds)
+	}
+	if idxWorkerRestart >= idxDrainOldWeb {
+		t.Fatalf("expected committed worker restart (%d) BEFORE old web drain (%d)\ncmds=%v",
+			idxWorkerRestart, idxDrainOldWeb, fr.cmds)
+	}
+	if idxObsoleteStop <= idxDrainOldWeb {
+		t.Fatalf("expected obsolete worker stop (%d) AFTER old web drain (%d)\ncmds=%v",
+			idxObsoleteStop, idxDrainOldWeb, fr.cmds)
+	}
+	if idxCronEnable <= idxDrainOldWeb {
+		t.Fatalf("expected cron enable (%d) AFTER old web drain (%d)\ncmds=%v",
+			idxCronEnable, idxDrainOldWeb, fr.cmds)
+	}
+
+	// 2. A failed worker restart must still proceed to drain old web-green and report
+	// a post-commit warning in stage "workers".
+	fr.cmds = nil
+	fr.failWhen = func(cmd backend.Cmd) error {
+		if strings.Contains(strings.Join(cmd.Args, " "), "restart app_worder_worker-bg.service") {
+			return errors.New("injected worker restart failure")
+		}
+		return nil
+	}
+	res3, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: v2Manifest,
+		Image:       "localhost/sublet-worder:v3",
+		LocalImage:  true,
+	})
+	fr.failWhen = nil
+	if _, ok := errors.AsType[*PostCommitWarningError](err); !ok {
+		t.Fatalf("expected *PostCommitWarningError on worker restart failure, got %v", err)
+	}
+	if res3 == nil || res3.WarningStage != "workers" {
+		t.Fatalf("expected WarningStage=workers, got %+v", res3)
+	}
+	if idxOf("stop app_worder_web-green.service") < 0 {
+		t.Fatalf("expected old web-green drain to still run after worker restart failure; cmds=%v", fr.cmds)
+	}
+
+	// 3. A failed worker daemon-reload must NOT fall through to restarting workers
+	// (which would bounce a healthy worker onto the previous release's loaded unit),
+	// and must still drain old web-blue.
+	fr.cmds = nil
+	reloads := 0
+	fr.failWhen = func(cmd backend.Cmd) error {
+		if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "daemon-reload") {
+			reloads++
+			// Reload #1 is candidate staging; reload #2 is convergePostCommitWorkers.
+			if reloads == 2 {
+				return errors.New("injected worker daemon-reload failure")
+			}
+		}
+		return nil
+	}
+	res4, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: v2Manifest,
+		Image:       "localhost/sublet-worder:v4",
+		LocalImage:  true,
+	})
+	fr.failWhen = nil
+	if _, ok := errors.AsType[*PostCommitWarningError](err); !ok {
+		t.Fatalf("expected *PostCommitWarningError on worker daemon-reload failure, got %v", err)
+	}
+	if res4 == nil || res4.WarningStage != "workers" {
+		t.Fatalf("expected WarningStage=workers, got %+v", res4)
+	}
+	if idxOf("restart app_worder_worker-bg.service") >= 0 {
+		t.Fatalf("worker daemon-reload failure must skip worker restart to avoid restarting from stale loaded unit; cmds=%v", fr.cmds)
+	}
+	if idxOf("stop app_worder_web-blue.service") < 0 {
+		t.Fatalf("expected old web-blue drain to still run after worker daemon-reload failure; cmds=%v", fr.cmds)
+	}
+}
+
+func TestPostCommitNetNSSplitWarningOnly(t *testing.T) {
+	t.Parallel()
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	db := &displacedUnitsBackend{Backend: eng.Backend}
+	eng.Backend = db
+
+	manifestRaw := []byte(`
+app = "splitwarn"
+domains = ["splitwarn.example.com"]
+[deploy]
+strategy = "blue-green"
+[web]
+port = 3000
+healthcheck = "/healthz"
+[workers.bg]
+command = ["worker"]
+`)
+
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-splitwarn:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+
+	// Case 1: Mixed state (committed web-green displaced, worker-bg verified active/running) ->
+	// emit warning-only in stage "network" phrasing "possible post-commit rootless-netns split",
+	// do NOT restart web-green again, and keep RejoinedDisplacedWeb=false.
+	fr.cmds = nil
+	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
+		if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "show") && slices.Contains(cmd.Args, "--property=Id,ActiveState,SubState") {
+			return backend.Result{Stdout: "Id=app_splitwarn_worker-bg.service\nActiveState=active\nSubState=running\n"}, true
+		}
+		return backend.Result{}, false
+	}
+	db.setDisplaced("app_splitwarn_web-green.service")
+	res2, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-splitwarn:v2",
+		LocalImage:  true,
+	})
+	fr.respondTo = nil
+	if _, ok := errors.AsType[*PostCommitWarningError](err); !ok {
+		t.Fatalf("expected *PostCommitWarningError on mixed post-commit netns split, got %v", err)
+	}
+	if res2 == nil || res2.WarningStage != "network" || !strings.Contains(res2.Warning, "possible post-commit rootless-netns split") {
+		t.Fatalf("unexpected warning result: %+v", res2)
+	}
+	webRestarts := 0
+	for _, c := range fr.cmds {
+		if strings.Contains(c, "restart app_splitwarn_web-green.service") {
+			webRestarts++
+		}
+	}
+	if webRestarts != 1 {
+		t.Fatalf("post-commit netns check must be warning-only (expected exactly 1 candidate restart of web-green, got %d); cmds=%v", webRestarts, fr.cmds)
+	}
+
+	evs, err := eng.Telemetry.ReadDeploys("splitwarn", 5)
+	if err != nil || len(evs) == 0 {
+		t.Fatalf("ReadDeploys: %v", err)
+	}
+	if evs[0].RejoinedDisplacedWeb {
+		t.Fatalf("post-commit netns warning must not set RejoinedDisplacedWeb=true: %+v", evs[0])
+	}
+
+	// Case 2: Displaced web-blue + failed/stopped worker-bg -> must NOT emit a false-positive
+	// split warning naming the stopped worker as live.
+	fr.cmds = nil
+	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
+		if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "show") && slices.Contains(cmd.Args, "--property=Id,ActiveState,SubState") {
+			return backend.Result{Stdout: "Id=app_splitwarn_worker-bg.service\nActiveState=failed\nSubState=failed\n"}, true
+		}
+		return backend.Result{}, false
+	}
+	db.setDisplaced("app_splitwarn_web-blue.service")
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-splitwarn:v3-stopped-worker",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("displaced web with failed/stopped worker must not emit split warning, got %v", err)
+	}
+	fr.respondTo = nil
+
+	// Case 3: All committed bridge units displaced (web-green + worker-bg) -> placement
+	// unknown (may be co-located); must NOT emit warning or extra restarts.
+	fr.cmds = nil
+	db.setDisplaced("app_splitwarn_web-green.service", "app_splitwarn_worker-bg.service")
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-splitwarn:v4",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("all-displaced committed units must not warn, got %v", err)
+	}
+
+	// Case 4: Only the drained old slot (web-green) appears displaced while committed
+	// web-blue + worker-bg are live -> must NOT emit warning.
+	fr.cmds = nil
+	db.setDisplaced("app_splitwarn_web-green.service")
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-splitwarn:v5",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("drained old slot in displaced set must not warn, got %v", err)
 	}
 }

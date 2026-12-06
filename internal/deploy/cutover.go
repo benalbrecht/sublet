@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/atomicfile"
+	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
@@ -479,29 +480,139 @@ func (e *Engine) syncPostCommitUnits(ctx context.Context, p *deployPlan, keepFil
 	}
 }
 
-func (e *Engine) convergePostCommit(ctx context.Context, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
-	keepFiles := map[string]bool{}
-
-	// 1. Drain old blue-green web slot; if stop fails, preserve its unit file (already
-	// stripped of [Install]) so reboot stays safe and secret/visibility tracking remain intact.
-	e.drainOldBlueGreenSlot(ctx, p, ev, keepFiles)
-
-	// 2. Stop obsolete units and sync full desired units while keeping any failed-stop files.
-	e.syncPostCommitUnits(ctx, p, keepFiles)
-
-	// 3. Converge workers and cron timers best-effort even if old-slot drain warned.
-	for _, name := range slices.Sorted(maps.Keys(p.m.Workers)) {
+func (e *Engine) convergePostCommitWorkers(ctx context.Context, p *deployPlan) {
+	if len(p.m.Workers) == 0 {
+		return
+	}
+	workerNames := slices.Sorted(maps.Keys(p.m.Workers))
+	workerUnits := make(map[string]string, len(workerNames))
+	for _, name := range workerNames {
+		file := quadlet.WorkerUnitFile(p.m.App, name)
+		if content, ok := p.fullUnits[file]; ok {
+			workerUnits[file] = content
+		}
+	}
+	if len(workerUnits) > 0 {
+		if err := quadlet.WriteTargetUnits(p.sd, p.m.App, workerUnits); err != nil {
+			p.addWarning("workers", fmt.Errorf("write worker quadlets: %w", err))
+			return
+		}
+		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
+			p.addWarning("workers", fmt.Errorf("worker daemon-reload: %w", err))
+			return
+		}
+	}
+	for _, name := range workerNames {
 		if err := e.resetAndStart(ctx, p.sd, "restart", quadlet.WorkerServiceName(p.m.App, name)); err != nil {
 			p.addWarning("workers", fmt.Errorf("restart worker %q: %w", name, err))
 		}
 	}
+}
+
+func committedBridgeServices(p *deployPlan) []string {
+	svcs := []string{quadlet.WebServiceName(p.m.App, p.targetSlot)}
+	for _, name := range slices.Sorted(maps.Keys(p.m.Workers)) {
+		svcs = append(svcs, quadlet.WorkerServiceName(p.m.App, name))
+	}
+	for _, name := range slices.Sorted(maps.Keys(p.m.Addons)) {
+		svcs = append(svcs, quadlet.AddonServiceName(p.m.App, name))
+	}
+	if p.egressSpec != nil {
+		svcs = append(svcs, quadlet.EgressServiceName(p.m.App))
+	}
+	if p.m.HasTelemetry() {
+		svcs = append(svcs, quadlet.O11yServiceName(p.m.App))
+	}
+	return svcs
+}
+
+func (e *Engine) filterRunningServices(ctx context.Context, sd backend.SystemdTarget, svcs []string) []string {
+	if len(svcs) == 0 {
+		return nil
+	}
+	qCtx, cancel := context.WithTimeout(ctx, liveStatusQueryTimeout)
+	defer cancel()
+	args := make([]string, 0, len(svcs)+2)
+	args = append(args, "show", "--property=Id,ActiveState,SubState")
+	args = append(args, svcs...)
+	res, err := e.Runner.Run(qCtx, sd.SystemctlCmd(args...))
+	if err != nil || strings.TrimSpace(res.Stdout) == "" {
+		return nil
+	}
+	parsed := parseSystemctlShow(res.Stdout)
+	var running []string
+	for _, svc := range svcs {
+		if raw, ok := parsed[svc]; ok && raw.active == "active" && raw.sub == "running" {
+			running = append(running, svc)
+		}
+	}
+	return running
+}
+
+// warnPostCommitNetNSSplit emits a post-commit warning if the committed
+// long-running bridge units appear split between displaced and running live
+// rootless-netns instances. It never restarts units automatically (so it
+// cannot disrupt the only routed web slot or unmount a shared netns).
+func (e *Engine) warnPostCommitNetNSSplit(ctx context.Context, p *deployPlan) {
+	if p.fullUnits[quadlet.NetworkUnitFile(p.m.App)] == "" {
+		return
+	}
+	committed := committedBridgeServices(p)
+	if len(committed) < 2 {
+		return
+	}
+	displaced, err := e.displacedUnitsMap(ctx, p.m.App)
+	if err != nil || len(displaced) == 0 {
+		return
+	}
+	var displacedUnits, candidateLive []string
+	for _, svc := range committed {
+		if displaced[svc] {
+			displacedUnits = append(displacedUnits, svc)
+		} else {
+			candidateLive = append(candidateLive, svc)
+		}
+	}
+	if len(displacedUnits) == 0 || len(candidateLive) == 0 {
+		return
+	}
+	liveUnits := e.filterRunningServices(ctx, p.sd, candidateLive)
+	if len(liveUnits) == 0 {
+		return
+	}
+	p.addWarning("network", fmt.Errorf(
+		"possible post-commit rootless-netns split for %s (displaced: %s; live: %s)",
+		p.m.App, strings.Join(displacedUnits, ", "), strings.Join(liveUnits, ", "),
+	))
+}
+
+func (e *Engine) convergePostCommit(ctx context.Context, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
+	keepFiles := map[string]bool{}
+
+	// 1. Write and restart committed workers before draining the old blue-green web
+	// slot so worker stop/start happens while the live rootless-netns ref-count is
+	// still elevated (avoiding a 2 -> 1 -> 0 unmount under prior REL-007 drift).
+	// Obsolete-unit stops, cron activation, and secret pruning stay after drain.
+	e.convergePostCommitWorkers(ctx, p)
+
+	// 2. Drain old blue-green web slot; if stop fails, preserve its unit file (already
+	// stripped of [Install]) so reboot stays safe and secret/visibility tracking remain intact.
+	e.drainOldBlueGreenSlot(ctx, p, ev, keepFiles)
+
+	// 3. Stop obsolete units and sync full desired units while keeping any failed-stop files.
+	e.syncPostCommitUnits(ctx, p, keepFiles)
+
+	// 4. Enable and start cron timers best-effort even if earlier steps warned.
 	for _, name := range slices.Sorted(maps.Keys(p.m.Cron)) {
 		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(p.m.App, name))); err != nil {
 			p.addWarning("cron", fmt.Errorf("enable cron timer %q: %w", name, err))
 		}
 	}
 
-	// 4. Prune only secrets unreferenced by meta.ActiveSecrets AND any surviving on-disk units.
+	// 5. Warning-only check for a mixed displaced/live netns split among committed units.
+	e.warnPostCommitNetNSSplit(ctx, p)
+
+	// 6. Prune only secrets unreferenced by meta.ActiveSecrets AND any surviving on-disk units.
 	if e.Secrets != nil {
 		refSecs, refErr := quadlet.ReferencedSecrets(p.sd.UnitDir, p.m.App)
 		if refErr != nil {
