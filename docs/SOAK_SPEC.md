@@ -19,7 +19,7 @@
 | **Scale soak (`TestSoakScale`)** | [§3](#3-fleet-profiles--scheduling-contract), [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/scale_test.go` | `profile=scale`, `make vm-soak-scale` (`SOAK_SCALE_APPS > 0`) |
 | **Jepsen smoke (`TestSoakJepsenSmoke`)** | [§3](#3-fleet-profiles--scheduling-contract), [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/jepsen_smoke_test.go` | `make vm-soak-jepsen`, `profile=default` (excluded from `scale`/`chaos`/`hegel`) |
 | **Disk-full & Reboot (`TestSoakDiskFullENOSPC`, `TestSoakRebootPrep`/`Verify`)** | [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/phase5b_test.go` | Opt-in: `make vm-soak-enospc`, `make vm-soak-reboot` |
-| **Probers, Checkers & Events** | [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/prober.go`, `checkers.go`, `events.go`, `harness.go`, `fixture.go` | Shared across all soak tests |
+| **Probers, Checkers & Events** | [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/prober.go`, `checkers.go`, `events.go`, `harness.go`, `fixture.go`, `presence.go`, `lincheck_burst.go`, `lincheck_live.go` | Shared across all soak tests |
 | **Fleet & VM Runner (`soakctl`)** | [§3](#3-fleet-profiles--scheduling-contract), [§4](#4-runner-lifecycle-graceful-drain--artifact-sync) | `test/soak/cmd/soakctl/*.go`, `Makefile` | `make fleet-*`, `make vm-soak-*`, `make soak-stats` |
 
 ---
@@ -32,7 +32,7 @@
 | **Drain** | Cooperative stop initiated by `soakctl` writing `<soakDir>/.soak/drain` (`SOAK_DRAIN_FILE`) on `SIGTERM`. The active test finishes its current step/round, tears down apps, flushes logs, and appends a `drained: true` record to `history.jsonl` within 1–2 minutes. |
 | **Nemesis** | Fault injector targeting `sublet` processes (`SIGKILL`, `SIGSTOP`/`SIGCONT`), containers (`podman kill`), or host services (`sublet-traefik`, `sublet-egress`, `sublet-nftables`, `sublet-stats`, `user@<uid>.service`, `daemon-reload`). |
 | **Coverage Gate** | End-of-run assertion (`checkCoverageGates`) requiring every enabled chaos/Hegel feature to record `>= 1` execution on runs `>= 4m` (skipped when `drained: true`). |
-| **Failure Bundle** | Point-in-time diagnostic snapshot under `.soak/runs/<run_id>/bundle-NN-<category>/` (`summary.txt`, `actions.log`, `events.jsonl`, `meta-files.txt`, `quadlet-files.txt`, `systemd-units.txt`, `podman-*.txt`, `traefik-apps.txt`, `deploys-tail.jsonl`, `mounts.txt`), capped at `20` bundles per run. |
+| **Failure Bundle** | Point-in-time diagnostic snapshot under `.soak/runs/<run_id>/bundle-NN-<category>/` (`summary.txt`, `actions.log`, `events.jsonl`, `meta-files.txt`, `quadlet-files.txt`, `systemd-units.txt`, `podman-*.txt`, `traefik-apps.txt`, `deploys-tail.jsonl`, `mounts.txt`, plus `lincheck-history.json` on linearizability failures), capped at `20` bundles per run. |
 | **Wide Event** | Timestamped JSONL span in `.soak/runs/<run_id>/events.jsonl` recording every client op, nemesis window (`impact`), and HTTP/WS probe error for offline availability verification (`verifyAvailabilityAndOverlaps`). |
 | **History Ledger** | Append-only JSONL file (`.soak/history.jsonl`) recording one summary object per completed or gracefully drained `chaos`, `hegel`, or `scale` run, merged across hosts by `run_id`. |
 
@@ -81,7 +81,7 @@ When `soakctl run-loop` receives `SIGTERM` / `SIGINT` during an active slice (`r
 | **`TestSoakChaosDuration`** | Test entry (`t.Skip`), outer batch loop, inner op step loop | ~15–45s | Completes current op, runs end-of-batch checks + `rm --purge-data` + zero-leak sweep, stops probers, runs offline availability check, skips `checkCoverageGates`, writes `history.jsonl` (`drained: true`). |
 | **`TestSoakHegelLifecycle`** | Test entry (`t.Skip`), outer round loop, top of `hegel.Test` callback | ~25–45s | Completes current stateful case + isolation/zero-leak teardown; subsequent cases in chunk return immediately (`completed = true`, no shrink), stops prober, skips `checkCoverageGates`, writes `history.jsonl` (`drained: true`). |
 | **`TestSoakScale`** | Test entry (`t.Skip`), between scale waves/phases, between rounds | ~25–65s | Completes active phase, skips remaining waves/restart, runs parallel `rm --purge-data` + zero-leak sweep, writes `history.jsonl` (`drained: true`, `batches=rounds`). |
-| **`TestSoakJepsenSmoke`** | Test entry (`t.Skip`) | ~40s (natural finish) | Skips if drain requested before start; otherwise finishes naturally. |
+| **`TestSoakJepsenSmoke`** | Test entry (`t.Skip`) | ~45–50s (natural finish) | Skips if drain requested before start; otherwise finishes naturally. |
 
 In multi-test slices (e.g. `profile=default` or a custom `SOAK_RUN`), once `.soak/drain` is created during an earlier test, all subsequent tests in the same `go test` invocation see `soakDrainRequested()` at entry and `t.Skip` immediately.
 
@@ -136,6 +136,25 @@ Executed after every Chaos batch, Hegel case, or Scale round:
 - `checkStatsHealth`: `sublet-stats` liveness and bounded RSS (`peak_stats_rss_kb`).
 - `checkZeroLeaks`: after `rm --purge-data`, verifies zero leftover Quadlets, Traefik routes, Podman containers/networks/secrets, `oci-stage` dirs, or app directories.
 
+### 5.4 Offline Linearizability Checking (`internal/lincheck`)
+
+Contention bursts (`runContentionBurst` and `runCrossAppContentionBurst` in `TestSoakChaosDuration` and `TestSoakJepsenSmoke`) record real concurrent subprocess intervals and verify them offline using Porcupine `NondeterministicModel` (`internal/lincheck`, `2s` per-model timeout via `lincheck.DefaultTimeout`) on read-only snapshots captured strictly before `reconcileAppTracker`:
+
+- **Models:**
+  - **`domain_claim` (`DomainClaimModel`):** Global single-partition model over `.alloc.state` committed and pending domain claims (`claim`, `sync`, `commit`, `release`, `clear_committed_and_dead`, `observe_domains`).
+  - **`app_meta` (`AppMetaModel`):** Per-app partition model driven directly by `state.Meta`, `state.Transition`, and `state.Meta.RecordRelease` (`meta_allocate`, `deploy`, `secret_set`, `secret_unset`, `purge_admit`, `purge_finalize`, `purge_recover_absent`, lifecycle transitions, `observe_meta`). Multi-step operations from one CLI invocation share a `parent_op` (correlated 1:1 with `events.jsonl` `op_id`) and enforce monotonic `phase` ordering.
+- **History format (`lincheck-history.json`):** Serialized with `encoding/json/v2` (`schema_version: 1`) and attached to failure bundles on model `linearizability_violation`, `linearizability_inconclusive`, and `linearizability_domain_parity` (when multiple models/apps fail in one burst, additional failing `app_meta` histories are written as `lincheck-history-meta-<app>.json`; pre-history caller-contract errors such as exit-0 commands without valid JSON fail with `linearizability_violation` directly). Histories are strictly sanitized (typed dispositions, identifiers, logical `call`/`return` sequence bounds, `parent_op`, `phase`) and never include secret values, raw command strings, stdin, or raw warning prose.
+- **Verdicts & parity:**
+  - `linearizable`: runs `checkQuiescentDomainParity` (for each app with a clean, quiescent deploy sync in the burst — no durability uncertainty and no pending claims — committed `.alloc.state` domains must match the active release manifest for non-`purging` apps; unreadable manifests or mismatches fail with `linearizability_domain_parity`, attach `lincheck-history.json`, and suppress pass-counter increments). Only after parity passes does the harness increment `linearizability_checks`, `linearizability_domain_checks`, `linearizability_meta_checks`, and `linearizability_ops`.
+  - `illegal`: fails with `linearizability_violation` (including exit-0 commands with missing or unparseable JSON dispositions — caller contract violations are never downgraded to `not_checked`).
+  - `inconclusive` (Porcupine `2s` timeout): increments `linearizability_inconclusive` and fails with `linearizability_inconclusive` (never treated as a pass).
+- **Eligibility (`linearizability_not_checked`, never counted as passes):**
+  - Requires confirmed writer quiescence across the burst and any prior unresolved writers (cleared globally only after `pgrep -u sublet-runtime -f -- <subletBin>` confirms zero live `sublet` writers before burst start), fail-closed snapshot `Presence` (`present` or `absent` only — never `unknown` or `corrupt` for `.alloc.state` or `meta.toml`), and no pre-existing pending claims.
+  - Standard ineligibility reasons: `no_modeled_operations`, `writer_quiescence_unconfirmed`, `prior_writer_quiescence_unconfirmed`, `preexisting_pending_claims`, `retained_claim_reclaimable`, snapshot presence failures (`initial|final_alloc|meta_unknown|corrupt`), and non-zero unclassifiable command errors.
+- **Coverage gates & smoke assertions:**
+  - `TestSoakChaosDuration` (`>= 4m`, skipped when `drained: true`) gates `linearizability_domain_checks > 0`, `linearizability_meta_checks > 0`, and `linearizability_ops > 0`. `linearizability_not_checked` is reported alongside them in summaries, `.soak/history.jsonl`, and `soakctl stats` (never as passes); `linearizability_inconclusive` is excluded from `checkCoverageGates` because inconclusive verdicts already record a failure directly.
+  - `TestSoakJepsenSmoke` (`make vm-soak-jepsen`) executes a deterministic contention burst and asserts `linearizability_domain_checks >= 1`, `linearizability_meta_checks >= 1`, `linearizability_ops >= 1`, and `linearizability_inconclusive == 0`.
+
 ---
 
 ## 6. Failure Artifacts & Triage Contract
@@ -149,7 +168,7 @@ Executed after every Chaos batch, Hegel case, or Scale round:
 ├── logs/<ts>-<host>-<sha>.log  # streamed go test -v output per slice
 └── runs/<run_id>/
     ├── events.jsonl            # wide events (retained on failure or SOAK_KEEP_EVENTS=1)
-    └── bundle-NN-<category>/   # up to 20 diagnostic bundles per run
+    └── bundle-NN-<category>/   # up to 20 diagnostic bundles per run (+ lincheck-history.json on lincheck failures)
 ```
 
 - **Triage workflow:**

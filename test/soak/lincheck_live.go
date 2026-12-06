@@ -17,11 +17,11 @@ import (
 func (e *soakEnv) captureBurstSnapshot(ctx context.Context, apps []string, includeActiveDomains bool) burstSnapshot {
 	allocSnap, allocPres, allocErr := e.readAllocState(ctx)
 	snap := burstSnapshot{
-		Alloc:         allocSnap,
-		AllocPres:     allocPres,
-		AllocErr:      allocErr,
-		Meta:          make(map[string]state.Meta, len(apps)),
-		MetaPres:      make(map[string]Presence, len(apps)),
+		Alloc:            allocSnap,
+		AllocPres:        allocPres,
+		AllocErr:         allocErr,
+		Meta:             make(map[string]state.Meta, len(apps)),
+		MetaPres:         make(map[string]Presence, len(apps)),
 		MetaErr:          make(map[string]error, len(apps)),
 		ActiveDomains:    make(map[string][]string, len(apps)),
 		ActiveDomainsErr: make(map[string]error, len(apps)),

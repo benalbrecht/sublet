@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// TestSoakJepsenSmoke deterministically exercises all three Jepsen-inspired soak additions
+// TestSoakJepsenSmoke deterministically exercises Sublet's Jepsen-inspired soak checks
 // on a Linux Podman host in < 90s:
 //  1. Continuous probe observation during Traefik restart (ProbeAttempts > 0, sibling WS
 //     echo frames before and after restart, 0 unexcused offline availability violations).
@@ -20,6 +20,8 @@ import (
 //  3. Independent systemd-run resume watchdog survival (SIGSTOP sublet-egress.service without
 //     in-process SIGCONT; verify independent watchdog resumes it within its bound).
 //  4. Async non-disruptive host nemeses overlapping live client deploys (overlap >= 1).
+//  5. Deterministic contention burst with offline linearizability checking (domain >= 1,
+//     meta >= 1, ops >= 1, inconclusive == 0).
 func TestSoakJepsenSmoke(t *testing.T) {
 	if soakDrainRequested() {
 		t.Skip("drain requested before test start")
@@ -209,6 +211,22 @@ func TestSoakJepsenSmoke(t *testing.T) {
 		prober.SetStrictHTTPBodies("soak-a", states["soak-a"].expectedBody())
 	}
 	asyncNem.StopBatch()
+
+	// 5. Deterministic contention burst with offline linearizability verification
+	//    (two concurrent deploys + secret set exercising both DomainClaimModel and
+	//    AppMetaModel plus quiescent active-release domain parity).
+	runContentionBurstWithOp(t.Context(), env, prober, 1, 300, "soak-b", states["soak-b"], burstOpDeploy)
+	linDom := env.metrics.LinearizabilityDomainChecks.Load()
+	linMeta := env.metrics.LinearizabilityMetaChecks.Load()
+	linOps := env.metrics.LinearizabilityOps.Load()
+	linNotChecked := env.metrics.LinearizabilityNotChecked.Load()
+	linInconclusive := env.metrics.LinearizabilityInconclusive.Load()
+	if linDom < 1 || linMeta < 1 || linOps < 1 || linInconclusive != 0 {
+		t.Fatalf("linearizability smoke check failed: domain=%d meta=%d ops=%d not_checked=%d inconclusive=%d (want domain>=1 meta>=1 ops>=1 inconclusive==0)",
+			linDom, linMeta, linOps, linNotChecked, linInconclusive)
+	}
+	t.Logf("PASS: contention burst linearizability verified (domain=%d meta=%d ops=%d not_checked=%d inconclusive=%d)",
+		linDom, linMeta, linOps, linNotChecked, linInconclusive)
 
 	prober.Stop()
 	overlaps := env.verifyAvailabilityAndOverlaps(1)

@@ -48,59 +48,59 @@ func soakDrainRequested() bool {
 }
 
 type soakMetrics struct {
-	Batches               atomic.Int64
-	OpsTotal              atomic.Int64
-	Deploys               atomic.Int64
-	Rollbacks             atomic.Int64
-	Secrets               atomic.Int64
-	SecretImports         atomic.Int64
-	Maintenance           atomic.Int64
-	StopStart             atomic.Int64
-	Prunes                atomic.Int64
-	Removes               atomic.Int64
-	ContentionBursts      atomic.Int64
-	CrossAppBursts        atomic.Int64
-	BodyAssertions        atomic.Int64
-	AddonChecks           atomic.Int64
-	WorkerChecks          atomic.Int64
-	CronChecks            atomic.Int64
-	VolWritesAcked        atomic.Int64
-	SlowInFlightOK        atomic.Int64
-	SwapWSReconnects      atomic.Int64
-	FaultBootDelayOK      atomic.Int64
-	FaultBootDelayTimeout atomic.Int64
-	FaultExitOnBoot       atomic.Int64
-	FaultCrashRevive      atomic.Int64
-	FaultOOMKill          atomic.Int64
-	FaultIgnoreSIGTERM    atomic.Int64
-	BuildMultiStage       atomic.Int64
-	BuildMultiLayer       atomic.Int64
-	BuildFail             atomic.Int64
-	NemesisKillSrv        atomic.Int64
-	NemesisKillCtr        atomic.Int64
-	NemesisKillPrune      atomic.Int64
-	NemesisKillBuild      atomic.Int64
-	NemesisKillRollback   atomic.Int64
-	NemesisKillRm         atomic.Int64
-	NemesisKillSecret     atomic.Int64
-	NemesisKillEgress     atomic.Int64
-	NemesisReload           atomic.Int64
-	NemesisTraefik          atomic.Int64
-	NemesisDriftCheck       atomic.Int64
-	NemesisNFTables         atomic.Int64
-	NemesisEgress           atomic.Int64
-	NemesisRestartStats     atomic.Int64
-	NemesisUserMgr          atomic.Int64
-	NemesisPauseSameApp     atomic.Int64
-	NemesisPauseDomainClaim atomic.Int64
-	NemesisPauseEgress      atomic.Int64
-	NemesisAsyncReload      atomic.Int64
-	NemesisAsyncEgress      atomic.Int64
-	NemesisAsyncNFTables    atomic.Int64
-	AsyncOverlaps           atomic.Int64
-	HegelNemeses            atomic.Int64
-	BuilderRebuilds       atomic.Int64
-	BuilderPrunes         atomic.Int64
+	Batches                     atomic.Int64
+	OpsTotal                    atomic.Int64
+	Deploys                     atomic.Int64
+	Rollbacks                   atomic.Int64
+	Secrets                     atomic.Int64
+	SecretImports               atomic.Int64
+	Maintenance                 atomic.Int64
+	StopStart                   atomic.Int64
+	Prunes                      atomic.Int64
+	Removes                     atomic.Int64
+	ContentionBursts            atomic.Int64
+	CrossAppBursts              atomic.Int64
+	BodyAssertions              atomic.Int64
+	AddonChecks                 atomic.Int64
+	WorkerChecks                atomic.Int64
+	CronChecks                  atomic.Int64
+	VolWritesAcked              atomic.Int64
+	SlowInFlightOK              atomic.Int64
+	SwapWSReconnects            atomic.Int64
+	FaultBootDelayOK            atomic.Int64
+	FaultBootDelayTimeout       atomic.Int64
+	FaultExitOnBoot             atomic.Int64
+	FaultCrashRevive            atomic.Int64
+	FaultOOMKill                atomic.Int64
+	FaultIgnoreSIGTERM          atomic.Int64
+	BuildMultiStage             atomic.Int64
+	BuildMultiLayer             atomic.Int64
+	BuildFail                   atomic.Int64
+	NemesisKillSrv              atomic.Int64
+	NemesisKillCtr              atomic.Int64
+	NemesisKillPrune            atomic.Int64
+	NemesisKillBuild            atomic.Int64
+	NemesisKillRollback         atomic.Int64
+	NemesisKillRm               atomic.Int64
+	NemesisKillSecret           atomic.Int64
+	NemesisKillEgress           atomic.Int64
+	NemesisReload               atomic.Int64
+	NemesisTraefik              atomic.Int64
+	NemesisDriftCheck           atomic.Int64
+	NemesisNFTables             atomic.Int64
+	NemesisEgress               atomic.Int64
+	NemesisRestartStats         atomic.Int64
+	NemesisUserMgr              atomic.Int64
+	NemesisPauseSameApp         atomic.Int64
+	NemesisPauseDomainClaim     atomic.Int64
+	NemesisPauseEgress          atomic.Int64
+	NemesisAsyncReload          atomic.Int64
+	NemesisAsyncEgress          atomic.Int64
+	NemesisAsyncNFTables        atomic.Int64
+	AsyncOverlaps               atomic.Int64
+	HegelNemeses                atomic.Int64
+	BuilderRebuilds             atomic.Int64
+	BuilderPrunes               atomic.Int64
 	IsolationChecks             atomic.Int64
 	LinearizabilityChecks       atomic.Int64
 	LinearizabilityDomainChecks atomic.Int64
@@ -109,10 +109,10 @@ type soakMetrics struct {
 	LinearizabilityNotChecked   atomic.Int64
 	LinearizabilityInconclusive atomic.Int64
 	SecurityChecks              atomic.Int64
-	AdversarialChecks     atomic.Int64
-	ZeroLeakSweeps        atomic.Int64
-	StatsChecks           atomic.Int64
-	PeakStatsRSSKB        atomic.Int64
+	AdversarialChecks           atomic.Int64
+	ZeroLeakSweeps              atomic.Int64
+	StatsChecks                 atomic.Int64
+	PeakStatsRSSKB              atomic.Int64
 }
 
 func (m *soakMetrics) nemesisTotal() int64 {
@@ -140,17 +140,17 @@ func (m *soakMetrics) nemesisTotal() int64 {
 }
 
 type soakEnv struct {
-	t         *testing.T
-	runID     string
-	host      string
-	osName    string
-	profile   string
-	soakDir   string
-	seed      int64
-	subletBin string
-	binDir    string
-	fixtures  *soakFixtures
-	soakApps  []string
+	t          *testing.T
+	runID      string
+	host       string
+	osName     string
+	profile    string
+	soakDir    string
+	seed       int64
+	subletBin  string
+	binDir     string
+	fixtures   *soakFixtures
+	soakApps   []string
 	wsApp      string
 	events     *eventLog
 	linWriters *unresolvedWriterTracker
@@ -315,16 +315,16 @@ func newSoakEnv(t *testing.T, suite string, seed int64, soakApps []string, wsApp
 		t.Fatalf("init event log: %v", err)
 	}
 	env := &soakEnv{
-		t:         t,
-		runID:     runID,
-		host:      host,
-		osName:    resolveOS(),
-		profile:   resolveProfile(),
-		soakDir:   soakDir,
-		seed:      seed,
-		subletBin: bin,
-		binDir:    binDir,
-		soakApps:  soakApps,
+		t:          t,
+		runID:      runID,
+		host:       host,
+		osName:     resolveOS(),
+		profile:    resolveProfile(),
+		soakDir:    soakDir,
+		seed:       seed,
+		subletBin:  bin,
+		binDir:     binDir,
+		soakApps:   soakApps,
 		wsApp:      wsApp,
 		events:     evLog,
 		linWriters: newUnresolvedWriterTracker(),
@@ -842,6 +842,13 @@ func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
 		e.metrics.ContentionBursts.Load(), e.metrics.CrossAppBursts.Load(),
 		e.metrics.BuilderRebuilds.Load(), e.metrics.BuildMultiStage.Load(), e.metrics.BuildMultiLayer.Load(), e.metrics.BuildFail.Load(),
 		e.metrics.BuilderPrunes.Load())
+	fmt.Fprintf(&b, "Linearizability:   checks=%d (domain=%d meta=%d ops=%d not_checked=%d inconclusive=%d)\n",
+		e.metrics.LinearizabilityChecks.Load(),
+		e.metrics.LinearizabilityDomainChecks.Load(),
+		e.metrics.LinearizabilityMetaChecks.Load(),
+		e.metrics.LinearizabilityOps.Load(),
+		e.metrics.LinearizabilityNotChecked.Load(),
+		e.metrics.LinearizabilityInconclusive.Load())
 	fmt.Fprintf(&b, "Fixture faults:    boot_delay_ok=%d boot_delay_timeout=%d exit_on_boot=%d crash_revive=%d oom_kill=%d ignore_sigterm=%d\n",
 		e.metrics.FaultBootDelayOK.Load(), e.metrics.FaultBootDelayTimeout.Load(), e.metrics.FaultExitOnBoot.Load(),
 		e.metrics.FaultCrashRevive.Load(), e.metrics.FaultOOMKill.Load(), e.metrics.FaultIgnoreSIGTERM.Load())

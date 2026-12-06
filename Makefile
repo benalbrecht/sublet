@@ -308,7 +308,7 @@ vm-soak-reboot:
 vm-soak-scale:
 	$(MAKE) --no-print-directory vm-soak SOAK_RUN='^TestSoakScale$$' SOAK_SCALE_APPS=$(if $(filter 0,$(SOAK_SCALE_APPS)),25,$(SOAK_SCALE_APPS))
 
-## Run fast (~40s) deterministic Jepsen smoke test (continuous restart probing, SIGSTOP lock/claim contention, watchdog, async overlap) on the Debian 13 VM.
+## Run fast (~45s) deterministic Jepsen smoke test (continuous restart probing, SIGSTOP lock/claim contention, watchdog, async overlap, linearizability) on the Debian 13 VM.
 vm-soak-jepsen:
 	$(MAKE) --no-print-directory vm-soak SOAK_RUN='^TestSoakJepsenSmoke$$' SOAK_TIMEOUT=5m
 
