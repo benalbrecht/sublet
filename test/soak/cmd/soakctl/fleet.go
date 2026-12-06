@@ -199,6 +199,13 @@ func fleetRoll(ctx context.Context, baseCfg soakConfig, opts fleetOptions) error
 			if err := cmd.Run(); err != nil {
 				return fmt.Errorf("[%s] vm-install-all-debs failed: %w", h.Name, err)
 			}
+			// Package upgrades intentionally run reload-or-restart on sublet-egress.service
+			// to avoid dropping in-flight connections; during a soak fleet roll (soak stopped),
+			// restart it so the daemon picks up the newly installed /usr/bin/sublet binary.
+			fmt.Printf("Restarting sublet-egress.service on %s...\n", h.Name)
+			if err := sshInteractive(ctx, h.Target, "sudo systemctl restart sublet-egress.service"); err != nil {
+				return fmt.Errorf("[%s] restart sublet-egress.service failed: %w", h.Name, err)
+			}
 		}
 
 		fmt.Printf("Checking host health on %s...\n", h.Name)
