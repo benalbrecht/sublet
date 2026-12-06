@@ -79,11 +79,25 @@ func (u *unresolvedWriterTracker) reconcileBeforeBurst(apps []string, touchesDom
 type burstOpKind string
 
 const (
-	burstOpDeploy    burstOpKind = "deploy"
-	burstOpSecretSet burstOpKind = "secret_set"
-	burstOpPurge     burstOpKind = "purge"
-	burstOpPrune     burstOpKind = "prune"
+	burstOpDeploy         burstOpKind = "deploy"
+	burstOpSecretSet      burstOpKind = "secret_set"
+	burstOpPurge          burstOpKind = "purge"
+	burstOpPrune          burstOpKind = "prune"
+	burstOpStop           burstOpKind = "stop"
+	burstOpStart          burstOpKind = "start"
+	burstOpMaintenanceOn  burstOpKind = "maintenance_on"
+	burstOpMaintenanceOff burstOpKind = "maintenance_off"
 )
+
+// soakLifecycleResult mirrors cmd/sublet/cmd_ops.go's sanitized JSON output.
+type soakLifecycleResult struct {
+	App                 string `json:"app"`
+	Op                  string `json:"op"`
+	MetaSaved           bool   `json:"meta_saved,omitzero"`
+	PurgingRejected     bool   `json:"purging_rejected,omitzero"`
+	DurabilityUncertain bool   `json:"durability_uncertain,omitzero"`
+	PostCommitWarning   bool   `json:"post_commit_warning,omitzero"`
+}
 
 // soakSecretSetResult mirrors cmd/sublet/cmd_secret.go's sanitized JSON output.
 // It never contains raw secret values—only key names and version tokens.
@@ -282,6 +296,14 @@ func buildBurstHistories(apps []string, ops []burstOpRecord) (*burstBuildState, 
 			bErr = appendBurstSecretSetOps(b, rec)
 		case burstOpPurge:
 			bErr = appendBurstPurgeOps(b, rec)
+		case burstOpStop:
+			bErr = appendBurstLifecycleOps(b, rec, lincheck.OpMetaStop)
+		case burstOpStart:
+			bErr = appendBurstLifecycleOps(b, rec, lincheck.OpMetaStart)
+		case burstOpMaintenanceOn:
+			bErr = appendBurstLifecycleOps(b, rec, lincheck.OpMetaMaintenanceOn)
+		case burstOpMaintenanceOff:
+			bErr = appendBurstLifecycleOps(b, rec, lincheck.OpMetaMaintenanceOff)
 		default:
 			bErr = burstBuildErr{ineligibleReason: "unmodeled_operation"}
 		}
@@ -659,6 +681,54 @@ func appendBurstPurgeOps(b *burstBuildState, rec burstOpRecord) burstBuildErr {
 			DurabilityUncertain: res.DurabilityUncertain,
 		})
 	}
+	return burstBuildErr{}
+}
+
+func appendBurstLifecycleOps(b *burstBuildState, rec burstOpRecord, op lincheck.MetaOpKind) burstBuildErr {
+	raw := strings.TrimSpace(rec.Run.Stdout)
+	if raw == "" {
+		if rec.Run.ExitCode == 0 {
+			return burstBuildErr{contractViolation: fmt.Sprintf("%s(%s) exited 0 without JSON disposition", op, rec.App)}
+		}
+		return burstBuildErr{ineligibleReason: "unclassifiable_lifecycle_error"}
+	}
+	var res soakLifecycleResult
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		if rec.Run.ExitCode == 0 {
+			return burstBuildErr{contractViolation: fmt.Sprintf("%s(%s) exited 0 with invalid JSON disposition: %v", op, rec.App, err)}
+		}
+		return burstBuildErr{ineligibleReason: "unclassifiable_lifecycle_error"}
+	}
+	if res.Op != "" && res.Op != string(op) {
+		return burstBuildErr{contractViolation: fmt.Sprintf("%s(%s) reported mismatched op %q", op, rec.App, res.Op)}
+	}
+	if rec.Run.ExitCode == 0 && res.PostCommitWarning {
+		return burstBuildErr{contractViolation: fmt.Sprintf("%s(%s) exited 0 with post_commit_warning=true", op, rec.App)}
+	}
+	if res.DurabilityUncertain {
+		b.uncertainApps[rec.App] = true
+	}
+
+	var disp lincheck.MetaDisposition
+	switch {
+	case res.MetaSaved:
+		disp = ""
+	case res.PurgingRejected:
+		disp = lincheck.MetaPurgingRejected
+	default:
+		disp = lincheck.MetaRejected
+	}
+	b.metaOpsByApp[rec.App] = append(b.metaOpsByApp[rec.App], lincheck.MetaOp{
+		OpID:                b.allocID(),
+		ClientID:            rec.ClientID,
+		App:                 rec.App,
+		Op:                  op,
+		Call:                rec.CallSeq,
+		Return:              rec.ReturnSeq,
+		ExitCode:            rec.Run.ExitCode,
+		Disposition:         disp,
+		DurabilityUncertain: res.DurabilityUncertain,
+	})
 	return burstBuildErr{}
 }
 
