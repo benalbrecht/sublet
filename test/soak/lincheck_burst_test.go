@@ -366,3 +366,116 @@ func TestEvaluateBurstLinearizability_EligibleAndViolations(t *testing.T) {
 		}
 	})
 }
+
+func TestEvaluateBurstLinearizability_LifecycleOps(t *testing.T) {
+	t.Parallel()
+	runningMeta := state.Meta{
+		App:             "soak-b",
+		Status:          state.StatusRunning,
+		ActiveReleaseID: "000001",
+		Releases:        []string{"000001"},
+		ActiveSecrets:   map[string]string{},
+	}
+	baseSnap := func(m state.Meta) burstSnapshot {
+		return burstSnapshot{
+			Alloc:         allocStateSnapshot{Committed: map[string]string{"soak-b.sublet.test": "soak-b"}, Pending: map[string]state.DomainClaim{}},
+			AllocPres:     PresencePresent,
+			Meta:          map[string]state.Meta{"soak-b": m},
+			MetaPres:      map[string]Presence{"soak-b": PresencePresent},
+			ActiveDomains: map[string][]string{"soak-b": {"soak-b.sublet.test"}},
+		}
+	}
+
+	t.Run("maintenance_on_and_off_concurrent_with_deploy", func(t *testing.T) {
+		initSnap := baseSnap(runningMeta)
+		finalMeta := runningMeta
+		finalMeta.ActiveReleaseID = "000002"
+		finalMeta.Releases = []string{"000002", "000001"}
+		finalMeta.Maintenance = false
+		finalSnap := baseSnap(finalMeta)
+
+		deployOut := mustJSON(t, deploy.Result{
+			App:                  "soak-b",
+			ReleaseID:            "000002",
+			MetaEffect:           deploy.MetaEffectNewReleasePublished,
+			DomainDisposition:    deploy.DomainDispositionSynced,
+			ClaimID:              "c2",
+			AuthoritativeDomains: []string{"soak-b.sublet.test"},
+		})
+		maintOnOut := mustJSON(t, soakLifecycleResult{App: "soak-b", Op: "maintenance_on", MetaSaved: true})
+		maintOffOut := mustJSON(t, soakLifecycleResult{App: "soak-b", Op: "maintenance_off", MetaSaved: true})
+
+		ops := []burstOpRecord{
+			{Kind: burstOpDeploy, ClientID: 0, App: "soak-b", CallSeq: 1, ReturnSeq: 6, ManifestDomains: []string{"soak-b.sublet.test"}, Run: runResult{Stdout: deployOut, ExitCode: 0, WriterQuiescenceKnown: true}},
+			{Kind: burstOpMaintenanceOn, ClientID: 1, App: "soak-b", CallSeq: 2, ReturnSeq: 4, Run: runResult{Stdout: maintOnOut, ExitCode: 0, WriterQuiescenceKnown: true}},
+			{Kind: burstOpMaintenanceOff, ClientID: 1, App: "soak-b", CallSeq: 5, ReturnSeq: 7, Run: runResult{Stdout: maintOffOut, ExitCode: 0, WriterQuiescenceKnown: true}},
+		}
+		got := evaluateBurstLinearizability([]string{"soak-b"}, initSnap, finalSnap, ops)
+		if got.Eligibility != lincheck.EligibilityEligible || got.Verdict != lincheck.VerdictLinearizable {
+			t.Fatalf("got %+v, want eligible+linearizable", got)
+		}
+	})
+
+	t.Run("stop_post_commit_warning_and_errdirsync_must_reflect_stopped", func(t *testing.T) {
+		initSnap := baseSnap(runningMeta)
+		stoppedMeta := runningMeta
+		stoppedMeta.Status = state.StatusStopped
+		stoppedSnap := baseSnap(stoppedMeta)
+
+		stopWarnOut := mustJSON(t, soakLifecycleResult{
+			App:                 "soak-b",
+			Op:                  "stop",
+			MetaSaved:           true,
+			PostCommitWarning:   true,
+			DurabilityUncertain: true,
+		})
+		ops := []burstOpRecord{
+			{Kind: burstOpStop, ClientID: 0, App: "soak-b", CallSeq: 1, ReturnSeq: 3, Run: runResult{Stdout: stopWarnOut, ExitCode: 1, WriterQuiescenceKnown: true}},
+		}
+		// Stopped state is linearizable; stale running state is illegal.
+		if got := evaluateBurstLinearizability([]string{"soak-b"}, initSnap, stoppedSnap, ops); got.Verdict != lincheck.VerdictLinearizable {
+			t.Fatalf("stopped after post-commit warning: got %+v, want linearizable", got)
+		}
+		if got := evaluateBurstLinearizability([]string{"soak-b"}, initSnap, initSnap, ops); got.Verdict != lincheck.VerdictIllegal {
+			t.Fatalf("stale running after post-commit warning: got %+v, want illegal", got)
+		}
+	})
+
+	t.Run("stop_then_start_and_purging_rejected", func(t *testing.T) {
+		initSnap := baseSnap(runningMeta)
+		absentSnap := burstSnapshot{
+			Alloc:     allocStateSnapshot{Committed: map[string]string{}, Pending: map[string]state.DomainClaim{}},
+			AllocPres: PresencePresent,
+			Meta:      map[string]state.Meta{},
+			MetaPres:  map[string]Presence{"soak-b": PresenceAbsent},
+		}
+		purgeOut := mustJSON(t, deploy.RemoveResult{App: "soak-b", PurgeData: true, PurgeAdmitted: true, AppDeleted: true, DomainsCleared: true})
+		startPurgingOut := mustJSON(t, soakLifecycleResult{App: "soak-b", Op: "start", PurgingRejected: true})
+		ops := []burstOpRecord{
+			{Kind: burstOpPurge, ClientID: 0, App: "soak-b", CallSeq: 1, ReturnSeq: 5, Run: runResult{Stdout: purgeOut, ExitCode: 0, WriterQuiescenceKnown: true}},
+			{Kind: burstOpStart, ClientID: 1, App: "soak-b", CallSeq: 2, ReturnSeq: 4, Run: runResult{Stdout: startPurgingOut, ExitCode: 1, WriterQuiescenceKnown: true}},
+		}
+		if got := evaluateBurstLinearizability([]string{"soak-b"}, initSnap, absentSnap, ops); got.Verdict != lincheck.VerdictLinearizable {
+			t.Fatalf("start purging_rejected overlapping purge: got %+v, want linearizable", got)
+		}
+	})
+
+	t.Run("exit0_without_json_or_with_warning_is_illegal", func(t *testing.T) {
+		initSnap := baseSnap(runningMeta)
+		// Missing JSON on exit 0.
+		gotMissing := evaluateBurstLinearizability([]string{"soak-b"}, initSnap, initSnap, []burstOpRecord{
+			{Kind: burstOpStop, ClientID: 0, App: "soak-b", CallSeq: 1, ReturnSeq: 2, Run: runResult{ExitCode: 0, WriterQuiescenceKnown: true}},
+		})
+		if gotMissing.Verdict != lincheck.VerdictIllegal {
+			t.Fatalf("exit 0 missing json: got %+v, want illegal", gotMissing)
+		}
+		// Exit 0 with post_commit_warning=true.
+		warnOut := mustJSON(t, soakLifecycleResult{App: "soak-b", Op: "stop", MetaSaved: true, PostCommitWarning: true})
+		gotWarn := evaluateBurstLinearizability([]string{"soak-b"}, initSnap, initSnap, []burstOpRecord{
+			{Kind: burstOpStop, ClientID: 0, App: "soak-b", CallSeq: 1, ReturnSeq: 2, Run: runResult{Stdout: warnOut, ExitCode: 0, WriterQuiescenceKnown: true}},
+		})
+		if gotWarn.Verdict != lincheck.VerdictIllegal {
+			t.Fatalf("exit 0 post_commit_warning: got %+v, want illegal", gotWarn)
+		}
+	})
+}

@@ -1877,3 +1877,114 @@ func TestReleasesTableAndJSON(t *testing.T) {
 		t.Fatalf("entries[0].SecretKeys = %v, want [API_KEY DB_URL]", entries[0].SecretKeys)
 	}
 }
+
+func TestLifecycleJSONDispositions(t *testing.T) {
+	// Unit-test all classification branches directly.
+	if got := classifyLifecycleResult("demo", "stop", nil); !got.MetaSaved || got.PurgingRejected || got.DurabilityUncertain || got.PostCommitWarning {
+		t.Fatalf("nil err: got %+v", got)
+	}
+	if got := classifyLifecycleResult("demo", "stop", &deploy.PostCommitWarningError{
+		Op: "stop", Stage: "teardown", Result: &deploy.Result{App: "demo"}, Err: errors.New("boom"),
+	}); !got.MetaSaved || !got.PostCommitWarning || got.DurabilityUncertain || got.PurgingRejected {
+		t.Fatalf("post-commit warning: got %+v", got)
+	}
+	if got := classifyLifecycleResult("demo", "maintenance_on", &deploy.PostCommitWarningError{
+		Op: "maintenance", Stage: "state", Result: &deploy.Result{App: "demo", MetaDurabilityUncertain: true}, Err: errors.New("dirsync"),
+	}); !got.MetaSaved || !got.PostCommitWarning || !got.DurabilityUncertain || got.PurgingRejected {
+		t.Fatalf("durability uncertain warning: got %+v", got)
+	}
+	if got := classifyLifecycleResult("demo", "start", fmt.Errorf("wrapped: %w", state.ErrAppPurging)); got.MetaSaved || !got.PurgingRejected || got.DurabilityUncertain || got.PostCommitWarning {
+		t.Fatalf("purging rejected: got %+v", got)
+	}
+	if got := classifyLifecycleResult("demo", "start", errors.New("invalid transition")); got.MetaSaved || got.PurgingRejected || got.DurabilityUncertain || got.PostCommitWarning {
+		t.Fatalf("generic rejection: got %+v", got)
+	}
+
+	// End-to-end CLI JSON invocations through deploy.Engine.
+	c, baseDir, _, stdout, _ := newTestCLI(t)
+	ctx := t.Context()
+
+	manifestRaw := "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n"
+	c.stdin = strings.NewReader(manifestRaw)
+	if err := c.run(ctx, []string{"_server", "deploy", "--dir", baseDir, "--app", "demo", "--local", "--image", "localhost/demo:v1"}); err != nil {
+		t.Fatalf("initial deploy: %v", err)
+	}
+
+	decode := func(t *testing.T) lifecycleResult {
+		t.Helper()
+		var res lifecycleResult
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal lifecycle json: %v (raw=%q)", err, stdout.String())
+		}
+		return res
+	}
+
+	// maintenance on --json
+	stdout.Reset()
+	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "--json", "demo", "on"}); err != nil {
+		t.Fatalf("maintenance on: %v", err)
+	}
+	if got := decode(t); got != (lifecycleResult{App: "demo", Op: "maintenance_on", MetaSaved: true}) {
+		t.Fatalf("maintenance on json = %+v", got)
+	}
+
+	// maintenance off --json
+	stdout.Reset()
+	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "--json", "demo", "off"}); err != nil {
+		t.Fatalf("maintenance off: %v", err)
+	}
+	if got := decode(t); got != (lifecycleResult{App: "demo", Op: "maintenance_off", MetaSaved: true}) {
+		t.Fatalf("maintenance off json = %+v", got)
+	}
+
+	// stop --json
+	stdout.Reset()
+	if err := c.run(ctx, []string{"stop", "--dir", baseDir, "--json", "demo"}); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if got := decode(t); got != (lifecycleResult{App: "demo", Op: "stop", MetaSaved: true}) {
+		t.Fatalf("stop json = %+v", got)
+	}
+
+	// maintenance on --json while stopped -> non-zero error + JSON with meta_saved=false
+	stdout.Reset()
+	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "--json", "demo", "on"}); err == nil {
+		t.Fatal("expected error enabling maintenance on stopped app")
+	}
+	if got := decode(t); got != (lifecycleResult{App: "demo", Op: "maintenance_on"}) {
+		t.Fatalf("maintenance on while stopped json = %+v", got)
+	}
+
+	// start --json
+	stdout.Reset()
+	if err := c.run(ctx, []string{"start", "--dir", baseDir, "--json", "demo"}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if got := decode(t); got != (lifecycleResult{App: "demo", Op: "start", MetaSaved: true}) {
+		t.Fatalf("start json = %+v", got)
+	}
+
+	// Mark app purging, then verify purging_rejected=true on maintenance --json.
+	store, err := c.openStore(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WithExistingApp("demo", func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		if err := meta.Apply(state.EventPurgeBegin); err != nil {
+			return err
+		}
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+
+	stdout.Reset()
+	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "--json", "demo", "on"}); !errors.Is(err, state.ErrAppPurging) {
+		t.Fatalf("expected ErrAppPurging, got %v", err)
+	}
+	if got := decode(t); got != (lifecycleResult{App: "demo", Op: "maintenance_on", PurgingRejected: true}) {
+		t.Fatalf("purging maintenance json = %+v", got)
+	}
+}

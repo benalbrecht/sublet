@@ -1737,23 +1737,46 @@ func runChaosStopStart(ctx context.Context, env *soakEnv, prober *liveProber, rn
 // runContentionBurst fires 2-3 overlapping sublet operations concurrently against the same app
 // to stress real flock / .alloc.lock serialization under live Podman + systemd.
 func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *appTracker) {
-	// Exercise concurrent rm --purge-data vs deploy/secret on non-soak-a apps (~25% of bursts)
-	// to stress apps/.locks/<app>.lock + Store.FinalizePurge under real Podman/systemd load
-	// while preserving soak-a's /data volume marker for end-of-batch durability checks.
+	// Exercise concurrent rm --purge-data, maintenance on/off, and stop/start vs deploy/secret
+	// on non-soak-a apps to stress apps/.locks/<app>.lock + Store.FinalizePurge + lifecycle
+	// transitions under real Podman/systemd/Traefik load while preserving soak-a's /data volume
+	// marker and strict live availability.
+	secondOp := burstOpSecretSet
 	thirdOp := burstOpPrune
-	switch {
-	case app != "soak-a" && rng.IntN(4) == 0:
-		thirdOp = burstOpPurge
-	case rng.IntN(2) == 0:
+	if app != "soak-a" {
+		switch rng.IntN(10) {
+		case 0, 1:
+			thirdOp = burstOpPurge
+			if rng.IntN(2) == 0 {
+				if rng.IntN(2) == 0 {
+					secondOp = burstOpMaintenanceOn
+				} else {
+					secondOp = burstOpStop
+				}
+			}
+		case 2, 3:
+			thirdOp = burstOpMaintenanceOn
+		case 4, 5:
+			thirdOp = burstOpStop
+		case 6, 7:
+			thirdOp = burstOpDeploy
+		default:
+			thirdOp = burstOpPrune
+		}
+	} else if rng.IntN(2) == 0 {
 		thirdOp = burstOpDeploy
 	}
-	runContentionBurstWithOp(ctx, env, prober, batch, seq, app, st, thirdOp)
+	runContentionBurstWithOps(ctx, env, prober, batch, seq, app, st, secondOp, thirdOp)
 }
 
 func runContentionBurstWithOp(ctx context.Context, env *soakEnv, prober *liveProber, batch, seq int, app string, st *appTracker, thirdOp burstOpKind) {
+	runContentionBurstWithOps(ctx, env, prober, batch, seq, app, st, burstOpSecretSet, thirdOp)
+}
+
+func runContentionBurstWithOps(ctx context.Context, env *soakEnv, prober *liveProber, batch, seq int, app string, st *appTracker, secondOp, thirdOp burstOpKind) {
 	env.metrics.ContentionBursts.Add(1)
 	prober.SetStrictHTTP(app, false)
-	env.logAction("op: contention burst on %s (seq=%d, third=%s)", app, seq, thirdOp)
+	env.logAction("op: contention burst on %s (seq=%d, second=%s, third=%s)", app, seq, secondOp, thirdOp)
 
 	sentinel := fmt.Sprintf("SOAK_SENTINEL_CONC_%d", seq)
 	env.trackSentinel(sentinel)
@@ -1779,27 +1802,35 @@ func runContentionBurstWithOp(ctx context.Context, env *soakEnv, prober *livePro
 		opsMu.Unlock()
 	}
 
+	runClientOp := func(clientID int, kind burstOpKind) {
+		switch kind {
+		case burstOpSecretSet:
+			recordOp(env.runBurstSecretSet(ctx, batch, clientID, app, "API_KEY", sentinel))
+		case burstOpPurge:
+			recordOp(env.runBurstPurge(ctx, batch, clientID, app))
+		case burstOpDeploy:
+			recordOp(env.runBurstDeploy(ctx, batch, clientID, app, raw2, appDomains, env.fixtures.imageV2, fmt.Sprintf("c%db", seq)))
+		case burstOpMaintenanceOn:
+			recordOp(env.runBurstLifecycle(ctx, batch, clientID, app, burstOpMaintenanceOn))
+			recordOp(env.runBurstLifecycle(ctx, batch, clientID, app, burstOpMaintenanceOff))
+		case burstOpStop:
+			recordOp(env.runBurstLifecycle(ctx, batch, clientID, app, burstOpStop))
+			recordOp(env.runBurstLifecycle(ctx, batch, clientID, app, burstOpStart))
+		default:
+			recordOp(env.runBurstPrune(ctx, batch, clientID, app))
+		}
+	}
+
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		recordOp(env.runBurstDeploy(ctx, batch, 0, app, raw1, appDomains, env.fixtures.imageV1, fmt.Sprintf("c%da", seq)))
 	})
 	wg.Go(func() {
-		recordOp(env.runBurstSecretSet(ctx, batch, 1, app, "API_KEY", sentinel))
+		runClientOp(1, secondOp)
 	})
-	switch thirdOp {
-	case burstOpPurge:
-		wg.Go(func() {
-			recordOp(env.runBurstPurge(ctx, batch, 2, app))
-		})
-	case burstOpDeploy:
-		wg.Go(func() {
-			recordOp(env.runBurstDeploy(ctx, batch, 2, app, raw2, appDomains, env.fixtures.imageV2, fmt.Sprintf("c%db", seq)))
-		})
-	default:
-		wg.Go(func() {
-			recordOp(env.runBurstPrune(ctx, batch, 2, app))
-		})
-	}
+	wg.Go(func() {
+		runClientOp(2, thirdOp)
+	})
 	wg.Wait()
 
 	// Check linearizability on read-only snapshots BEFORE reconcileAppTracker.

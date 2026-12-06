@@ -225,19 +225,61 @@ func formatRoleStatus(live map[string]deploy.LiveStatus, app string) string {
 	return strings.Join(parts, ",")
 }
 
+type lifecycleResult struct {
+	App                 string `json:"app"`
+	Op                  string `json:"op"`
+	MetaSaved           bool   `json:"meta_saved,omitzero"`
+	PurgingRejected     bool   `json:"purging_rejected,omitzero"`
+	DurabilityUncertain bool   `json:"durability_uncertain,omitzero"`
+	PostCommitWarning   bool   `json:"post_commit_warning,omitzero"`
+}
+
+func classifyLifecycleResult(app, op string, err error) lifecycleResult {
+	res := lifecycleResult{App: app, Op: op}
+	if err == nil {
+		res.MetaSaved = true
+		return res
+	}
+	if warn, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok {
+		res.MetaSaved = true
+		res.PostCommitWarning = true
+		if warn.Result != nil && warn.Result.MetaDurabilityUncertain {
+			res.DurabilityUncertain = true
+		}
+		return res
+	}
+	if errors.Is(err, state.ErrAppPurging) {
+		res.PurgingRejected = true
+	}
+	return res
+}
+
+func writeLifecycleJSON(c *cli, app, op string, err error) error {
+	if out, mErr := json.Marshal(classifyLifecycleResult(app, op, err)); mErr == nil {
+		fmt.Fprintln(c.stdout, string(out))
+	}
+	return err
+}
+
 type maintenanceCmd struct {
 	Dir   string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	JSON  bool   `name:"json" help:"Emit machine-readable lifecycle disposition as JSON."`
 	App   string `arg:"" name:"app" help:"App name."`
 	State string `arg:"" name:"state" help:"Maintenance mode state: on or off."`
 }
 
 func (cmd *maintenanceCmd) Execute(ctx context.Context, c *cli) error {
-	var on bool
+	var (
+		on bool
+		op string
+	)
 	switch cmd.State {
 	case "on":
 		on = true
+		op = "maintenance_on"
 	case "off":
 		on = false
+		op = "maintenance_off"
 	default:
 		return fmt.Errorf("invalid maintenance state %q: expected on or off", cmd.State)
 	}
@@ -248,7 +290,11 @@ func (cmd *maintenanceCmd) Execute(ctx context.Context, c *cli) error {
 	}
 	defer cleanup()
 
-	if err := eng.SetMaintenance(ctx, cmd.App, on); err != nil {
+	err = eng.SetMaintenance(ctx, cmd.App, on)
+	if cmd.JSON {
+		return writeLifecycleJSON(c, cmd.App, op, err)
+	}
+	if err != nil {
 		return err
 	}
 	if on {
@@ -260,8 +306,9 @@ func (cmd *maintenanceCmd) Execute(ctx context.Context, c *cli) error {
 }
 
 type stopCmd struct {
-	Dir string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
-	App string `arg:"" name:"app" help:"App name."`
+	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	JSON bool   `name:"json" help:"Emit machine-readable lifecycle disposition as JSON."`
+	App  string `arg:"" name:"app" help:"App name."`
 }
 
 func (cmd *stopCmd) Execute(ctx context.Context, c *cli) error {
@@ -271,7 +318,11 @@ func (cmd *stopCmd) Execute(ctx context.Context, c *cli) error {
 	}
 	defer cleanup()
 
-	if err := eng.Stop(ctx, cmd.App); err != nil {
+	err = eng.Stop(ctx, cmd.App)
+	if cmd.JSON {
+		return writeLifecycleJSON(c, cmd.App, "stop", err)
+	}
+	if err != nil {
 		return err
 	}
 	fmt.Fprintf(c.stdout, "Stopped %s\n", cmd.App)
@@ -279,8 +330,9 @@ func (cmd *stopCmd) Execute(ctx context.Context, c *cli) error {
 }
 
 type startCmd struct {
-	Dir string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
-	App string `arg:"" name:"app" help:"App name."`
+	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	JSON bool   `name:"json" help:"Emit machine-readable lifecycle disposition as JSON."`
+	App  string `arg:"" name:"app" help:"App name."`
 }
 
 func (cmd *startCmd) Execute(ctx context.Context, c *cli) error {
@@ -290,7 +342,11 @@ func (cmd *startCmd) Execute(ctx context.Context, c *cli) error {
 	}
 	defer cleanup()
 
-	if err := eng.Start(ctx, cmd.App); err != nil {
+	err = eng.Start(ctx, cmd.App)
+	if cmd.JSON {
+		return writeLifecycleJSON(c, cmd.App, "start", err)
+	}
+	if err != nil {
 		return err
 	}
 	fmt.Fprintf(c.stdout, "Started %s\n", cmd.App)

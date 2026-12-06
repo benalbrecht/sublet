@@ -212,17 +212,20 @@ func TestSoakJepsenSmoke(t *testing.T) {
 	}
 	asyncNem.StopBatch()
 
-	// 5. Deterministic contention burst with offline linearizability verification
-	//    (two concurrent deploys + secret set exercising both DomainClaimModel and
-	//    AppMetaModel plus quiescent active-release domain parity).
+	// 5. Deterministic contention bursts with offline linearizability verification:
+	//    - deploy + secret set + deploy (DomainClaimModel + AppMetaModel + domain parity)
+	//    - deploy + secret set + maintenance on/off (OpMetaMaintenanceOn/Off)
+	//    - deploy + secret set + stop/start (OpMetaStop/Start)
 	runContentionBurstWithOp(t.Context(), env, prober, 1, 300, "soak-b", states["soak-b"], burstOpDeploy)
+	runContentionBurstWithOp(t.Context(), env, prober, 1, 301, "soak-b", states["soak-b"], burstOpMaintenanceOn)
+	runContentionBurstWithOp(t.Context(), env, prober, 1, 302, "soak-b", states["soak-b"], burstOpStop)
 	linDom := env.metrics.LinearizabilityDomainChecks.Load()
 	linMeta := env.metrics.LinearizabilityMetaChecks.Load()
 	linOps := env.metrics.LinearizabilityOps.Load()
 	linNotChecked := env.metrics.LinearizabilityNotChecked.Load()
 	linInconclusive := env.metrics.LinearizabilityInconclusive.Load()
-	if linDom < 1 || linMeta < 1 || linOps < 1 || linInconclusive != 0 {
-		t.Fatalf("linearizability smoke check failed: domain=%d meta=%d ops=%d not_checked=%d inconclusive=%d (want domain>=1 meta>=1 ops>=1 inconclusive==0)",
+	if linDom < 3 || linMeta < 3 || linOps < 1 || linInconclusive != 0 {
+		t.Fatalf("linearizability smoke check failed: domain=%d meta=%d ops=%d not_checked=%d inconclusive=%d (want domain>=3 meta>=3 ops>=1 inconclusive==0)",
 			linDom, linMeta, linOps, linNotChecked, linInconclusive)
 	}
 	t.Logf("PASS: contention burst linearizability verified (domain=%d meta=%d ops=%d not_checked=%d inconclusive=%d)",

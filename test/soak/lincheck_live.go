@@ -187,6 +187,66 @@ func (e *soakEnv) runBurstPrune(ctx context.Context, batch, clientID int, app st
 	}
 }
 
+func (e *soakEnv) runBurstLifecycle(ctx context.Context, batch, clientID int, app string, kind burstOpKind) burstOpRecord {
+	var (
+		evOp string
+		args []string
+	)
+	switch kind {
+	case burstOpStop:
+		evOp = "burst_stop"
+		args = []string{e.subletBin, "stop", "--json", app}
+	case burstOpStart:
+		evOp = "burst_start"
+		args = []string{e.subletBin, "start", "--json", app}
+	case burstOpMaintenanceOn:
+		evOp = "burst_maintenance_on"
+		args = []string{e.subletBin, "maintenance", "--json", app, "on"}
+	case burstOpMaintenanceOff:
+		evOp = "burst_maintenance_off"
+		args = []string{e.subletBin, "maintenance", "--json", app, "off"}
+	default:
+		return burstOpRecord{Kind: kind, ClientID: clientID, App: app}
+	}
+
+	span := e.events.Begin(soakEvent{Actor: "client", Op: evOp, App: app, Batch: batch})
+	res := e.runAsResult(ctx, "sublet-runtime", "", args...)
+
+	var disp string
+	var lres soakLifecycleResult
+	if trimmed := strings.TrimSpace(res.Stdout); trimmed != "" && json.Unmarshal([]byte(trimmed), &lres) == nil {
+		switch {
+		case lres.MetaSaved && lres.PostCommitWarning:
+			disp = "saved_warning"
+		case lres.MetaSaved:
+			disp = "saved"
+		case lres.PurgingRejected:
+			disp = "purging_rejected"
+		default:
+			disp = "rejected"
+		}
+	}
+	evResult := "ok"
+	evErr := ""
+	if res.Err != nil {
+		evResult = "error"
+		evErr = fmt.Sprintf("exit=%d", res.ExitCode)
+	}
+	retSeq := span.EndSeq(evResult, evErr, func(ev *soakEvent) {
+		ev.ExitCode = res.ExitCode
+		ev.Disposition = disp
+	})
+	return burstOpRecord{
+		Kind:      kind,
+		ClientID:  clientID,
+		OpID:      span.OpID(),
+		App:       app,
+		CallSeq:   span.StartSeq(),
+		ReturnSeq: retSeq,
+		Run:       res,
+	}
+}
+
 // finishBurstLinearizability records any unresolved writers from ops, captures final
 // read-only snapshots BEFORE reconcileAppTracker, checks both models + quiescent
 // domain parity, updates metrics, and captures sanitized failure artifacts on error.
