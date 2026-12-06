@@ -69,41 +69,13 @@ func (e *Engine) RemoveWithResult(ctx context.Context, app string, purgeData boo
 		return e.removePurge(ctx, sd, app, &ev, fail)
 	}
 
-	teardown := func(tx *state.AppTx) error {
-		meta := tx.Meta()
-		ev.SlotFrom = string(meta.ActiveSlot)
-		ev.Image = meta.ActiveImage
-
-		if err := e.teardownRuntime(ctx, sd, app, true); err != nil {
-			return fail("stop", err)
-		}
-
-		// Commit removal to meta.toml BEFORE deleting Podman secrets so a crash or
-		// SaveMeta error can never leave meta.toml referencing already-pruned secrets.
-		meta.ActiveSecrets = map[string]string{}
-		meta.SecretUpdated = map[string]string{}
-		meta.ActiveImage = ""
-		if err := meta.Apply(state.EventRemove); err != nil {
-			return fail("state", err)
-		}
-		if err := tx.SaveMeta(meta); err != nil {
-			return fail("state", err)
-		}
-		if e.Secrets != nil {
-			pruned, err := e.Secrets.PruneUnused(ctx, meta)
-			if err != nil {
-				return fail("secrets", fmt.Errorf("prune app secrets: %w", err))
-			}
-			ev.SecretsPruned = len(pruned)
-		}
-		return nil
-	}
-
 	var (
 		authDomains []string
 		domChanged  bool
 	)
-	err := e.Store.WithExistingApp(app, teardown)
+	err := e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
+		return e.removePlainLocked(ctx, sd, app, tx, &ev, fail)
+	})
 	if err == nil {
 		authDomains, domChanged, err = syncAppDomainsWithRetry(ctx, e.Store, app, "")
 		if err == nil || errors.Is(err, atomicfile.ErrDirSync) {
@@ -136,50 +108,7 @@ func (e *Engine) removePurge(ctx context.Context, sd backend.SystemdTarget, app 
 	res := RemoveResult{App: app, PurgeData: true}
 	hasLocalState := false
 	lockErr := e.Store.WithAppLock(app, func(tx *state.AppTx, metaErr error) error {
-		hasLocal, probeErr := e.hasLocalAppStateLocked(ctx, sd, app, tx, metaErr)
-		if probeErr != nil {
-			return fail("state", probeErr)
-		}
-		hasLocalState = hasLocal
-		if !hasLocalState {
-			return nil
-		}
-		if tx != nil {
-			meta := tx.Meta()
-			ev.SlotFrom = string(meta.ActiveSlot)
-			ev.Image = meta.ActiveImage
-			if err := meta.Apply(state.EventPurgeBegin); err != nil {
-				return fail("state", err)
-			}
-			if err := tx.SaveMeta(meta); err != nil {
-				if errors.Is(err, atomicfile.ErrDirSync) {
-					res.PurgeAdmitted = true
-					res.DurabilityUncertain = true
-				}
-				return fail("state", err)
-			}
-			res.PurgeAdmitted = true
-		}
-		if err := e.teardownRuntime(ctx, sd, app, true); err != nil {
-			return fail("stop", err)
-		}
-		if e.Secrets != nil {
-			pruned, err := e.Secrets.PruneUnused(ctx, &state.Meta{App: app})
-			if err != nil {
-				return fail("secrets", fmt.Errorf("prune app secrets: %w", err))
-			}
-			ev.SecretsPruned = len(pruned)
-		}
-		volDir := filepath.Join(e.Store.BaseDir(), "apps", app, "volumes")
-		if err := e.Backend.PurgeVolumeDir(ctx, volDir); err != nil {
-			return fail("state", err)
-		}
-		if e.Telemetry != nil {
-			if err := e.Telemetry.RemoveApp(app); err != nil {
-				return fail("state", err)
-			}
-		}
-		return nil
+		return e.removePurgeLocked(ctx, sd, app, tx, metaErr, &res, ev, &hasLocalState, fail)
 	})
 	if lockErr != nil {
 		if ev.ErrorStage == "" {
@@ -205,6 +134,83 @@ func (e *Engine) removePurge(ctx context.Context, sd backend.SystemdTarget, app 
 		e.OnDomainsChanged(ctx, app, nil)
 	}
 	return res, nil
+}
+
+func (e *Engine) removePlainLocked(ctx context.Context, sd backend.SystemdTarget, app string, tx *state.AppTx, ev *telemetry.DeployEvent, fail func(string, error) error) error {
+	meta := tx.Meta()
+	ev.SlotFrom = string(meta.ActiveSlot)
+	ev.Image = meta.ActiveImage
+
+	if err := e.teardownRuntime(ctx, sd, app, true); err != nil {
+		return fail("stop", err)
+	}
+
+	// Commit removal to meta.toml BEFORE deleting Podman secrets so a crash or
+	// SaveMeta error can never leave meta.toml referencing already-pruned secrets.
+	meta.ActiveSecrets = map[string]string{}
+	meta.SecretUpdated = map[string]string{}
+	meta.ActiveImage = ""
+	if err := meta.Apply(state.EventRemove); err != nil {
+		return fail("state", err)
+	}
+	if err := tx.SaveMeta(meta); err != nil {
+		return fail("state", err)
+	}
+	if e.Secrets != nil {
+		pruned, err := e.Secrets.PruneUnused(ctx, meta)
+		if err != nil {
+			return fail("secrets", fmt.Errorf("prune app secrets: %w", err))
+		}
+		ev.SecretsPruned = len(pruned)
+	}
+	return nil
+}
+
+func (e *Engine) removePurgeLocked(ctx context.Context, sd backend.SystemdTarget, app string, tx *state.AppTx, metaErr error, res *RemoveResult, ev *telemetry.DeployEvent, hasLocalState *bool, fail func(string, error) error) error {
+	hasLocal, probeErr := e.hasLocalAppStateLocked(ctx, sd, app, tx, metaErr)
+	if probeErr != nil {
+		return fail("state", probeErr)
+	}
+	*hasLocalState = hasLocal
+	if !hasLocal {
+		return nil
+	}
+	if tx != nil {
+		meta := tx.Meta()
+		ev.SlotFrom = string(meta.ActiveSlot)
+		ev.Image = meta.ActiveImage
+		if err := meta.Apply(state.EventPurgeBegin); err != nil {
+			return fail("state", err)
+		}
+		if err := tx.SaveMeta(meta); err != nil {
+			if errors.Is(err, atomicfile.ErrDirSync) {
+				res.PurgeAdmitted = true
+				res.DurabilityUncertain = true
+			}
+			return fail("state", err)
+		}
+		res.PurgeAdmitted = true
+	}
+	if err := e.teardownRuntime(ctx, sd, app, true); err != nil {
+		return fail("stop", err)
+	}
+	if e.Secrets != nil {
+		pruned, err := e.Secrets.PruneUnused(ctx, &state.Meta{App: app})
+		if err != nil {
+			return fail("secrets", fmt.Errorf("prune app secrets: %w", err))
+		}
+		ev.SecretsPruned = len(pruned)
+	}
+	volDir := filepath.Join(e.Store.BaseDir(), "apps", app, "volumes")
+	if err := e.Backend.PurgeVolumeDir(ctx, volDir); err != nil {
+		return fail("state", err)
+	}
+	if e.Telemetry != nil {
+		if err := e.Telemetry.RemoveApp(app); err != nil {
+			return fail("state", err)
+		}
+	}
+	return nil
 }
 
 // hasLocalAppStateLocked checks only local/runtime state (never .alloc.state) while

@@ -1,5 +1,9 @@
 # Cognitive & cyclomatic complexity configuration for cccc.
 # Run via `make lint` or `cccc .`
+#
+# Hard gate: max-cognitive = 35 (fails `cccc .`, `make lint`, and CI).
+# Advisory heads-up: `make lint` also prints functions in 30..35 (CCCC_WARN_COGNITIVE=29)
+# as non-failing heads-up output only.
 
 languages = ["go"]
 format = "simple"

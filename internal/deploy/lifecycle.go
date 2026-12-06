@@ -91,51 +91,7 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 		didCommit bool
 	)
 	lockErr := e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
-		var (
-			snap *state.ReleaseSnapshot
-			raw  []byte
-			err  error
-		)
-		if releaseID != "" {
-			snap, raw, err = tx.LoadRelease(releaseID)
-		} else {
-			if preActiveID != "" && tx.Meta().ActiveReleaseID != preActiveID {
-				return fmt.Errorf("rollback %q: active release changed concurrently (%s -> %s); retry rollback", app, preActiveID, tx.Meta().ActiveReleaseID)
-			}
-			snap, raw, err = tx.PreviousRelease()
-			if err == nil && preSnap != nil && snap.ID != preSnap.ID {
-				return fmt.Errorf("rollback %q: target release changed concurrently (%s -> %s); retry rollback", app, preSnap.ID, snap.ID)
-			}
-		}
-		if err != nil {
-			return err
-		}
-		m, err := manifest.Parse(raw)
-		if err != nil {
-			return err
-		}
-		if !slices.Equal(m.Domains, preManifest.Domains) {
-			return fmt.Errorf("rollback %q: target release domains changed concurrently; retry rollback", app)
-		}
-		secretWarn := rollbackSecretWarning(tx, snap)
-		out, depErr = e.deployLocked(ctx, tx, m, Request{
-			ManifestRaw:     raw,
-			Manifest:        m,
-			Image:           snap.Image,
-			LocalImage:      snap.LocalImage,
-			ImageUID:        snap.ImageUID,
-			ImageGID:        snap.ImageGID,
-			ImageUserKnown:  true,
-			SkipReleaseHook: !opts.RunReleaseHook,
-			GitSHA:          snap.GitSHA,
-			EventName:       telemetry.EventRollback,
-		})
-		if secretWarn != "" && out != nil {
-			out.Warnings = append(out.Warnings, secretWarn)
-			if e.Logger != nil {
-				e.Logger.Warn("rollback applied current active_secrets", "app", app, "target_release", snap.ID, "warning", secretWarn)
-			}
-		}
+		out, depErr = e.rollbackLocked(ctx, tx, app, releaseID, preActiveID, preSnap, preManifest, opts)
 		if depErr == nil {
 			didCommit = true
 			return nil
@@ -151,27 +107,54 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 	if out == nil {
 		out = earlyFailureResult(app, preManifest.EffectiveStrategy())
 	}
-	out.ClaimID = claimID
-	if !didCommit {
-		if errors.Is(lockErr, state.ErrAppPurging) && out.MetaEffect == MetaEffectNotAttempted {
-			out.MetaEffect = MetaEffectPurgingRejected
-		}
-		if uncertainCommit {
-			out.DomainDisposition = DomainDispositionRetained
-		} else {
-			out.DomainDisposition, out.DomainDurabilityUncertain = releaseClaimDisposition(e.Store, claimID)
-			claimSettled = true
-		}
-		return out, lockErr
-	}
+	return e.settleDomainClaim(ctx, app, claimID, preManifest.Domains, out, depErr, lockErr, didCommit, uncertainCommit, &claimSettled)
+}
 
-	claimSettled = true
-	authDomains, domChanged, cErr := syncAppDomainsWithRetry(ctx, e.Store, app, claimID)
-	applyDomainSyncDisposition(out, authDomains, cErr)
-	if cErr != nil {
-		depErr = attachDomainCommitWarning(out, depErr, cErr)
-	} else if e.OnDomainsChanged != nil && (domChanged || sameDomainSet(authDomains, preManifest.Domains)) {
-		e.OnDomainsChanged(ctx, app, authDomains)
+func (e *Engine) rollbackLocked(ctx context.Context, tx *state.AppTx, app, releaseID, preActiveID string, preSnap *state.ReleaseSnapshot, preManifest *manifest.Manifest, opts RollbackOptions) (*Result, error) {
+	var (
+		snap *state.ReleaseSnapshot
+		raw  []byte
+		err  error
+	)
+	if releaseID != "" {
+		snap, raw, err = tx.LoadRelease(releaseID)
+	} else {
+		if preActiveID != "" && tx.Meta().ActiveReleaseID != preActiveID {
+			return nil, fmt.Errorf("rollback %q: active release changed concurrently (%s -> %s); retry rollback", app, preActiveID, tx.Meta().ActiveReleaseID)
+		}
+		snap, raw, err = tx.PreviousRelease()
+		if err == nil && preSnap != nil && snap.ID != preSnap.ID {
+			return nil, fmt.Errorf("rollback %q: target release changed concurrently (%s -> %s); retry rollback", app, preSnap.ID, snap.ID)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	m, err := manifest.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Equal(m.Domains, preManifest.Domains) {
+		return nil, fmt.Errorf("rollback %q: target release domains changed concurrently; retry rollback", app)
+	}
+	secretWarn := rollbackSecretWarning(tx, snap)
+	out, depErr := e.deployLocked(ctx, tx, m, Request{
+		ManifestRaw:     raw,
+		Manifest:        m,
+		Image:           snap.Image,
+		LocalImage:      snap.LocalImage,
+		ImageUID:        snap.ImageUID,
+		ImageGID:        snap.ImageGID,
+		ImageUserKnown:  true,
+		SkipReleaseHook: !opts.RunReleaseHook,
+		GitSHA:          snap.GitSHA,
+		EventName:       telemetry.EventRollback,
+	})
+	if secretWarn != "" && out != nil {
+		out.Warnings = append(out.Warnings, secretWarn)
+		if e.Logger != nil {
+			e.Logger.Warn("rollback applied current active_secrets", "app", app, "target_release", snap.ID, "warning", secretWarn)
+		}
 	}
 	return out, depErr
 }
@@ -224,53 +207,57 @@ func rollbackSecretWarning(tx *state.AppTx, target *state.ReleaseSnapshot) strin
 // SetMaintenance toggles 503 maintenance mode in Traefik without stopping running containers.
 func (e *Engine) SetMaintenance(ctx context.Context, app string, on bool) error {
 	return e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
-		meta := tx.Meta()
-		ev := state.EventMaintenanceOff
-		if on {
-			ev = state.EventMaintenanceOn
-		}
-		if err := meta.CanTransition(ev); err != nil {
-			return err
-		}
-		raw, err := tx.LoadManifest()
-		if err != nil {
-			return fmt.Errorf("load manifest for %q: %w", app, err)
-		}
-		m, err := manifest.Parse(raw)
-		if err != nil {
-			return err
-		}
-
-		route, err := desiredRoute(m, meta.ActiveSlot, meta.ActivePort(), on)
-		if err != nil {
-			return err
-		}
-
-		prevRoute, prevErr := e.Traefik.ReadRaw(m.App)
-		restorePrevRoute := func() {
-			if prevErr == nil && len(prevRoute) > 0 {
-				_ = e.Traefik.WriteRaw(m.App, prevRoute)
-			}
-		}
-		if err := e.publishRoute(ctx, route, false); err != nil {
-			restorePrevRoute()
-			return fmt.Errorf("update traefik route for maintenance=%v: %w", on, err)
-		}
-		if err := meta.Apply(ev); err != nil {
-			restorePrevRoute()
-			return err
-		}
-		if err := tx.SaveMeta(meta); err != nil {
-			if errors.Is(err, atomicfile.ErrDirSync) {
-				// The rename is already the visible meta.toml. Restoring the previous
-				// route would disagree with it for the rest of this boot.
-				return committedMetaWarning("maintenance", m.App, meta, err)
-			}
-			restorePrevRoute()
-			return err
-		}
-		return nil
+		return e.setMaintenanceLocked(ctx, tx, app, on)
 	})
+}
+
+func (e *Engine) setMaintenanceLocked(ctx context.Context, tx *state.AppTx, app string, on bool) error {
+	meta := tx.Meta()
+	ev := state.EventMaintenanceOff
+	if on {
+		ev = state.EventMaintenanceOn
+	}
+	if err := meta.CanTransition(ev); err != nil {
+		return err
+	}
+	raw, err := tx.LoadManifest()
+	if err != nil {
+		return fmt.Errorf("load manifest for %q: %w", app, err)
+	}
+	m, err := manifest.Parse(raw)
+	if err != nil {
+		return err
+	}
+
+	route, err := desiredRoute(m, meta.ActiveSlot, meta.ActivePort(), on)
+	if err != nil {
+		return err
+	}
+
+	prevRoute, prevErr := e.Traefik.ReadRaw(m.App)
+	restorePrevRoute := func() {
+		if prevErr == nil && len(prevRoute) > 0 {
+			_ = e.Traefik.WriteRaw(m.App, prevRoute)
+		}
+	}
+	if err := e.publishRoute(ctx, route, false); err != nil {
+		restorePrevRoute()
+		return fmt.Errorf("update traefik route for maintenance=%v: %w", on, err)
+	}
+	if err := meta.Apply(ev); err != nil {
+		restorePrevRoute()
+		return err
+	}
+	if err := tx.SaveMeta(meta); err != nil {
+		if errors.Is(err, atomicfile.ErrDirSync) {
+			// The rename is already the visible meta.toml. Restoring the previous
+			// route would disagree with it for the rest of this boot.
+			return committedMetaWarning("maintenance", m.App, meta, err)
+		}
+		restorePrevRoute()
+		return err
+	}
+	return nil
 }
 
 // Stop stops an app's running containers/timers, removes its Traefik route, and strips
@@ -311,94 +298,98 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 		return err
 	}
 	return e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
-		meta := tx.Meta()
-		if err := meta.CanTransition(state.EventStart); err != nil {
-			return err
-		}
-		raw, err := tx.LoadManifest()
-		if err != nil {
-			return fmt.Errorf("load manifest for %q: %w", app, err)
-		}
-		m, err := manifest.Parse(raw)
-		if err != nil {
-			return err
-		}
-
-		sd := e.Backend.Systemd()
-		if rawUnit, uErr := quadlet.ReadTargetUnit(sd, quadlet.WebUnitFile(m.App, meta.ActiveSlot)); uErr != nil || len(rawUnit) == 0 {
-			return fmt.Errorf("app %q has no active web unit (%s) on disk; redeploy a fix or run `sublet rollback %s`", app, quadlet.WebUnitFile(m.App, meta.ActiveSlot), app)
-		}
-		netUnit, netErr := quadlet.ReadTargetUnit(sd, quadlet.NetworkUnitFile(m.App))
-		displaced, err := e.ensureAppNetwork(ctx, sd, m.App, netErr == nil && len(netUnit) > 0)
-		if err != nil {
-			return err
-		}
-		hasInfraPeers, err := e.startAppInfraUnits(ctx, sd, m, displaced)
-		if err != nil {
-			return err
-		}
-
-		webSvc := quadlet.WebServiceName(m.App, meta.ActiveSlot)
-		webAction := displacedStartAction(displaced, webSvc)
-		if (meta.Status == state.StatusRunning || meta.Status == state.StatusMaintenance) && !hasInfraPeers {
-			// Web is already serving and has no addon, egress, or o11y peer to
-			// rejoin; displacement alone is no reason to interrupt live traffic
-			// during an idempotent `sublet start`.
-			webAction = "start"
-		}
-		oomBaseline := e.captureCgroupOOMBaseline(ctx, sd, webSvc)
-		if err := e.resetAndStart(ctx, sd, webAction, webSvc); err != nil {
-			return fmt.Errorf("start %s: %w", webSvc, err)
-		}
-		if _, err := e.waitCandidateReady(ctx, sd, candidateReadySpec{
-			targetSvc:     webSvc,
-			port:          meta.ActivePort(),
-			healthPath:    m.Web.Healthcheck,
-			allowRedirect: m.Web.HealthcheckAllowsRedirect(),
-			timeout:       m.DeployTimeoutDuration(),
-			oomBaseline:   oomBaseline,
-		}); err != nil {
-			return fmt.Errorf("healthcheck failed starting %s: %w", webSvc, err)
-		}
-
-		route, err := desiredRoute(m, meta.ActiveSlot, meta.ActivePort(), meta.Maintenance)
-		if err != nil {
-			return err
-		}
-		if err := e.publishRoute(ctx, route, false); err != nil {
-			_ = e.Traefik.RemoveApp(m.App)
-			return fmt.Errorf("restore traefik route: %w", err)
-		}
-
-		// Restore `[Install] WantedBy=default.target` once the app is healthy and routed
-		// so a subsequent host reboot or `user@<uid>.service` restart brings it back up.
-		if _, err := quadlet.EnableAppAutostart(sd.UnitDir, m.App, meta.ActiveSlot); err != nil {
-			return fmt.Errorf("enable app autostart: %w", err)
-		}
-		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
-			return fmt.Errorf("systemd daemon-reload: %w", err)
-		}
-
-		if err := meta.Apply(state.EventStart); err != nil {
-			return err
-		}
-		if err := tx.SaveMeta(meta); err != nil {
-			if errors.Is(err, atomicfile.ErrDirSync) {
-				return committedMetaWarning("start", app, meta, err)
-			}
-			return err
-		}
-
-		if err := e.startWorkersAndCron(ctx, sd, m.App, slices.Sorted(maps.Keys(m.Workers)), slices.Sorted(maps.Keys(m.Cron)), "restart"); err != nil {
-			return &PostCommitWarningError{
-				Op:     "start",
-				Result: &Result{App: app, ActiveSlot: meta.ActiveSlot, ActivePort: meta.ActivePort()},
-				Stage:  "workers",
-				Err:    err,
-			}
-		}
-		return nil
+		return e.startLocked(ctx, tx, app)
 	})
+}
+
+func (e *Engine) startLocked(ctx context.Context, tx *state.AppTx, app string) error {
+	meta := tx.Meta()
+	if err := meta.CanTransition(state.EventStart); err != nil {
+		return err
+	}
+	raw, err := tx.LoadManifest()
+	if err != nil {
+		return fmt.Errorf("load manifest for %q: %w", app, err)
+	}
+	m, err := manifest.Parse(raw)
+	if err != nil {
+		return err
+	}
+
+	sd := e.Backend.Systemd()
+	if rawUnit, uErr := quadlet.ReadTargetUnit(sd, quadlet.WebUnitFile(m.App, meta.ActiveSlot)); uErr != nil || len(rawUnit) == 0 {
+		return fmt.Errorf("app %q has no active web unit (%s) on disk; redeploy a fix or run `sublet rollback %s`", app, quadlet.WebUnitFile(m.App, meta.ActiveSlot), app)
+	}
+	netUnit, netErr := quadlet.ReadTargetUnit(sd, quadlet.NetworkUnitFile(m.App))
+	displaced, err := e.ensureAppNetwork(ctx, sd, m.App, netErr == nil && len(netUnit) > 0)
+	if err != nil {
+		return err
+	}
+	hasInfraPeers, err := e.startAppInfraUnits(ctx, sd, m, displaced)
+	if err != nil {
+		return err
+	}
+
+	webSvc := quadlet.WebServiceName(m.App, meta.ActiveSlot)
+	webAction := displacedStartAction(displaced, webSvc)
+	if (meta.Status == state.StatusRunning || meta.Status == state.StatusMaintenance) && !hasInfraPeers {
+		// Web is already serving and has no addon, egress, or o11y peer to
+		// rejoin; displacement alone is no reason to interrupt live traffic
+		// during an idempotent `sublet start`.
+		webAction = "start"
+	}
+	oomBaseline := e.captureCgroupOOMBaseline(ctx, sd, webSvc)
+	if err := e.resetAndStart(ctx, sd, webAction, webSvc); err != nil {
+		return fmt.Errorf("start %s: %w", webSvc, err)
+	}
+	if _, err := e.waitCandidateReady(ctx, sd, candidateReadySpec{
+		targetSvc:     webSvc,
+		port:          meta.ActivePort(),
+		healthPath:    m.Web.Healthcheck,
+		allowRedirect: m.Web.HealthcheckAllowsRedirect(),
+		timeout:       m.DeployTimeoutDuration(),
+		oomBaseline:   oomBaseline,
+	}); err != nil {
+		return fmt.Errorf("healthcheck failed starting %s: %w", webSvc, err)
+	}
+
+	route, err := desiredRoute(m, meta.ActiveSlot, meta.ActivePort(), meta.Maintenance)
+	if err != nil {
+		return err
+	}
+	if err := e.publishRoute(ctx, route, false); err != nil {
+		_ = e.Traefik.RemoveApp(m.App)
+		return fmt.Errorf("restore traefik route: %w", err)
+	}
+
+	// Restore `[Install] WantedBy=default.target` once the app is healthy and routed
+	// so a subsequent host reboot or `user@<uid>.service` restart brings it back up.
+	if _, err := quadlet.EnableAppAutostart(sd.UnitDir, m.App, meta.ActiveSlot); err != nil {
+		return fmt.Errorf("enable app autostart: %w", err)
+	}
+	if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+		return fmt.Errorf("systemd daemon-reload: %w", err)
+	}
+
+	if err := meta.Apply(state.EventStart); err != nil {
+		return err
+	}
+	if err := tx.SaveMeta(meta); err != nil {
+		if errors.Is(err, atomicfile.ErrDirSync) {
+			return committedMetaWarning("start", app, meta, err)
+		}
+		return err
+	}
+
+	if err := e.startWorkersAndCron(ctx, sd, m.App, slices.Sorted(maps.Keys(m.Workers)), slices.Sorted(maps.Keys(m.Cron)), "restart"); err != nil {
+		return &PostCommitWarningError{
+			Op:     "start",
+			Result: &Result{App: app, ActiveSlot: meta.ActiveSlot, ActivePort: meta.ActivePort()},
+			Stage:  "workers",
+			Err:    err,
+		}
+	}
+	return nil
 }
 
 func displacedStartAction(displaced map[string]bool, svc string) string {

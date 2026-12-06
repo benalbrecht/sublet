@@ -332,45 +332,49 @@ func (e *Engine) stageConvergeUnits(sd backend.SystemdTarget, app string) error 
 	entered := false
 	err := e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
 		entered = true
-		meta := tx.Meta()
-		st := meta.Status
-		if st == state.StatusStopped || st == state.StatusFailed {
-			if pruneWeb := inactiveWebSlotUnit(meta); pruneWeb != "" {
-				names, lErr := quadlet.ListTargetUnits(sd, app)
-				if lErr != nil {
-					return lErr
-				}
-				if slices.Contains(names, pruneWeb) {
-					if rErr := quadlet.RemoveTargetUnit(sd, pruneWeb); rErr != nil {
-						return fmt.Errorf("remove uncommitted web slot %q for %q: %w", pruneWeb, app, rErr)
-					}
-				}
-			}
-			return nil
-		}
-		if st != state.StatusRunning && st != state.StatusMaintenance {
-			return nil
-		}
-		plan, pErr := e.loadCommittedRenderPlan(tx)
-		if pErr != nil {
-			return pErr
-		}
-		beforeUnits, rErr := quadlet.ReadAllTargetUnits(sd, app)
-		if rErr != nil {
-			return fmt.Errorf("read existing units: %w", rErr)
-		}
-		if len(changedOrMissingUnits(beforeUnits, plan.fullUnits)) == 0 {
-			return nil
-		}
-		if wErr := quadlet.WriteTargetUnits(sd, app, plan.fullUnits); wErr != nil {
-			return fmt.Errorf("write committed units: %w", wErr)
-		}
-		return nil
+		return e.stageConvergeUnitsLocked(sd, app, tx)
 	})
 	if err != nil && !entered && (errors.Is(err, os.ErrNotExist) || errors.Is(err, state.ErrAppPurging)) {
 		return nil
 	}
 	return err
+}
+
+func (e *Engine) stageConvergeUnitsLocked(sd backend.SystemdTarget, app string, tx *state.AppTx) error {
+	meta := tx.Meta()
+	st := meta.Status
+	if st == state.StatusStopped || st == state.StatusFailed {
+		if pruneWeb := inactiveWebSlotUnit(meta); pruneWeb != "" {
+			names, lErr := quadlet.ListTargetUnits(sd, app)
+			if lErr != nil {
+				return lErr
+			}
+			if slices.Contains(names, pruneWeb) {
+				if rErr := quadlet.RemoveTargetUnit(sd, pruneWeb); rErr != nil {
+					return fmt.Errorf("remove uncommitted web slot %q for %q: %w", pruneWeb, app, rErr)
+				}
+			}
+		}
+		return nil
+	}
+	if st != state.StatusRunning && st != state.StatusMaintenance {
+		return nil
+	}
+	plan, pErr := e.loadCommittedRenderPlan(tx)
+	if pErr != nil {
+		return pErr
+	}
+	beforeUnits, rErr := quadlet.ReadAllTargetUnits(sd, app)
+	if rErr != nil {
+		return fmt.Errorf("read existing units: %w", rErr)
+	}
+	if len(changedOrMissingUnits(beforeUnits, plan.fullUnits)) == 0 {
+		return nil
+	}
+	if wErr := quadlet.WriteTargetUnits(sd, app, plan.fullUnits); wErr != nil {
+		return fmt.Errorf("write committed units: %w", wErr)
+	}
+	return nil
 }
 
 func (e *Engine) convergeOneApp(ctx context.Context, app string) (cleaned bool, err error) {

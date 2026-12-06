@@ -1,0 +1,228 @@
+//go:build linux && podman && soak
+
+package soak_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+
+	"github.com/benalbrecht/sublet/internal/secrets"
+	"github.com/benalbrecht/sublet/internal/state"
+)
+
+type releaseExpectation struct {
+	ver        string
+	secretHash string
+	strategy   string
+	withVolume bool
+	withWorker bool
+	withCron   bool
+	withAddon  bool
+}
+
+func secretHash(val string) string {
+	sum := sha256.Sum256([]byte(val))
+	return hex.EncodeToString(sum[:8])
+}
+
+type appTracker struct {
+	deployed    bool
+	stopped     bool
+	failed      bool
+	maintenance bool
+	withVolume  bool
+	withWorker  bool
+	withCron    bool
+	withAddon   bool
+	deploysOK   int
+
+	pendingSecretHash string // updated immediately on secret set/import/unset
+	liveSecretHash    string // updated only on successful deploy or rollback
+	releases          []releaseExpectation
+}
+
+func newAppTracker() *appTracker {
+	emptyHash := secretHash("")
+	return &appTracker{
+		pendingSecretHash: emptyHash,
+		liveSecretHash:    emptyHash,
+	}
+}
+
+func (a *appTracker) isLive() bool {
+	return a.deployed && !a.stopped && !a.maintenance && !a.failed
+}
+
+func (a *appTracker) expectedBody() string {
+	if len(a.releases) == 0 {
+		return ""
+	}
+	cur := a.releases[len(a.releases)-1]
+	return cur.ver + ":" + cur.secretHash
+}
+
+func (a *appTracker) expectedBodyFor(ver string) string {
+	return ver + ":" + a.pendingSecretHash
+}
+
+func (a *appTracker) prevRelease() (releaseExpectation, bool) {
+	if len(a.releases) < 2 {
+		return releaseExpectation{}, false
+	}
+	return a.releases[len(a.releases)-2], true
+}
+
+func (a *appTracker) setSecret(val string) {
+	a.pendingSecretHash = secretHash(val)
+}
+
+func (a *appTracker) unsetSecret() {
+	a.pendingSecretHash = secretHash("")
+}
+
+func (a *appTracker) recordDeployOK(ver, strategy string, withVol, withWorker, withCron, withAddon bool) {
+	a.deployed = true
+	a.stopped = false
+	a.failed = false
+	a.withVolume = withVol
+	a.withWorker = withWorker
+	a.withCron = withCron
+	a.withAddon = withAddon
+	a.deploysOK++
+	a.liveSecretHash = a.pendingSecretHash
+	a.releases = append(a.releases, releaseExpectation{
+		ver:        ver,
+		secretHash: a.liveSecretHash,
+		strategy:   strategy,
+		withVolume: withVol,
+		withWorker: withWorker,
+		withCron:   withCron,
+		withAddon:  withAddon,
+	})
+}
+
+func (a *appTracker) recordRollbackOK() {
+	a.stopped = false
+	a.failed = false
+	a.liveSecretHash = a.pendingSecretHash
+	if len(a.releases) >= 2 {
+		prev := a.releases[len(a.releases)-2]
+		a.withVolume = prev.withVolume
+		a.withWorker = prev.withWorker
+		a.withCron = prev.withCron
+		a.withAddon = prev.withAddon
+		a.releases = append(a.releases, releaseExpectation{
+			ver:        prev.ver,
+			secretHash: a.liveSecretHash,
+			strategy:   prev.strategy,
+			withVolume: prev.withVolume,
+			withWorker: prev.withWorker,
+			withCron:   prev.withCron,
+			withAddon:  prev.withAddon,
+		})
+	}
+}
+
+func (a *appTracker) resetUndeployed() {
+	emptyHash := secretHash("")
+	*a = appTracker{
+		pendingSecretHash: emptyHash,
+		liveSecretHash:    emptyHash,
+	}
+}
+
+// reconcileAppTracker syncs an appTracker from on-disk state.Meta, release manifests,
+// and live loopback GET / after concurrent contention bursts.
+func reconcileAppTracker(ctx context.Context, env *soakEnv, app string, st *appTracker, secretHint string) {
+	meta, pres, metaErr := env.readMeta(ctx, app)
+	switch pres {
+	case PresenceAbsent:
+		st.resetUndeployed()
+		return
+	case PresenceUnknown, PresenceCorrupt:
+		// Never reset an app as purged when meta.toml could not be read or decoded;
+		// leave tracker state untouched so checkAppConsistency surfaces the failure.
+		env.logAction("warning: reconcileAppTracker(%s) skipped: presence=%s err=%v", app, pres, metaErr)
+		return
+	case PresencePresent:
+	}
+	prevPending := st.pendingSecretHash
+	syncPendingSecret := func() {
+		activeName, hasAPIKey := meta.ActiveSecrets["API_KEY"]
+		if !hasAPIKey {
+			st.unsetSecret()
+			return
+		}
+		if secretHint != "" {
+			if wantName, err := secrets.VersionedName(app, "API_KEY", secrets.NewSecretValue(secretHint)); err == nil && activeName == wantName {
+				st.setSecret(secretHint)
+				return
+			}
+		}
+		st.pendingSecretHash = prevPending
+	}
+	if meta.Status == state.StatusUndeployed || meta.ActiveSlot == "" {
+		st.resetUndeployed()
+		syncPendingSecret()
+		return
+	}
+
+	st.deployed = true
+	st.stopped = meta.Status == state.StatusStopped
+	st.failed = meta.Status == state.StatusFailed
+	st.maintenance = meta.Maintenance
+	st.deploysOK = len(meta.Releases)
+	syncPendingSecret()
+
+	// Reconstruct up to the 2 most recent releases (oldest -> newest) from meta.Releases (newest -> oldest).
+	var rebuilt []releaseExpectation
+	limit := min(len(meta.Releases), 2)
+	for i := limit - 1; i >= 0; i-- {
+		relID := meta.Releases[i]
+		m, err := env.readReleaseManifest(ctx, app, relID)
+		if err != nil {
+			continue
+		}
+		strat := string(m.Deploy.Strategy)
+		if strat == "" {
+			strat = "blue-green"
+		}
+		rebuilt = append(rebuilt, releaseExpectation{
+			ver:        m.Env["APP_VER"],
+			secretHash: st.liveSecretHash,
+			strategy:   strat,
+			withVolume: len(m.Web.Volumes) > 0,
+			withWorker: len(m.Workers) > 0,
+			withCron:   len(m.Cron) > 0,
+			withAddon:  len(m.Addons) > 0,
+		})
+	}
+	if len(rebuilt) > 0 {
+		cur := &rebuilt[len(rebuilt)-1]
+		st.withVolume = cur.withVolume
+		st.withWorker = cur.withWorker
+		st.withCron = cur.withCron
+		st.withAddon = cur.withAddon
+		if (meta.Status == state.StatusRunning || meta.Status == state.StatusMaintenance) && meta.ActivePort() >= state.MinAppPort {
+			if body, err := fetchDirectBody(ctx, meta.ActivePort()); err == nil {
+				if ver, hash, ok := strings.Cut(body, ":"); ok && ver != "" && hash != "" {
+					cur.ver = ver
+					cur.secretHash = hash
+					st.liveSecretHash = hash
+				}
+			}
+		}
+		st.releases = rebuilt
+	} else {
+		st.withVolume = app == "soak-a"
+		st.withWorker = false
+		st.withCron = false
+		st.withAddon = false
+	}
+}
+
+// ============================================================================
+// Mode A: Live Hegel Stateful Model (deterministic shrinking against Podman)
+// ============================================================================
