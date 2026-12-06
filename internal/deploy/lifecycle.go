@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/benalbrecht/sublet/internal/atomicfile"
+	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
@@ -332,34 +333,21 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 		if err != nil {
 			return err
 		}
-		startOrRestart := func(svc string) string {
-			if displaced[svc] {
-				return "restart"
-			}
-			return "start"
-		}
-		if egUnit, egErr := quadlet.ReadTargetUnit(sd, quadlet.EgressUnitFile(m.App)); egErr == nil && len(egUnit) > 0 {
-			egSvc := quadlet.EgressServiceName(m.App)
-			if err := e.resetAndStart(ctx, sd, startOrRestart(egSvc), egSvc); err != nil {
-				return fmt.Errorf("start egress sidecar: %w", err)
-			}
-		}
-		if o11yUnit, o11yErr := quadlet.ReadTargetUnit(sd, quadlet.O11yUnitFile(m.App)); o11yErr == nil && len(o11yUnit) > 0 {
-			o11ySvc := quadlet.O11yServiceName(m.App)
-			if err := e.resetAndStart(ctx, sd, startOrRestart(o11ySvc), o11ySvc); err != nil {
-				return fmt.Errorf("start o11y sidecar: %w", err)
-			}
-		}
-		for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
-			addonSvc := quadlet.AddonServiceName(m.App, name)
-			if err := e.resetAndStart(ctx, sd, startOrRestart(addonSvc), addonSvc); err != nil {
-				return fmt.Errorf("start addon %q: %w", name, err)
-			}
+		hasInfraPeers, err := e.startAppInfraUnits(ctx, sd, m, displaced)
+		if err != nil {
+			return err
 		}
 
 		webSvc := quadlet.WebServiceName(m.App, meta.ActiveSlot)
+		webAction := displacedStartAction(displaced, webSvc)
+		if (meta.Status == state.StatusRunning || meta.Status == state.StatusMaintenance) && !hasInfraPeers {
+			// Web is already serving and has no addon, egress, or o11y peer to
+			// rejoin; displacement alone is no reason to interrupt live traffic
+			// during an idempotent `sublet start`.
+			webAction = "start"
+		}
 		oomBaseline := e.captureCgroupOOMBaseline(ctx, sd, webSvc)
-		if err := e.resetAndStart(ctx, sd, startOrRestart(webSvc), webSvc); err != nil {
+		if err := e.resetAndStart(ctx, sd, webAction, webSvc); err != nil {
 			return fmt.Errorf("start %s: %w", webSvc, err)
 		}
 		if _, err := e.waitCandidateReady(ctx, sd, candidateReadySpec{
@@ -411,4 +399,39 @@ func (e *Engine) Start(ctx context.Context, app string) error {
 		}
 		return nil
 	})
+}
+
+func displacedStartAction(displaced map[string]bool, svc string) string {
+	if displaced[svc] {
+		return "restart"
+	}
+	return "start"
+}
+
+func (e *Engine) startAppInfraUnits(ctx context.Context, sd backend.SystemdTarget, m *manifest.Manifest, displaced map[string]bool) (bool, error) {
+	egUnit, egErr := quadlet.ReadTargetUnit(sd, quadlet.EgressUnitFile(m.App))
+	hasEgress := egErr == nil && len(egUnit) > 0
+	o11yUnit, o11yErr := quadlet.ReadTargetUnit(sd, quadlet.O11yUnitFile(m.App))
+	hasO11y := o11yErr == nil && len(o11yUnit) > 0
+	hasInfraPeers := hasEgress || hasO11y || len(m.Addons) > 0
+
+	if hasEgress {
+		egSvc := quadlet.EgressServiceName(m.App)
+		if err := e.resetAndStart(ctx, sd, displacedStartAction(displaced, egSvc), egSvc); err != nil {
+			return hasInfraPeers, fmt.Errorf("start egress sidecar: %w", err)
+		}
+	}
+	if hasO11y {
+		o11ySvc := quadlet.O11yServiceName(m.App)
+		if err := e.resetAndStart(ctx, sd, displacedStartAction(displaced, o11ySvc), o11ySvc); err != nil {
+			return hasInfraPeers, fmt.Errorf("start o11y sidecar: %w", err)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
+		addonSvc := quadlet.AddonServiceName(m.App, name)
+		if err := e.resetAndStart(ctx, sd, displacedStartAction(displaced, addonSvc), addonSvc); err != nil {
+			return hasInfraPeers, fmt.Errorf("start addon %q: %w", name, err)
+		}
+	}
+	return hasInfraPeers, nil
 }

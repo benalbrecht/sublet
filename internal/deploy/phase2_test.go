@@ -390,11 +390,41 @@ command = "work"
 
 type displacedUnitsBackend struct {
 	backend.Backend
+	runner    *fakeRunner
+	cmdOffset int
 	displaced []string
+	fn        func() []string
+}
+
+func (b *displacedUnitsBackend) setDisplaced(units ...string) {
+	if b.runner != nil {
+		b.runner.mu.Lock()
+		b.cmdOffset = len(b.runner.cmds)
+		b.runner.mu.Unlock()
+	}
+	b.displaced = slices.Clone(units)
 }
 
 func (b *displacedUnitsBackend) DisplacedAppUnits(_ context.Context, _ string) ([]string, error) {
-	return slices.Clone(b.displaced), nil
+	if b.fn != nil {
+		return slices.Clone(b.fn()), nil
+	}
+	if b.runner == nil {
+		return slices.Clone(b.displaced), nil
+	}
+	b.runner.mu.Lock()
+	recent := slices.Clone(b.runner.cmds[min(b.cmdOffset, len(b.runner.cmds)):])
+	b.runner.mu.Unlock()
+	var out []string
+	for _, u := range b.displaced {
+		restarted := slices.ContainsFunc(recent, func(c string) bool {
+			return strings.Contains(c, "restart "+u)
+		})
+		if !restarted {
+			out = append(out, u)
+		}
+	}
+	return out, nil
 }
 
 func TestDeployAndStartRestartDisplacedUnitsOnSplitBrain(t *testing.T) {
@@ -403,7 +433,7 @@ func TestDeployAndStartRestartDisplacedUnitsOnSplitBrain(t *testing.T) {
 	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
 		return httpResp(http.StatusOK), nil
 	})
-	db := &displacedUnitsBackend{Backend: eng.Backend}
+	db := &displacedUnitsBackend{Backend: eng.Backend, runner: fr}
 	eng.Backend = db
 
 	manifestRaw := []byte(`
@@ -467,7 +497,7 @@ func TestBlueGreenRollbackHealsDisplacedWebAfterInfraRestart(t *testing.T) {
 		}
 		return httpResp(http.StatusOK), nil
 	})
-	db := &displacedUnitsBackend{Backend: eng.Backend}
+	db := &displacedUnitsBackend{Backend: eng.Backend, runner: fr}
 	eng.Backend = db
 	telStore, err := telemetry.Open(t.TempDir())
 	if err != nil {
@@ -603,6 +633,325 @@ image = "redis:7-alpine"
 	}
 	if byImg["localhost/sublet-bgheal:v4-ok"].RejoinedDisplacedWeb {
 		t.Fatalf("healthy blue-green v4-ok must have RejoinedDisplacedWeb=false")
+	}
+}
+
+// TestBlueGreenRetainedAddonSplitFailsBeforeCutover is the decisive regression test for REL-021:
+// when a retained addon becomes displaced into an old rootless-netns after startStageInfraUnits
+// (so candidate /healthz still returns 200 OK, but the candidate cannot reach the addon),
+// deploy MUST fail before switching Traefik traffic, leaving the old route serving.
+func TestBlueGreenRetainedAddonSplitFailsBeforeCutover(t *testing.T) {
+	t.Parallel()
+	fr := &fakeRunner{}
+	eng, unitDir, traefikDir := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	var splitAfterCandidateStart atomic.Bool
+	db := &displacedUnitsBackend{
+		Backend: eng.Backend,
+		fn: func() []string {
+			if splitAfterCandidateStart.Load() {
+				return []string{"app_retaddon_addon-cache.service", "app_retaddon_web-blue.service"}
+			}
+			return nil
+		},
+	}
+	eng.Backend = db
+
+	manifestRaw := []byte(`
+app = "retaddon"
+domains = ["retaddon.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+[deploy]
+strategy = "blue-green"
+deploy_timeout = "50ms"
+[addons.cache]
+image = "redis:7-alpine"
+`)
+	res1, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-retaddon:v1",
+		LocalImage:  true,
+	})
+	if err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+	routeBefore, err := os.ReadFile(filepath.Join(traefikDir, "retaddon.yml"))
+	if err != nil {
+		t.Fatalf("read initial route: %v", err)
+	}
+
+	// Simulate a rootless-netns split occurring right when candidate web-green starts
+	// (after startStageInfraUnits saw no displaced units). /healthz returns 200 OK.
+	fr.respondTo = func(cmd backend.Cmd) (backend.Result, bool) {
+		if strings.Contains(strings.Join(cmd.Args, " "), "restart app_retaddon_web-green.service") {
+			splitAfterCandidateStart.Store(true)
+		}
+		return backend.Result{}, false
+	}
+	fr.cmds = nil
+	_, err = eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestRaw,
+		Image:       "localhost/sublet-retaddon:v2",
+		LocalImage:  true,
+	})
+	if err == nil {
+		t.Fatal("expected deploy v2 to fail before cutover when retained addon is displaced")
+	}
+	if !strings.Contains(err.Error(), "app_retaddon_addon-cache.service") || !strings.Contains(err.Error(), "before traffic cutover") {
+		t.Fatalf("unexpected error for displaced candidate dependency: %v", err)
+	}
+
+	// Old route must still point to v1's active blue port.
+	routeAfter, err := os.ReadFile(filepath.Join(traefikDir, "retaddon.yml"))
+	if err != nil {
+		t.Fatalf("read route after failed v2: %v", err)
+	}
+	if string(routeAfter) != string(routeBefore) {
+		t.Fatalf("expected Traefik route to remain on v1 (%s), got:\n%s", string(routeBefore), string(routeAfter))
+	}
+	if !strings.Contains(string(routeAfter), fmt.Sprintf("127.0.0.1:%d", res1.ActivePort)) {
+		t.Fatalf("expected Traefik route to still serve v1 port %d, got:\n%s", res1.ActivePort, string(routeAfter))
+	}
+	// Candidate web-green unit must have been rolled back and removed.
+	if _, statErr := os.Stat(filepath.Join(unitDir, quadlet.WebUnitFile("retaddon", state.SlotGreen))); !os.IsNotExist(statErr) {
+		t.Fatalf("expected failed candidate web-green unit to be removed, statErr=%v", statErr)
+	}
+	// Serving web-blue must NOT have been restarted because both web-blue and addon-cache stayed displaced together.
+	if slices.ContainsFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "restart app_retaddon_web-blue.service")
+	}) {
+		t.Fatalf("expected live web-blue to remain untouched when rollback did not split it from addon; cmds=%v", fr.cmds)
+	}
+}
+
+func TestBlueGreenRollbackInspectsSurvivingUnitsAndReportsOnlyOnSuccessfulRestart(t *testing.T) {
+	t.Parallel()
+	var failHealth atomic.Bool
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		if failHealth.Load() {
+			return httpResp(http.StatusInternalServerError), nil
+		}
+		return httpResp(http.StatusOK), nil
+	})
+	db := &displacedUnitsBackend{Backend: eng.Backend}
+	eng.Backend = db
+	telStore, err := telemetry.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open telemetry: %v", err)
+	}
+	t.Cleanup(func() { _ = telStore.Close() })
+	eng.Telemetry = telStore
+
+	withAddon := []byte(`
+app = "rbcheck"
+domains = ["rbcheck.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+[deploy]
+strategy = "blue-green"
+deploy_timeout = "50ms"
+[addons.cache]
+image = "redis:7-alpine"
+`)
+	withoutAddon := []byte(`
+app = "rbcheck"
+domains = ["rbcheck.example.com"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+[deploy]
+strategy = "blue-green"
+deploy_timeout = "50ms"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: withAddon,
+		Image:       "localhost/sublet-rbcheck:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+
+	// Case 1: Candidate drops addon (addon=true -> addon=false) and fails healthcheck.
+	// Both web-blue and addon-cache remain displaced; rollback leaves web-blue untouched.
+	failHealth.Store(true)
+	fr.cmds = nil
+	db.setDisplaced("app_rbcheck_web-blue.service", "app_rbcheck_addon-cache.service")
+	_, err = eng.Deploy(t.Context(), Request{
+		ManifestRaw: withoutAddon,
+		Image:       "localhost/sublet-rbcheck:v2-drop-addon",
+		LocalImage:  true,
+	})
+	if err == nil {
+		t.Fatal("expected v2-drop-addon to fail healthcheck")
+	}
+	if !strings.Contains(err.Error(), "previous slot untouched") {
+		t.Fatalf("expected previous slot untouched, got %v", err)
+	}
+	if slices.ContainsFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "restart app_rbcheck_web-blue.service")
+	}) {
+		t.Fatalf("must not restart web-blue when addon-cache stayed displaced with it; cmds=%v", fr.cmds)
+	}
+
+	// Case 2: Candidate drops addon, but addon-cache independently moved to the live netns
+	// (only web-blue is displaced on rollback). Rollback inspects surviving units, detects
+	// the live split, restarts web-blue, and reports rejoined_displaced_web=true.
+	fr.cmds = nil
+	db.setDisplaced("app_rbcheck_web-blue.service")
+	_, err = eng.Deploy(t.Context(), Request{
+		ManifestRaw: withoutAddon,
+		Image:       "localhost/sublet-rbcheck:v3-indep-crash",
+		LocalImage:  true,
+	})
+	if err == nil {
+		t.Fatal("expected v3-indep-crash to fail healthcheck")
+	}
+	if !strings.Contains(err.Error(), "previous slot restarted for rootless-netns-split-brain-recovery") {
+		t.Fatalf("expected recovery restart note, got %v", err)
+	}
+	if !slices.ContainsFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "restart app_rbcheck_web-blue.service")
+	}) {
+		t.Fatalf("expected rollback to restart split-brained web-blue; cmds=%v", fr.cmds)
+	}
+
+	// Case 3: Rollback attempts to restart split-brained web-blue, but restart FAILS.
+	// rejoined_displaced_web MUST stay false and the error MUST NOT claim a restart succeeded.
+	fr.cmds = nil
+	fr.failWhen = func(cmd backend.Cmd) error {
+		if strings.Contains(strings.Join(cmd.Args, " "), "restart app_rbcheck_web-blue.service") {
+			return errors.New("injected restart failure")
+		}
+		return nil
+	}
+	db.setDisplaced("app_rbcheck_web-blue.service")
+	_, err = eng.Deploy(t.Context(), Request{
+		ManifestRaw: withoutAddon,
+		Image:       "localhost/sublet-rbcheck:v4-restart-fail",
+		LocalImage:  true,
+	})
+	fr.failWhen = nil
+	if err == nil {
+		t.Fatal("expected v4-restart-fail to fail healthcheck")
+	}
+	if !strings.Contains(err.Error(), "previous slot untouched") {
+		t.Fatalf("expected failed rollback restart not to claim restart succeeded, got %v", err)
+	}
+
+	evs, err := telStore.ReadDeploys("rbcheck", 10)
+	if err != nil {
+		t.Fatalf("ReadDeploys: %v", err)
+	}
+	byImg := map[string]telemetry.DeployEvent{}
+	for _, ev := range evs {
+		byImg[ev.Image] = ev
+	}
+	if byImg["localhost/sublet-rbcheck:v2-drop-addon"].RejoinedDisplacedWeb {
+		t.Fatalf("v2-drop-addon must have RejoinedDisplacedWeb=false")
+	}
+	if !byImg["localhost/sublet-rbcheck:v3-indep-crash"].RejoinedDisplacedWeb {
+		t.Fatalf("v3-indep-crash must have RejoinedDisplacedWeb=true")
+	}
+	if byImg["localhost/sublet-rbcheck:v4-restart-fail"].RejoinedDisplacedWeb {
+		t.Fatalf("v4-restart-fail must have RejoinedDisplacedWeb=false when restart failed")
+	}
+}
+
+func TestStartIdempotentWebOnlyVsMultiUnitDisplaced(t *testing.T) {
+	t.Parallel()
+	fr := &fakeRunner{}
+	eng, _, _ := newTestEngine(t, fr, func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	db := &displacedUnitsBackend{Backend: eng.Backend, runner: fr}
+	eng.Backend = db
+
+	// 1. Web-only app (with cron, which has no NetworkAlias and is not an infra peer):
+	// idempotent `sublet start` while already running must NOT restart displaced web-blue.
+	webOnlyManifest := []byte(`
+app = "webonly"
+domains = ["webonly.example.com"]
+[web]
+port = 3000
+[cron.tick]
+schedule = "* * * * *"
+command = ["echo", "tick"]
+`)
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: webOnlyManifest,
+		Image:       "localhost/sublet-webonly:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy webonly: %v", err)
+	}
+	fr.cmds = nil
+	db.setDisplaced("app_webonly_web-blue.service")
+	if err := eng.Start(t.Context(), "webonly"); err != nil {
+		t.Fatalf("idempotent start webonly: %v", err)
+	}
+	if slices.ContainsFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "restart app_webonly_web-blue.service")
+	}) {
+		t.Fatalf("idempotent start on running web-only app must not restart displaced web-blue; cmds=%v", fr.cmds)
+	}
+	if !slices.ContainsFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "start app_webonly_web-blue.service")
+	}) {
+		t.Fatalf("expected idempotent start to run non-disruptive start on web-blue; cmds=%v", fr.cmds)
+	}
+
+	// 2. Multi-unit app (web + addon) already running: both web and addon are displaced
+	// (may be in different old namespaces), so `sublet start` MUST still restart both.
+	multiManifest := []byte(`
+app = "multiapp"
+domains = ["multiapp.example.com"]
+[web]
+port = 3000
+[addons.cache]
+image = "redis:7-alpine"
+`)
+	if _, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: multiManifest,
+		Image:       "localhost/sublet-multiapp:v1",
+		LocalImage:  true,
+	}); err != nil {
+		t.Fatalf("deploy multiapp: %v", err)
+	}
+	fr.cmds = nil
+	db.setDisplaced("app_multiapp_addon-cache.service", "app_multiapp_web-blue.service")
+	if err := eng.Start(t.Context(), "multiapp"); err != nil {
+		t.Fatalf("start multiapp (both displaced): %v", err)
+	}
+	for _, want := range []string{"restart app_multiapp_addon-cache.service", "restart app_multiapp_web-blue.service"} {
+		if !slices.ContainsFunc(fr.cmds, func(c string) bool {
+			return strings.Contains(c, want)
+		}) {
+			t.Fatalf("multi-unit start with displaced units must run %q; cmds=%v", want, fr.cmds)
+		}
+	}
+
+	// 3. Multi-unit app where addon was externally stopped (not in displaced) and web is displaced:
+	// starting the stopped addon places it in the live netns (topology change), so `sublet start`
+	// MUST start addon-cache AND restart displaced web-blue.
+	fr.cmds = nil
+	db.setDisplaced("app_multiapp_web-blue.service")
+	if err := eng.Start(t.Context(), "multiapp"); err != nil {
+		t.Fatalf("start multiapp (stopped addon + displaced web): %v", err)
+	}
+	if !slices.ContainsFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "start app_multiapp_addon-cache.service")
+	}) {
+		t.Fatalf("expected start of stopped addon-cache; cmds=%v", fr.cmds)
+	}
+	if !slices.ContainsFunc(fr.cmds, func(c string) bool {
+		return strings.Contains(c, "restart app_multiapp_web-blue.service")
+	}) {
+		t.Fatalf("expected restart of displaced web-blue when stopped addon is started; cmds=%v", fr.cmds)
 	}
 }
 

@@ -320,13 +320,15 @@ func bothWebSlotsStaged(unitDir, app string) bool {
 
 // shouldSkipRejoinUnit reports whether unit u must be left untouched when
 // exclude is the invoking systemd unit (%n) for app. It always skips self,
-// skips web slots while a blue-green deploy has both web slots staged on disk
-// (protecting live traffic when deploy restarts displaced addon/egress/o11y
-// units before candidate healthcheck and cutover; failed blue-green deploys
-// heal the surviving displaced web slot during rollback), skips the opposite
-// web slot when a web slot starts, and skips web slots when a cron or worker
-// unit starts (workers and crons have no NetworkAlias, so web cannot address
-// them over the bridge network).
+// skips all sibling units when a web slot starts while both web slots are
+// staged on disk (so candidate web startup never disrupts old-release-only
+// infra units or live traffic before cutover), skips web slots while both web
+// slots are staged on disk (protecting live traffic when deploy or recovery
+// restarts addon/egress/o11y units before cutover; failed blue-green deploys
+// inspect surviving units and heal a split-brained serving web slot during
+// rollback), skips the opposite web slot when a web slot starts, and skips
+// web slots when a cron or worker unit starts (workers and crons have no
+// NetworkAlias, so web cannot address them over the bridge network).
 func shouldSkipRejoinUnit(app, exclude, u string, blueGreenStaging bool) bool {
 	if exclude == "" {
 		return false
@@ -335,6 +337,9 @@ func shouldSkipRejoinUnit(app, exclude, u string, blueGreenStaging bool) bool {
 		return true
 	}
 	webPrefix := "app_" + app + "_web-"
+	if blueGreenStaging && strings.HasPrefix(exclude, webPrefix) {
+		return true
+	}
 	if !strings.HasPrefix(u, webPrefix) {
 		return false
 	}
