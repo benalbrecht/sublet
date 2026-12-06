@@ -1,0 +1,318 @@
+{{ define "main" }}
+{{- $d := hugo.Data.landing -}}
+
+  <!-- ── Hero ─────────────────────────────────────────────────── -->
+  <section class="light hero" aria-label="Introduction">
+    <div class="container">
+      <div class="hero-grid">
+        <div class="hero-left">
+          <div class="hero-copy">
+            <h1 class="h1">
+              {{ $d.hero.headline_lead }}<br>
+              <span class="soft">{{ $d.hero.headline_soft }}</span>
+            </h1>
+            <p class="hero-desc">{{ $d.hero.description }}</p>
+            <div class="hero-actions">
+              <a class="btn-primary" href="{{ $d.hero.primary_href }}">{{ $d.hero.primary_label }}</a>
+              <a class="btn-quiet" href="{{ $d.hero.secondary_href }}">{{ $d.hero.secondary_label }}</a>
+            </div>
+          </div>
+          <div class="hero-target">{{ $d.hero.target }}</div>
+        </div>
+
+        <div class="stage" aria-label="Interactive zero-downtime deploy demonstration">
+          <div class="stage-bar">
+            <div class="stage-cmd-wrap">
+              <i class="run-dot" id="stage-dot" aria-hidden="true"></i>
+              <span class="stage-cmd" id="stage-cmd">$ sublet deploy billing --host paas.example.com</span>
+            </div>
+            <div class="stage-actions">
+              <button class="btn-dark" type="button" id="btn-deploy">Deploy v42</button>
+              <button class="btn-dark" type="button" id="btn-rollback">Rollback</button>
+            </div>
+          </div>
+
+          <div class="host-columns">
+            <div class="host-col" id="col-builder">
+              <div class="col-user">Builder</div>
+              <div class="col-meta">sublet-builder<br>no access to secrets</div>
+              <div class="col-state" id="builder-state">staging: empty</div>
+            </div>
+
+            <div class="host-col" id="col-runtime">
+              <div class="col-user">App runtime</div>
+              <div class="slot-rows">
+                <div class="slot-row is-blue" id="row-blue">
+                  <span>● blue :18002</span>
+                  <span class="slot-ver" id="ver-blue">v41 · 8a3f1c</span>
+                </div>
+                <div class="slot-row" id="row-green">
+                  <span>○ green :18003</span>
+                  <span class="slot-ver" id="ver-green">standby</span>
+                </div>
+              </div>
+              <div class="col-state">isolated UID slice · private net</div>
+            </div>
+
+            <div class="host-col" id="col-ingress">
+              <div class="col-user">HTTPS router</div>
+              <div class="col-meta">Traefik · read-only<br>no container socket</div>
+              <div class="route-line" id="route-line">→ :18002 (blue)</div>
+            </div>
+          </div>
+
+          <div class="stage-term" id="stage-term" aria-live="polite">
+            <div><span class="t-dim">01</span> <span class="t-hi">sync</span>    uploaded 1 changed file over SSH (65ms)</div>
+            <div><span class="t-dim">02</span> <span class="t-hi">build</span>   rebuilt image on host with cached layers (590ms)</div>
+            <div><span class="t-dim">03</span> <span class="t-hi">load</span>    imported new layer into app runtime, cleaned stage (171ms)</div>
+            <div><span class="t-dim">04</span> <span class="t-hi">health</span>  GET :18002/healthz → 200 OK (254ms)</div>
+            <div><span class="t-ok">✓</span>  <span class="t-hi">Deployed billing</span> (<span class="t-blue">slot=blue port=18002</span>, total=1.36s)</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ── Section 2: Why Sublet ────────────────────────────────── -->
+  <section class="light pad" id="architecture">
+    <div class="container">
+      <div class="editorial-layout">
+        <div class="editorial-aside">
+          <h2 class="h2">{{ $d.why.title }}</h2>
+          <p>{{ $d.why.intro }}</p>
+        </div>
+
+        <div class="editorial-list">
+          {{- range $d.why.items }}
+          <div class="editorial-item">
+            <h3>{{ .title }}</h3>
+            <p>{{ .body | markdownify }}</p>
+          </div>
+          {{- end }}
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ── Section 3: Dark CLI & On-Disk Artifacts ──────────────── -->
+  <section class="dark pad" id="cli">
+    <div class="container">
+      <div class="cli-layout">
+        <div>
+          <div class="cli-intro">
+            <h2 class="h2">{{ $d.cli.title }}</h2>
+            <p>{{ $d.cli.intro }}</p>
+          </div>
+
+          <div class="steps" id="cli-steps">
+            {{- range $i, $s := $d.cli.steps }}
+            <div class="step{{ if eq $i 0 }} is-open{{ end }}" data-step="{{ $s.id }}">
+              <button class="step-btn" type="button" aria-expanded="{{ if eq $i 0 }}true{{ else }}false{{ end }}">
+                <span class="step-caret">{{ if eq $i 0 }}⌄{{ else }}›{{ end }}</span>
+                <span>{{ $s.title }}</span>
+              </button>
+              <div class="step-body">
+                <div class="step-cmd">{{ range $j, $cmd := $s.commands }}{{ if gt $j 0 }}
+{{ end }}<span class="tok-c">$</span> {{ $cmd }}{{ end }}</div>
+                <p class="step-note">{{ $s.note | markdownify }}</p>
+              </div>
+            </div>
+            {{- end }}
+          </div>
+        </div>
+
+        <div class="artifact" aria-live="polite">
+          <div class="artifact-bar">
+            <span class="file" id="artifact-file">sublet.toml</span>
+            <span id="artifact-meta">app manifest</span>
+          </div>
+          <pre class="artifact-pre" id="artifact-pre"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ── Section 4: Isolation & Failure Classes ───────────────── -->
+  <section class="light pad" id="isolation">
+    <div class="container">
+      <div class="section-head">
+        <h2 class="h2">{{ $d.isolation.title }}</h2>
+        <p class="lead">
+          {{ $d.isolation.lead }}
+          <span class="soft">{{ $d.isolation.soft }}</span>
+        </p>
+      </div>
+
+      <table class="users-table">
+        <thead>
+          <tr>
+            <th style="width:19%">Linux account</th>
+            <th style="width:45%">What it does</th>
+            <th style="width:36%">What it cannot touch</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{- range $d.isolation.accounts }}
+          <tr>
+            <td class="u-name">{{ .name }}</td>
+            <td class="u-role">{{ .role }}</td>
+            <td class="u-bound">{{ .boundary }}</td>
+          </tr>
+          {{- end }}
+        </tbody>
+      </table>
+
+      <h3 class="subhead">{{ $d.isolation.table_title }}</h3>
+      <div class="table-scroll">
+        <table class="threat">
+          <thead>
+            <tr>
+              <th style="width:30%">Failure or compromise</th>
+              <th style="width:20%">Default Docker PaaS</th>
+              <th class="col-sublet" style="width:30%">Sublet</th>
+              <th style="width:20%">KVM MicroVM / gVisor</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{- range $d.isolation.threats }}
+            <tr>
+              <td>
+                <span class="t-class">{{ .title }}</span>
+                <span class="t-sub">{{ .subtitle | markdownify }}</span>
+              </td>
+              <td><span class="v-{{ .docker_level }}">{{ .docker_verdict }}</span><span class="v-note">{{ .docker_note | markdownify }}</span></td>
+              <td class="col-sublet"><span class="v-{{ .sublet_level }}">{{ .sublet_verdict }}</span><span class="v-note">{{ .sublet_note | markdownify }}</span></td>
+              <td><span class="v-{{ .vm_level }}">{{ .vm_verdict }}</span><span class="v-note">{{ .vm_note | markdownify }}</span></td>
+            </tr>
+            {{- end }}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ── Section 5: Internal Egress ───────────────────────────── -->
+  <section class="dark pad" id="egress">
+    <div class="container">
+      <div class="egress-layout">
+        <div>
+          <h2 class="h2">{{ $d.egress.title }}</h2>
+          <p class="lead" style="margin-top:16px;font-size:17px;line-height:26px;">
+            {{ $d.egress.lead }}
+            <span class="soft">{{ $d.egress.soft | markdownify }}</span>
+          </p>
+
+          <div class="egress-tabs" role="tablist" aria-label="Internal service example">
+            <button class="egress-tab is-active" type="button" role="tab" aria-selected="true" data-egress="tls">Internal HTTPS app</button>
+            <button class="egress-tab" type="button" role="tab" aria-selected="false" data-egress="tcp">LAN or Tailscale database</button>
+          </div>
+
+          <div class="trace-list" id="egress-trace" aria-live="polite">
+            <div class="trace-row">
+              <span class="trace-verdict allow">ALLOW</span>
+              <div>
+                <span class="trace-target">billing → auth.example.com:443</span>
+                <span class="trace-detail">Forwarded via host-managed socket. Sublet verifies the calling app's Linux UID and checks the TLS hostname without decrypting traffic.</span>
+              </div>
+            </div>
+            <div class="trace-row">
+              <span class="trace-verdict reject">BLOCKED</span>
+              <div>
+                <span class="trace-target">billing → 192.168.10.20:22 or host SSH</span>
+                <span class="trace-detail">Rejected by host firewall rules for all running apps.</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="artifact">
+          <div class="artifact-bar">
+            <span class="file">/etc/sublet/egress.toml</span>
+            <span>host-managed policy</span>
+          </div>
+          <pre class="artifact-pre" style="min-height:auto;"><span class="tok-c"># Server admin only — apps cannot allowlist themselves</span>
+
+<span class="tok-k">[services.keycloak]</span>
+<span class="tok-c"># Another app on this Sublet host (end-to-end TLS, no decryption)</span>
+target     = <span class="tok-s">"127.0.0.1:17443"</span>
+sni        = [<span class="tok-s">"auth.example.com"</span>]
+alias      = <span class="tok-s">"auth.example.com"</span>
+port       = 443
+allow_apps = [<span class="tok-s">"billing"</span>]
+
+<span class="tok-k">[services.shared-pg]</span>
+<span class="tok-c"># Postgres running on your LAN or Tailscale network</span>
+target     = <span class="tok-s">"192.168.10.20:5432"</span>
+alias      = <span class="tok-s">"shared-pg"</span>
+port       = 5432
+allow_apps = [<span class="tok-s">"billing"</span>]
+
+<span class="tok-c"># Apply changes without restarting running apps:</span>
+<span class="tok-c"># $ sudo systemctl reload sublet-egress</span>
+<span class="tok-c"># $ sublet deploy billing</span></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ── Section 6: Honest Limits, Compare & Install ──────────── -->
+  <section class="light pad" id="envelope">
+    <div class="container">
+      <div class="section-head" style="margin-bottom:32px;">
+        <h2 class="h2">{{ $d.limits.title }}</h2>
+        <p class="lead">
+          {{ $d.limits.lead }}
+          <span class="soft">{{ $d.limits.soft }}</span>
+        </p>
+      </div>
+
+      <div class="envelope-cols">
+        {{- range $d.limits.items }}
+        <div class="env-col">
+          <span class="env-k">{{ .label }}</span>
+          <div class="env-v">{{ .value }}</div>
+          <p class="env-p">{{ .body | markdownify }}</p>
+        </div>
+        {{- end }}
+      </div>
+
+      <div class="compare-row">
+        <div class="compare-aside">
+          <h3 class="subhead" style="margin:0;">{{ $d.compare.title }}</h3>
+          <a class="compare-link" href="{{ $d.compare.link_href | relURL }}">{{ $d.compare.link_label }}</a>
+        </div>
+        <div class="compare-list">
+          {{- range $d.compare.items }}
+          <div class="compare-item">
+            <strong>{{ .name }}</strong>
+            <span>{{ .body | markdownify }}</span>
+          </div>
+          {{- end }}
+        </div>
+      </div>
+
+      <div class="install-row" id="install">
+        <div class="install-left">
+          <h2 class="h2">{{ $d.install.title }}</h2>
+          <p>{{ $d.install.body | markdownify }}</p>
+          <button class="btn-quiet" type="button" id="copy-install">Copy commands</button>
+        </div>
+        <pre class="install-pre"><span class="tok-c"># 1. Install Sublet and Traefik HTTPS routing (optional: sublet-stats)</span>
+sudo apt-get update
+sudo apt-get install -y ./sublet_*.deb ./sublet-traefik_*.deb
+
+<span class="tok-c"># 2. Verify app isolation, firewall rules, and routing on the host</span>
+sudo sublet doctor --probe
+
+<span class="tok-c"># 3. Load secrets and deploy from your laptop over SSH</span>
+sublet secret import myapp --host paas.example.com &lt; .env
+sublet deploy myapp --host paas.example.com</pre>
+      </div>
+    </div>
+  </section>
+{{ end }}
+
+{{ define "scripts" }}
+  {{- $js := resources.Get "js/landing.js" | minify | fingerprint -}}
+  <script src="{{ $js.RelPermalink }}" integrity="{{ $js.Data.Integrity }}" defer></script>
+{{ end }}

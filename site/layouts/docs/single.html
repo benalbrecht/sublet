@@ -1,0 +1,16 @@
+{{ define "main" }}
+{{- $currentSlug := "" -}}
+{{- with .File }}{{ $currentSlug = .ContentBaseName }}{{ end -}}
+<div class="container docs-shell">
+  <aside class="docs-nav" aria-label="Documentation">
+    <div class="docs-nav-title">Documentation</div>
+    {{- range hugo.Data.docs_meta.pages }}
+    <a href="{{ printf "/docs/%s/" .slug | relURL }}"{{ if eq .slug $currentSlug }} class="is-active"{{ end }}>{{ .title }}</a>
+    {{- end }}
+  </aside>
+
+  <article class="prose">
+    {{ .Content }}
+  </article>
+</div>
+{{ end }}

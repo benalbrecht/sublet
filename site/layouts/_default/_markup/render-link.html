@@ -1,0 +1,34 @@
+{{- $dest := .Destination -}}
+{{- $isExternal := or (hasPrefix $dest "http://") (hasPrefix $dest "https://") (hasPrefix $dest "mailto:") -}}
+{{- if not $isExternal -}}
+  {{- $parts := split $dest "#" -}}
+  {{- $path := index $parts 0 -}}
+  {{- $frag := "" -}}
+  {{- if gt (len $parts) 1 -}}{{- $frag = printf "#%s" (index $parts 1) -}}{{- end -}}
+  {{- $base := strings.TrimPrefix "./" (strings.TrimPrefix "../" $path) -}}
+  {{- $docMap := dict
+      "HOST_SETUP.md" "/docs/host-setup/"
+      "docs/HOST_SETUP.md" "/docs/host-setup/"
+      "ARCHITECTURE.md" "/docs/architecture/"
+      "docs/ARCHITECTURE.md" "/docs/architecture/"
+      "COMPARISON.md" "/docs/comparison/"
+      "docs/COMPARISON.md" "/docs/comparison/"
+      "SPEC.md" "/docs/spec/"
+      "docs/SPEC.md" "/docs/spec/"
+      "TESTING.md" "/docs/testing/"
+  -}}
+  {{- $mapped := index $docMap $base -}}
+  {{- if $mapped -}}
+    {{- $dest = printf "%s%s" ($mapped | relURL) $frag -}}
+  {{- else if hasSuffix $path ".md" -}}
+    {{- $repo := site.Params.repoURL -}}
+    {{- if hasPrefix $path "../" -}}
+      {{- $dest = printf "%s/blob/main/%s%s" $repo (strings.TrimPrefix "../" $path) $frag -}}
+    {{- else if hasPrefix $path "docs/" -}}
+      {{- $dest = printf "%s/blob/main/%s%s" $repo $path $frag -}}
+    {{- else -}}
+      {{- $dest = printf "%s/blob/main/docs/%s%s" $repo (strings.TrimPrefix "./" $path) $frag -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+<a href="{{ $dest | safeURL }}"{{ with .Title }} title="{{ . }}"{{ end }}>{{ .Text | safeHTML }}</a>

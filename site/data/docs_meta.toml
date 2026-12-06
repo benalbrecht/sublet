@@ -1,0 +1,24 @@
+[[pages]]
+  slug = "host-setup"
+  title = "Host Setup"
+  summary = "Day-0 Debian 13 and Ubuntu 26.04 bootstrap, dual-account SSH setup, Traefik TLS, and recovery commands."
+
+[[pages]]
+  slug = "architecture"
+  title = "Architecture"
+  summary = "Privilege separation across five Linux accounts, 65k UID-slice isolation, manifest format, and package layout."
+
+[[pages]]
+  slug = "comparison"
+  title = "Comparison"
+  summary = "Candid trade-offs against Dokku, Kamal 2, Uncloud, Coolify, Incus, and Nomad."
+
+[[pages]]
+  slug = "spec"
+  title = "Specification"
+  summary = "Normative behavioral contract for deploy lifecycle, crash recovery, locking, secrets, and diagnostics."
+
+[[pages]]
+  slug = "testing"
+  title = "Testing"
+  summary = "Three-tier unit, Podman, isolation, .deb packaging, and chaos soak testing strategy."

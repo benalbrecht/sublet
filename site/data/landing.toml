@@ -1,0 +1,232 @@
+[hero]
+  headline_lead = "Run apps on one server."
+  headline_soft = "Keep every app isolated."
+  description = "Sublet is a single Linux binary you drive over SSH. Build directly on the server in seconds, switch traffic with zero downtime, and keep each app walled off from your network and from every other app — with no root Docker daemon or web dashboard to maintain."
+  primary_label = "Install on Linux"
+  primary_href = "#install"
+  secondary_label = "How isolation works"
+  secondary_href = "#isolation"
+  target = "Debian 13 · Ubuntu 26.04 · Podman, systemd & Traefik"
+
+[why]
+  title = "Why Sublet"
+  intro = "Dokku's SSH workflow and Kamal's zero-downtime deploys, without a shared root Docker daemon or a web dashboard."
+
+  [[why.items]]
+    title = "Builds directly on your server in seconds"
+    body = "Sublet syncs changed files over SSH and builds from a standard `Dockerfile` right on the host with cached layers — typically 3–8 seconds for a code change, with no container registry or CI pipeline in the loop."
+
+  [[why.items]]
+    title = "Zero-downtime deploys and instant rollbacks"
+    body = "New releases boot beside the live container, pass a healthcheck, and take traffic without restarting sibling apps or dropping WebSockets. For SQLite apps that need exclusive database access, `recreate` mode stops the old slot cleanly before running migrations."
+
+  [[why.items]]
+    title = "No control plane to maintain"
+    body = "There is no background server or metadata database to keep alive. Apps run as independent systemd units, so upgrading the `sublet` package never restarts running apps or drops routes — and a dropped SSH connection or sudden reboot recovers on its own."
+
+  [[why.items]]
+    title = "Built for automation and coding agents"
+    body = "Each app is configured by one `sublet.toml` in its repo. Secrets never print back to the terminal, deploys emit structured JSON history, and `sublet mcp` lets agents inspect logs, diagnose failures, or roll back without seeing a secret value."
+
+[cli]
+  title = "Run everything from your terminal"
+  intro = "Every deploy, secret change, and rollback uses plain files on the server that you can inspect directly."
+
+  [[cli.steps]]
+    id = "manifest"
+    title = "Define web, workers, cron jobs, and addons in one file"
+    commands = ["sublet deploy billing --host paas.example.com"]
+    note = "Lives in your app repository. Covers web services, background workers, scheduled jobs, persistent volumes, and private databases like Redis."
+
+  [[cli.steps]]
+    id = "secrets"
+    title = "Import secrets without ever printing their values"
+    commands = [
+      "sublet secret import billing < .env",
+      "sublet secret ls billing",
+    ]
+    note = "New secrets wait safely until your next deploy so running apps are never surprised mid-request. Secret values are never echoed in terminal or MCP output."
+
+  [[cli.steps]]
+    id = "rollback"
+    title = "Roll back to the previous release in one command"
+    commands = ["sublet rollback billing --host paas.example.com"]
+    note = "Switches traffic back to the prior build immediately while keeping current secrets and skipping release migrations unless you opt in."
+
+  [[cli.steps]]
+    id = "history"
+    title = "Read structured deploy history as JSON"
+    commands = ["sublet history billing --json | jq '.[0]'"]
+    note = "Every deploy, rollback, and removal writes a wide JSON event with per-phase timings and slot changes."
+
+  [[cli.steps]]
+    id = "mcp"
+    title = "Connect a coding agent over MCP"
+    commands = ["ssh sublet-runtime@paas.example.com sublet mcp"]
+    note = "Exposes secret-free inspection and recovery tools (`sublet_status`, `sublet_logs`, `sublet_diagnose`, `sublet_rollback`) over stdio without ever returning secret values."
+
+  [[cli.steps]]
+    id = "doctor"
+    title = "Check host isolation, firewall, and HTTPS live"
+    commands = ["sudo sublet doctor --probe"]
+    note = "Runs active checks on your server to verify app isolation, firewall egress rules, Traefik routing, and permissions."
+
+[isolation]
+  title = "Isolation by default"
+  lead = "One compromised app shouldn't own your server."
+  soft = "Sublet splits building, running, and routing across separate unprivileged Linux accounts — and gives every app its own private user ID range so a breakout gets permission denied on other apps' files, secrets, and host root."
+  table_title = "What happens when things go wrong"
+
+  [[isolation.accounts]]
+    name = "sublet-builder"
+    role = "Builds container images from your source code on the host."
+    boundary = "live app secrets or persistent data"
+
+  [[isolation.accounts]]
+    name = "sublet-runtime"
+    role = "Runs each app in its own private Linux user ID range and network."
+    boundary = "your LAN, Tailscale, or host services"
+
+  [[isolation.accounts]]
+    name = "sublet-ingress"
+    role = "Terminates HTTPS with Traefik and updates routes per app."
+    boundary = "container socket or app data (read-only routes)"
+
+  [[isolation.accounts]]
+    name = "sublet-egress"
+    role = "Optional bridge letting approved apps call specific internal services."
+    boundary = "unapproved hosts · never decrypts TLS"
+
+  [[isolation.accounts]]
+    name = "sublet-stats"
+    role = "Optional local metrics and log viewer backed by DuckDB."
+    boundary = "public network (localhost only) · read-only"
+
+  [[isolation.threats]]
+    title = "App bug scans your LAN or Tailscale"
+    subtitle = "Public app SSRF or remote code execution"
+    docker_verdict = "Exposed"
+    docker_level = "bad"
+    docker_note = "Apps can reach your local network and sibling containers by default."
+    sublet_verdict = "Blocked"
+    sublet_level = "ok"
+    sublet_note = "Private per-app networks and host firewall rules block LAN, Tailscale, and host loopback."
+    vm_verdict = "Blocked"
+    vm_level = "ok"
+    vm_note = "With network policy configured."
+
+  [[isolation.threats]]
+    title = "Container breakout"
+    subtitle = "Runtime vulnerability or bad volume mount"
+    docker_verdict = "Host root"
+    docker_level = "bad"
+    docker_note = "Container root equals server root; full access to every app."
+    sublet_verdict = "Contained to one app"
+    sublet_level = "ok"
+    sublet_note = "Trapped in that app's unprivileged UID slice; permission denied on host files, other apps' data, and secrets."
+    vm_verdict = "Contained"
+    vm_level = "ok"
+    vm_note = "Separate VM or syscall boundary."
+
+  [[isolation.threats]]
+    title = "Malicious build script"
+    subtitle = "Compromised `postinstall` or `Dockerfile`"
+    docker_verdict = "Exposed"
+    docker_level = "bad"
+    docker_note = "Builds share the same root daemon as live apps."
+    sublet_verdict = "Contained"
+    sublet_level = "ok"
+    sublet_note = "Builds run under `sublet-builder` with zero access to live apps or secrets."
+    vm_verdict = "Contained"
+    vm_level = "ok"
+    vm_note = "When builds run separately."
+
+  [[isolation.threats]]
+    title = "Reverse-proxy vulnerability"
+    subtitle = "Exploit in the HTTPS router"
+    docker_verdict = "Host root"
+    docker_level = "bad"
+    docker_note = "Proxies often mount the root Docker socket directly."
+    sublet_verdict = "Contained"
+    sublet_level = "ok"
+    sublet_note = "Traefik only reads route config files and has no access to containers."
+    vm_verdict = "Contained"
+    vm_level = "ok"
+    vm_note = "Isolated ingress layer."
+
+  [[isolation.threats]]
+    title = "AI agent or config mistake"
+    subtitle = "Prompt injection or bad file path"
+    docker_verdict = "Depends on setup"
+    docker_level = "warn"
+    docker_note = "Plaintext `.env` files and raw host paths."
+    sublet_verdict = "Contained"
+    sublet_level = "ok"
+    sublet_note = "Secrets never print to output, and file access is strictly sandboxed to each app's directory."
+    vm_verdict = "Depends on setup"
+    vm_level = "warn"
+    vm_note = "Depends on orchestration tooling."
+
+  [[isolation.threats]]
+    title = "Linux kernel zero-day"
+    subtitle = "Hostile untrusted third-party code"
+    docker_verdict = "Exposed"
+    docker_level = "bad"
+    docker_note = "Shared host kernel."
+    sublet_verdict = "Exposed"
+    sublet_level = "bad"
+    sublet_note = "Shared host kernel. Use KVM microVMs or gVisor if you host untrusted third-party code."
+    vm_verdict = "Contained"
+    vm_level = "ok"
+    vm_note = "Separate guest kernel."
+
+[egress]
+  title = "Controlled access to internal services"
+  lead = "Apps stay blocked from your private network by default."
+  soft = "When a specific app needs to reach Keycloak, an internal API, or a Postgres database on your LAN or Tailscale, allowlist just that connection in `/etc/sublet/egress.toml` on the host — without opening firewall holes for anything else."
+
+[limits]
+  title = "Honest limits"
+  lead = "Designed for one Linux server, not a cluster."
+  soft = "Best for VPSs, homelabs, and dedicated boxes where you want predictable tools instead of cluster machinery."
+
+  [[limits.items]]
+    label = "Scale"
+    value = "1–50 apps on one server"
+    body = "Built to run dozens of apps cleanly on a single machine. If you need multi-server clustering, look at Kamal, Nomad, or Kubernetes."
+
+  [[limits.items]]
+    label = "Linux support"
+    value = "Debian 13 & Ubuntu 26.04+"
+    body = "Requires Podman 5.4+ for modern rootless networking and Quadlets (Ubuntu 24.04 ships Podman 4.9). Ships as standard `.deb` packages with no custom kernel."
+
+  [[limits.items]]
+    label = "Volumes & backups"
+    value = "Plain host directories"
+    body = "Persistent volumes live under `/var/lib/sublet/apps/<app>/volumes/` — back them up directly with `restic`, `borg`, or ZFS/Btrfs snapshots. Built-in backup hooks are on the roadmap."
+
+  [[limits.items]]
+    label = "Security model"
+    value = "Shared Linux kernel"
+    body = "Much smaller blast radius than root Docker for your own and AI-assisted apps. If you run hostile, untrusted third-party code, use KVM microVMs or gVisor instead."
+
+[compare]
+  title = "When to pick something else"
+  link_label = "Full architecture comparison →"
+  link_href = "/docs/comparison/"
+
+  [[compare.items]]
+    name = "Dokku"
+    body = "Mature `git push` buildpacks and official database plugins, if you don't mind slower bash hooks and a shared root Docker daemon."
+
+  [[compare.items]]
+    name = "Kamal 2"
+    body = "Multi-server SSH fan-out and native 1Password adapters, if you already push images to a container registry in CI."
+
+  [[compare.items]]
+    name = "Coolify"
+    body = "A full web dashboard and one-click app templates, if you prefer click-ops over SSH and don't mind running a control-plane UI and database."
+
+[install]
+  title = "Install on a fresh server"
+  body = "Installing the `.deb` packages sets up the isolated Linux accounts, firewall rules, Traefik HTTPS routing, and automatic image cleanup for you."

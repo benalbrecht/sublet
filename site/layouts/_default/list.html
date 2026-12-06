@@ -1,0 +1,14 @@
+{{ define "main" }}
+<div class="container page-shell">
+  <h1 class="h1" style="font-size:32px;line-height:38px;">{{ .Title }}</h1>
+  {{- with .Content }}<div class="prose" style="margin-top:16px;">{{ . }}</div>{{ end }}
+  <div class="docs-index-list">
+    {{- range .Pages }}
+    <a class="docs-index-item" href="{{ .RelPermalink }}">
+      <strong>{{ .Title }}</strong>
+      {{- with .Description }}<span>{{ . }}</span>{{ end }}
+    </a>
+    {{- end }}
+  </div>
+</div>
+{{ end }}

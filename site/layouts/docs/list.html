@@ -1,0 +1,24 @@
+{{ define "main" }}
+<div class="container docs-shell">
+  <aside class="docs-nav" aria-label="Documentation">
+    <div class="docs-nav-title">Documentation</div>
+    {{- range hugo.Data.docs_meta.pages }}
+    <a href="{{ printf "/docs/%s/" .slug | relURL }}">{{ .title }}</a>
+    {{- end }}
+  </aside>
+
+  <div>
+    <h1 class="h1" style="font-size:32px;line-height:38px;">{{ .Title }}</h1>
+    <p class="hero-desc" style="margin-top:12px;max-width:58ch;">{{ .Description }}</p>
+
+    <div class="docs-index-list">
+      {{- range hugo.Data.docs_meta.pages }}
+      <a class="docs-index-item" href="{{ printf "/docs/%s/" .slug | relURL }}">
+        <strong>{{ .title }}</strong>
+        <span>{{ .summary }}</span>
+      </a>
+      {{- end }}
+    </div>
+  </div>
+</div>
+{{ end }}

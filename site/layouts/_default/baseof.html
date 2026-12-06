@@ -1,0 +1,64 @@
+{{- $pageTitle := .Title -}}
+{{- if and (eq $pageTitle "") .File -}}
+  {{- $slug := .File.ContentBaseName -}}
+  {{- range hugo.Data.docs_meta.pages -}}
+    {{- if eq .slug $slug -}}{{- $pageTitle = .title -}}{{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $fullTitle := cond .IsHome $pageTitle (printf "%s — %s" $pageTitle site.Title) -}}
+{{- $desc := or .Description site.Params.description -}}
+{{- $css := resources.Get "css/main.css" | minify | fingerprint -}}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ $fullTitle }}</title>
+<meta name="description" content="{{ $desc }}">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@300;400;500&family=IBM+Plex+Sans:wght@400;500&display=swap">
+<link rel="stylesheet" href="{{ $css.RelPermalink }}" integrity="{{ $css.Data.Integrity }}">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="container topbar-inner">
+    <a class="wordmark" href="{{ "/" | relURL }}">sublet</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="{{ cond .IsHome "#architecture" ("/#architecture" | relURL) }}">Architecture</a>
+      <a href="{{ cond .IsHome "#cli" ("/#cli" | relURL) }}">CLI</a>
+      <a href="{{ cond .IsHome "#isolation" ("/#isolation" | relURL) }}">Isolation</a>
+      <a href="{{ cond .IsHome "#egress" ("/#egress" | relURL) }}">Egress</a>
+      <a href="{{ cond .IsHome "#install" ("/#install" | relURL) }}">Install</a>
+      <a href="{{ "/docs/" | relURL }}"{{ if eq .Section "docs" }} class="is-active"{{ end }}>Docs</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+  {{- block "main" . }}{{ end -}}
+</main>
+
+<footer>
+  <div class="container footer-inner">
+    <span>sublet · {{ site.Params.tagline }}</span>
+    <div class="footer-links">
+      <a href="{{ "/docs/spec/" | relURL }}">SPEC.md</a>
+      <a href="{{ "/docs/architecture/" | relURL }}">ARCHITECTURE.md</a>
+      <a href="{{ "/docs/host-setup/" | relURL }}">HOST_SETUP.md</a>
+      <a href="{{ "/docs/comparison/" | relURL }}">COMPARISON.md</a>
+      <a href="{{ "/docs/testing/" | relURL }}">TESTING.md</a>
+    </div>
+  </div>
+</footer>
+
+{{- block "scripts" . }}{{ end -}}
+{{- if .Store.Get "hasMermaid" }}
+<script type="module">
+  import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+  mermaid.initialize({ startOnLoad: true, theme: 'neutral' });
+</script>
+{{- end }}
+</body>
+</html>

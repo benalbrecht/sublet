@@ -1,0 +1,51 @@
+baseURL = "https://sublet.sh/"
+locale = "en-US"
+title = "Sublet"
+disableKinds = ["taxonomy", "term"]
+ignoreLogs = ["warning-goldmark-raw-html"]
+
+[params]
+  description = "Deploy apps over SSH to one Linux server with fast server-side builds, zero-downtime cutovers, and per-app Linux isolation — no root Docker daemon or web control plane."
+  tagline = "rootless Podman PaaS in Go"
+  repoURL = "https://github.com/benalbrecht/sublet"
+
+[markup]
+  [markup.goldmark]
+    [markup.goldmark.renderer]
+      unsafe = false
+    [markup.goldmark.parser]
+      [markup.goldmark.parser.attribute]
+        block = true
+        title = true
+  [markup.highlight]
+    style = "github-dark"
+    noClasses = true
+    tabWidth = 2
+  [markup.tableOfContents]
+    startLevel = 2
+    endLevel = 3
+
+[module]
+  [[module.mounts]]
+    source = "content"
+    target = "content"
+
+  [[module.mounts]]
+    source = "../docs/HOST_SETUP.md"
+    target = "content/docs/host-setup.md"
+
+  [[module.mounts]]
+    source = "../docs/ARCHITECTURE.md"
+    target = "content/docs/architecture.md"
+
+  [[module.mounts]]
+    source = "../docs/COMPARISON.md"
+    target = "content/docs/comparison.md"
+
+  [[module.mounts]]
+    source = "../docs/SPEC.md"
+    target = "content/docs/spec.md"
+
+  [[module.mounts]]
+    source = "../TESTING.md"
+    target = "content/docs/testing.md"
