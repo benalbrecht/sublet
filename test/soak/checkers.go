@@ -430,9 +430,16 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 		if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/addon", "ADDON_OK", 5*time.Second); err != nil {
 			span.End("error", err.Error())
 			e.recordFailure(batch, "addon_dns_err", "addon check for %s: %v", app, err)
-			return
+		} else {
+			span.End("ok", "")
 		}
-		span.End("ok", "")
+	}
+
+	// Independently verify intra-app rootless-netns bridge parity across all required
+	// long-running bridge containers (web + addons/egress/o11y/workers, excluding cron).
+	if meta.ActiveSlot != "" {
+		hasEgress := e.appHasHostEgress(ctx, app)
+		e.checkAppNetNSParity(ctx, batch, app, meta.ActiveSlot, m, hasEgress)
 	}
 }
 

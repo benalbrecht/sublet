@@ -24,6 +24,8 @@ type Record struct {
 	AddonChecks                 int64   `json:"addon_checks,omitzero"`
 	WorkerChecks                int64   `json:"worker_checks,omitzero"`
 	CronChecks                  int64   `json:"cron_checks,omitzero"`
+	NetNSParityChecks           int64   `json:"netns_parity_checks,omitzero"`
+	NetNSParityInconclusive     int64   `json:"netns_parity_inconclusive,omitzero"`
 	VolWritesAcked              int64   `json:"vol_writes_acked,omitzero"`
 	SlowInFlightOK              int64   `json:"slow_inflight_ok,omitzero"`
 	SwapWSReconnects            int64   `json:"swap_ws_reconnects,omitzero"`

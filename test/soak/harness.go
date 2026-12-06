@@ -64,6 +64,8 @@ type soakMetrics struct {
 	AddonChecks                 atomic.Int64
 	WorkerChecks                atomic.Int64
 	CronChecks                  atomic.Int64
+	NetNSParityChecks           atomic.Int64
+	NetNSParityInconclusive     atomic.Int64
 	VolWritesAcked              atomic.Int64
 	SlowInFlightOK              atomic.Int64
 	SwapWSReconnects            atomic.Int64
@@ -513,6 +515,8 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 		AddonChecks:                 e.metrics.AddonChecks.Load(),
 		WorkerChecks:                e.metrics.WorkerChecks.Load(),
 		CronChecks:                  e.metrics.CronChecks.Load(),
+		NetNSParityChecks:           e.metrics.NetNSParityChecks.Load(),
+		NetNSParityInconclusive:     e.metrics.NetNSParityInconclusive.Load(),
 		VolWritesAcked:              e.metrics.VolWritesAcked.Load(),
 		SlowInFlightOK:              e.metrics.SlowInFlightOK.Load(),
 		SwapWSReconnects:            e.metrics.SwapWSReconnects.Load(),
@@ -861,10 +865,12 @@ func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
 		e.metrics.NemesisRestartStats.Load(), e.metrics.NemesisDriftCheck.Load(),
 		e.metrics.NemesisNFTables.Load(), e.metrics.NemesisEgress.Load(),
 		e.metrics.NemesisUserMgr.Load())
-	fmt.Fprintf(&b, "Checks:            isolation=%d security=%d adversarial=%d zero_leak=%d stats=%d addon=%d worker=%d cron=%d vol_writes=%d (peak_stats_rss=%d KB)\n",
+	fmt.Fprintf(&b, "Checks:            isolation=%d security=%d adversarial=%d zero_leak=%d stats=%d addon=%d worker=%d cron=%d netns=%d(inconclusive=%d) vol_writes=%d (peak_stats_rss=%d KB)\n",
 		e.metrics.IsolationChecks.Load(), e.metrics.SecurityChecks.Load(), e.metrics.AdversarialChecks.Load(),
 		e.metrics.ZeroLeakSweeps.Load(), e.metrics.StatsChecks.Load(), e.metrics.AddonChecks.Load(),
-		e.metrics.WorkerChecks.Load(), e.metrics.CronChecks.Load(), e.metrics.VolWritesAcked.Load(), e.metrics.PeakStatsRSSKB.Load())
+		e.metrics.WorkerChecks.Load(), e.metrics.CronChecks.Load(),
+		e.metrics.NetNSParityChecks.Load(), e.metrics.NetNSParityInconclusive.Load(),
+		e.metrics.VolWritesAcked.Load(), e.metrics.PeakStatsRSSKB.Load())
 	if prober != nil {
 		fmt.Fprintf(&b, "Live Prober:       http_req=%d http_5xx=%d body_assert=%d body_err=%d slow_ok=%d ws_frames=%d ws_drops=%d swap_ws_reconnect=%d\n",
 			prober.httpTotal.Load(), prober.httpUnexpected5xx.Load(),
