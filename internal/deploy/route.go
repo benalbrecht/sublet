@@ -1,0 +1,213 @@
+package deploy
+
+import (
+	"cmp"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/benalbrecht/sublet/internal/probe"
+	"github.com/benalbrecht/sublet/internal/traefik"
+)
+
+// publishRoute atomically writes cfg to Traefik's apps.d/ and confirms Traefik activated
+// the router via the loopback API before returning. When waitDrainSettle is true (blue-green
+// slot swap), it also waits CutoverSettleDelay so in-flight requests finish on the old slot.
+func (e *Engine) publishRoute(ctx context.Context, cfg traefik.RouteConfig, waitDrainSettle bool) error {
+	if err := e.Traefik.WriteApp(cfg); err != nil {
+		return fmt.Errorf("write traefik route: %w", err)
+	}
+	return e.confirmTraefikRoute(ctx, cfg, waitDrainSettle)
+}
+
+func (e *Engine) confirmTraefikRoute(ctx context.Context, cfg traefik.RouteConfig, waitDrainSettle bool) error {
+	apiURL := strings.TrimSpace(e.TraefikAPIURL)
+	if apiURL == "" && e.CutoverDelay >= 0 {
+		apiURL = traefik.DefaultAPIURL
+	}
+	if apiURL != "" && !strings.EqualFold(apiURL, "off") {
+		confirmed, fallback, err := e.pollTraefikRouter(ctx, apiURL, cfg)
+		if err != nil {
+			return err
+		}
+		if confirmed {
+			if !waitDrainSettle {
+				return nil
+			}
+			floor := e.CutoverSettleDelay
+			if floor == 0 {
+				floor = defaultCutoverSettleFloor
+			}
+			return sleepContext(ctx, floor)
+		}
+		if !fallback {
+			return fmt.Errorf("traefik loopback API at %s did not confirm router app-%s@file -> %s", apiURL, cfg.App, traefik.ServiceName(cfg.App, cfg.Slot, cfg.Maintenance))
+		}
+	}
+
+	fallbackDelay := e.CutoverDelay
+	if fallbackDelay == 0 {
+		fallbackDelay = defaultCutoverFallback
+	}
+	return sleepContext(ctx, fallbackDelay)
+}
+
+type routerProbeState uint8
+
+const (
+	routerPending routerProbeState = iota
+	routerConfirmed
+	routerFallback
+)
+
+func parseTraefikLoopbackEndpoint(apiURL, app string) (endpoint string, port int, pinIPv4 bool, err error) {
+	u, err := url.Parse(apiURL)
+	if err != nil || u.Scheme != "http" || u.Host == "" {
+		return "", 0, false, fmt.Errorf("invalid traefik API URL %q", apiURL)
+	}
+	host := u.Hostname()
+	addr, addrErr := netip.ParseAddr(host)
+	if host != "localhost" && (addrErr != nil || !addr.IsLoopback()) {
+		return "", 0, false, fmt.Errorf("traefik API URL %q must use a loopback host", apiURL)
+	}
+	port = 80
+	if p := u.Port(); p != "" {
+		port, err = strconv.Atoi(p)
+		if err != nil || port <= 0 || port > 65535 {
+			return "", 0, false, fmt.Errorf("invalid traefik API port in %q", apiURL)
+		}
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/api/http/routers/app-" + url.PathEscape(app) + "@file"
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String(), port, host == "127.0.0.1", nil
+}
+
+func (e *Engine) pollTraefikRouter(ctx context.Context, apiURL string, cfg traefik.RouteConfig) (confirmed bool, fallback bool, err error) {
+	endpoint, port, pinIPv4, err := parseTraefikLoopbackEndpoint(apiURL, cfg.App)
+	if err != nil {
+		return false, false, err
+	}
+	// Only the configured loopback API endpoint can confirm this router, never a redirect target.
+	client := probe.NewLoopbackClient(port, e.HTTPClient, pinIPv4)
+	wantService := traefik.ServiceName(cfg.App, cfg.Slot, cfg.Maintenance)
+	wantRule := traefik.HostRule(cfg.Domains)
+	wantRetryMW := cfg.Retry && !cfg.Maintenance
+
+	poll := 25 * time.Millisecond
+	if e.PollInterval > 0 && e.PollInterval < poll {
+		poll = e.PollInterval
+	}
+	confirmLimit := cmp.Or(e.CutoverConfirmTimeout, defaultCutoverConfirmLimit)
+	deadline := time.Now().Add(confirmLimit)
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+
+	for {
+		st, probeErr := probeTraefikRouterOnce(ctx, client, endpoint, cfg.App, wantService, wantRule, wantRetryMW)
+		if probeErr != nil {
+			return false, false, probeErr
+		}
+		if st == routerConfirmed {
+			return true, false, nil
+		}
+		if st == routerFallback {
+			return false, true, nil
+		}
+		if !time.Now().Before(deadline) {
+			return false, false, fmt.Errorf("traefik loopback API at %s did not activate router app-%s@file -> %s within %s", apiURL, cfg.App, wantService, confirmLimit)
+		}
+		select {
+		case <-ctx.Done():
+			return false, false, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func probeTraefikRouterOnce(ctx context.Context, client *http.Client, endpoint, app, wantService, wantRule string, wantRetryMW bool) (routerProbeState, error) {
+	type routerResp struct {
+		Service     string   `json:"service"`
+		Rule        string   `json:"rule"`
+		Middlewares []string `json:"middlewares"`
+		Status      string   `json:"status"`
+		Error       []string `json:"error"`
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil) // #nosec G704 -- endpoint is validated loopback Traefik API URL
+	if err != nil {
+		return routerPending, fmt.Errorf("invalid traefik API URL %q: %w", endpoint, err)
+	}
+	resp, err := client.Do(req) // #nosec G704 -- endpoint is validated loopback Traefik API URL
+	if err != nil {
+		if ctx.Err() != nil {
+			return routerPending, ctx.Err()
+		}
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			// Loopback API disabled / not listening: fall back to fixed CutoverDelay.
+			return routerFallback, nil
+		}
+		return routerPending, fmt.Errorf("query traefik loopback API %s: %w", endpoint, err)
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return routerPending, fmt.Errorf("read traefik router response for app-%s@file: %w", app, readErr)
+	}
+
+	if resp.StatusCode == http.StatusNotFound {
+		return routerPending, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return routerPending, fmt.Errorf("traefik loopback API returned HTTP %d for app-%s@file", resp.StatusCode, app)
+	}
+	var rr routerResp
+	if json.Unmarshal(body, &rr) != nil {
+		return routerPending, nil
+	}
+	if rr.Status == "disabled" || rr.Status == "warning" || len(rr.Error) > 0 {
+		detail := cmp.Or(strings.Join(rr.Error, "; "), "status="+rr.Status)
+		return routerPending, fmt.Errorf("traefik rejected router app-%s@file (%s)", app, detail)
+	}
+	if rr.Status != "enabled" || rr.Service != wantService {
+		return routerPending, nil
+	}
+	if rr.Rule != "" && wantRule != "" && rr.Rule != wantRule {
+		return routerPending, nil
+	}
+	retryName := "app-" + app + "-retry"
+	hasRetryMW := slices.ContainsFunc(rr.Middlewares, func(mw string) bool {
+		return mw == retryName || mw == retryName+"@file"
+	})
+	if hasRetryMW != wantRetryMW {
+		return routerPending, nil
+	}
+	return routerConfirmed, nil
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}

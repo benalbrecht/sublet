@@ -1,0 +1,697 @@
+//go:build linux && podman && soak
+
+package soak_test
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"hegel.dev/go/hegel"
+)
+
+type liveHegelSM struct {
+	env    *soakEnv
+	prober *liveProber
+	ctx    context.Context
+	round  int
+	apps   []string
+	seq    int
+	states map[string]*appTracker
+}
+
+func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
+	m.env.metrics.OpsTotal.Add(1)
+	m.env.metrics.Deploys.Add(1)
+
+	app := hegel.Draw(tc, hegel.SampledFrom(m.apps))
+	st := m.states[app]
+	strat := hegel.Draw(tc, hegel.SampledFrom([]string{"blue-green", "recreate"}))
+	autoRollback := true
+	if strat == "recreate" {
+		autoRollback = hegel.Draw(tc, hegel.Booleans())
+	}
+	withVol := hegel.Draw(tc, hegel.Booleans())
+	withWorker := hegel.Draw(tc, hegel.Booleans())
+	withCron := hegel.Draw(tc, hegel.Booleans())
+	withAddon := hegel.Draw(tc, hegel.Booleans())
+	fault := hegel.Draw(tc, hegel.SampledFrom([]string{"none", "none", "none", "healthcheck", "release"}))
+
+	m.seq++
+	img := m.env.fixtures.imageV1
+	if m.seq%2 == 0 {
+		img = m.env.fixtures.imageV2
+	}
+	ver := fmt.Sprintf("h%d", m.seq)
+	oldBody := st.expectedBody()
+	candBody := ver + ":" + st.pendingSecretHash
+	wasLiveBG := strat == "blue-green" && st.isLive()
+	var bgGateTok uint64
+	if m.prober != nil {
+		if wasLiveBG {
+			m.prober.SetStrictHTTPBodies(app, oldBody, candBody)
+			bgGateTok = m.prober.BeginBlueGreenDeploy(app)
+		} else {
+			m.prober.SetStrictHTTP(app, false)
+		}
+	}
+
+	rel := ""
+	if fault == "release" {
+		rel = "release-fail"
+	}
+	addonImg := ""
+	if withAddon {
+		addonImg = m.env.fixtures.imageV1
+	}
+	raw := renderManifest(manifestOpts{
+		App:          app,
+		Version:      ver,
+		Strategy:     strat,
+		AutoRollback: autoRollback,
+		WithVolume:   withVol,
+		WithWorker:   withWorker,
+		WithCron:     withCron,
+		WithAddonImg: addonImg,
+		FailHealth:   fault == "healthcheck",
+		ReleaseHook:  rel,
+	})
+
+	m.env.logAction("hegel[r%d]: deploy %s ver=%s strat=%s auto_rb=%v vol=%v worker=%v cron=%v addon=%v fault=%s",
+		m.round, app, ver, strat, autoRollback, withVol, withWorker, withCron, withAddon, fault)
+	deploySpan := m.env.events.Begin(soakEvent{
+		Actor: "client", Op: "deploy", App: app, Batch: m.round,
+		Strategy: strat, Version: ver, Detail: "fault=" + fault,
+	})
+	_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", raw,
+		m.env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", img, "--git-sha", ver)
+	finishBlueGreenDeployGate(m.ctx, m.env, m.prober, deploySpan, app, ver, err, bgGateTok)
+	if fault == "none" {
+		if err != nil {
+			if m.prober != nil {
+				m.prober.SetStrictHTTP(app, false)
+			}
+			tc.Errorf("healthy deploy for %s (%s) failed: %v (%s)", app, strat, err, stderr)
+			return
+		}
+		st.recordDeployOK(ver, strat, withVol, withWorker, withCron, withAddon)
+		if !st.maintenance {
+			wantBody := st.expectedBody()
+			if err := checkTraefikBody(m.ctx, app+".sublet.test", wantBody); err != nil {
+				if m.prober != nil {
+					m.prober.SetStrictHTTP(app, false)
+				}
+				tc.Errorf("post-deploy immediate Traefik check for %s failed: %v", app, err)
+				return
+			}
+			if m.prober != nil {
+				m.prober.SetStrictHTTPBodies(app, wantBody)
+			}
+		}
+	} else {
+		if err == nil {
+			tc.Errorf("faulty deploy (%s) for %s unexpectedly succeeded", fault, app)
+		}
+		if strat == "recreate" && !autoRollback && st.deployed && (fault == "healthcheck" || fault == "release") {
+			st.stopped = false
+			st.failed = true
+			if m.prober != nil {
+				m.prober.SetStrictHTTP(app, false)
+			}
+		} else if wasLiveBG && m.prober != nil {
+			m.prober.SetStrictHTTPBodies(app, oldBody)
+		}
+	}
+}
+
+func (m *liveHegelSM) RuleSecret(tc hegel.TestCase) {
+	m.env.metrics.OpsTotal.Add(1)
+	m.env.metrics.Secrets.Add(1)
+
+	app := hegel.Draw(tc, hegel.SampledFrom(m.apps))
+	st := m.states[app]
+	unset := hegel.Draw(tc, hegel.Booleans())
+	if unset {
+		if !st.deployed {
+			return
+		}
+		m.env.logAction("hegel[r%d]: secret unset %s API_KEY", m.round, app)
+		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "secret", "unset", app, "API_KEY"); err != nil {
+			tc.Errorf("secret unset %s failed: %v (%s)", app, err, stderr)
+			return
+		}
+		st.unsetSecret()
+		return
+	}
+	m.seq++
+	sentinel := fmt.Sprintf("SOAK_SENTINEL_H_%d", m.seq)
+	m.env.trackSentinel(sentinel)
+	useImport := hegel.Draw(tc, hegel.SampledFrom([]bool{false, false, true}))
+	if useImport {
+		m.env.metrics.SecretImports.Add(1)
+		m.env.logAction("hegel[r%d]: secret import %s API_KEY=[REDACTED#%d]", m.round, app, m.seq)
+		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "API_KEY="+sentinel+"\n", m.env.subletBin, "secret", "import", app); err != nil {
+			tc.Errorf("secret import %s failed: %v (%s)", app, err, stderr)
+			return
+		}
+	} else {
+		m.env.logAction("hegel[r%d]: secret set --stdin %s API_KEY=[REDACTED#%d]", m.round, app, m.seq)
+		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", sentinel+"\n", m.env.subletBin, "secret", "set", "--stdin", app, "API_KEY"); err != nil {
+			tc.Errorf("secret set --stdin %s failed: %v (%s)", app, err, stderr)
+			return
+		}
+	}
+	st.setSecret(sentinel)
+}
+
+func (m *liveHegelSM) RuleRollback(tc hegel.TestCase) {
+	var eligible []string
+	for _, a := range m.apps {
+		if st := m.states[a]; st.deployed && st.deploysOK >= 2 {
+			eligible = append(eligible, a)
+		}
+	}
+	if len(eligible) == 0 {
+		return
+	}
+	app := hegel.Draw(tc, hegel.SampledFrom(eligible))
+	st := m.states[app]
+	m.env.metrics.OpsTotal.Add(1)
+	m.env.metrics.Rollbacks.Add(1)
+	prevRel, hasPrev := st.prevRelease()
+	if m.prober != nil {
+		if st.isLive() && hasPrev && prevRel.strategy == "blue-green" {
+			m.prober.SetStrictHTTPBodies(app, st.expectedBody(), prevRel.ver+":"+st.pendingSecretHash)
+		} else {
+			m.prober.SetStrictHTTP(app, false)
+		}
+	}
+	m.env.logAction("hegel[r%d]: rollback %s", m.round, app)
+	if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "rollback", app); err != nil {
+		if m.prober != nil {
+			m.prober.SetStrictHTTP(app, false)
+		}
+		tc.Errorf("rollback %s failed: %v (%s)", app, err, stderr)
+		return
+	}
+	st.recordRollbackOK()
+	if !st.maintenance {
+		wantBody := st.expectedBody()
+		if err := checkTraefikBody(m.ctx, app+".sublet.test", wantBody); err != nil {
+			if m.prober != nil {
+				m.prober.SetStrictHTTP(app, false)
+			}
+			tc.Errorf("post-rollback immediate Traefik check for %s failed: %v", app, err)
+			return
+		}
+		if m.prober != nil {
+			m.prober.SetStrictHTTPBodies(app, wantBody)
+		}
+	}
+}
+
+func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
+	m.env.metrics.OpsTotal.Add(1)
+
+	app := hegel.Draw(tc, hegel.SampledFrom(m.apps))
+	st := m.states[app]
+	if !st.deployed {
+		return
+	}
+	op := hegel.Draw(tc, hegel.SampledFrom([]string{"maint-on", "maint-off", "stop", "start", "prune"}))
+	switch op {
+	case "maint-on":
+		m.env.metrics.Maintenance.Add(1)
+		expectOK := !st.stopped && !st.failed
+		if m.prober != nil && expectOK {
+			m.prober.SetStrictHTTP(app, false)
+		}
+		m.env.logAction("hegel[r%d]: maintenance %s on (expectOK=%v)", m.round, app, expectOK)
+		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "maintenance", app, "on")
+		if expectOK {
+			if err != nil {
+				tc.Errorf("maintenance %s on failed: %v (%s)", app, err, stderr)
+				return
+			}
+			st.maintenance = true
+			if err := checkTraefikStatus(m.ctx, app+".sublet.test", http.StatusServiceUnavailable); err != nil {
+				tc.Errorf("maintenance %s on immediate 503 check failed: %v", app, err)
+			}
+		} else if err == nil {
+			tc.Errorf("maintenance %s on unexpectedly succeeded (stopped=%v failed=%v)", app, st.stopped, st.failed)
+		}
+	case "maint-off":
+		m.env.metrics.Maintenance.Add(1)
+		expectOK := !st.stopped && !st.failed
+		m.env.logAction("hegel[r%d]: maintenance %s off (expectOK=%v)", m.round, app, expectOK)
+		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "maintenance", app, "off")
+		if expectOK {
+			if err != nil {
+				tc.Errorf("maintenance %s off failed: %v (%s)", app, err, stderr)
+				return
+			}
+			st.maintenance = false
+			wantBody := st.expectedBody()
+			if err := checkTraefikBody(m.ctx, app+".sublet.test", wantBody); err != nil {
+				if m.prober != nil {
+					m.prober.SetStrictHTTP(app, false)
+				}
+				tc.Errorf("maintenance %s off immediate Traefik check failed: %v", app, err)
+				return
+			}
+			if m.prober != nil {
+				m.prober.SetStrictHTTPBodies(app, wantBody)
+			}
+		} else if err == nil {
+			tc.Errorf("maintenance %s off unexpectedly succeeded (stopped=%v failed=%v)", app, st.stopped, st.failed)
+		}
+	case "stop":
+		m.env.metrics.StopStart.Add(1)
+		expectOK := !st.failed
+		if m.prober != nil && expectOK {
+			m.prober.SetStrictHTTP(app, false)
+		}
+		m.env.logAction("hegel[r%d]: stop %s (expectOK=%v)", m.round, app, expectOK)
+		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "stop", app)
+		if expectOK {
+			if err != nil {
+				tc.Errorf("stop %s failed: %v (%s)", app, err, stderr)
+				return
+			}
+			st.stopped = true
+		} else if err == nil {
+			tc.Errorf("stop %s unexpectedly succeeded while in failed state", app)
+		}
+	case "start":
+		m.env.metrics.StopStart.Add(1)
+		expectOK := !st.failed
+		m.env.logAction("hegel[r%d]: start %s (expectOK=%v)", m.round, app, expectOK)
+		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "start", app)
+		if expectOK {
+			if err != nil {
+				tc.Errorf("start %s failed: %v (%s)", app, err, stderr)
+				return
+			}
+			st.stopped = false
+			st.failed = false
+			if !st.maintenance {
+				wantBody := st.expectedBody()
+				if err := checkTraefikBody(m.ctx, app+".sublet.test", wantBody); err != nil {
+					if m.prober != nil {
+						m.prober.SetStrictHTTP(app, false)
+					}
+					tc.Errorf("start %s immediate Traefik check failed: %v", app, err)
+					return
+				}
+				if m.prober != nil {
+					m.prober.SetStrictHTTPBodies(app, wantBody)
+				}
+			}
+		} else if err == nil {
+			tc.Errorf("start %s unexpectedly succeeded while in failed state", app)
+		}
+	case "prune":
+		m.env.metrics.Prunes.Add(1)
+		m.env.logAction("hegel[r%d]: _prune --role runtime", m.round)
+		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "_prune", "--role", "runtime"); err != nil {
+			tc.Errorf("_prune runtime failed: %v (%s)", err, stderr)
+		}
+	}
+}
+
+// RuleNemesis injects deterministic, state-based faults into Hegel sequences so
+// Hegel can shrink container-kill, external-stop drift, daemon-reload, and egress-reload
+// regressions without wall-clock SIGKILL non-determinism.
+func (m *liveHegelSM) RuleNemesis(tc hegel.TestCase) {
+	kind := hegel.Draw(tc, hegel.SampledFrom([]string{"kill-ctr", "ext-stop", "daemon-reload", "reload-egress"}))
+	m.env.metrics.OpsTotal.Add(1)
+
+	switch kind {
+	case "kill-ctr":
+		app := hegel.Draw(tc, hegel.SampledFrom(m.apps))
+		st := m.states[app]
+		tc.Assume(st.deployed && !st.stopped && !st.failed)
+		m.env.metrics.HegelNemeses.Add(1)
+		m.env.metrics.NemesisKillCtr.Add(1)
+		if m.prober != nil {
+			m.prober.SetStrictHTTP(app, false)
+		}
+		m.env.logAction("hegel[r%d]: nemesis podman kill web container for %s", m.round, app)
+		_, _, _ = m.env.runAs(m.ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u)
+			for c in $(podman ps -q --filter "name=app_%s_web"); do podman kill "$c" 2>/dev/null || true; done`, app))
+		if !st.maintenance {
+			wantBody := st.expectedBody()
+			if err := waitTraefikBody(m.ctx, app+".sublet.test", wantBody, 10*time.Second); err != nil {
+				tc.Errorf("hegel nemesis kill-ctr: %s did not revive with body %q: %v", app, wantBody, err)
+				return
+			}
+			if m.prober != nil {
+				m.prober.SetStrictHTTPBodies(app, wantBody)
+			}
+		} else if meta, pres, err := m.env.readMeta(m.ctx, app); err == nil && pres == PresencePresent && meta.ActivePort() >= 18000 {
+			if err := waitDirectHealth(m.ctx, meta.ActivePort(), 10*time.Second); err != nil {
+				tc.Errorf("hegel nemesis kill-ctr: maintenance-mode %s did not revive: %v", app, err)
+			}
+		}
+
+	case "ext-stop":
+		app := hegel.Draw(tc, hegel.SampledFrom(m.apps))
+		st := m.states[app]
+		tc.Assume(st.deployed && !st.stopped && !st.failed)
+		meta, pres, err := m.env.readMeta(m.ctx, app)
+		if err != nil || pres != PresencePresent || meta.ActiveSlot == "" {
+			return
+		}
+		m.env.metrics.HegelNemeses.Add(1)
+		m.env.metrics.NemesisDriftCheck.Add(1)
+		if m.prober != nil {
+			m.prober.SetStrictHTTP(app, false)
+		}
+		svc := fmt.Sprintf("app_%s_web-%s.service", app, meta.ActiveSlot)
+		m.env.logAction("hegel[r%d]: nemesis external systemctl stop %s -> verify drift -> start", m.round, svc)
+		_, _, _ = m.env.runAs(m.ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user stop %q`, svc))
+
+		statusOut, _, sErr := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "status")
+		driftDetected := false
+		if sErr == nil {
+			for line := range strings.SplitSeq(statusOut, "\n") {
+				fields := strings.Fields(line)
+				if len(fields) >= 4 && fields[0] == app && strings.Contains(line, " !") {
+					driftDetected = true
+					break
+				}
+			}
+		}
+		if !driftDetected {
+			tc.Errorf("hegel nemesis ext-stop: sublet status did not flag `!` drift for %s:\n%s", svc, statusOut)
+		}
+		if _, stderr, startErr := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "start", app); startErr != nil {
+			tc.Errorf("hegel nemesis ext-stop: sublet start %s recovery failed: %v (%s)", app, startErr, stderr)
+			return
+		}
+		if !st.maintenance {
+			wantBody := st.expectedBody()
+			if err := checkTraefikBody(m.ctx, app+".sublet.test", wantBody); err != nil {
+				tc.Errorf("hegel nemesis ext-stop: post-start Traefik check for %s failed: %v", app, err)
+				return
+			}
+			if m.prober != nil {
+				m.prober.SetStrictHTTPBodies(app, wantBody)
+			}
+		}
+
+	case "daemon-reload":
+		m.env.metrics.HegelNemeses.Add(1)
+		m.env.metrics.NemesisReload.Add(1)
+		m.env.logAction("hegel[r%d]: nemesis systemctl --user daemon-reload", m.round)
+		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", "bash", "-c",
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user daemon-reload`); err != nil {
+			tc.Errorf("hegel nemesis daemon-reload failed: %v (%s)", err, stderr)
+		}
+
+	case "reload-egress":
+		out, _, err := m.env.runAs(m.ctx, "root", "", "systemctl", "is-active", "sublet-egress.service")
+		if err != nil || strings.TrimSpace(out) != "active" {
+			return
+		}
+		m.env.metrics.HegelNemeses.Add(1)
+		m.env.metrics.NemesisEgress.Add(1)
+		m.env.logAction("hegel[r%d]: nemesis systemctl reload sublet-egress.service", m.round)
+		if _, stderr, rErr := m.env.runAs(m.ctx, "root", "", "systemctl", "reload", "sublet-egress.service"); rErr != nil {
+			tc.Errorf("hegel nemesis reload sublet-egress.service failed: %v (%s)", rErr, stderr)
+			return
+		}
+		if stOut, _, sErr := m.env.runAs(m.ctx, "root", "", "systemctl", "is-active", "sublet-egress.service"); sErr != nil || strings.TrimSpace(stOut) != "active" {
+			tc.Errorf("hegel nemesis sublet-egress.service not active after reload: state=%q err=%v", strings.TrimSpace(stOut), sErr)
+		}
+	}
+}
+
+func (m *liveHegelSM) InvariantAppConsistency(tc hegel.TestCase) {
+	before := m.env.failureCount()
+	for _, app := range m.apps {
+		m.env.checkAppConsistency(m.ctx, m.round, app)
+	}
+	if m.env.failureCount() > before {
+		if last, ok := m.env.lastFailure(); ok {
+			tc.Errorf("app consistency invariant failed [%s]: %s", last.Category, last.Message)
+		}
+	}
+}
+
+func (m *liveHegelSM) InvariantStatusNoDrift(tc hegel.TestCase) {
+	before := m.env.failureCount()
+	m.env.checkStatusNoDrift(m.ctx, m.round, m.apps)
+	if m.env.failureCount() > before {
+		if last, ok := m.env.lastFailure(); ok {
+			tc.Errorf("status drift invariant failed [%s]: %s", last.Category, last.Message)
+		}
+	}
+}
+
+func (m *liveHegelSM) InvariantNoSecretLeaks(tc hegel.TestCase) {
+	before := m.env.failureCount()
+	m.env.checkNoSecretLeaks(m.ctx, m.round)
+	if m.env.failureCount() > before {
+		if last, ok := m.env.lastFailure(); ok {
+			tc.Errorf("secret leak invariant failed [%s]: %s", last.Category, last.Message)
+		}
+	}
+}
+
+func TestSoakHegelLifecycle(t *testing.T) {
+	if soakDrainRequested() {
+		t.Skip("drain requested before test start")
+	}
+	hegelDur := envDuration("SOAK_HEGEL_DURATION", 0)
+	cases := envInt("SOAK_HEGEL_CASES", 3)
+	if hegelDur == 0 && cases == 0 {
+		t.Skip("SOAK_HEGEL_CASES=0 and SOAK_HEGEL_DURATION unset; skipping Hegel soak")
+	}
+	steps := envInt("SOAK_HEGEL_STEPS", 10)
+
+	seed := envSeed()
+	t.Logf("Starting Hegel soak: seed=%d cases=%d duration=%s steps=%d", seed, cases, hegelDur, steps)
+
+	apps := []string{"soak-h", "soak-h-v2"}
+	const wsApp = "soak-h-ws"
+	env := newSoakEnv(t, "hegel", seed, apps, wsApp)
+	env.forceCleanupAll()
+
+	fx, err := env.buildFixtures(t.Context())
+	if err != nil {
+		t.Fatalf("build fixtures: %v", err)
+	}
+	env.fixtures = fx
+
+	// Deploy untouched sibling WebSocket app once and run live HTTP/WS probers during Hegel churn.
+	wsManifest := renderManifest(manifestOpts{App: wsApp, Version: "hws-v1", Strategy: "blue-green"})
+	if _, stderr, err := env.runAs(t.Context(), "sublet-runtime", wsManifest,
+		env.subletBin, "_server", "deploy", "--app", wsApp, "--local", "--image", fx.imageV1, "--git-sha", "hwsv1"); err != nil {
+		t.Fatalf("deploy sibling wsApp %s failed: %v (%s)", wsApp, err, stderr)
+	}
+	if err := checkTraefikStatus(t.Context(), wsApp+".sublet.test", http.StatusOK); err != nil {
+		t.Fatalf("wsApp route not ready: %v", err)
+	}
+	env.baselineMount = env.countFuseMounts(t.Context())
+
+	prober := newLiveProber(env)
+	prober.Start(t.Context(), apps, wsApp)
+	defer prober.Stop()
+
+	// Continue-on-failure Hegel runner: libhegel transitions from generation to shrinking
+	// on the first failing case within a single hegel.Test call. Running inside per-round
+	// subtests with fresh seeds and WithDatabase("") lets Hegel shrink each failure cleanly
+	// while still exhausting the full SOAK_HEGEL_CASES or SOAK_HEGEL_DURATION budget.
+	const durationChunkCases = 10
+	start := time.Now()
+	var deadline time.Time
+	if hegelDur > 0 {
+		deadline = start.Add(hegelDur)
+	}
+
+	remaining := cases
+	rounds := 0
+	totalPassed := 0
+	failedRounds := 0
+	for round := 1; t.Context().Err() == nil && !soakDrainRequested(); round++ {
+		var roundBudget int
+		if hegelDur > 0 {
+			if !time.Now().Before(deadline) {
+				break
+			}
+			roundBudget = durationChunkCases
+		} else {
+			if remaining <= 0 {
+				break
+			}
+			roundBudget = remaining
+		}
+
+		rounds = round
+		env.metrics.Batches.Store(int64(round))
+		env.logAction("=== HEGEL ROUND %d START ===", round)
+		roundSeed := seed + int64(round-1)
+		passingBeforeFail := 0
+		roundSawFail := false
+		roundSubtestFailed := false
+
+		t.Run(fmt.Sprintf("round_%d", round), func(st *testing.T) {
+			defer func() {
+				roundSubtestFailed = st.Failed()
+			}()
+			hegel.Test(st, func(ht *hegel.T) {
+				completed := false
+				defer func() {
+					if !completed {
+						roundSawFail = true
+					}
+				}()
+				if soakDrainRequested() {
+					completed = true
+					return
+				}
+
+				for _, app := range apps {
+					prober.SetStrictHTTP(app, false)
+				}
+				env.cleanupApps(apps)
+				states := make(map[string]*appTracker, len(apps))
+				for _, app := range apps {
+					states[app] = newAppTracker()
+				}
+				sm := &liveHegelSM{
+					env:    env,
+					prober: prober,
+					ctx:    t.Context(),
+					round:  round,
+					apps:   apps,
+					states: states,
+				}
+				hegel.RunStateful(ht, sm,
+					hegel.WithStatefulStepCount(steps),
+					hegel.WithAlwaysCheckInvariants(
+						"InvariantAppConsistency",
+						"InvariantStatusNoDrift",
+						"InvariantNoSecretLeaks",
+					),
+				)
+
+				for _, app := range apps {
+					prober.SetStrictHTTP(app, false)
+				}
+
+				// End-of-case Tier 3 isolation, privilege-separation, and stats checks under Hegel churn.
+				targetApp := apps[0]
+				targetSt := sm.states[targetApp]
+				if !targetSt.deployed || targetSt.stopped || targetSt.failed || !targetSt.withVolume {
+					isoManifest := renderManifest(manifestOpts{
+						App:        targetApp,
+						Version:    fmt.Sprintf("h-iso-%d", round),
+						Strategy:   "blue-green",
+						WithVolume: true,
+					})
+					if _, stderr, dErr := env.runAs(t.Context(), "sublet-runtime", isoManifest,
+						env.subletBin, "_server", "deploy", "--app", targetApp, "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("hiso%d", round)); dErr != nil {
+						ht.Errorf("hegel isolation prep deploy %s failed: %v (%s)", targetApp, dErr, stderr)
+					} else {
+						targetSt.recordDeployOK(fmt.Sprintf("h-iso-%d", round), "blue-green", true, false, false, false)
+					}
+				}
+				beforeIso := env.failureCount()
+				env.checkCrossAppInvariants(t.Context(), round, env.allManagedApps())
+				env.checkIsolationUnderChurn(t.Context(), round, targetApp)
+				env.checkSecurityBoundaries(t.Context(), round, targetApp)
+				env.checkStatsHealth(t.Context(), round)
+				if env.failureCount() > beforeIso {
+					if last, ok := env.lastFailure(); ok {
+						ht.Errorf("end-of-case isolation/security check failed [%s]: %s", last.Category, last.Message)
+					}
+				}
+
+				// End-of-case zero-leak verification.
+				for _, app := range apps {
+					env.metrics.Removes.Add(1)
+					_, _, _ = env.runAs(t.Context(), "sublet-runtime", "", env.subletBin, "rm", "--purge-data", "--yes", app)
+				}
+				before := env.failureCount()
+				env.checkZeroLeaks(t.Context(), round, apps)
+				if env.failureCount() > before {
+					if last, ok := env.lastFailure(); ok {
+						ht.Errorf("zero-leak sweep failed [%s]: %s", last.Category, last.Message)
+					}
+				}
+				for _, app := range apps {
+					_, _, _ = env.runAs(t.Context(), "root", "", "rm", "-rf", "/var/lib/sublet/telemetry/apps/"+app)
+				}
+
+				completed = true
+				if !roundSawFail {
+					passingBeforeFail++
+				}
+			},
+				hegel.WithTestCases(roundBudget),
+				hegel.WithSeed(roundSeed),
+				hegel.WithDatabase(""),
+				hegel.WithReportMultipleFailures(true),
+				hegel.SuppressHealthCheck(hegel.AllHealthChecks()...),
+			)
+		})
+
+		totalPassed += passingBeforeFail
+		if !roundSubtestFailed && !roundSawFail {
+			if hegelDur > 0 {
+				continue
+			}
+			break // all remaining cases passed in this round
+		}
+		failedRounds++
+		if hegelDur == 0 {
+			consumed := passingBeforeFail + 1
+			remaining -= consumed
+		}
+	}
+
+	prober.Stop()
+	elapsed := time.Since(start)
+	if !soakDrainRequested() && hegelDur >= 4*time.Minute {
+		env.checkCoverageGates(t, map[string]int64{
+			"deploys":          env.metrics.Deploys.Load(),
+			"rollbacks":        env.metrics.Rollbacks.Load(),
+			"secrets":          env.metrics.Secrets.Load(),
+			"secret_imports":   env.metrics.SecretImports.Load(),
+			"body_assertions":  env.metrics.BodyAssertions.Load(),
+			"addon_checks":     env.metrics.AddonChecks.Load(),
+			"worker_checks":    env.metrics.WorkerChecks.Load(),
+			"cron_checks":      env.metrics.CronChecks.Load(),
+			"hegel_nemeses":    env.metrics.HegelNemeses.Load(),
+			"isolation_checks": env.metrics.IsolationChecks.Load(),
+			"zero_leak_sweeps": env.metrics.ZeroLeakSweeps.Load(),
+		})
+	}
+	if env.failureCount() > 0 {
+		t.Errorf("Hegel soak recorded %d background/checker failure(s) (http_5xx=%d body_err=%d ws_drops=%d)",
+			env.failureCount(), prober.httpUnexpected5xx.Load(), prober.httpBodyMismatches.Load(), prober.wsUnexpectedDrops.Load())
+	}
+	extraFailures := 0
+	if env.failureCount() == 0 {
+		extraFailures = failedRounds
+	}
+	env.appendHistory("hegel", elapsed, int64(rounds), int64(totalPassed+failedRounds), prober, extraFailures)
+	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d rollbacks=%d secret_imports=%d hegel_nemeses=%d addon=%d worker=%d cron=%d http_req=%d http_5xx=%d body_assert=%d body_err=%d ws_frames=%d ws_drops=%d isolation=%d",
+		seed, elapsed.Round(time.Millisecond), rounds, totalPassed, cases, hegelDur, failedRounds,
+		env.metrics.Rollbacks.Load(), env.metrics.SecretImports.Load(), env.metrics.HegelNemeses.Load(),
+		env.metrics.AddonChecks.Load(), env.metrics.WorkerChecks.Load(), env.metrics.CronChecks.Load(),
+		prober.httpTotal.Load(), prober.httpUnexpected5xx.Load(), env.metrics.BodyAssertions.Load(), prober.httpBodyMismatches.Load(),
+		prober.wsFrames.Load(), prober.wsUnexpectedDrops.Load(),
+		env.metrics.IsolationChecks.Load())
+}
+
+// ============================================================================
+// Mode B: Timed Mini-Jepsen Chaos Soak (continue-on-error for full 8h+)
+// ============================================================================

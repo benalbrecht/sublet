@@ -14,12 +14,12 @@
 
 | Component / Test | Spec Section | Owning Files | Default Trigger |
 | :--- | :--- | :--- | :--- |
-| **Chaos soak (`TestSoakChaosDuration`)** | [§3](#3-fleet-profiles--scheduling-contract), [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/soak_test.go`, `phase4.go`, `host_nemesis.go` | `profile=chaos`, `profile=scale`, `profile=default` |
-| **Stateful Hegel soak (`TestSoakHegelLifecycle`)** | [§3](#3-fleet-profiles--scheduling-contract), [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/soak_test.go` | `profile=hegel`, `profile=scale`, `profile=default` |
+| **Chaos soak (`TestSoakChaosDuration`)** | [§3](#3-fleet-profiles--scheduling-contract), [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/soak_test.go`, `chaos_contention.go`, `phase4.go`, `host_nemesis.go` | `profile=chaos`, `profile=scale`, `profile=default` |
+| **Stateful Hegel soak (`TestSoakHegelLifecycle`)** | [§3](#3-fleet-profiles--scheduling-contract), [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/hegel_test.go` | `profile=hegel`, `profile=scale`, `profile=default` |
 | **Scale soak (`TestSoakScale`)** | [§3](#3-fleet-profiles--scheduling-contract), [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/scale_test.go` | `profile=scale`, `make vm-soak-scale` (`SOAK_SCALE_APPS > 0`) |
 | **Jepsen smoke (`TestSoakJepsenSmoke`)** | [§3](#3-fleet-profiles--scheduling-contract), [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/jepsen_smoke_test.go` | `make vm-soak-jepsen`, `profile=default` (excluded from `scale`/`chaos`/`hegel`) |
 | **Disk-full & Reboot (`TestSoakDiskFullENOSPC`, `TestSoakRebootPrep`/`Verify`)** | [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/phase5b_test.go` | Opt-in: `make vm-soak-enospc`, `make vm-soak-reboot` |
-| **Probers, Checkers & Events** | [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/prober.go`, `checkers.go`, `events.go`, `harness.go`, `fixture.go`, `presence.go`, `lincheck_burst.go`, `lincheck_live.go` | Shared across all soak tests |
+| **Probers, Checkers & Events** | [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/prober.go`, `manifest_probe.go`, `tracker.go`, `checkers.go`, `checkers_security.go`, `checkers_durability.go`, `events.go`, `harness.go`, `fixture.go`, `presence.go`, `lincheck_burst.go`, `lincheck_live.go` | Shared across all soak tests |
 | **Fleet & VM Runner (`soakctl`)** | [§3](#3-fleet-profiles--scheduling-contract), [§4](#4-runner-lifecycle-graceful-drain--artifact-sync) | `test/soak/cmd/soakctl/*.go`, `Makefile` | `make fleet-*`, `make vm-soak-*`, `make soak-stats` |
 
 ---
@@ -125,7 +125,7 @@ In multi-test slices (e.g. `profile=default` or a custom `SOAK_RUN`), once `.soa
   - `TestSoakDiskFullENOSPC` (`SOAK_DISK_FULL=1`): loopback ext4 ENOSPC fail-closed atomic write + recovery.
   - `TestSoakRebootPrep` + real `sudo reboot` + `TestSoakRebootVerify` (`SOAK_REBOOT_TEST=1`): full VM reboot persistence and boot convergence.
 
-### 5.3 Invariant Checkers (`checkers.go`)
+### 5.3 Invariant Checkers (`checkers.go`, `checkers_security.go`, `checkers_durability.go`)
 
 Executed after every Chaos batch, Hegel case, or Scale round:
 - `checkAppConsistency` / `checkAppUnitAndAddonParity`: `meta.toml` ↔ on-disk Quadlets (at most 1 web slot at rest, `[Install]` parity, unit hash, active/stopped/failed/maintenance state) ↔ Traefik route ↔ addon DNS (`GET /addon` → `200 ADDON_OK`) ↔ worker/cron unit state.

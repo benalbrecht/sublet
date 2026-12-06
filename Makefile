@@ -111,13 +111,16 @@ vet: vet-linux
 	$(GO) vet ./...
 
 ## Run golangci-lint (host + linux/amd64) and cccc complexity checks across root and stats modules.
+# Hard cap is max-cognitive = 35 in cccc.toml; CCCC_WARN_COGNITIVE (29) is a non-failing heads-up band (30..35).
 CCCC_WARN_COGNITIVE ?= 29
 lint:
 	$(GOLANGCI_LINT) run ./...
 	@if [ "$$($(GO) env GOOS)" != "linux" ]; then GOOS=linux GOARCH=amd64 $(GOLANGCI_LINT) run ./...; fi
 	cd stats && $(GOLANGCI_LINT) run --config ../.golangci.yml ./...
-	@$(CCCC) --format simple --max-cognitive $(CCCC_WARN_COGNITIVE) . | sed 's/^/[cccc warn >$(CCCC_WARN_COGNITIVE)\/35] /' || true
 	$(CCCC) .
+	@$(CCCC) --format simple --max-cognitive $(CCCC_WARN_COGNITIVE) . 2>/dev/null \
+		| sed -e 's/(max $(CCCC_WARN_COGNITIVE))/(advisory >$(CCCC_WARN_COGNITIVE); hard cap 35)/' \
+		      -e 's/^/[cccc heads-up, non-failing] /' || true
 
 ## Run govulncheck vulnerability scan across root and stats modules.
 vulncheck:
