@@ -16,9 +16,10 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| [`REL-022`](#rel-022--idempotent-sublet-start-restarts-displaced-web-only-app-causing-http-502) | `verifying` | `deploy` | Idempotent `sublet start` restarts displaced web-only app, causing HTTP 502 | `dafe39a` | `28a767e` |
-| [`REL-021`](#rel-021--blue-green-candidate-_rejoin-net-splits-old-release-addon-from-serving-web-slot-and-pre-cutover-dependency-gap) | `verifying` | `cmd/deploy` | Blue-green candidate `_rejoin-net` splits old-release addon from serving web slot & pre-cutover dependency verification gap | `dafe39a` | `28a767e` |
-| [`REL-020`](#rel-020--addon-connectivity-during-recovery) | `verifying` | `test/soak` | One-shot addon check during recovery | `c141474` | `534e50f` (rolled on `dafe39a`) |
+| [`REL-023`](#rel-023--blue-green-post-commit-drain-before-worker-order-drops-rootless-netns-ref-count-to-0-splitting-web-and-worker) | `verifying` | `deploy` | Blue-green post-commit drain-before-worker order drops `rootless-netns` `ref-count` to `0`, splitting web and worker | `cd6d5c8` | `a31353a` |
+| [`REL-022`](#rel-022--idempotent-sublet-start-restarts-displaced-web-only-app-causing-http-502) | `verified` | `deploy` | Idempotent `sublet start` restarts displaced web-only app, causing HTTP 502 | `dafe39a` | `28a767e` (verified on `35b99e6`/`cd6d5c8`) |
+| [`REL-021`](#rel-021--blue-green-candidate-_rejoin-net-splits-old-release-addon-from-serving-web-slot-and-pre-cutover-dependency-gap) | `verified` | `cmd/deploy` | Blue-green candidate `_rejoin-net` splits old-release addon from serving web slot & pre-cutover dependency verification gap | `dafe39a` | `28a767e` (verified on `35b99e6`/`cd6d5c8`) |
+| [`REL-020`](#rel-020--addon-connectivity-during-recovery) | `verified` | `test/soak` | One-shot addon check during recovery | `c141474` | `534e50f` (verified on `dafe39a`–`cd6d5c8`) |
 | [`REL-019`](#rel-019--ubuntu-2604-user-5s-stop-timeout-sigkills-podman-mid-teardown--convergeoneunit-lacks-restart-fallback) | `verified` | `packaging/deploy` | Ubuntu 26.04 `user@` 5s stop timeout `SIGKILL`s Podman mid-teardown & `convergeOneUnit` lacks `restart` fallback (+ AppArmor `fusermount3` audit denials) | `c141474` | `dd2952d` (verified on `dafe39a`) |
 | [`REL-018`](#rel-018--sublet-stats-apistats-24h-query-exceeds-2s-and-244-mb-rss-at-3m-rows) | `verified` | `stats` | `sublet-stats` `/api/stats` 24h query exceeds 2s & 244 MB RSS at ~3M rows | `c141474` | `a438084`, `dafe39a` |
 | [`REL-017`](#rel-017--_heal-dns-toctou-during-concurrent-bridge-container-startup-wipes-aardvark-dns-files) | `verified` | `backend` | `_heal-dns` TOCTOU during concurrent bridge container startup wipes `aardvark-dns` files | `1e78a46` | `334434f` |
@@ -49,6 +50,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 | :--- | :--- | :--- |
 | `nemesis_stats_recover` | `REL-018` | `sublet-stats.service /api/stats` (default 24h window) exceeding 2s per-request HTTP timeout after ~3M accumulated `http_requests` rows in `stats.duckdb`. |
 | `nemesis_usermgr_converge`, `scale_boot_converge` | `REL-019` | `sublet-boot-converge.service` failing after `user@<uid>.service` restart when Ubuntu 26.04's 5s `TimeoutStopSec` `SIGKILL`s Podman mid-teardown and `convergeOneUnit` fails on the joined first boot `start` job (`netavark: setns EINVAL` or sidecar start race) instead of falling through to `restart`. |
+| `app_netns_split_brain` | `REL-023`, `REL-007` | Direct two-stage `rootless-netns` bridge parity check confirming persistent split across bridge namespaces (e.g. `web-green` in unmounted `aardvark` netns while `worker-bg` started in new `live` netns after post-commit drain drove drifted `ref-count` to `0`). |
 | `addon_dns_err` | `REL-007`, `REL-020`, `REL-021` | Private-network DNS split-brain (`REL-007`), transient post-restart recovery (`REL-020`), or blue-green candidate `_rejoin-net` moving an old-release addon without rollback heal (`REL-021`). |
 | `scale_addon_dns` | `REL-017` | Private-network DNS (`lookup cache on 10.89.1.1:53: server misbehaving`) after `user@<uid>.service` restart at scale when concurrent `_heal-dns` wipes newly written `aardvark-dns` files. |
 | `scale_doctor` | `REL-007` | `sublet doctor --probe` failing `runtime-dns` after `user@<uid>.service` restart at scale. |
@@ -62,7 +64,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 | `nemesis_rm_recover` | `REL-010` | Idempotent `rm --purge-data` after `SIGKILL` failing with `statat apps/<app>/meta.toml: no such file`. |
 | `reboot_safety_multi_slot` | `REL-014` | Two web Quadlet units (`blue` + `green`) left on disk after `SIGKILL` mid-deploy on a `stopped` app and `user@` restart. |
 | `cross_app_uidmap_mismatch` | `REL-015` | `uidmap.json` missing an allocated app after `SIGKILL` between `meta.toml` and `uidmap.json` writes. |
-| `async_nftables_restart` | `REL-011` | `sublet-nftables.service` hitting systemd `StartLimitBurst` under async nemesis churn. |
+| `async_nftables_restart` | `REL-011` | `sublet-nftables.service` hitting systemd `StartLimitBurst` under async nemesis churn (`REL-011`); `20261206-121313-sublet-soak-5-chaos` (`ubuntu-26.04`, `35b99e6`, seed `1796559192607154561`, batch `28`) hit the 15s `cmdCtx` timeout (`signal: killed`) during concurrent multi-layer `_build+deploy` load. |
 | `nemesis_secret_dangling_tmp` | `REL-008` | Orphaned `.meta.toml.tmp.*` left after `SIGKILL` during `secret set`. |
 | `fault_oom_diag` | `REL-003` | OOM-killed candidate not reporting `Result=oom-kill` (Ubuntu journal wording / cgroup v2 `memory.events`). |
 | `leak_oci_stage`, `leak_container` | `REL-004` | Uncleaned `/var/lib/sublet/oci-stage/*` or `systemd-app_*` container after `SIGKILL`. |
@@ -80,8 +82,22 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ### Rootless Podman Networking, NetNS & `aardvark-dns`
 
+#### `REL-023` — Blue-green post-commit drain-before-worker order drops `rootless-netns` `ref-count` to `0`, splitting web and worker
+- **Status:** `verifying` (fixed in `a31353a`; verified on Debian 13 replay & `make vm-test`; awaiting fleet roll) · **Subsystem:** `deploy`
+- **Observed Symptoms:** `app_netns_split_brain` (8 shrunken bundles in 1 `hegel` run; `0` `http_5xx`).
+  - `app soak-h has persistent rootless-netns bridge split on podman2: confirmed persistent split across bridge namespaces: (app_soak-h_web-green.service, app_soak-h_worker-bg.service)`
+- **Representative Evidence:**
+  - `20261206-164505-sublet-soak-6-hegel` (`sublet-soak-6`, `debian-13`, `cd6d5c8`, seed `1796575504937390613`, batch `4`, `17:03:58Z`–`17:15:41Z`) — after `podman kill` on `soak-h` and `soak-h-v2` plus `rollback soak-h-v2`, `deploy soak-h h4` (`blue-green`, `worker=true`, `addon=false`) left `app_soak-h_web-green.service` on `podman2` in unmounted `aardvark` netns `4026532514` and `app_soak-h_worker-bg.service` on a second `podman2` in `live` netns `4026532580`.
+  - Direct replay on the Debian 13 dev VM (`podman 5.4.2`) measured `ref-count` during `deploy replay-h h4`: `1 -> 2` (`web-green` start in `4026532441`) `-> 1` (`drainOldBlueGreenSlot` stopping displaced `web-blue`) `-> 0` (`worker-bg` stop unmounting `4026532441`) `-> 1` (`worker-bg` start creating new netns `4026532456`, stranding both `replay-h_web-green` and `replay-v2_web-blue` in `4026532441`).
+- **Root Cause:** Under prior `REL-007` ref-count drift, `convergePostCommit` (`internal/deploy/cutover.go`) drained the old blue-green web slot *before* restarting committed workers, causing two consecutive container stops (`drainOldBlueGreenSlot` then worker `restart`'s stop half) to decrement a drifted `ref-count` (`2 -> 1 -> 0`) and unmount the live `rootless-netns` before the worker started. Because `_rejoin-net` intentionally skips `web-*` when invoked by `worker-*` (`REL-013`), `web-green` remained stranded in the unmounted netns.
+- **Fix (`a31353a`):**
+  - `internal/deploy/cutover.go`: in `convergePostCommit`, write committed worker Quadlets, run `daemon-reload`, and restart committed workers (`convergePostCommitWorkers`) **before** `drainOldBlueGreenSlot` so worker stop/start executes while the live `rootless-netns` `ref-count` is still elevated (`2 -> 1 -> 2 -> 1` in the two-app replay, zero HTTP failures on both apps). Return early without restarting workers if worker write or `daemon-reload` fails (while still proceeding to drain, obsolete-unit stops, cron activation, and secret pruning).
+  - Add warning-only `warnPostCommitNetNSSplit` over committed long-running bridge units (never the drained slot), verifying non-displaced peers are `active`/`running` via `systemctl show` before emitting a `network` warning (`possible post-commit rootless-netns split`), without restarting units or setting `rejoined_displaced_web`.
+  - **Scope:** Reordering prevents the two-app `2 -> 1 -> 0` drop during blue-green deploy; it does not eliminate upstream Podman `ref-count` drift (a subsequent standalone `stop` at `ref-count == 1` can still unmount the shared namespace).
+- **Regression Guards:** `TestBlueGreenPostCommitWorkersBeforeDrainAndObsoleteAfterDrain`, `TestPostCommitNetNSSplitWarningOnly`.
+
 #### `REL-022` — Idempotent `sublet start` restarts displaced web-only app, causing HTTP 502
-- **Status:** `verifying` (fixed in `28a767e`; awaiting fleet roll) · **Subsystem:** `deploy`
+- **Status:** `verified` (fixed in `28a767e`; 54.57h / 42 runs across `35b99e6`, `cd6d5c8`, `ade5178` with zero `http_5xx`) · **Subsystem:** `deploy`
 - **Observed Symptoms:** `http_5xx` (10 shrunken bundles / 115 `http_5xx` in 1 `hegel` run).
   - `unexpected HTTP 502 on live blue-green app soak-h-v2`
   - `systemd-units.txt` at failure: `app_soak-h-v2_web-blue.service loaded activating start start`
@@ -92,7 +108,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 - **Regression Guard:** `TestStartIdempotentWebOnlyVsMultiUnitDisplaced` (covers displaced web-only app, displaced multi-unit app, and stopped addon + displaced web topology change).
 
 #### `REL-021` — Blue-green candidate `_rejoin-net` splits old-release addon from serving web slot & pre-cutover dependency verification gap
-- **Status:** `verifying` (fixed in `28a767e`; awaiting fleet roll) · **Subsystem:** `cmd/deploy`
+- **Status:** `verified` (fixed in `28a767e`; 54.57h / 42 runs across `35b99e6`, `cd6d5c8`, `ade5178` with zero `addon_dns_err`) · **Subsystem:** `cmd/deploy`
 - **Observed Symptoms:** `addon_dns_err` (8 shrunken bundles in 1 `hegel` run).
   - `addon check for soak-h-v2: GET http://127.0.0.1:18517/addon: context deadline exceeded; last probe: Get "http://127.0.0.1:18517/addon": context deadline exceeded; want 200 ADDON_OK`
 - **Representative Evidence:**
@@ -107,7 +123,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 - **Regression Guards:** `TestInternalRejoinNetSkipsWebDuringBlueGreenStaging` (candidate `web-*` case), `TestBlueGreenRetainedAddonSplitFailsBeforeCutover`, `TestBlueGreenRollbackInspectsSurvivingUnitsAndReportsOnlyOnSuccessfulRestart`.
 
 #### `REL-020` — Addon connectivity during recovery
-- **Status:** `verifying` (checker updated in `534e50f`; rolled on `dafe39a`; 24.20h / 12 runs 100% green across all 6 hosts with 7,332 addon checks — 2,260 `hegel` — clean; awaiting overnight multi-slice soak) · **Subsystem:** `test/soak`
+- **Status:** `verified` (checker updated in `534e50f`; 149+ soak hours across `dafe39a`–`ade5178` with zero `addon_dns_err` recurrences) · **Subsystem:** `test/soak`
 - **Evidence:** `20261204-215951-sublet-soak-6-hegel` (`sublet-soak-6`, Debian 13, `c141474`, seed `1796421591083988934`): ten `addon_dns_err` bundles. Batch 19: `status=502 body="dial tcp: lookup cache on 10.89.1.1:53: no such host"`. These are real failed requests; a single sample does not establish how long the outage lasted.
 - **Checker change:** Include web and declared addons in the unit settle check. Then allow five seconds from the first loopback `/addon` probe to observe `200 ADDON_OK`. The `addon_recovery` event measures this probe interval, not time since the crash. Failure to converge still raises `addon_dns_err`. Production recovery, hosted apps and continuous availability checks are unchanged.
 - **Regression guard:** `TestAddonRecoveryProbe` (rolled on `dafe39a`; active slice 3 `addon_recovery` telemetry: 872 probes across `chaos`/`hegel`, `p50=3–8ms`, `max=29ms`, 0 failures).
@@ -392,7 +408,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ## 4. Fleet Verification Milestones
 
-Summary of cumulative soak history from `.soak/history.jsonl` (**293 runs · 364.24 h · 565,770 ops · 17,870,893 live HTTP probes · 0 body errors · 90 WS drops** — all 90 WS drops occurred during the `1cbc536` host-shutdown ordering race fixed in `1e78a46` — as of `2026-12-05`, with `dafe39a` actively running slice 3 across all 6 hosts):
+Summary of cumulative soak history from `.soak/history.jsonl` (**379 runs · 493.26 h · 734,035 ops · 24,705,320 live HTTP probes · 0 body errors · 90 WS drops** — all 90 WS drops occurred during the `1cbc536` host-shutdown ordering race fixed in `1e78a46` — as of `2026-12-06`):
 
 | SHA | Window (UTC) | Hours | Runs (P/F) | Key Reliability Changes / Findings |
 | :--- | :--- | ---: | :--- | :--- |
@@ -414,7 +430,11 @@ Summary of cumulative soak history from `.soak/history.jsonl` (**293 runs · 364
 | `a6e4632` | `2026-12-03 23:55–2026-12-04 02:31` | 14.21 h | 11 (11p / 0f) | Fleet-wide 100% green across all 6 hosts (`chaos`, `hegel`, `scale`). |
 | `042bbb4` | `2026-12-04 02:23–12:10` | 56.06 h | 29 (29p / 0f) | 56h 100% green across all 6 hosts (`chaos`, `hegel`, `scale`), confirming `REL-011`/`REL-013`/`REL-016`/`REL-017` clean before `c141474` roll. |
 | `c141474` | `2026-12-04 12:05–2026-12-05 17:19` | 139.89 h | 72 (58p / 14f) | `hegel` 29/30 (`sublet-soak-3` 15/15, `sublet-soak-6` 14/15; 1× `REL-020` `addon_dns_err`) and `scale` 29/30 (`sublet-soak-1` 15/15, `sublet-soak-4` 14/15; 1× `REL-019` `scale_boot_converge`); `chaos` 0/12 once ~20h `stats.duckdb` accumulated (`84×` `REL-018` `nemesis_stats_recover` across Debian 13 & Ubuntu 26.04 + `1×` `REL-019` `nemesis_usermgr_converge` on `sublet-soak-5`). |
-| `dafe39a` | `2026-12-05 17:12–21:26` | 24.20 h | 12 (12p / 0f) | Fleet-wide 100% green across all 6 hosts (2 slices each across `chaos`, `hegel`, `scale` on Debian 13 & Ubuntu 26.04; slice 3 in progress). Verified `REL-018` (`35/35` `stats_restart` nemeses passed across 4 `chaos` slices on accumulated DBs; peak `sublet-stats` RSS down to `153,752–167,352 KB` on Debian 13 `sublet-soak-2` and `112,448–114,356 KB` on Ubuntu 26.04 `sublet-soak-5`); `REL-019` (`529/529` `user@` restarts clean, `261/261` on Ubuntu 26.04) and `REL-020` (`7,332` addon checks clean, `2,260` `hegel`) clean so far. |
+| `dafe39a` | `2026-12-05 17:12–2026-12-06 09:00` | 94.48 h | 49 (46p / 3f) | Verified `REL-018` & `REL-019` across all 6 hosts (`chaos`, `hegel`, `scale`); exposed `REL-021` (`addon_dns_err` on `sublet-soak-3`), `REL-022` (`http_5xx` on `sublet-soak-6`), and 1× `fault_exit_boot_slow` on `sublet-soak-2`. |
+| `c623522` | `2026-12-06 09:00–10:15` | 4.16 h | 6 (6p / 0f) | Fleet-wide 100% green validating linearizability coverage gates & Jepsen smoke bursts. |
+| `35b99e6` | `2026-12-06 10:15–12:40` | 14.70 h | 12 (11p / 1f) | Rolled `28a767e` (`REL-021`/`REL-022` clean, `0` `http_5xx`, `0` `addon_dns_err`); 1× `async_nftables_restart` 15s `cmdCtx` timeout on `sublet-soak-5` under concurrent multi-layer build load. |
+| `cd6d5c8` | `2026-12-06 12:45–19:20` | 39.55 h | 24 (23p / 1f) | First multi-hour soak with `netns-parity` checker active (`0` `http_5xx`, `0` `addon_dns_err`, confirming `REL-020`–`REL-022` verified); `sublet-soak-6` `hegel` exposed `REL-023` (`app_netns_split_brain` between `web-green` and `worker-bg`, fixed in `a31353a`). |
+| `ade5178` | `2026-12-06 19:20–19:22` | 0.32 h | 6 (6p / 0f) | Drained across all 6 hosts after `fleet-roll` / `fleet-stop` (also exposed `fleet-roll` missing `sublet-egress.service` restart, fixed in `724671e`). |
 
 ---
 
