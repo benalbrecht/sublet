@@ -1403,39 +1403,42 @@ func TestSoakChaosDuration(t *testing.T) {
 	elapsed := time.Since(start)
 	if !soakDrainRequested() && duration >= 4*time.Minute {
 		gates := map[string]int64{
-			"deploys":                  env.metrics.Deploys.Load(),
-			"rollbacks":                env.metrics.Rollbacks.Load(),
-			"secrets":                  env.metrics.Secrets.Load(),
-			"secret_imports":           env.metrics.SecretImports.Load(),
-			"maintenance":              env.metrics.Maintenance.Load(),
-			"stop_start":               env.metrics.StopStart.Load(),
-			"prunes":                   env.metrics.Prunes.Load(),
-			"contention_bursts":        env.metrics.ContentionBursts.Load(),
-			"cross_app_bursts":         env.metrics.CrossAppBursts.Load(),
-			"body_assertions":          env.metrics.BodyAssertions.Load(),
-			"addon_checks":             env.metrics.AddonChecks.Load(),
-			"worker_checks":            env.metrics.WorkerChecks.Load(),
-			"cron_checks":              env.metrics.CronChecks.Load(),
-			"vol_writes_acked":         env.metrics.VolWritesAcked.Load(),
-			"slow_inflight_ok":         env.metrics.SlowInFlightOK.Load(),
-			"swap_ws_reconnects":       env.metrics.SwapWSReconnects.Load(),
-			"fault_boot_delay_ok":      env.metrics.FaultBootDelayOK.Load(),
-			"fault_boot_delay_timeout": env.metrics.FaultBootDelayTimeout.Load(),
-			"fault_exit_on_boot":       env.metrics.FaultExitOnBoot.Load(),
-			"fault_crash_revive":       env.metrics.FaultCrashRevive.Load(),
-			"fault_ignore_sigterm":     env.metrics.FaultIgnoreSIGTERM.Load(),
-			"build_multi_stage":        env.metrics.BuildMultiStage.Load(),
-			"build_multi_layer":        env.metrics.BuildMultiLayer.Load(),
-			"build_fail":               env.metrics.BuildFail.Load(),
-			"nemesis_total":            env.metrics.nemesisTotal(),
-			"nemesis_kill_rollback":    env.metrics.NemesisKillRollback.Load(),
-			"nemesis_kill_rm":          env.metrics.NemesisKillRm.Load(),
-			"nemesis_kill_secret":      env.metrics.NemesisKillSecret.Load(),
-			"nemesis_pause_same_app":   env.metrics.NemesisPauseSameApp.Load(),
-			"nemesis_pause_domain_claim": env.metrics.NemesisPauseDomainClaim.Load(),
-			"nemesis_async_overlap":    asyncOverlaps,
-			"isolation_checks":         env.metrics.IsolationChecks.Load(),
-			"zero_leak_sweeps":         env.metrics.ZeroLeakSweeps.Load(),
+			"deploys":                       env.metrics.Deploys.Load(),
+			"rollbacks":                     env.metrics.Rollbacks.Load(),
+			"secrets":                       env.metrics.Secrets.Load(),
+			"secret_imports":                env.metrics.SecretImports.Load(),
+			"maintenance":                   env.metrics.Maintenance.Load(),
+			"stop_start":                    env.metrics.StopStart.Load(),
+			"prunes":                        env.metrics.Prunes.Load(),
+			"contention_bursts":             env.metrics.ContentionBursts.Load(),
+			"cross_app_bursts":              env.metrics.CrossAppBursts.Load(),
+			"linearizability_domain_checks": env.metrics.LinearizabilityDomainChecks.Load(),
+			"linearizability_meta_checks":   env.metrics.LinearizabilityMetaChecks.Load(),
+			"linearizability_ops":           env.metrics.LinearizabilityOps.Load(),
+			"body_assertions":               env.metrics.BodyAssertions.Load(),
+			"addon_checks":                  env.metrics.AddonChecks.Load(),
+			"worker_checks":                 env.metrics.WorkerChecks.Load(),
+			"cron_checks":                   env.metrics.CronChecks.Load(),
+			"vol_writes_acked":              env.metrics.VolWritesAcked.Load(),
+			"slow_inflight_ok":              env.metrics.SlowInFlightOK.Load(),
+			"swap_ws_reconnects":            env.metrics.SwapWSReconnects.Load(),
+			"fault_boot_delay_ok":           env.metrics.FaultBootDelayOK.Load(),
+			"fault_boot_delay_timeout":      env.metrics.FaultBootDelayTimeout.Load(),
+			"fault_exit_on_boot":            env.metrics.FaultExitOnBoot.Load(),
+			"fault_crash_revive":            env.metrics.FaultCrashRevive.Load(),
+			"fault_ignore_sigterm":          env.metrics.FaultIgnoreSIGTERM.Load(),
+			"build_multi_stage":             env.metrics.BuildMultiStage.Load(),
+			"build_multi_layer":             env.metrics.BuildMultiLayer.Load(),
+			"build_fail":                    env.metrics.BuildFail.Load(),
+			"nemesis_total":                 env.metrics.nemesisTotal(),
+			"nemesis_kill_rollback":         env.metrics.NemesisKillRollback.Load(),
+			"nemesis_kill_rm":               env.metrics.NemesisKillRm.Load(),
+			"nemesis_kill_secret":           env.metrics.NemesisKillSecret.Load(),
+			"nemesis_pause_same_app":        env.metrics.NemesisPauseSameApp.Load(),
+			"nemesis_pause_domain_claim":    env.metrics.NemesisPauseDomainClaim.Load(),
+			"nemesis_async_overlap":         asyncOverlaps,
+			"isolation_checks":              env.metrics.IsolationChecks.Load(),
+			"zero_leak_sweeps":              env.metrics.ZeroLeakSweeps.Load(),
 		}
 		if egOut, _, egErr := env.runAs(t.Context(), "root", "", "systemctl", "is-active", "sublet-egress.service"); egErr == nil && strings.TrimSpace(egOut) == "active" {
 			gates["nemesis_kill_egress"] = env.metrics.NemesisKillEgress.Load()
@@ -1734,9 +1737,23 @@ func runChaosStopStart(ctx context.Context, env *soakEnv, prober *liveProber, rn
 // runContentionBurst fires 2-3 overlapping sublet operations concurrently against the same app
 // to stress real flock / .alloc.lock serialization under live Podman + systemd.
 func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *appTracker) {
+	// Exercise concurrent rm --purge-data vs deploy/secret on non-soak-a apps (~25% of bursts)
+	// to stress apps/.locks/<app>.lock + Store.FinalizePurge under real Podman/systemd load
+	// while preserving soak-a's /data volume marker for end-of-batch durability checks.
+	thirdOp := burstOpPrune
+	switch {
+	case app != "soak-a" && rng.IntN(4) == 0:
+		thirdOp = burstOpPurge
+	case rng.IntN(2) == 0:
+		thirdOp = burstOpDeploy
+	}
+	runContentionBurstWithOp(ctx, env, prober, batch, seq, app, st, thirdOp)
+}
+
+func runContentionBurstWithOp(ctx context.Context, env *soakEnv, prober *liveProber, batch, seq int, app string, st *appTracker, thirdOp burstOpKind) {
 	env.metrics.ContentionBursts.Add(1)
 	prober.SetStrictHTTP(app, false)
-	env.logAction("op: contention burst on %s (seq=%d)", app, seq)
+	env.logAction("op: contention burst on %s (seq=%d, third=%s)", app, seq, thirdOp)
 
 	sentinel := fmt.Sprintf("SOAK_SENTINEL_CONC_%d", seq)
 	env.trackSentinel(sentinel)
@@ -1744,10 +1761,6 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 	raw1 := renderManifest(manifestOpts{App: app, Version: fmt.Sprintf("c%da", seq), Strategy: "blue-green", WithVolume: app == "soak-a"})
 	raw2 := renderManifest(manifestOpts{App: app, Version: fmt.Sprintf("c%db", seq), Strategy: "blue-green", WithVolume: app == "soak-a"})
 
-	// Exercise concurrent rm --purge-data vs deploy/secret on non-soak-a apps (~25% of bursts)
-	// to stress apps/.locks/<app>.lock + Store.FinalizePurge under real Podman/systemd load
-	// while preserving soak-a's /data volume marker for end-of-batch durability checks.
-	withPurgeRace := app != "soak-a" && rng.IntN(4) == 0
 	apps := []string{app}
 	priorClear := env.linWriters.reconcileBeforeBurst(apps, true, func() bool {
 		return env.probeSubletWritersDead(ctx)
@@ -1773,12 +1786,12 @@ func runContentionBurst(ctx context.Context, env *soakEnv, prober *liveProber, r
 	wg.Go(func() {
 		recordOp(env.runBurstSecretSet(ctx, batch, 1, app, "API_KEY", sentinel))
 	})
-	switch {
-	case withPurgeRace:
+	switch thirdOp {
+	case burstOpPurge:
 		wg.Go(func() {
 			recordOp(env.runBurstPurge(ctx, batch, 2, app))
 		})
-	case rng.IntN(2) == 0:
+	case burstOpDeploy:
 		wg.Go(func() {
 			recordOp(env.runBurstDeploy(ctx, batch, 2, app, raw2, appDomains, env.fixtures.imageV2, fmt.Sprintf("c%db", seq)))
 		})
