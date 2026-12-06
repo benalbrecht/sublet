@@ -415,3 +415,50 @@ func (cmd *rollbackCmd) Execute(ctx context.Context, c *cli) error {
 		res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.Image, res.Event.DurationMS)
 	return nil
 }
+
+type redeployCmd struct {
+	Dir            string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	RunReleaseHook bool   `name:"run-release-hook" help:"Run manifest deploy.release hook during redeploy (default skips it)."`
+	JSON           bool   `name:"json" help:"Emit machine-readable redeploy result as JSON."`
+	App            string `arg:"" name:"app" help:"App name."`
+}
+
+func (cmd *redeployCmd) Execute(ctx context.Context, c *cli) error {
+	eng, cleanup, err := c.openEngine(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	res, err := eng.Redeploy(ctx, cmd.App, deploy.RedeployOptions{
+		RunReleaseHook: cmd.RunReleaseHook,
+	})
+	if cmd.JSON {
+		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
+			if out, mErr := json.Marshal(wErr.Result); mErr == nil {
+				fmt.Fprintln(c.stdout, string(out))
+			}
+			return wErr
+		}
+		if res != nil {
+			if out, mErr := json.Marshal(res); mErr == nil {
+				fmt.Fprintln(c.stdout, string(out))
+			}
+		}
+		return err
+	}
+	if err != nil {
+		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
+			r := wErr.Result
+			c.printWarnings(r.Warnings)
+			fmt.Fprintf(c.stdout, "Redeployed %s (%s -> slot=%s port=%d image=%s, %dms)\n",
+				r.App, r.Strategy, r.ActiveSlot, r.ActivePort, r.Event.Image, r.Event.DurationMS)
+			return wErr
+		}
+		return err
+	}
+	c.printWarnings(res.Warnings)
+	fmt.Fprintf(c.stdout, "Redeployed %s (%s -> slot=%s port=%d image=%s, %dms)\n",
+		res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.Image, res.Event.DurationMS)
+	return nil
+}

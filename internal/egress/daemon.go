@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/benalbrecht/sublet/internal/atomicfile"
 )
 
 const (
@@ -43,6 +45,8 @@ const (
 
 // policySnapshot is an immutable compiled lookup table swapped atomically on reload.
 type policySnapshot struct {
+	// digest is the canonical SHA-256 hex digest of the normalized Config.
+	digest string
 	// sniRoutes maps app -> lowercase SNI -> upstream target (host:port) and service name.
 	sniRoutes map[string]map[string]routeTarget
 	// tcpRoutes maps sockDir ("tcp-<svc>") -> app -> upstream target.
@@ -58,6 +62,7 @@ type routeTarget struct {
 
 func compilePolicy(cfg *Config) *policySnapshot {
 	snap := &policySnapshot{
+		digest:     cfg.PolicyDigest(),
 		sniRoutes:  make(map[string]map[string]routeTarget),
 		tcpRoutes:  make(map[string]map[string]routeTarget),
 		neededDirs: make(map[string]string),
@@ -290,6 +295,7 @@ func (d *Daemon) Shutdown() {
 		_ = al.ln.Close()
 		_ = os.Remove(filepath.Join(d.SocketDir, al.dirName, al.fileName))
 	}
+	_ = os.Remove(filepath.Join(d.SocketDir, PolicyDigestFileName))
 	for _, c := range toClose {
 		_ = c.Close()
 	}
@@ -452,7 +458,20 @@ func (d *Daemon) applyPolicyTwoPhase(ctx context.Context, snap *policySnapshot, 
 	if startup || len(toClose) > 0 {
 		d.pruneStaleDiskSockets(snap)
 	}
+	if err := d.writePolicyDigest(snap.digest); err != nil {
+		d.Logger.Warn("failed to write egress policy digest", "err", err)
+	}
 	return nil
+}
+
+func (d *Daemon) writePolicyDigest(digest string) error {
+	root, err := os.OpenRoot(d.SocketDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	//nolint:gosec // G306: policy.sha256 contains only a SHA-256 hex digest and must be readable by sublet-runtime inside the 0711 socket dir.
+	return atomicfile.Write(root, PolicyDigestFileName, []byte(digest+"\n"), 0o644)
 }
 
 func (d *Daemon) pruneStaleDiskSockets(snap *policySnapshot) {

@@ -333,6 +333,120 @@ func TestDoctorEgressChecks(t *testing.T) {
 	if r := baseWithTraefik(0o640, 0, 991, validLocal, true, legacyTraefik); r.Status != StatusFail || !strings.Contains(r.Message, "sublet-internal") {
 		t.Errorf("missing sublet-internal entrypoint in traefik.yml = %+v, want fail", r)
 	}
+
+	// Outdated (deleted) binary on sublet-egress.service -> StatusWarn with maintenance-window restart hint.
+	{
+		d := healthyDoctor()
+		origStat := d.Stat
+		d.Stat = func(p string) (fs.FileInfo, error) {
+			if p == "/etc/sublet/egress.toml" {
+				return fakeFileInfo{name: "egress.toml", mode: 0o640}, nil
+			}
+			return origStat(p)
+		}
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			switch p {
+			case "/etc/sublet/egress.toml":
+				return []byte(validLocal), nil
+			case "/etc/sublet/traefik.yml":
+				return []byte(defaultTraefik), nil
+			}
+			return origRead(p)
+		}
+		d.FileOwner = func(fs.FileInfo) (uint32, uint32, bool) { return 0, 991, true }
+		d.LookupGroupGID = func(name string) (uint32, error) {
+			if name == "sublet-egress" {
+				return 991, nil
+			}
+			return 0, os.ErrNotExist
+		}
+		if fr, ok := d.Runner.(*fakeDoctorRunner); ok {
+			fr.results["systemctl is-active sublet-egress.service"] = backend.Result{Stdout: "active\n"}
+			fr.results["systemctl show --property=MainPID --value sublet-egress.service"] = backend.Result{Stdout: "745\n"}
+		}
+		d.Readlink = func(p string) (string, error) {
+			if p == "/proc/745/exe" {
+				return "/usr/bin/sublet (deleted)", nil
+			}
+			return "", os.ErrNotExist
+		}
+		d.initDefaults()
+		if r := d.checkEgress(t.Context()); r.Status != StatusWarn || !strings.Contains(r.Message, "outdated binary") || !strings.Contains(r.Hint, "systemctl restart sublet-egress.service") {
+			t.Errorf("deleted binary check = %+v, want warn with restart hint", r)
+		}
+	}
+
+	// Stale policy.sha256 -> StatusWarn with reload hint.
+	{
+		d := healthyDoctor()
+		origStat := d.Stat
+		d.Stat = func(p string) (fs.FileInfo, error) {
+			if p == "/etc/sublet/egress.toml" {
+				return fakeFileInfo{name: "egress.toml", mode: 0o640}, nil
+			}
+			return origStat(p)
+		}
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			switch p {
+			case "/etc/sublet/egress.toml":
+				return []byte(validLocal), nil
+			case "/etc/sublet/traefik.yml":
+				return []byte(defaultTraefik), nil
+			case "/run/sublet-egress/policy.sha256":
+				return []byte(strings.Repeat("0", 64) + "\n"), nil
+			}
+			return origRead(p)
+		}
+		d.FileOwner = func(fs.FileInfo) (uint32, uint32, bool) { return 0, 991, true }
+		d.LookupGroupGID = func(name string) (uint32, error) {
+			if name == "sublet-egress" {
+				return 991, nil
+			}
+			return 0, os.ErrNotExist
+		}
+		if fr, ok := d.Runner.(*fakeDoctorRunner); ok {
+			fr.results["systemctl is-active sublet-egress.service"] = backend.Result{Stdout: "active\n"}
+		}
+		d.initDefaults()
+		if r := d.checkEgress(t.Context()); r.Status != StatusWarn || !strings.Contains(r.Message, "out of date") || !strings.Contains(r.Hint, "systemctl reload sublet-egress.service") {
+			t.Errorf("stale policy digest check = %+v, want warn with reload hint", r)
+		}
+	}
+
+	// Stale policy.sha256 with 0 services configured (all services removed without reload) -> StatusWarn.
+	{
+		d := healthyDoctor()
+		origStat := d.Stat
+		d.Stat = func(p string) (fs.FileInfo, error) {
+			if p == "/etc/sublet/egress.toml" {
+				return fakeFileInfo{name: "egress.toml", mode: 0o640}, nil
+			}
+			return origStat(p)
+		}
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			switch p {
+			case "/etc/sublet/egress.toml":
+				return []byte("# empty\n"), nil
+			case "/run/sublet-egress/policy.sha256":
+				return []byte(strings.Repeat("0", 64) + "\n"), nil
+			}
+			return origRead(p)
+		}
+		d.FileOwner = func(fs.FileInfo) (uint32, uint32, bool) { return 0, 991, true }
+		d.LookupGroupGID = func(name string) (uint32, error) {
+			if name == "sublet-egress" {
+				return 991, nil
+			}
+			return 0, os.ErrNotExist
+		}
+		d.initDefaults()
+		if r := d.checkEgress(t.Context()); r.Status != StatusWarn || !strings.Contains(r.Message, "out of date") || !strings.Contains(r.Hint, "systemctl reload sublet-egress.service") {
+			t.Errorf("empty-config stale policy digest check = %+v, want warn with reload hint", r)
+		}
+	}
 	if r := base(0o640, 0, 991, validRemote, true); r.Status != StatusOK {
 		t.Errorf("valid remote LAN target = %+v, want ok", r)
 	}

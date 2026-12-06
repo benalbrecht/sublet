@@ -52,10 +52,12 @@ allow_apps = ["myapp"]
 ```
 
 ```sh
-sudo systemctl reload sublet-egress   # Synchronous Type=notify-reload; revokes removed sessions immediately
-sublet deploy myapp                   # Auto-wires read-only app_<app>_egress sidecar on app_<app>_net
-sublet egress ls                      # Inspect configured internal egress services
-sudo sublet doctor                    # Validate permissions, active daemon, and local Traefik entrypoint
+sudo systemctl reload sublet-egress       # Synchronous Type=notify-reload; revokes removed sessions immediately
+sublet egress apply --all --dry-run       # Preview sidecar-only route/alias diffs without restarting app containers
+sublet egress apply --all                 # Apply sidecar-only changes live (zero app-container restart)
+sublet redeploy myapp                     # Re-deploy active release when toggling egress on/off for an app
+sublet egress ls                          # Inspect configured internal egress services and APPLIED state
+sudo sublet doctor                        # Validate permissions, active daemon, and local Traefik entrypoint
 ```
 
 - **Defense-in-depth identity:** Only authorized apps get the preserved socket directory (`/run/sublet-egress/sni/` or `/run/sublet-egress/tcp-<svc>/`) bind-mounted into their sidecar, and `sublet-egress` verifies every connection's kernel `SO_PEERCRED` host UID against `state.Store`'s transactional `/var/lib/sublet/egress/uidmap.json` (checked by inode on every lookup).

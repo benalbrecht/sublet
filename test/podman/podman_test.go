@@ -729,3 +729,216 @@ func execArgvHas(args []string, seq ...string) bool {
 	}
 	return false
 }
+
+func TestEgressApplyAndRedeploy(t *testing.T) {
+	if out, err := exec.CommandContext(t.Context(), "systemctl", "is-active", "sublet-egress.service").CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "active" {
+		t.Skipf("sublet-egress.service not active (state=%q err=%v)", strings.TrimSpace(string(out)), err)
+	}
+
+	subletBin := buildSubletBinary(t)
+	const (
+		appA  = "t2egap"
+		hostA = "t2egap.sublet.test"
+		appB  = "t2egoff"
+		hostB = "t2egoff.sublet.test"
+	)
+	cleanupApp(subletBin, appA, "v1")
+	cleanupApp(subletBin, appB, "v1")
+	t.Cleanup(func() {
+		cleanupApp(subletBin, appA, "v1")
+		cleanupApp(subletBin, appB, "v1")
+	})
+
+	startBannerTCP := func(banner string) string {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen TCP: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					_, _ = io.WriteString(conn, banner)
+				}(c)
+			}
+		}()
+		return ln.Addr().String()
+	}
+	addrA := startBannerTCP("banner-a")
+	addrB := startBannerTCP("banner-b")
+
+	const cfgPath = "/etc/sublet/egress.toml"
+	origCfg, origErr := exec.CommandContext(t.Context(), "sudo", "-n", "cat", cfgPath).Output()
+	writeAndReloadEgress := func(body string) {
+		t.Helper()
+		writeCmd := exec.CommandContext(t.Context(), "sudo", "-n", "tee", cfgPath)
+		writeCmd.Stdin = strings.NewReader(body)
+		if out, err := writeCmd.CombinedOutput(); err != nil {
+			t.Fatalf("write %s: %v\n%s", cfgPath, err, out)
+		}
+		for _, args := range [][]string{
+			{"chown", "root:sublet-egress", cfgPath},
+			{"chmod", "0640", cfgPath},
+			{"systemctl", "reload", "sublet-egress.service"},
+		} {
+			if out, err := exec.CommandContext(t.Context(), "sudo", append([]string{"-n"}, args...)...).CombinedOutput(); err != nil {
+				t.Fatalf("sudo %v: %v\n%s", args, err, out)
+			}
+		}
+	}
+	t.Cleanup(func() {
+		if origErr == nil {
+			cmd := exec.Command("sudo", "-n", "tee", cfgPath)
+			cmd.Stdin = bytes.NewReader(origCfg)
+			_ = cmd.Run()
+			_ = exec.Command("sudo", "-n", "chown", "root:sublet-egress", cfgPath).Run()
+			_ = exec.Command("sudo", "-n", "chmod", "0640", cfgPath).Run()
+			_ = exec.Command("sudo", "-n", "systemctl", "reload", "sublet-egress.service").Run()
+		}
+	})
+
+	// Configure service A for appA only; appB starts without egress.
+	cfg1 := fmt.Sprintf(`
+[services.svca]
+target     = %q
+alias      = "svca"
+port       = 5432
+allow_apps = [%q]
+`, addrA, appA)
+	writeAndReloadEgress(cfg1)
+
+	srcDir := buildScratchGoFixture(t, `package main
+import (
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"time"
+)
+func main() {
+	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+	http.HandleFunc("/dial", func(w http.ResponseWriter, r *http.Request) {
+		addr := r.URL.Query().Get("addr")
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer c.Close()
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		b, err := io.ReadAll(c)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		fmt.Fprint(w, string(b))
+	})
+	_ = http.ListenAndServe(":3000", nil)
+}
+`, "FROM scratch\nCOPY app /app\nENTRYPOINT [\"/app\"]\n")
+
+	deployApp := func(app, host string) {
+		t.Helper()
+		img, stage := buildAndStage(t, subletBin, app, "v1", srcDir)
+		manifest := fmt.Sprintf("app = %q\ndomains = [%q]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n", app, host)
+		runAs(t, "sublet-runtime", manifest, subletBin, "_server", "deploy", "--app", app, "--stage", stage, "--image", img, "--git-sha", "v1")
+		runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stage)
+	}
+
+	deployApp(appA, hostA)
+	deployApp(appB, hostB)
+
+	dialViaWeb := func(host, target string) (int, string) {
+		t.Helper()
+		client := traefikClient(host)
+		var lastStatus int
+		var lastBody string
+		for range 20 {
+			resp, err := client.Get("https://" + host + "/dial?addr=" + target)
+			if err == nil {
+				b, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				lastStatus, lastBody = resp.StatusCode, string(b)
+				if resp.StatusCode == http.StatusOK {
+					return lastStatus, lastBody
+				}
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		return lastStatus, lastBody
+	}
+
+	if code, body := dialViaWeb(hostA, "svca:5432"); code != http.StatusOK || body != "banner-a" {
+		t.Fatalf("initial svca dial: status=%d body=%q", code, body)
+	}
+
+	runtimeUID := strings.TrimSpace(runAs(t, "sublet-runtime", "", "id", "-u"))
+	inspectWebID := func(app string) string {
+		t.Helper()
+		return strings.TrimSpace(runAs(t, "sublet-runtime", "", "env",
+			"XDG_RUNTIME_DIR=/run/user/"+runtimeUID,
+			"podman", "inspect", "--format", "{{.Id}}", "systemd-app_"+app+"_web-blue",
+		))
+	}
+	webIDBefore := inspectWebID(appA)
+
+	// Add svcb to appA and svca to appB, reload daemon.
+	cfg2 := fmt.Sprintf(`
+[services.svca]
+target     = %q
+alias      = "svca"
+port       = 5432
+allow_apps = [%q, %q]
+
+[services.svcb]
+target     = %q
+alias      = "svcb"
+port       = 6379
+allow_apps = [%q]
+`, addrA, appA, appB, addrB, appA)
+	writeAndReloadEgress(cfg2)
+
+	// appA: egress apply updates sidecar without restarting web container.
+	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", appA)
+	if webIDAfter := inspectWebID(appA); webIDAfter != webIDBefore {
+		t.Fatalf("web container restarted during egress apply: before=%s after=%s", webIDBefore, webIDAfter)
+	}
+	if code, body := dialViaWeb(hostA, "svcb:6379"); code != http.StatusOK || body != "banner-b" {
+		t.Fatalf("svcb dial after egress apply: status=%d body=%q", code, body)
+	}
+
+	// Remove svcb from appA -> egress apply drops alias.
+	cfg3 := fmt.Sprintf(`
+[services.svca]
+target     = %q
+alias      = "svca"
+port       = 5432
+allow_apps = [%q, %q]
+`, addrA, appA, appB)
+	writeAndReloadEgress(cfg3)
+	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", appA)
+	if webIDAfter := inspectWebID(appA); webIDAfter != webIDBefore {
+		t.Fatalf("web container restarted on alias removal: before=%s after=%s", webIDBefore, webIDAfter)
+	}
+	if code, body := dialViaWeb(hostA, "svcb:6379"); code == http.StatusOK {
+		t.Fatalf("expected svcb to fail after removal, got 200 %q", body)
+	}
+
+	// appB (non-egress -> egress): egress apply must refuse, redeploy must succeed.
+	refuseCmd := exec.CommandContext(t.Context(), "sudo", "-n", "-H", "-u", "sublet-runtime", "--", subletBin, "egress", "apply", appB)
+	refuseCmd.Dir = "/tmp"
+	refuseOut, refuseErr := refuseCmd.CombinedOutput()
+	if refuseErr == nil || !strings.Contains(string(refuseOut), "sublet redeploy "+appB) {
+		t.Fatalf("expected egress apply refusal for %s with redeploy hint, got err=%v out=%s", appB, refuseErr, refuseOut)
+	}
+	runAs(t, "sublet-runtime", "", subletBin, "redeploy", appB)
+	if code, body := dialViaWeb(hostB, "svca:5432"); code != http.StatusOK || body != "banner-a" {
+		t.Fatalf("appB svca dial after redeploy: status=%d body=%q", code, body)
+	}
+}

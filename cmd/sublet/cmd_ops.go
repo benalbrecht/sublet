@@ -57,7 +57,7 @@ func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
 		live = deploy.QueryLiveStatus(ctx, b.Systemd(), c.runner, apps)
 	}
 
-	egressByApp, hasAnyEgress := loadStatusEgressMap(c, apps)
+	egressByApp, hasAnyEgress := loadStatusEgressMap(c, cmd.Dir, apps)
 	pendingByApp, hasAnyPending := loadStatusPendingSecrets(store, apps)
 	hasAnyRoles := statusHasAnyRoles(live, apps)
 
@@ -170,26 +170,46 @@ func loadStatusPendingSecrets(store *state.Store, apps []*state.Meta) (map[strin
 	return pending, hasAny
 }
 
-func loadStatusEgressMap(c *cli, apps []*state.Meta) (map[string]string, bool) {
+func loadStatusEgressMap(c *cli, baseDir string, apps []*state.Meta) (map[string]string, bool) {
 	cfgPath := cmp.Or(c.egressConfigPath, egress.DefaultConfigPath)
-	if cfgPath == "" {
-		return nil, false
+	var egCfg *egress.Config
+	if cfgPath != "" {
+		cfg, err := egress.LoadConfig(cfgPath)
+		if err == nil {
+			egCfg = cfg
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, false
+		}
 	}
-	egCfg, err := egress.LoadConfig(cfgPath)
-	if err != nil {
-		return nil, false
+	eng, cleanup, engErr := c.openEngine(baseDir)
+	if engErr == nil {
+		defer cleanup()
 	}
+
 	egressByApp := make(map[string]string, len(apps))
 	for _, a := range apps {
-		spec := egCfg.SpecForApp(a.App)
-		if spec == nil || len(spec.Services) == 0 {
-			continue
+		var names []string
+		if egCfg != nil {
+			if spec := egCfg.SpecForApp(a.App); spec != nil {
+				for _, svc := range spec.Services {
+					names = append(names, svc.Name)
+				}
+			}
 		}
-		names := make([]string, 0, len(spec.Services))
-		for _, svc := range spec.Services {
-			names = append(names, svc.Name)
+		stale := false
+		if engErr == nil {
+			if st, cErr := eng.CheckAppEgressStatus(a.App, egCfg); cErr == nil && st.EgressStale {
+				stale = true
+			}
 		}
-		egressByApp[a.App] = strings.Join(names, ",")
+		switch {
+		case len(names) > 0 && stale:
+			egressByApp[a.App] = strings.Join(names, ",") + " (stale)"
+		case len(names) > 0:
+			egressByApp[a.App] = strings.Join(names, ",")
+		case stale:
+			egressByApp[a.App] = "egress: stale"
+		}
 	}
 	return egressByApp, len(egressByApp) > 0
 }
@@ -598,6 +618,9 @@ func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
 			slots = ev.SlotFrom + "->" + ev.SlotTo
 		}
 		detail := cmp.Or(ev.Image, "-")
+		if ev.Event == telemetry.EventEgressApply && ev.Image == "" {
+			detail = cmp.Or(strings.Join(ev.EgressServicesAfter, ","), ev.EgressClassification, "-")
+		}
 		if ev.Result != "ok" {
 			detail = fmt.Sprintf("[%s] %s", cmp.Or(ev.ErrorStage, "error"), ev.Error)
 		}
@@ -794,10 +817,12 @@ func (cmd *runCmd) Execute(ctx context.Context, c *cli) error {
 }
 
 type egressCmd struct {
-	Ls egressLsCmd `cmd:"" help:"List host-authorized internal egress services."`
+	Ls    egressLsCmd    `cmd:"" help:"List host-authorized internal egress services."`
+	Apply egressApplyCmd `cmd:"" help:"Apply host egress.toml route/alias changes to running sidecars without restarting app containers."`
 }
 
 type egressLsCmd struct {
+	Dir    string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Config string `name:"config" default:"${default_egress_config}" help:"Path to egress.toml."`
 }
 
@@ -815,7 +840,23 @@ func (cmd *egressLsCmd) Execute(_ context.Context, c *cli) error {
 		fmt.Fprintln(c.stdout, "No egress services configured.")
 		return nil
 	}
-	fmt.Fprintf(c.stdout, "%-16s %-5s %-24s %-6s %-22s %-24s %s\n", "SERVICE", "MODE", "ALIAS", "PORT", "TARGET", "SNI", "ALLOW_APPS")
+
+	appStatus := map[string]deploy.AppEgressStatus{}
+	if eng, cleanup, engErr := c.openEngine(cmd.Dir); engErr == nil {
+		defer cleanup()
+		for _, s := range svcs {
+			for _, app := range s.AllowApps {
+				if _, seen := appStatus[app]; seen {
+					continue
+				}
+				if st, cErr := eng.CheckAppEgressStatus(app, cfg); cErr == nil {
+					appStatus[app] = st
+				}
+			}
+		}
+	}
+
+	fmt.Fprintf(c.stdout, "%-16s %-5s %-24s %-6s %-22s %-24s %-8s %s\n", "SERVICE", "MODE", "ALIAS", "PORT", "TARGET", "SNI", "APPLIED", "ALLOW_APPS")
 	for _, s := range svcs {
 		mode := "tcp"
 		sni := "-"
@@ -823,10 +864,124 @@ func (cmd *egressLsCmd) Execute(_ context.Context, c *cli) error {
 			mode = "tls"
 			sni = strings.Join(s.SNI, ",")
 		}
-		fmt.Fprintf(c.stdout, "%-16s %-5s %-24s %-6d %-22s %-24s %s\n",
-			s.Name, mode, s.Alias, s.Port, s.Target, sni, strings.Join(s.AllowApps, ","))
+		fmt.Fprintf(c.stdout, "%-16s %-5s %-24s %-6d %-22s %-24s %-8s %s\n",
+			s.Name, mode, s.Alias, s.Port, s.Target, sni, formatEgressServiceApplied(s.AllowApps, appStatus), strings.Join(s.AllowApps, ","))
 	}
 	return nil
+}
+
+func formatEgressServiceApplied(apps []string, appStatus map[string]deploy.AppEgressStatus) string {
+	sawRunning := false
+	for _, app := range apps {
+		st, ok := appStatus[app]
+		if !ok || st.Classification == deploy.EgressApplyStopped {
+			continue
+		}
+		sawRunning = true
+		if st.EgressStale {
+			return "stale"
+		}
+	}
+	if !sawRunning {
+		return "-"
+	}
+	return "yes"
+}
+
+type egressApplyCmd struct {
+	Dir    string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	All    bool     `name:"all" help:"Apply egress changes to all deployed apps."`
+	DryRun bool     `name:"dry-run" help:"Classify and print sidecar unit diffs without modifying units or restarting sidecars."`
+	Config string   `name:"config" default:"${default_egress_config}" help:"Path to egress.toml."`
+	JSON   bool     `name:"json" help:"Emit per-app results as JSON."`
+	Apps   []string `arg:"" optional:"" name:"app" help:"Target app name(s) (required unless --all is specified)."`
+}
+
+func (cmd *egressApplyCmd) Execute(ctx context.Context, c *cli) error {
+	if cmd.All && len(cmd.Apps) > 0 {
+		return fmt.Errorf("cannot specify both --all and explicit app names")
+	}
+	if !cmd.All && len(cmd.Apps) == 0 {
+		return fmt.Errorf("specify one or more app names or pass --all")
+	}
+
+	eng, cleanup, err := c.openEngine(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	eng.EgressConfigPath = cmd.Config
+
+	targets := cmd.Apps
+	if cmd.All {
+		metas, listErr := eng.Store.ListApps()
+		if listErr != nil {
+			return listErr
+		}
+		targets = make([]string, 0, len(metas))
+		for _, m := range metas {
+			targets = append(targets, m.App)
+		}
+	}
+
+	results := make([]*deploy.EgressApplyResult, 0, len(targets))
+	var errs []error
+	for _, app := range targets {
+		res, appErr := eng.ApplyEgress(ctx, app, cmd.DryRun)
+		if res != nil {
+			results = append(results, res)
+		}
+		if appErr != nil {
+			errs = append(errs, appErr)
+		}
+	}
+
+	if cmd.JSON {
+		out, mErr := json.Marshal(results)
+		if mErr != nil {
+			return mErr
+		}
+		fmt.Fprintln(c.stdout, string(out))
+		return errors.Join(errs...)
+	}
+	if len(results) == 0 {
+		fmt.Fprintln(c.stdout, "No apps deployed.")
+		return nil
+	}
+	for _, r := range results {
+		printEgressApplyResult(c.stdout, r)
+	}
+	return errors.Join(errs...)
+}
+
+func printEgressApplyResult(w io.Writer, r *deploy.EgressApplyResult) {
+	if r.Error != "" {
+		fmt.Fprintf(w, "%s: %s (%s)\n", r.App, cmp.Or(string(r.Classification), "error"), r.Error)
+		return
+	}
+	switch r.Classification {
+	case deploy.EgressApplyUnchanged:
+		fmt.Fprintf(w, "%s: unchanged\n", r.App)
+	case deploy.EgressApplyStopped:
+		fmt.Fprintf(w, "%s: skipped (stopped)\n", r.App)
+	case deploy.EgressApplySidecarOnly:
+		if r.DryRun {
+			note := ""
+			if r.DaemonStale {
+				note = " [daemon stale: run 'sudo systemctl reload sublet-egress']"
+			}
+			fmt.Fprintf(w, "%s: sidecar-only (dry-run)%s\n", r.App, note)
+			if r.Diff != "" {
+				for line := range strings.SplitSeq(strings.TrimRight(r.Diff, "\n"), "\n") {
+					fmt.Fprintf(w, "  %s\n", line)
+				}
+			}
+			return
+		}
+		fmt.Fprintf(w, "%s: applied egress sidecar (aliases=%s, %dms)\n", r.App, cmp.Or(strings.Join(r.AliasesAfter, ","), "-"), r.DurationMS)
+	default:
+		fmt.Fprintf(w, "%s: %s\n", r.App, r.Classification)
+	}
 }
 
 type mcpCmd struct {

@@ -55,6 +55,7 @@ type rootCLI struct {
 	VersionFlag kong.VersionFlag `name:"version" short:"v" help:"Print version and exit."`
 
 	Deploy      deployCmd      `cmd:"" help:"Build and deploy <app> from sublet.toml (--host for remote SSH deploy)."`
+	Redeploy    redeployCmd    `cmd:"" help:"Re-deploy an app's active release without rebuilding (e.g. for egress topology changes)."`
 	Rollback    rollbackCmd    `cmd:"" help:"Roll back an app to the previous (or specified) release snapshot."`
 	Maintenance maintenanceCmd `cmd:"" help:"Toggle 503 maintenance mode (<app> on|off) without stopping containers."`
 	Stop        stopCmd        `cmd:"" help:"Stop an app's containers and remove its ingress route."`
@@ -62,7 +63,7 @@ type rootCLI struct {
 	Exec        execCmd        `cmd:"" help:"Execute a command inside a running app container."`
 	Run         runCmd         `cmd:"" help:"Run an isolated one-off command in an app's image/env/volumes."`
 	Status      statusCmd      `cmd:"" help:"Show deployed apps, active slots, and ports."`
-	Egress      egressCmd      `cmd:"" help:"Inspect host-authorized internal egress services."`
+	Egress      egressCmd      `cmd:"" help:"Inspect and apply host-authorized internal egress services."`
 	History     historyCmd     `cmd:"" help:"Show canonical deploy wide events (--json for agents)."`
 	Releases    releasesCmd    `cmd:"" help:"List retained release snapshots for an app (--json for automation)."`
 	Logs        logsCmd        `cmd:"" help:"Read container k8s-file logs for an app."`
@@ -107,6 +108,7 @@ type cli struct {
 	healthURLFunc    func(port int, healthPath string) string
 	cutoverDelay     time.Duration
 	egressConfigPath string
+	egressSocketDir  string
 	o11ySocketDir    string
 }
 
@@ -153,6 +155,7 @@ func defaultCLI() *cli {
 		homeDir:        os.UserHomeDir,
 	}
 	c.egressConfigPath = cmp.Or(c.getenv("SUBLET_EGRESS_CONFIG"), egress.DefaultConfigPath)
+	c.egressSocketDir = cmp.Or(c.getenv("SUBLET_EGRESS_SOCKET_DIR"), egress.DefaultSocketDir)
 	c.o11ySocketDir = cmp.Or(c.getenv("SUBLET_O11Y_SOCKET_DIR"), o11y.DefaultSocketDir)
 	c.passthrough = c.runPassthrough
 	c.onDomainsChanged = c.runDomainHookIfPresent
@@ -313,6 +316,7 @@ func (c *cli) openEngine(baseDir string) (*deploy.Engine, func(), error) {
 		CutoverDelay:     c.cutoverDelay,
 		OnDomainsChanged: c.onDomainsChanged,
 		EgressConfigPath: c.egressConfigPath,
+		EgressSocketDir:  c.egressSocketDir,
 		O11ySocketDir:    c.o11ySocketDir,
 		Logger:           slog.New(slog.NewTextHandler(c.stderr, nil)),
 	}

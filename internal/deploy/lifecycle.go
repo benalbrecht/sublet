@@ -23,6 +23,121 @@ type RollbackOptions struct {
 	RunReleaseHook bool // default false: skip deploy.release during rollback unless explicitly requested
 }
 
+// RedeployOptions configures Engine.Redeploy behavior.
+type RedeployOptions struct {
+	RunReleaseHook bool // default false: skip deploy.release during redeploy unless explicitly requested
+}
+
+// Redeploy re-deploys an app's currently active committed release through the full
+// deploy pipeline (existing image + manifest snapshot) without requiring a local source
+// checkout or build. Domain leases are claimed before acquiring app.lock and
+// committed/notified after app.lock releases.
+func (e *Engine) Redeploy(ctx context.Context, app string, opts RedeployOptions) (*Result, error) {
+	if err := validate.AppName(app); err != nil {
+		return nil, err
+	}
+	if err := e.Backend.Preflight(ctx); err != nil {
+		return nil, err
+	}
+	if err := e.ensureBootReconciled(ctx, app); err != nil {
+		return nil, err
+	}
+
+	preMeta, err := e.Store.LoadMeta(app)
+	if err != nil {
+		return nil, err
+	}
+	if preMeta.ActiveReleaseID == "" {
+		return nil, fmt.Errorf("redeploy %q: app has no active release", app)
+	}
+	preActiveID := preMeta.ActiveReleaseID
+	_, preRaw, err := e.Store.LoadRelease(app, preActiveID)
+	if err != nil {
+		return nil, err
+	}
+	preManifest, err := manifest.Parse(preRaw)
+	if err != nil {
+		return nil, err
+	}
+
+	claimID, err := e.Store.ClaimDomains(app, preManifest.Domains)
+	if err != nil {
+		disp, domUncertain := classifyClaimError(claimID, err)
+		return &Result{
+			App:                       app,
+			Strategy:                  preManifest.EffectiveStrategy(),
+			ClaimID:                   claimID,
+			MetaEffect:                MetaEffectNotAttempted,
+			DomainDisposition:         disp,
+			DomainDurabilityUncertain: domUncertain,
+		}, err
+	}
+	claimSettled := false
+	uncertainCommit := false
+	defer func() {
+		if !claimSettled && !uncertainCommit {
+			_ = e.Store.ReleaseDomainClaim(claimID)
+		}
+	}()
+
+	var (
+		out       *Result
+		depErr    error
+		didCommit bool
+	)
+	lockErr := e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
+		out, depErr = e.redeployLocked(ctx, tx, app, preActiveID, preManifest, opts)
+		if depErr == nil {
+			didCommit = true
+			return nil
+		}
+		if out != nil && out.MetaDurabilityUncertain {
+			uncertainCommit = true
+		}
+		if _, isWarn := errors.AsType[*PostCommitWarningError](depErr); isWarn {
+			didCommit = true
+		}
+		return depErr
+	})
+	if out == nil {
+		out = earlyFailureResult(app, preManifest.EffectiveStrategy())
+	}
+	return e.settleDomainClaim(ctx, app, claimID, preManifest.Domains, out, depErr, lockErr, didCommit, uncertainCommit, &claimSettled)
+}
+
+func (e *Engine) redeployLocked(ctx context.Context, tx *state.AppTx, app, preActiveID string, preManifest *manifest.Manifest, opts RedeployOptions) (*Result, error) {
+	activeID := tx.Meta().ActiveReleaseID
+	if activeID == "" {
+		return nil, fmt.Errorf("redeploy %q: app has no active release", app)
+	}
+	if activeID != preActiveID {
+		return nil, fmt.Errorf("redeploy %q: active release changed concurrently (%s -> %s); retry redeploy", app, preActiveID, activeID)
+	}
+	snap, raw, err := tx.LoadRelease(activeID)
+	if err != nil {
+		return nil, err
+	}
+	m, err := manifest.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Equal(m.Domains, preManifest.Domains) {
+		return nil, fmt.Errorf("redeploy %q: active release domains changed concurrently; retry redeploy", app)
+	}
+	return e.deployLocked(ctx, tx, m, Request{
+		ManifestRaw:     raw,
+		Manifest:        m,
+		Image:           snap.Image,
+		LocalImage:      snap.LocalImage,
+		ImageUID:        snap.ImageUID,
+		ImageGID:        snap.ImageGID,
+		ImageUserKnown:  true,
+		SkipReleaseHook: !opts.RunReleaseHook,
+		GitSHA:          snap.GitSHA,
+		EventName:       telemetry.EventRedeploy,
+	})
+}
+
 // Rollback restores either a specific release ID or the immediately preceding release snapshot.
 // Domain leases are claimed before acquiring app.lock and committed/notified after app.lock releases.
 func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts RollbackOptions) (*Result, error) {

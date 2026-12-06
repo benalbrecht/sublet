@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/user"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -208,6 +209,9 @@ func (d *Doctor) checkEgress(ctx context.Context) CheckResult {
 	}
 
 	if len(cfg.Services) == 0 {
+		if warnRes, warned := d.checkEgressDaemonHealth(ctx, cfgPath, cfg); warned {
+			return warnRes
+		}
 		return CheckResult{
 			Name:    "egress-allowlist",
 			Status:  StatusOK,
@@ -228,12 +232,68 @@ func (d *Doctor) checkEgress(ctx context.Context) CheckResult {
 	if checkRes, failed := d.checkEgressTraefikTargets(cfg); failed {
 		return checkRes
 	}
+	if warnRes, warned := d.checkEgressDaemonHealth(ctx, cfgPath, cfg); warned {
+		return warnRes
+	}
 
 	return CheckResult{
 		Name:    "egress-allowlist",
 		Status:  StatusOK,
 		Message: fmt.Sprintf("sublet-egress.service active (%d service(s) configured)", len(cfg.Services)),
 	}
+}
+
+func (d *Doctor) checkEgressDaemonHealth(ctx context.Context, cfgPath string, cfg *egress.Config) (CheckResult, bool) {
+	if warnRes, warned := d.checkEgressDaemonBinary(ctx); warned {
+		return warnRes, true
+	}
+	return d.checkEgressPolicyDigest(cfgPath, cfg)
+}
+
+func (d *Doctor) checkEgressDaemonBinary(ctx context.Context) (CheckResult, bool) {
+	if d.Runner == nil || d.Readlink == nil {
+		return CheckResult{}, false
+	}
+	res, err := d.Runner.Run(ctx, backend.Cmd{Name: "systemctl", Args: []string{"show", "--property=MainPID", "--value", "sublet-egress.service"}})
+	if err != nil {
+		return CheckResult{}, false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(res.Stdout))
+	if err != nil || pid <= 0 {
+		return CheckResult{}, false
+	}
+	target, err := d.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil || !strings.HasSuffix(target, " (deleted)") {
+		return CheckResult{}, false
+	}
+	return CheckResult{
+		Name:    "egress-allowlist",
+		Status:  StatusWarn,
+		Message: fmt.Sprintf("sublet-egress.service (pid %d) is running an outdated binary after package upgrade", pid),
+		Hint:    "run `sudo systemctl restart sublet-egress.service` during a maintenance window (note: drops in-flight egress connections)",
+	}, true
+}
+
+func (d *Doctor) checkEgressPolicyDigest(cfgPath string, cfg *egress.Config) (CheckResult, bool) {
+	if d.ReadFile == nil {
+		return CheckResult{}, false
+	}
+	sockDir := cmp.Or(d.EgressSocketDir, egress.DefaultSocketDir)
+	raw, err := d.ReadFile(filepath.Join(sockDir, egress.PolicyDigestFileName))
+	if err != nil {
+		return CheckResult{}, false
+	}
+	daemonDigest := strings.ToLower(strings.TrimSpace(string(raw)))
+	wantDigest := cfg.PolicyDigest()
+	if daemonDigest != "" && daemonDigest != wantDigest {
+		return CheckResult{
+			Name:    "egress-allowlist",
+			Status:  StatusWarn,
+			Message: fmt.Sprintf("sublet-egress.service policy is out of date with %s", cfgPath),
+			Hint:    "run `sudo systemctl reload sublet-egress.service` (and `sublet egress apply --all` if routes/aliases changed)",
+		}, true
+	}
+	return CheckResult{}, false
 }
 
 func (d *Doctor) checkEgressFileMode(cfgPath, egGroup string, fi os.FileInfo) (CheckResult, bool) {

@@ -22,11 +22,13 @@ import (
 )
 
 const (
-	DeploysFile    = "deploys.jsonl"
-	EventDeploy    = "sublet.deploy"
-	EventRollback  = "sublet.rollback"
-	EventRemove    = "sublet.rm"
-	maxErrorLength = 512
+	DeploysFile      = "deploys.jsonl"
+	EventDeploy      = "sublet.deploy"
+	EventRollback    = "sublet.rollback"
+	EventRedeploy    = "sublet.redeploy"
+	EventEgressApply = "sublet.egress_apply"
+	EventRemove      = "sublet.rm"
+	maxErrorLength   = 512
 )
 
 var skipSyncForTesting atomic.Bool
@@ -71,6 +73,10 @@ type DeployEvent struct {
 	DrainMS              int64     `json:"drain_ms,omitzero"`
 	SecretsPruned        int       `json:"secrets_pruned,omitzero"`
 	RejoinedDisplacedWeb bool      `json:"rejoined_displaced_web,omitzero"`
+	EgressClassification string    `json:"egress_classification,omitempty"`
+	EgressAliasesBefore  []string  `json:"egress_aliases_before,omitempty"`
+	EgressAliasesAfter   []string  `json:"egress_aliases_after,omitempty"`
+	EgressServicesAfter  []string  `json:"egress_services_after,omitempty"`
 }
 
 // Store manages bounded append-only telemetry handoff files under /var/lib/sublet/telemetry

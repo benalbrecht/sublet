@@ -14,5 +14,4 @@ Open work only. Shipped phases are recorded in [`ARCHITECTURE.md`](./ARCHITECTUR
 ## Operator and packaging backlog
 
 - **`arm64` packages and an `apt` repository:** publish `arm64` `.deb` artifacts alongside `amd64` and host a signed `apt` repository so upgrades don't need manual `.deb` downloads.
-- **Egress reload without a full redeploy:** allow updating `/etc/sublet/egress.toml` and refreshing affected apps' egress sidecar routes and aliases without a full image/app redeploy.
 - **Root-owned host-mount allowlist (optional, if media/homelab workloads come into scope):** keep arbitrary host paths forbidden in `sublet.toml`. If shared host directories are ever supported, declare them in a root-owned host config (analogous to `egress.toml`) with explicit UID-slice and ACL boundaries.

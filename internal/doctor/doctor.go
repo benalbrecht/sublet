@@ -65,6 +65,7 @@ type Doctor struct {
 	RuntimeUser         string
 	BuilderUser         string
 	EgressConfigPath    string
+	EgressSocketDir     string
 	O11ySocketPath      string
 	TraefikConfigPath   string
 	TraefikAPIURL       string
@@ -78,6 +79,7 @@ type Doctor struct {
 	ReadFile            func(name string) ([]byte, error)
 	Stat                func(name string) (fs.FileInfo, error)
 	Lstat               func(name string) (fs.FileInfo, error)
+	Readlink            func(name string) (string, error)
 	ReadDir             func(name string) ([]os.DirEntry, error)
 	MkdirAll            func(path string, perm os.FileMode) error
 	WriteFile           func(name string, data []byte, perm os.FileMode) error
@@ -114,6 +116,9 @@ func (d *Doctor) initDefaults() {
 	}
 	if d.Lstat == nil {
 		d.Lstat = os.Lstat
+	}
+	if d.Readlink == nil {
+		d.Readlink = os.Readlink
 	}
 	if d.ReadDir == nil {
 		d.ReadDir = os.ReadDir

@@ -2,11 +2,14 @@ package egress
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -23,6 +26,9 @@ const (
 	DefaultConfigPath = "/etc/sublet/egress.toml"
 	// DefaultSocketDir holds host-side per-socket UDS subdirectories for sublet-egress (mode 0711).
 	DefaultSocketDir = "/run/sublet-egress"
+	// PolicyDigestFileName is the file under DefaultSocketDir containing the SHA-256 hex digest
+	// of the normalized egress.toml currently enforced by sublet-egress.
+	PolicyDigestFileName = "policy.sha256"
 	// DefaultUIDMapDir holds uidmap.json written by state.Store and read by sublet-egress (2750).
 	DefaultUIDMapDir = "/var/lib/sublet/egress"
 	// UIDMapFileName is the JSON filename inside DefaultUIDMapDir mapping app -> uid_offset.
@@ -481,4 +487,52 @@ func (c *Config) SpecForApp(app string) *AppSidecarSpec {
 		Routes:     routes,
 		Services:   svcs,
 	}
+}
+
+// PolicyDigest returns a deterministic SHA-256 hex digest of the normalized egress policy.
+// Formatting/comment differences in egress.toml produce the same digest; any semantic change
+// to services, targets, SNI lists, aliases, ports, allow_apps, or allow_private_dns changes it.
+func (c *Config) PolicyDigest() string {
+	h := sha256.New()
+	writeField := func(s string) {
+		_, _ = fmt.Fprintf(h, "%d:%s\n", len(s), s)
+	}
+	svcs := c.ResolvedServices()
+	_, _ = fmt.Fprintf(h, "v1:%d\n", len(svcs))
+	for _, s := range svcs {
+		writeField(s.Name)
+		writeField(s.Target)
+		writeField(s.Alias)
+		_, _ = fmt.Fprintf(h, "port=%d;private_dns=%t\n", s.Port, s.AllowPrivateDNS)
+		_, _ = fmt.Fprintf(h, "sni=%d\n", len(s.SNI))
+		for _, sni := range s.SNI {
+			writeField(sni)
+		}
+		_, _ = fmt.Fprintf(h, "apps=%d\n", len(s.AllowApps))
+		for _, app := range s.AllowApps {
+			writeField(app)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ReadPolicyDigest reads and validates the active policy SHA-256 hex digest written by
+// sublet-egress under socketDir/policy.sha256.
+// Uses direct path read rather than os.OpenRoot because DefaultSocketDir is mode 0711
+// (traverse-only, non-listable) for unprivileged callers like sublet-runtime.
+func ReadPolicyDigest(socketDir string) (string, error) {
+	dir := cmp.Or(socketDir, DefaultSocketDir)
+	p := filepath.Join(dir, PolicyDigestFileName)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", p, err)
+	}
+	digest := strings.TrimSpace(string(raw))
+	if len(digest) != 64 {
+		return "", fmt.Errorf("invalid egress policy digest length in %s (%d)", p, len(digest))
+	}
+	if _, err := hex.DecodeString(digest); err != nil {
+		return "", fmt.Errorf("invalid egress policy digest in %s: %w", p, err)
+	}
+	return strings.ToLower(digest), nil
 }

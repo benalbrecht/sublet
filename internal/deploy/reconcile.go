@@ -638,6 +638,14 @@ func (e *Engine) convergeWorkersAndCron(ctx context.Context, sd backend.SystemdT
 }
 
 func (e *Engine) loadCommittedRenderPlan(tx *state.AppTx) (*committedRenderPlan, error) {
+	egressSpec, err := e.loadEgressSpec(tx.Meta().App)
+	if err != nil {
+		return nil, fmt.Errorf("load egress spec: %w", err)
+	}
+	return e.loadCommittedRenderPlanWithEgress(tx, egressSpec)
+}
+
+func (e *Engine) loadCommittedRenderPlanWithEgress(tx *state.AppTx, egressSpec *egress.AppSidecarSpec) (*committedRenderPlan, error) {
 	meta := tx.Meta()
 	if meta.ActiveReleaseID == "" {
 		return nil, fmt.Errorf("app %q has no active_release_id in meta.toml", meta.App)
@@ -649,10 +657,6 @@ func (e *Engine) loadCommittedRenderPlan(tx *state.AppTx) (*committedRenderPlan,
 	m, err := manifest.Parse(manifestRaw)
 	if err != nil {
 		return nil, fmt.Errorf("parse active release %q manifest: %w", snap.ID, err)
-	}
-	egressSpec, err := e.loadEgressSpec(meta.App)
-	if err != nil {
-		return nil, fmt.Errorf("load egress spec: %w", err)
 	}
 
 	var logDir string

@@ -15,6 +15,7 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/deploy"
+	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
@@ -643,5 +644,135 @@ func TestLifecycleJSONDispositions(t *testing.T) {
 	}
 	if got := decode(t); got != (lifecycleResult{App: "demo", Op: "maintenance_on", PurgingRejected: true}) {
 		t.Fatalf("purging maintenance json = %+v", got)
+	}
+}
+
+func TestEgressApplyLsStatusAndRedeployCLI(t *testing.T) {
+	ctx := t.Context()
+	c, baseDir, _, stdout, _ := newTestCLI(t)
+
+	cfgPath := filepath.Join(t.TempDir(), "egress.toml")
+	sockDir := filepath.Join(t.TempDir(), "egress-sock")
+	c.egressConfigPath = cfgPath
+	c.egressSocketDir = sockDir
+
+	writeCfg := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := egress.ParseConfig([]byte(content))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(sockDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sockDir, egress.PolicyDigestFileName), []byte(cfg.PolicyDigest()+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, svc := range cfg.ResolvedServices() {
+			p := filepath.Join(sockDir, svc.SocketRelPath())
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, nil, 0o666); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	egV1 := `
+[services.pg]
+target     = "192.168.10.20:5432"
+alias      = "pg"
+port       = 5432
+allow_apps = ["demo"]
+`
+	writeCfg(egV1)
+
+	manifestRaw := "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n"
+	c.stdin = strings.NewReader(manifestRaw)
+	if err := c.run(ctx, []string{"_server", "deploy", "--dir", baseDir, "--app", "demo", "--image", "localhost/sublet-demo:v1", "--local"}); err != nil {
+		t.Fatalf("deploy: %v", err)
+	}
+
+	// egress ls shows APPLIED = yes.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"egress", "ls", "--dir", baseDir, "--config", cfgPath}); err != nil {
+		t.Fatalf("egress ls: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "APPLIED") || !strings.Contains(stdout.String(), "yes") {
+		t.Fatalf("expected APPLIED=yes in egress ls output:\n%s", stdout.String())
+	}
+
+	// Add second service -> status and egress ls both report stale.
+	egV2 := egV1 + `
+[services.redis]
+target     = "192.168.10.21:6379"
+alias      = "redis"
+port       = 6379
+allow_apps = ["demo"]
+`
+	writeCfg(egV2)
+
+	stdout.Reset()
+	if err := c.run(ctx, []string{"egress", "ls", "--dir", baseDir, "--config", cfgPath}); err != nil {
+		t.Fatalf("egress ls stale: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "stale") {
+		t.Fatalf("expected stale in egress ls output:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	if err := c.run(ctx, []string{"status", "--dir", baseDir}); err != nil {
+		t.Fatalf("status stale: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "(stale)") {
+		t.Fatalf("expected (stale) in status output:\n%s", stdout.String())
+	}
+
+	// egress apply --all --dry-run --json
+	stdout.Reset()
+	if err := c.run(ctx, []string{"egress", "apply", "--dir", baseDir, "--config", cfgPath, "--all", "--dry-run", "--json"}); err != nil {
+		t.Fatalf("egress apply dry-run: %v", err)
+	}
+	var dryResults []deploy.EgressApplyResult
+	if err := json.Unmarshal(stdout.Bytes(), &dryResults); err != nil {
+		t.Fatalf("unmarshal dry-run json: %v (%s)", err, stdout.String())
+	}
+	if len(dryResults) != 1 || dryResults[0].Classification != deploy.EgressApplySidecarOnly || dryResults[0].Applied {
+		t.Fatalf("unexpected dry-run results: %+v", dryResults)
+	}
+
+	// egress apply demo
+	stdout.Reset()
+	if err := c.run(ctx, []string{"egress", "apply", "--dir", baseDir, "--config", cfgPath, "demo"}); err != nil {
+		t.Fatalf("egress apply: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "applied egress sidecar") {
+		t.Fatalf("unexpected apply output:\n%s", stdout.String())
+	}
+
+	// redeploy --json
+	stdout.Reset()
+	if err := c.run(ctx, []string{"redeploy", "--dir", baseDir, "--json", "demo"}); err != nil {
+		t.Fatalf("redeploy: %v", err)
+	}
+	var redeployRes deploy.Result
+	if err := json.Unmarshal(stdout.Bytes(), &redeployRes); err != nil {
+		t.Fatalf("unmarshal redeploy json: %v (%s)", err, stdout.String())
+	}
+	if redeployRes.App != "demo" || redeployRes.Event.Event != telemetry.EventRedeploy {
+		t.Fatalf("unexpected redeploy result: %+v", redeployRes)
+	}
+
+	// Missing app prints "missing: error (...)" rather than an empty classification token.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"egress", "apply", "--dir", baseDir, "--config", cfgPath, "missing"}); err == nil {
+		t.Fatal("expected error applying egress to missing app")
+	}
+	if !strings.Contains(stdout.String(), "missing: error (") {
+		t.Fatalf("expected 'missing: error (' in output, got:\n%s", stdout.String())
 	}
 }

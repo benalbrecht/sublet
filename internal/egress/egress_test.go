@@ -1060,3 +1060,82 @@ allow_apps = ["app-a"]
 	}
 	wg.Wait()
 }
+
+func TestPolicyDigestDeterminismAndSensitivity(t *testing.T) {
+	cfgA, err := ParseConfig([]byte(`
+# leading comment
+[services.pg]
+target = "192.168.10.20:5432"
+alias = "pg"
+port = 5432
+allow_apps = ["app-b", "app-a"]
+`))
+	if err != nil {
+		t.Fatalf("ParseConfig A: %v", err)
+	}
+	cfgASame, err := ParseConfig([]byte(`
+[services.pg]
+allow_apps = ["app-a", "app-b"]
+port = 5432
+alias = "pg"
+target = "192.168.10.20:5432"
+`))
+	if err != nil {
+		t.Fatalf("ParseConfig ASame: %v", err)
+	}
+	if cfgA.PolicyDigest() != cfgASame.PolicyDigest() {
+		t.Fatalf("equivalent configs produced different digests: %s vs %s", cfgA.PolicyDigest(), cfgASame.PolicyDigest())
+	}
+
+	cfgDifferentTarget, err := ParseConfig([]byte(`
+[services.pg]
+target = "192.168.10.21:5432"
+alias = "pg"
+port = 5432
+allow_apps = ["app-a", "app-b"]
+`))
+	if err != nil {
+		t.Fatalf("ParseConfig diff: %v", err)
+	}
+	if cfgA.PolicyDigest() == cfgDifferentTarget.PolicyDigest() {
+		t.Fatal("expected target change to change PolicyDigest")
+	}
+
+	var nilCfg *Config
+	if len(nilCfg.PolicyDigest()) != 64 || nilCfg.PolicyDigest() != (&Config{}).PolicyDigest() {
+		t.Fatalf("unexpected empty/nil digest: nil=%q empty=%q", nilCfg.PolicyDigest(), (&Config{}).PolicyDigest())
+	}
+}
+
+func TestReadPolicyDigestValidation(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := ReadPolicyDigest(dir); err == nil {
+		t.Fatal("expected error when policy.sha256 is missing")
+	}
+
+	want := (&Config{}).PolicyDigest()
+	if err := os.WriteFile(filepath.Join(dir, PolicyDigestFileName), []byte(want+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadPolicyDigest(dir)
+	if err != nil {
+		t.Fatalf("ReadPolicyDigest: %v", err)
+	}
+	if got != want {
+		t.Fatalf("ReadPolicyDigest = %q, want %q", got, want)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, PolicyDigestFileName), []byte("short\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadPolicyDigest(dir); err == nil {
+		t.Fatal("expected error for short digest")
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, PolicyDigestFileName), []byte(strings.Repeat("z", 64)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadPolicyDigest(dir); err == nil {
+		t.Fatal("expected error for non-hex digest")
+	}
+}
