@@ -19,7 +19,8 @@
 | **Scale soak (`TestSoakScale`)** | [§3](#3-fleet-profiles--scheduling-contract), [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/scale_test.go` | `profile=scale`, `make vm-soak-scale` (`SOAK_SCALE_APPS > 0`) |
 | **Jepsen smoke (`TestSoakJepsenSmoke`)** | [§3](#3-fleet-profiles--scheduling-contract), [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/jepsen_smoke_test.go` | `make vm-soak-jepsen`, `profile=default` (excluded from `scale`/`chaos`/`hegel`) |
 | **Disk-full & Reboot (`TestSoakDiskFullENOSPC`, `TestSoakRebootPrep`/`Verify`)** | [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/phase5b_test.go` | Opt-in: `make vm-soak-enospc`, `make vm-soak-reboot` |
-| **Probers, Checkers & Events** | [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/prober.go`, `manifest_probe.go`, `tracker.go`, `checkers.go`, `checkers_security.go`, `checkers_durability.go`, `events.go`, `harness.go`, `fixture.go`, `presence.go`, `lincheck_burst.go`, `lincheck_live.go` | Shared across all soak tests |
+| **NetNS Parity Negative (`TestSoakNetNSParityNegative`)** | [§5.3](#53-invariant-checkers-checkersgo-checkers_securitygo-checkers_durabilitygo) | `test/soak/netns_parity_linux_test.go` | Opt-in: `make vm-soak-netns-neg` (`SOAK_NETNS_NEG=1`) |
+| **Probers, Checkers & Events** | [§5](#5-checkers-probers--nemesis-matrix) | `test/soak/prober.go`, `manifest_probe.go`, `tracker.go`, `checkers.go`, `checkers_security.go`, `checkers_durability.go`, `netns_parity.go`, `netns_parity_linux.go`, `events.go`, `harness.go`, `fixture.go`, `presence.go`, `lincheck_burst.go`, `lincheck_live.go` | Shared across all soak tests |
 | **Fleet & VM Runner (`soakctl`)** | [§3](#3-fleet-profiles--scheduling-contract), [§4](#4-runner-lifecycle-graceful-drain--artifact-sync) | `test/soak/cmd/soakctl/*.go`, `Makefile` | `make fleet-*`, `make vm-soak-*`, `make soak-stats` |
 
 ---
@@ -32,7 +33,7 @@
 | **Drain** | Cooperative stop initiated by `soakctl` writing `<soakDir>/.soak/drain` (`SOAK_DRAIN_FILE`) on `SIGTERM`. The active test finishes its current step/round, tears down apps, flushes logs, and appends a `drained: true` record to `history.jsonl` within 1–2 minutes. |
 | **Nemesis** | Fault injector targeting `sublet` processes (`SIGKILL`, `SIGSTOP`/`SIGCONT`), containers (`podman kill`), or host services (`sublet-traefik`, `sublet-egress`, `sublet-nftables`, `sublet-stats`, `user@<uid>.service`, `daemon-reload`). |
 | **Coverage Gate** | End-of-run assertion (`checkCoverageGates`) requiring every enabled chaos/Hegel feature to record `>= 1` execution on runs `>= 4m` (skipped when `drained: true`). |
-| **Failure Bundle** | Point-in-time diagnostic snapshot under `.soak/runs/<run_id>/bundle-NN-<category>/` (`summary.txt`, `actions.log`, `events.jsonl`, `meta-files.txt`, `quadlet-files.txt`, `systemd-units.txt`, `podman-*.txt`, `traefik-apps.txt`, `deploys-tail.jsonl`, `mounts.txt`, plus `lincheck-history.json` on linearizability failures), capped at `20` bundles per run. |
+| **Failure Bundle** | Point-in-time diagnostic snapshot under `.soak/runs/<run_id>/bundle-NN-<category>/` (`summary.txt`, `actions.log`, `events.jsonl`, `meta-files.txt`, `quadlet-files.txt`, `systemd-units.txt`, `podman-*.txt`, `traefik-apps.txt`, `deploys-tail.jsonl`, `mounts.txt`, plus `lincheck-history.json` on linearizability failures and `netns-parity.txt` on `app_netns_split_brain` failures), capped at `20` bundles per run. |
 | **Wide Event** | Timestamped JSONL span in `.soak/runs/<run_id>/events.jsonl` recording every client op, nemesis window (`impact`), and HTTP/WS probe error for offline availability verification (`verifyAvailabilityAndOverlaps`). |
 | **History Ledger** | Append-only JSONL file (`.soak/history.jsonl`) recording one summary object per completed or gracefully drained `chaos`, `hegel`, or `scale` run, merged across hosts by `run_id`. |
 
@@ -128,7 +129,8 @@ In multi-test slices (e.g. `profile=default` or a custom `SOAK_RUN`), once `.soa
 ### 5.3 Invariant Checkers (`checkers.go`, `checkers_security.go`, `checkers_durability.go`)
 
 Executed after every Chaos batch, Hegel case, or Scale round:
-- `checkAppConsistency` / `checkAppUnitAndAddonParity`: `meta.toml` ↔ on-disk Quadlets (at most 1 web slot at rest, `[Install]` parity, unit hash, active/stopped/failed/maintenance state) ↔ Traefik route ↔ addon DNS (`GET /addon` → `200 ADDON_OK`) ↔ worker/cron unit state.
+- `checkAppConsistency` / `checkAppUnitAndAddonParity`: `meta.toml` ↔ on-disk Quadlets (at most 1 web slot at rest, `[Install]` parity, unit hash, active/stopped/failed/maintenance state) ↔ Traefik route ↔ addon DNS (`GET /addon` → `200 ADDON_OK`) ↔ worker/cron unit state ↔ `checkAppNetNSParity` (persistent intra-app `rootless-netns` bridge parity across `web` + declared `addon-*`, host-authorized `egress`, `o11y`, and `worker-*`, excluding cron).
+  - **Rootless-netns parity scope (`app_netns_split_brain`, `netns-parity.txt`):** Uses `NETLINK_ROUTE` `RTM_GETLINK` + `RTM_GETNSID` (`NETNSA_FD`) inside a short-lived privileged helper subprocess (`TestNetNSParityHelper`) with pre/post container identity stability checks and two-stage persistent-split confirmation (intersecting concrete separated unit pairs across two stable reads). Verdicts are symmetric across live and old bridge namespaces: all required containers on the same `app_<app>_net` bridge namespace pass (`ParityOK`), unstable/incomplete observations or zero-match discovery record `netns_parity_inconclusive` (`ParityInconclusive`), and confirmed persistent splits record `app_netns_split_brain` with `netns-parity.txt` (`bridge_name`, pre/post identities, `eth0` `iflink`, matched parent `rootless-netns` inodes, and inspected candidate bridge namespaces). Also runs after `user@<uid>.service` restarts in `TestSoakScale`. Scope is strictly persistent bridge splits at observation time; live HTTP probers and `/addon` DNS probes remain the primary guards for transient `web` restarts and `aardvark-dns` record loss.
 - `checkCrossAppInvariants`: unique `app_id` / `port_a` / `port_b` / `uid_offset`, `.alloc.state` domain ownership parity, `uidmap.json` parity with active `meta.toml` files.
 - `checkStatusNoDrift`: `sublet status` reports zero `!` live-drift markers.
 - `checkNoSecretLeaks`: scans CLI output, logs, and telemetry for any `SOAK_SENTINEL_*` plaintext value.
@@ -168,7 +170,7 @@ Contention bursts (`runContentionBurst` and `runCrossAppContentionBurst` in `Tes
 ├── logs/<ts>-<host>-<sha>.log  # streamed go test -v output per slice
 └── runs/<run_id>/
     ├── events.jsonl            # wide events (retained on failure or SOAK_KEEP_EVENTS=1)
-    └── bundle-NN-<category>/   # up to 20 diagnostic bundles per run (+ lincheck-history.json on lincheck failures)
+    └── bundle-NN-<category>/   # up to 20 diagnostic bundles per run (+ lincheck-history.json / netns-parity.txt)
 ```
 
 - **Triage workflow:**

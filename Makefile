@@ -30,7 +30,7 @@ TRAEFIK_PKG_SRCS := packaging/nfpm-traefik.yaml packaging/systemd/sublet-traefik
 STATS_GO_SRCS    := $(shell find stats -type f -name '*.go') stats/go.mod stats/go.sum
 STATS_PKG_SRCS   := packaging/nfpm-stats.yaml packaging/systemd/sublet-stats.service $(wildcard packaging/scripts/stats-*.sh) $(shell find packaging/stats -type f)
 
-.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-client test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-unit vm-test-client vm-test-lifecycle vm-soak vm-soak-start vm-soak-status vm-soak-logs vm-soak-stop vm-soak-collect vm-soak-enospc vm-soak-reboot vm-soak-scale vm-soak-jepsen fleet-status fleet-start fleet-stop fleet-roll fleet-collect fleet-doctor vm-doctor vm-runtime vm-builder clean print-nfpm-version
+.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-client test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-unit vm-test-client vm-test-lifecycle vm-soak vm-soak-start vm-soak-status vm-soak-logs vm-soak-stop vm-soak-collect vm-soak-enospc vm-soak-reboot vm-soak-scale vm-soak-jepsen vm-soak-netns-neg fleet-status fleet-start fleet-stop fleet-roll fleet-collect fleet-doctor vm-doctor vm-runtime vm-builder clean print-nfpm-version
 
 ## Print the nfpm version pinned for Debian package builds.
 print-nfpm-version:
@@ -314,6 +314,14 @@ vm-soak-scale:
 ## Run fast (~45s) deterministic Jepsen smoke test (continuous restart probing, SIGSTOP lock/claim contention, watchdog, async overlap, linearizability) on the Debian 13 VM.
 vm-soak-jepsen:
 	$(MAKE) --no-print-directory vm-soak SOAK_RUN='^TestSoakJepsenSmoke$$' SOAK_TIMEOUT=5m
+
+## Run opt-in controlled negative test verifying rootless-netns bridge split-brain detection on the Debian 13 VM.
+vm-soak-netns-neg: vm-sync
+	$(_vm_check_no_soak)
+	@out="$$(ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" SOAK_NETNS_NEG=1 && cd $(VM_DIR) && $(GO) test -v -count=1 -tags "linux podman soak" -run "^TestSoakNetNSParityNegative$$" ./test/soak' 2>&1)"; \
+	rc=$$?; \
+	printf '%s\n' "$$out"; \
+	test $$rc -eq 0 && printf '%s\n' "$$out" | grep -q -- '--- PASS: TestSoakNetNSParityNegative'
 
 ## Print live status table across all soak fleet VMs defined in .soak/fleet.conf.
 fleet-status:

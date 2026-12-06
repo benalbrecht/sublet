@@ -8,7 +8,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -60,36 +58,6 @@ type openContainerNS struct {
 	id  ContainerIdentity
 	fd  int
 	ino uint64
-}
-
-// TestNetNSParityHelper is a short-lived privileged subprocess invoked via sudo
-// by collectAppNetNSParity. It is skipped during normal `go test` runs unless
-// SUBLET_NETNS_HELPER=1 is set in the environment.
-func TestNetNSParityHelper(t *testing.T) {
-	if os.Getenv(netnsHelperEnvKey) != "1" {
-		t.Skip("internal netns parity helper; requires SUBLET_NETNS_HELPER=1")
-	}
-
-	rawReq, err := io.ReadAll(os.Stdin)
-	if err != nil {
-		emitNetNSHelperResponse(t, netnsHelperResponse{Err: fmt.Sprintf("read helper stdin: %v", err)})
-		return
-	}
-	var req netnsHelperRequest
-	if err := json.Unmarshal(rawReq, &req); err != nil {
-		emitNetNSHelperResponse(t, netnsHelperResponse{Err: fmt.Sprintf("decode helper request: %v", err)})
-		return
-	}
-	emitNetNSHelperResponse(t, executeNetNSHelper(req))
-}
-
-func emitNetNSHelperResponse(t *testing.T, resp netnsHelperResponse) {
-	t.Helper()
-	payload, err := json.Marshal(resp)
-	if err != nil {
-		payload = fmt.Appendf(nil, `{"err":%q}`, err.Error())
-	}
-	_, _ = os.Stdout.WriteString(frameNetNSHelperJSON(payload))
 }
 
 func executeNetNSHelper(req netnsHelperRequest) netnsHelperResponse {
