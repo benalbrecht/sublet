@@ -78,8 +78,8 @@ EOF
 fi
 chown -R sublet-runtime:sublet-runtime /var/lib/sublet/runtime/.config
 
-# 4. Install per-UID restart & stop-timeout drop-ins strictly for sublet-builder and
-#    sublet-runtime (never mutating global user@.service.d/ for interactive users).
+# 4. Install per-UID restart, stop-timeout, and cgroup v2 delegation drop-ins strictly for
+#    sublet-builder and sublet-runtime (never mutating global user@.service.d/ for interactive users).
 #    The zz- prefix ensures lexicographic precedence over vendor template drop-ins such as
 #    Ubuntu 26.04's /usr/lib/systemd/system/user@.service.d/timeout.conf (TimeoutStopSec=5),
 #    so container teardown is not SIGKILLed mid-removal during user@ restart/shutdown.
@@ -95,6 +95,11 @@ TimeoutStopSec=120s
 EOF
   chmod 0644 "${dropin_dir}/zz-sublet-restart.conf"
   rm -f "${dropin_dir}/sublet-restart.conf"
+  cat >"${dropin_dir}/zz-sublet-delegate.conf" <<'EOF'
+[Service]
+Delegate=cpu cpuset io memory pids
+EOF
+  chmod 0644 "${dropin_dir}/zz-sublet-delegate.conf"
 done
 
 # 4b. If sublet-stats is already installed (e.g. installed before or alongside sublet),

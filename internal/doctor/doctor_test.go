@@ -81,10 +81,13 @@ func healthyDoctor() *Doctor {
 		"/etc/subuid":                        "debian:100000:65536\nsublet-builder:200000:65536\nsublet-runtime:1000000:65536000\n",
 		"/etc/subgid":                        "debian:100000:65536\nsublet-builder:200000:65536\nsublet-runtime:1000000:65536000\n",
 		"/etc/sublet/traefik.yml":            "entryPoints:\n  web:\n    address: \":80\"\n  websecure:\n    address: \":443\"\n  sublet-internal:\n    address: \"127.0.0.1:17443\"\n  sublet-api:\n    address: \"127.0.0.1:18000\"\n",
-		"/usr/lib/systemd/system/user@.service.d/sublet-delegate.conf": "[Service]\nDelegate=cpu cpuset io memory pids\n",
-		"/home/sublet-builder/.config/containers/storage.conf":         "[storage]\ndriver = \"overlay\"\n# mount_program = \"/usr/bin/fuse-overlayfs\"\n",
-		"/home/sublet-runtime/.config/containers/storage.conf":         "[storage]\ndriver = \"overlay\"\n[storage.options.overlay]\nmount_program = \"/usr/bin/fuse-overlayfs\"\n",
-		"/etc/nftables.d/sublet-egress.nft":                            hostsync.RenderNFTablesPolicy(1001, 1002),
+		"/etc/systemd/system/user@1001.service.d/zz-sublet-delegate.conf":                "[Service]\nDelegate=cpu cpuset io memory pids\n",
+		"/etc/systemd/system/user@1002.service.d/zz-sublet-delegate.conf":                "[Service]\nDelegate=cpu cpuset io memory pids\n",
+		"/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/cgroup.controllers": "cpuset cpu io memory pids\n",
+		"/sys/fs/cgroup/user.slice/user-1002.slice/user@1002.service/cgroup.controllers": "cpuset cpu io memory pids\n",
+		"/home/sublet-builder/.config/containers/storage.conf":                           "[storage]\ndriver = \"overlay\"\n# mount_program = \"/usr/bin/fuse-overlayfs\"\n",
+		"/home/sublet-runtime/.config/containers/storage.conf":                           "[storage]\ndriver = \"overlay\"\n[storage.options.overlay]\nmount_program = \"/usr/bin/fuse-overlayfs\"\n",
+		"/etc/nftables.d/sublet-egress.nft":                                              hostsync.RenderNFTablesPolicy(1001, 1002),
 	}
 	stats := map[string]fs.FileInfo{
 		"/var/lib/systemd/linger/sublet-runtime":           fakeFileInfo{name: "sublet-runtime", mode: 0o644},
@@ -127,8 +130,8 @@ func healthyDoctor() *Doctor {
 			return nil, os.ErrNotExist
 		},
 		ReadDir: func(p string) ([]os.DirEntry, error) {
-			if p == "/usr/lib/systemd/system/user@.service.d" {
-				return []os.DirEntry{fakeDirEntry{name: "sublet-delegate.conf"}}, nil
+			if p == "/etc/systemd/system/user@1001.service.d" || p == "/etc/systemd/system/user@1002.service.d" {
+				return []os.DirEntry{fakeDirEntry{name: "zz-sublet-delegate.conf"}}, nil
 			}
 			return nil, os.ErrNotExist
 		},
@@ -173,8 +176,8 @@ func TestDoctorDetectsCommentedRuntimeFuseAndOverlaps(t *testing.T) {
 		case "/home/sublet-runtime/.config/containers/storage.conf":
 			// Commented-out fuse-overlayfs must FAIL runtime storage check.
 			return []byte("[storage.options.overlay]\n# mount_program = \"/usr/bin/fuse-overlayfs\"\n"), nil
-		case "/usr/lib/systemd/system/user@.service.d/sublet-delegate.conf":
-			return []byte("[Service]\n# Delegate=cpu memory pids\n"), nil
+		case "/etc/systemd/system/user@1001.service.d/zz-sublet-delegate.conf":
+			return []byte("[Service]\n# Delegate=cpu cpuset io memory pids\n"), nil
 		case "/etc/nftables.d/sublet-egress.nft":
 			return []byte("# ip daddr { 169.254.0.0/16, 192.168.0.0/16 } reject\n"), nil
 		}
@@ -463,4 +466,208 @@ func TestDoctorRejectsShrunkenFirewallAndPermissiveAppsDir(t *testing.T) {
 	if r := d3.checkDirectories(); r.Status != StatusFail || !strings.Contains(r.Message, "0770") {
 		t.Fatalf("expected 2770 oci-stage/ to fail checkDirectories, got %+v", r)
 	}
+}
+
+func TestDoctorCgroupDelegationPerUIDAndProbeAndFix(t *testing.T) {
+	t.Run("per-UID present is OK", func(t *testing.T) {
+		d := healthyDoctor()
+		d.initDefaults()
+		if got := d.checkCgroupDelegation(); got.Status != StatusOK {
+			t.Fatalf("expected StatusOK, got %+v", got)
+		}
+	})
+
+	t.Run("missing for one user fails", func(t *testing.T) {
+		d := healthyDoctor()
+		d.initDefaults()
+		d.ReadDir = func(p string) ([]os.DirEntry, error) {
+			if p == "/etc/systemd/system/user@1001.service.d" {
+				return []os.DirEntry{fakeDirEntry{name: "zz-sublet-delegate.conf"}}, nil
+			}
+			return nil, os.ErrNotExist
+		}
+		got := d.checkCgroupDelegation()
+		if got.Status != StatusFail || !strings.Contains(got.Message, "sublet-builder") {
+			t.Fatalf("expected StatusFail mentioning sublet-builder, got %+v", got)
+		}
+	})
+
+	t.Run("subset of controllers fails", func(t *testing.T) {
+		d := healthyDoctor()
+		d.initDefaults()
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			if p == "/etc/systemd/system/user@1001.service.d/zz-sublet-delegate.conf" {
+				return []byte("[Service]\nDelegate=cpu memory pids\n"), nil
+			}
+			return origRead(p)
+		}
+		got := d.checkCgroupDelegation()
+		if got.Status != StatusFail || !strings.Contains(got.Message, "sublet-runtime") {
+			t.Fatalf("expected StatusFail for controller subset, got %+v", got)
+		}
+	})
+
+	t.Run("Delegate=yes is OK", func(t *testing.T) {
+		d := healthyDoctor()
+		d.initDefaults()
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			if p == "/etc/systemd/system/user@1001.service.d/zz-sublet-delegate.conf" {
+				return []byte("[Service]\nDelegate=yes\n"), nil
+			}
+			return origRead(p)
+		}
+		if got := d.checkCgroupDelegation(); got.Status != StatusOK {
+			t.Fatalf("expected StatusOK for Delegate=yes, got %+v", got)
+		}
+	})
+
+	t.Run("Delegate=no after Delegate=yes fails", func(t *testing.T) {
+		d := healthyDoctor()
+		d.initDefaults()
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			if p == "/etc/systemd/system/user@1001.service.d/zz-sublet-delegate.conf" {
+				return []byte("[Service]\nDelegate=yes\nDelegate=no\n"), nil
+			}
+			return origRead(p)
+		}
+		if got := d.checkCgroupDelegation(); got.Status != StatusFail {
+			t.Fatalf("expected StatusFail when Delegate=no overrides Delegate=yes, got %+v", got)
+		}
+	})
+
+	t.Run("later drop-in overriding Delegate= fails", func(t *testing.T) {
+		d := healthyDoctor()
+		d.initDefaults()
+		origReadDir := d.ReadDir
+		origRead := d.ReadFile
+		d.ReadDir = func(p string) ([]os.DirEntry, error) {
+			if p == "/etc/systemd/system/user@1001.service.d" {
+				return []os.DirEntry{
+					fakeDirEntry{name: "zz-override.conf"},
+					fakeDirEntry{name: "10-sublet.conf"},
+				}, nil
+			}
+			return origReadDir(p)
+		}
+		d.ReadFile = func(p string) ([]byte, error) {
+			switch p {
+			case "/etc/systemd/system/user@1001.service.d/10-sublet.conf":
+				return []byte("[Service]\nDelegate=cpu cpuset io memory pids\n"), nil
+			case "/etc/systemd/system/user@1001.service.d/zz-override.conf":
+				return []byte("[Service]\nDelegate=\n"), nil
+			}
+			return origRead(p)
+		}
+		if got := d.checkCgroupDelegation(); got.Status != StatusFail {
+			t.Fatalf("expected StatusFail when later drop-in clears Delegate=, got %+v", got)
+		}
+	})
+
+	t.Run("controllers split across drop-ins are combined", func(t *testing.T) {
+		d := healthyDoctor()
+		d.initDefaults()
+		origReadDir := d.ReadDir
+		origRead := d.ReadFile
+		d.ReadDir = func(p string) ([]os.DirEntry, error) {
+			if p == "/etc/systemd/system/user@1001.service.d" {
+				return []os.DirEntry{
+					fakeDirEntry{name: "20-rest.conf"},
+					fakeDirEntry{name: "10-cpu.conf"},
+				}, nil
+			}
+			return origReadDir(p)
+		}
+		d.ReadFile = func(p string) ([]byte, error) {
+			switch p {
+			case "/etc/systemd/system/user@1001.service.d/10-cpu.conf":
+				return []byte("[Service]\nDelegate=cpu cpuset\n"), nil
+			case "/etc/systemd/system/user@1001.service.d/20-rest.conf":
+				return []byte("[Service]\nDelegate=io memory pids\n"), nil
+			}
+			return origRead(p)
+		}
+		if got := d.checkCgroupDelegation(); got.Status != StatusOK {
+			t.Fatalf("expected StatusOK when controllers are split across drop-ins, got %+v", got)
+		}
+	})
+
+	t.Run("stale global drop-in warns", func(t *testing.T) {
+		d := healthyDoctor()
+		d.initDefaults()
+		origStat := d.Stat
+		d.Stat = func(p string) (fs.FileInfo, error) {
+			if p == "/usr/lib/systemd/system/user@.service.d/sublet-delegate.conf" {
+				return fakeFileInfo{name: "sublet-delegate.conf", mode: 0o644}, nil
+			}
+			return origStat(p)
+		}
+		got := d.checkCgroupDelegation()
+		if got.Status != StatusWarn || !strings.Contains(got.Message, "stale global drop-in") {
+			t.Fatalf("expected StatusWarn for stale global drop-in, got %+v", got)
+		}
+	})
+
+	t.Run("live probe verifies cgroup.controllers", func(t *testing.T) {
+		d := healthyDoctor()
+		d.initDefaults()
+		if got := d.probeCgroupDelegationFor("probe-cgroup-delegation", []string{d.RuntimeUser, d.BuilderUser}); got.Status != StatusOK {
+			t.Fatalf("expected StatusOK when all 5 controllers live, got %+v", got)
+		}
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			if p == "/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/cgroup.controllers" {
+				return []byte("cpu memory pids\n"), nil
+			}
+			return origRead(p)
+		}
+		got := d.probeCgroupDelegationFor("probe-cgroup-delegation", []string{d.RuntimeUser, d.BuilderUser})
+		if got.Status != StatusFail || !strings.Contains(got.Message, "cpuset io") {
+			t.Fatalf("expected StatusFail listing missing live controllers, got %+v", got)
+		}
+	})
+
+	t.Run("fix writes missing per-UID drop-in and reloads systemd", func(t *testing.T) {
+		d := healthyDoctor()
+		d.initDefaults()
+		if got, note := d.fixCgroupDelegation(t.Context(), false); got.Status != "skipped" || note != "" {
+			t.Fatalf("expected skipped with empty note when already configured, got %+v note=%q", got, note)
+		}
+
+		d.ReadDir = func(string) ([]os.DirEntry, error) { return nil, os.ErrNotExist }
+		if got, note := d.fixCgroupDelegation(t.Context(), true); got.Status != "planned" || !strings.Contains(got.Detail, "zz-sublet-delegate.conf") || note != "" {
+			t.Fatalf("expected planned with empty note on dryRun, got %+v note=%q", got, note)
+		}
+
+		written := map[string]string{}
+		var dirs []string
+		d.MkdirAll = func(p string, _ os.FileMode) error {
+			dirs = append(dirs, p)
+			return nil
+		}
+		d.WriteFile = func(p string, data []byte, _ os.FileMode) error {
+			written[p] = string(data)
+			return nil
+		}
+		got, note := d.fixCgroupDelegation(t.Context(), false)
+		if got.Status != "applied" {
+			t.Fatalf("expected applied, got %+v", got)
+		}
+		if !strings.Contains(note, "user@1001.service") || !strings.Contains(note, "user@1002.service") {
+			t.Fatalf("expected restart note mentioning both user@<uid>.service units, got %q", note)
+		}
+		if len(dirs) != 2 {
+			t.Fatalf("expected 2 mkdir calls, got %v", dirs)
+		}
+		for _, wantPath := range []string{
+			"/etc/systemd/system/user@1001.service.d/zz-sublet-delegate.conf",
+			"/etc/systemd/system/user@1002.service.d/zz-sublet-delegate.conf",
+		} {
+			if written[wantPath] != perUIDDelegationDropIn {
+				t.Errorf("written[%q] = %q, want %q", wantPath, written[wantPath], perUIDDelegationDropIn)
+			}
+		}
+	})
 }

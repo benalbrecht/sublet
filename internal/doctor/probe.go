@@ -85,6 +85,7 @@ func isFastEgressReject(err error) bool {
 func (d *Doctor) runBuilderProbes(ctx context.Context) []CheckResult {
 	return []CheckResult{
 		d.probeLingeredSystemdFor(ctx, "probe-linger-builder", []string{d.BuilderUser}),
+		d.probeCgroupDelegationFor("probe-cgroup-delegation-builder", []string{d.BuilderUser}),
 		d.probePodmanUsernsFor(ctx, "probe-podman-builder", []podmanUserSpec{{d.BuilderUser, false}}),
 	}
 }
@@ -98,10 +99,44 @@ func (d *Doctor) runLiveProbes(ctx context.Context) []CheckResult {
 	}
 	return []CheckResult{
 		d.probeLingeredSystemdFor(ctx, "probe-linger", lingerUsers),
+		d.probeCgroupDelegationFor("probe-cgroup-delegation", lingerUsers),
 		d.probePodmanUsernsFor(ctx, "probe-podman", podmanUsers),
 		d.probeQuadletGenerator(ctx),
 		d.probeTraefikAPI(ctx),
 		d.probeLiveEgressBlock(ctx),
+	}
+}
+
+func (d *Doctor) probeCgroupDelegationFor(name string, users []string) CheckResult {
+	var problems []string
+	for _, u := range users {
+		uid, err := d.LookupUID(u)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("%s: lookup uid: %v", u, err))
+			continue
+		}
+		path := fmt.Sprintf("/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service/cgroup.controllers", uid, uid)
+		raw, err := d.ReadFile(path)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("%s: cannot read %s (%v)", u, path, err))
+			continue
+		}
+		if missing := missingDelegatedControllers(string(raw)); len(missing) > 0 {
+			problems = append(problems, fmt.Sprintf("%s: missing live controllers [%s] in %s", u, strings.Join(missing, " "), path))
+		}
+	}
+	if len(problems) > 0 {
+		return CheckResult{
+			Name:    name,
+			Status:  StatusFail,
+			Message: strings.Join(problems, "; "),
+			Hint:    "install per-UID zz-sublet-delegate.conf via `sudo sublet doctor --fix` and restart user@<uid>.service (or reboot)",
+		}
+	}
+	return CheckResult{
+		Name:    name,
+		Status:  StatusOK,
+		Message: "live cgroup v2 controllers (cpu cpuset io memory pids) delegated for " + strings.Join(users, ", "),
 	}
 }
 

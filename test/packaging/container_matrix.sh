@@ -172,12 +172,19 @@ assert_base_install() {
   grep -Fq 'counter reject' /etc/nftables.d/sublet-egress.nft
   nft -c -f /etc/nftables.d/sublet-egress.nft
 
-  # Verify per-UID restart & stop-timeout drop-ins exist for builder and runtime
-  # under zz-sublet-restart.conf (and legacy sublet-restart.conf is cleaned up).
+  # Verify per-UID restart, stop-timeout, and cgroup delegation drop-ins exist for builder and
+  # runtime under zz-sublet-restart.conf / zz-sublet-delegate.conf (and neither legacy
+  # sublet-restart.conf nor the global user@.service.d/sublet-delegate.conf exists).
+  if [ -e /usr/lib/systemd/system/user@.service.d/sublet-delegate.conf ]; then
+    echo "FAIL: global /usr/lib/systemd/system/user@.service.d/sublet-delegate.conf must not be installed" >&2
+    exit 1
+  fi
   for u in sublet-builder sublet-runtime; do
     uid="$(id -u "$u")"
     test -f "/etc/systemd/system/user@${uid}.service.d/zz-sublet-restart.conf"
     grep -Fq 'TimeoutStopSec=120s' "/etc/systemd/system/user@${uid}.service.d/zz-sublet-restart.conf"
+    test -f "/etc/systemd/system/user@${uid}.service.d/zz-sublet-delegate.conf"
+    grep -Fq 'Delegate=cpu cpuset io memory pids' "/etc/systemd/system/user@${uid}.service.d/zz-sublet-delegate.conf"
     if [ -e "/etc/systemd/system/user@${uid}.service.d/sublet-restart.conf" ]; then
       echo "FAIL: legacy sublet-restart.conf should be removed for ${u}" >&2
       exit 1
@@ -322,6 +329,10 @@ case "$scenario" in
       uid="$(id -u "$u")"
       if [ -e "/etc/systemd/system/user@${uid}.service.d/zz-sublet-restart.conf" ]; then
         echo "FAIL: zz-sublet-restart.conf should be removed on purge for ${u}" >&2
+        exit 1
+      fi
+      if [ -e "/etc/systemd/system/user@${uid}.service.d/zz-sublet-delegate.conf" ]; then
+        echo "FAIL: zz-sublet-delegate.conf should be removed on purge for ${u}" >&2
         exit 1
       fi
     done

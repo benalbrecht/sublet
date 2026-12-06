@@ -261,7 +261,7 @@ test/
 - [x] `internal/telemetry` + telemetry handoff primitives — `LogDriver=k8s-file` (`max-size=10mb`) in `internal/quadlet`, Traefik slot service naming (`app-<app>-<slot>`), canonical deploy wide events (`/var/lib/sublet/telemetry/deploys.jsonl`), and `sublet history [--json]`
 - [x] Tier 1 Hegel property & stateful model tests (`hegel.dev/go/hegel` in `internal/validate`, `internal/state`, `internal/deploy`)
 - [x] Debian packaging (`packaging/nfpm.yaml` + companion `packaging/nfpm-traefik.yaml`, `make debs`, live end-to-end blue/green deploy verified on Debian 13 VM)
-- [x] `internal/doctor` — host preflight validator (`sublet doctor [--json]`: binaries, disjoint contiguous `subuid`/`subgid`, cgroup v2 delegation, linger, SGID dirs, zero-FUSE builder / `fuse-overlayfs` runtime storage, `nftables`, Traefik)
+- [x] `internal/doctor` — host preflight validator (`sublet doctor [--json]`: binaries, disjoint contiguous `subuid`/`subgid`, per-UID cgroup v2 delegation, linger, SGID dirs, zero-FUSE builder / `fuse-overlayfs` runtime storage, `nftables`, Traefik)
 - [x] `cmd/sublet` — CLI (`deploy [--host]`, `_build`, `_server`, `status`, `history`, `logs`, `rm [--purge-data]`, `secret`, `doctor`, `on_domains_changed` hook, `version`)
 - [x] Tier 2 (`-tags=podman`, `test/podman`) & Tier 3 (`-tags=isolation`, `test/isolation`) Linux integration suites passing via `make vm-test` on Debian 13 VM
 

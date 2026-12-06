@@ -552,6 +552,8 @@ func TestPostinstallRestartTimeoutAndAppArmorFusermount3(t *testing.T) {
 		`zz-sublet-restart.conf`,
 		`rm -f "${dropin_dir}/sublet-restart.conf"`,
 		"TimeoutStopSec=120s",
+		`zz-sublet-delegate.conf`,
+		"Delegate=cpu cpuset io memory pids",
 		`fusermount_local="/etc/apparmor.d/local/fusermount3"`,
 		`fusermount_tmp="${fusermount_local}.sublet.tmp"`,
 		`awk 'index($0, "# sublet-managed") == 0 { print }'`,
@@ -575,6 +577,7 @@ func TestPostinstallRestartTimeoutAndAppArmorFusermount3(t *testing.T) {
 	for _, want := range []string{
 		`zz-sublet-restart.conf`,
 		`sublet-restart.conf`,
+		`zz-sublet-delegate.conf`,
 		`fusermount_local="/etc/apparmor.d/local/fusermount3"`,
 		`fusermount_tmp="${fusermount_local}.sublet.tmp"`,
 		`awk 'index($0, "# sublet-managed") == 0 { print }'`,
@@ -589,5 +592,16 @@ func TestPostinstallRestartTimeoutAndAppArmorFusermount3(t *testing.T) {
 	}
 	if strings.Index(postrm, `chmod 0644 "$fusermount_tmp"`) > strings.Index(postrm, `mv "$fusermount_tmp" "$fusermount_local"`) {
 		t.Error("postrm.sh must chmod 0644 temp file before mv")
+	}
+
+	nfpmRaw, err := os.ReadFile(filepath.Join(root, "packaging", "nfpm.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nfpm := string(nfpmRaw)
+	for _, forbidden := range []string{"user-delegate.conf", "user@.service.d/sublet-delegate.conf"} {
+		if strings.Contains(nfpm, forbidden) {
+			t.Errorf("packaging/nfpm.yaml must not install global delegation drop-in %q", forbidden)
+		}
 	}
 }

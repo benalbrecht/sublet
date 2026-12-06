@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -78,6 +79,8 @@ type Doctor struct {
 	Stat                func(name string) (fs.FileInfo, error)
 	Lstat               func(name string) (fs.FileInfo, error)
 	ReadDir             func(name string) ([]os.DirEntry, error)
+	MkdirAll            func(path string, perm os.FileMode) error
+	WriteFile           func(name string, data []byte, perm os.FileMode) error
 	HomeDirOf           func(username string) string
 	FileOwner           func(fi fs.FileInfo) (uid, gid uint32, ok bool)
 	LookupGroupGID      func(name string) (uint32, error)
@@ -114,6 +117,17 @@ func (d *Doctor) initDefaults() {
 	}
 	if d.ReadDir == nil {
 		d.ReadDir = os.ReadDir
+	}
+	if d.MkdirAll == nil {
+		d.MkdirAll = os.MkdirAll
+	}
+	if d.WriteFile == nil {
+		d.WriteFile = func(name string, data []byte, perm os.FileMode) error {
+			if err := os.WriteFile(name, data, perm); err != nil {
+				return err
+			}
+			return os.Chmod(name, perm)
+		}
 	}
 	if d.HomeDirOf == nil {
 		d.HomeDirOf = func(username string) string {
@@ -340,43 +354,21 @@ func (d *Doctor) checkSubIDFile(path, name string) CheckResult {
 	}
 }
 
-func (d *Doctor) checkCgroupDelegation() CheckResult {
-	dirs := []string{
-		"/etc/systemd/system/user@.service.d",
-		"/usr/lib/systemd/system/user@.service.d",
-	}
-	for _, dir := range dirs {
-		entries, err := d.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".conf") {
-				continue
-			}
-			raw, err := d.ReadFile(filepath.Join(dir, ent.Name()))
-			if err != nil {
-				continue
-			}
-			if hasSystemdDelegation(string(raw)) {
-				return CheckResult{
-					Name:    "cgroup-delegation",
-					Status:  StatusOK,
-					Message: "cgroup v2 delegation configured in " + filepath.Join(dir, ent.Name()),
-				}
-			}
-		}
-	}
-	return CheckResult{
-		Name:    "cgroup-delegation",
-		Status:  StatusFail,
-		Message: "missing Delegate=cpu memory pids drop-in for user@.service",
-		Hint:    "install /usr/lib/systemd/system/user@.service.d/sublet-delegate.conf and run systemctl daemon-reload",
-	}
+var requiredDelegatedControllers = []string{"cpu", "cpuset", "io", "memory", "pids"}
+
+const perUIDDelegationDropIn = "[Service]\nDelegate=cpu cpuset io memory pids\n"
+
+type delegationState struct {
+	all  bool
+	have map[string]bool
 }
 
-func hasSystemdDelegation(raw string) bool {
+func (s *delegationState) apply(raw string) bool {
+	if s.have == nil {
+		s.have = make(map[string]bool, len(requiredDelegatedControllers))
+	}
 	inService := false
+	modified := false
 	for line := range strings.SplitSeq(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
@@ -389,27 +381,136 @@ func hasSystemdDelegation(raw string) bool {
 		if !inService {
 			continue
 		}
-		if val, ok := strings.CutPrefix(line, "Delegate="); ok {
-			fields := strings.Fields(val)
-			hasCPU, hasMem, hasPids := false, false, false
-			for _, f := range fields {
-				switch f {
-				case "yes", "true":
-					return true
-				case "cpu":
-					hasCPU = true
-				case "memory":
-					hasMem = true
-				case "pids":
-					hasPids = true
-				}
-			}
-			if hasCPU && hasMem && hasPids {
-				return true
+		key, val, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(key) != "Delegate" {
+			continue
+		}
+		modified = true
+		fields := strings.Fields(val)
+		if len(fields) == 0 {
+			s.all = false
+			clear(s.have)
+			continue
+		}
+		for _, f := range fields {
+			switch strings.ToLower(f) {
+			case "yes", "true", "1", "on":
+				s.all = true
+			case "no", "false", "0", "off":
+				s.all = false
+				clear(s.have)
+			default:
+				s.have[f] = true
 			}
 		}
 	}
-	return false
+	return modified
+}
+
+func (s *delegationState) satisfied() bool {
+	if s.all {
+		return true
+	}
+	for _, req := range requiredDelegatedControllers {
+		if !s.have[req] {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *Doctor) userDelegationDropIn(uid uint32) (string, bool) {
+	dir := fmt.Sprintf("/etc/systemd/system/user@%d.service.d", uid)
+	entries, err := d.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+	sorted := slices.Clone(entries)
+	slices.SortFunc(sorted, func(a, b os.DirEntry) int {
+		return cmp.Compare(a.Name(), b.Name())
+	})
+	var state delegationState
+	lastPath := ""
+	for _, ent := range sorted {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".conf") {
+			continue
+		}
+		path := filepath.Join(dir, ent.Name())
+		raw, err := d.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if state.apply(string(raw)) {
+			lastPath = path
+		}
+	}
+	if state.satisfied() {
+		return lastPath, true
+	}
+	return "", false
+}
+
+func (d *Doctor) checkCgroupDelegation() CheckResult {
+	var found []string
+	var missing []string
+	for _, u := range []string{d.BuilderUser, d.RuntimeUser} {
+		uid, err := d.LookupUID(u)
+		if err != nil {
+			missing = append(missing, fmt.Sprintf("%s (uid lookup failed: %v)", u, err))
+			continue
+		}
+		if path, ok := d.userDelegationDropIn(uid); ok {
+			found = append(found, path)
+		} else {
+			missing = append(missing, fmt.Sprintf("%s (/etc/systemd/system/user@%d.service.d/)", u, uid))
+		}
+	}
+	if len(missing) > 0 {
+		return CheckResult{
+			Name:    "cgroup-delegation",
+			Status:  StatusFail,
+			Message: "missing per-UID Delegate=cpu cpuset io memory pids drop-in for " + strings.Join(missing, ", "),
+			Hint:    "run `sudo sublet doctor --fix` or install /etc/systemd/system/user@<uid>.service.d/zz-sublet-delegate.conf and run systemctl daemon-reload",
+		}
+	}
+
+	var staleGlobal []string
+	for _, p := range []string{
+		"/usr/lib/systemd/system/user@.service.d/sublet-delegate.conf",
+		"/etc/systemd/system/user@.service.d/sublet-delegate.conf",
+	} {
+		if _, err := d.Stat(p); err == nil {
+			staleGlobal = append(staleGlobal, p)
+		}
+	}
+	if len(staleGlobal) > 0 {
+		return CheckResult{
+			Name:    "cgroup-delegation",
+			Status:  StatusWarn,
+			Message: fmt.Sprintf("per-UID cgroup v2 delegation configured (%s), but stale global drop-in still exists: %s", strings.Join(found, ", "), strings.Join(staleGlobal, ", ")),
+			Hint:    "remove " + strings.Join(staleGlobal, " ") + " and run systemctl daemon-reload",
+		}
+	}
+
+	return CheckResult{
+		Name:    "cgroup-delegation",
+		Status:  StatusOK,
+		Message: "per-UID cgroup v2 delegation configured in " + strings.Join(found, ", "),
+	}
+}
+
+func missingDelegatedControllers(raw string) []string {
+	have := make(map[string]bool, len(requiredDelegatedControllers))
+	for f := range strings.FieldsSeq(raw) {
+		have[f] = true
+	}
+	var missing []string
+	for _, req := range requiredDelegatedControllers {
+		if !have[req] {
+			missing = append(missing, req)
+		}
+	}
+	return missing
 }
 
 func (d *Doctor) checkLinger() CheckResult {

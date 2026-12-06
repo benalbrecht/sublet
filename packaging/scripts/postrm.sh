@@ -20,7 +20,8 @@ case "${1:-}" in
     for u in sublet-builder sublet-runtime; do
       if uid="$(id -u "$u" 2>/dev/null)"; then
         rm -f "/etc/systemd/system/user@${uid}.service.d/zz-sublet-restart.conf" \
-              "/etc/systemd/system/user@${uid}.service.d/sublet-restart.conf"
+              "/etc/systemd/system/user@${uid}.service.d/sublet-restart.conf" \
+              "/etc/systemd/system/user@${uid}.service.d/zz-sublet-delegate.conf"
         rmdir "/etc/systemd/system/user@${uid}.service.d" 2>/dev/null || true
       fi
     done

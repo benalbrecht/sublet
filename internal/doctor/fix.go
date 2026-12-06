@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -37,8 +38,9 @@ func (r FixReport) OK() bool {
 	return true
 }
 
-// Fix performs strictly safe, idempotent host repairs (directories, linger, user sessions,
-// sublet-nftables.service, egress.toml permissions/group membership, and prune timers).
+// Fix performs strictly safe, idempotent host repairs (directories, per-UID cgroup delegation,
+// linger, user sessions, sublet-nftables.service, egress.toml permissions/group membership,
+// and prune timers).
 // It intentionally never mutates /etc/subuid, storage.conf, traefik.yml, or foreign firewalls.
 func (d *Doctor) Fix(ctx context.Context, dryRun bool) (FixReport, error) {
 	d.initDefaults()
@@ -47,8 +49,13 @@ func (d *Doctor) Fix(ctx context.Context, dryRun bool) (FixReport, error) {
 	}
 
 	rep := FixReport{DryRun: dryRun}
+	rep.Actions = append(rep.Actions, d.fixTmpfiles(ctx, dryRun))
+	cgAction, cgNote := d.fixCgroupDelegation(ctx, dryRun)
+	rep.Actions = append(rep.Actions, cgAction)
+	if cgNote != "" {
+		rep.Notes = append(rep.Notes, cgNote)
+	}
 	rep.Actions = append(rep.Actions,
-		d.fixTmpfiles(ctx, dryRun),
 		d.fixLingerAndUserSessions(ctx, dryRun),
 		d.fixNFTablesService(ctx, dryRun),
 	)
@@ -78,6 +85,51 @@ func (d *Doctor) fixTmpfiles(ctx context.Context, dryRun bool) FixAction {
 		return FixAction{Name: "tmpfiles", Status: "error", Detail: err.Error()}
 	}
 	return FixAction{Name: "tmpfiles", Status: "applied", Detail: "reconciled /var/lib/sublet layout and SGID permissions"}
+}
+
+func (d *Doctor) fixCgroupDelegation(ctx context.Context, dryRun bool) (FixAction, string) {
+	type target struct {
+		uid  uint32
+		dir  string
+		path string
+	}
+	var missing []target
+	for _, u := range []string{d.BuilderUser, d.RuntimeUser} {
+		uid, err := d.LookupUID(u)
+		if err != nil {
+			return FixAction{Name: "cgroup-delegation", Status: "error", Detail: fmt.Sprintf("lookup %s uid: %v", u, err)}, ""
+		}
+		if _, ok := d.userDelegationDropIn(uid); ok {
+			continue
+		}
+		dir := fmt.Sprintf("/etc/systemd/system/user@%d.service.d", uid)
+		missing = append(missing, target{uid: uid, dir: dir, path: filepath.Join(dir, "zz-sublet-delegate.conf")})
+	}
+	if len(missing) == 0 {
+		return FixAction{Name: "cgroup-delegation", Status: "skipped", Detail: "per-UID cgroup v2 delegation drop-ins already configured"}, ""
+	}
+	paths := make([]string, len(missing))
+	units := make([]string, len(missing))
+	for i, m := range missing {
+		paths[i] = m.path
+		units[i] = fmt.Sprintf("user@%d.service", m.uid)
+	}
+	if dryRun {
+		return FixAction{Name: "cgroup-delegation", Status: "planned", Detail: "write " + strings.Join(paths, ", ") + " and run systemctl daemon-reload"}, ""
+	}
+	for _, m := range missing {
+		if err := d.MkdirAll(m.dir, 0o755); err != nil {
+			return FixAction{Name: "cgroup-delegation", Status: "error", Detail: fmt.Sprintf("mkdir %s: %v", m.dir, err)}, ""
+		}
+		if err := d.WriteFile(m.path, []byte(perUIDDelegationDropIn), 0o644); err != nil {
+			return FixAction{Name: "cgroup-delegation", Status: "error", Detail: fmt.Sprintf("write %s: %v", m.path, err)}, ""
+		}
+	}
+	if err := d.fixRun(ctx, backend.Cmd{Name: "systemctl", Args: []string{"daemon-reload"}}); err != nil {
+		return FixAction{Name: "cgroup-delegation", Status: "error", Detail: "systemctl daemon-reload: " + err.Error()}, ""
+	}
+	note := "if " + strings.Join(units, " / ") + " was already running, restart it (`sudo systemctl restart " + strings.Join(units, " ") + "`) or reboot so live cgroup v2 delegation takes effect"
+	return FixAction{Name: "cgroup-delegation", Status: "applied", Detail: "wrote " + strings.Join(paths, ", ") + " and reloaded systemd"}, note
 }
 
 func (d *Doctor) fixLingerAndUserSessions(ctx context.Context, dryRun bool) FixAction {

@@ -211,7 +211,7 @@ func TestDoctorLiveProbesRootAndUnprivileged(t *testing.T) {
 	if !rep.OK() {
 		t.Fatalf("expected all live probes to pass as root, got: %+v", rep.Checks)
 	}
-	for _, name := range []string{"probe-linger", "probe-podman", "probe-quadlet", "probe-traefik-api", "probe-egress-block"} {
+	for _, name := range []string{"probe-linger", "probe-cgroup-delegation", "probe-podman", "probe-quadlet", "probe-traefik-api", "probe-egress-block"} {
 		if c, ok := checkByName(rep, name); !ok || c.Status != StatusOK {
 			t.Errorf("probe %q = %+v, want ok", name, c)
 		}
@@ -274,7 +274,7 @@ func TestDoctorLiveProbesRootAndUnprivileged(t *testing.T) {
 	if !repBld.OK() {
 		t.Fatalf("scope=builder failed: %+v", repBld.Checks)
 	}
-	for _, want := range []string{"storage-builder", "probe-linger-builder", "probe-podman-builder"} {
+	for _, want := range []string{"storage-builder", "probe-linger-builder", "probe-cgroup-delegation-builder", "probe-podman-builder"} {
 		if c, ok := checkByName(repBld, want); !ok || c.Status != StatusOK {
 			t.Errorf("scope=builder %q = %+v, want ok", want, c)
 		}
