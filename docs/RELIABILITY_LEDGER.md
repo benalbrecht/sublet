@@ -16,8 +16,10 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| [`REL-022`](#rel-022--idempotent-sublet-start-restarts-displaced-web-only-app-causing-http-502) | `verifying` | `deploy` | Idempotent `sublet start` restarts displaced web-only app, causing HTTP 502 | `dafe39a` | `28a767e` |
+| [`REL-021`](#rel-021--blue-green-candidate-_rejoin-net-splits-old-release-addon-from-serving-web-slot-and-pre-cutover-dependency-gap) | `verifying` | `cmd/deploy` | Blue-green candidate `_rejoin-net` splits old-release addon from serving web slot & pre-cutover dependency verification gap | `dafe39a` | `28a767e` |
 | [`REL-020`](#rel-020--addon-connectivity-during-recovery) | `verifying` | `test/soak` | One-shot addon check during recovery | `c141474` | `534e50f` (rolled on `dafe39a`) |
-| [`REL-019`](#rel-019--ubuntu-2604-user-5s-stop-timeout-sigkills-podman-mid-teardown--convergeoneunit-lacks-restart-fallback) | `verifying` | `packaging/deploy` | Ubuntu 26.04 `user@` 5s stop timeout `SIGKILL`s Podman mid-teardown & `convergeOneUnit` lacks `restart` fallback (+ AppArmor `fusermount3` audit denials) | `c141474` | `dd2952d` (rolled on `dafe39a`) |
+| [`REL-019`](#rel-019--ubuntu-2604-user-5s-stop-timeout-sigkills-podman-mid-teardown--convergeoneunit-lacks-restart-fallback) | `verified` | `packaging/deploy` | Ubuntu 26.04 `user@` 5s stop timeout `SIGKILL`s Podman mid-teardown & `convergeOneUnit` lacks `restart` fallback (+ AppArmor `fusermount3` audit denials) | `c141474` | `dd2952d` (verified on `dafe39a`) |
 | [`REL-018`](#rel-018--sublet-stats-apistats-24h-query-exceeds-2s-and-244-mb-rss-at-3m-rows) | `verified` | `stats` | `sublet-stats` `/api/stats` 24h query exceeds 2s & 244 MB RSS at ~3M rows | `c141474` | `a438084`, `dafe39a` |
 | [`REL-017`](#rel-017--_heal-dns-toctou-during-concurrent-bridge-container-startup-wipes-aardvark-dns-files) | `verified` | `backend` | `_heal-dns` TOCTOU during concurrent bridge container startup wipes `aardvark-dns` files | `1e78a46` | `334434f` |
 | [`REL-016`](#rel-016--builder-prune-silently-fails-to-parse-podman-5-rfc3339-external-container-json) | `verified` | `prune` | Builder prune silently fails to parse Podman 5 RFC3339 external container JSON | `1cbc536` | `1e78a46` |
@@ -47,12 +49,13 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 | :--- | :--- | :--- |
 | `nemesis_stats_recover` | `REL-018` | `sublet-stats.service /api/stats` (default 24h window) exceeding 2s per-request HTTP timeout after ~3M accumulated `http_requests` rows in `stats.duckdb`. |
 | `nemesis_usermgr_converge`, `scale_boot_converge` | `REL-019` | `sublet-boot-converge.service` failing after `user@<uid>.service` restart when Ubuntu 26.04's 5s `TimeoutStopSec` `SIGKILL`s Podman mid-teardown and `convergeOneUnit` fails on the joined first boot `start` job (`netavark: setns EINVAL` or sidecar start race) instead of falling through to `restart`. |
-| `addon_dns_err` | `REL-007`, `REL-020` | Private-network DNS split-brain or addon connectivity not yet restored after restart. |
+| `addon_dns_err` | `REL-007`, `REL-020`, `REL-021` | Private-network DNS split-brain (`REL-007`), transient post-restart recovery (`REL-020`), or blue-green candidate `_rejoin-net` moving an old-release addon without rollback heal (`REL-021`). |
 | `scale_addon_dns` | `REL-017` | Private-network DNS (`lookup cache on 10.89.1.1:53: server misbehaving`) after `user@<uid>.service` restart at scale when concurrent `_heal-dns` wipes newly written `aardvark-dns` files. |
 | `scale_doctor` | `REL-007` | `sublet doctor --probe` failing `runtime-dns` after `user@<uid>.service` restart at scale. |
 | `worker_unit_inactive` | `REL-007`, `REL-009` | Worker caught in `deactivating` / `activating (start-pre)` after `_rejoin-net` cascade or stale reconcile. |
 | `fault_crash_diagnose_err` | `REL-007` | Post-`GET /crash` `sublet diagnose` failing because web/addon entered `failed` during `_rejoin-net`. |
-| `http_5xx`, `http_slow_status`, `http_probe_err` | `REL-001`, `REL-007`, `REL-013` | Early runs: unconfirmed Traefik swaps (`REL-001`). `0c98219`: `REL-007` cascade. `8106bae`: `_rejoin-net` restarting live sibling web slot during blue-green deploy (`REL-013`). |
+| `http_5xx`, `http_slow_status`, `http_probe_err` | `REL-001`, `REL-007`, `REL-013`, `REL-022` | Early runs: unconfirmed Traefik swaps (`REL-001`). `0c98219`: `REL-007` cascade. `8106bae`: `_rejoin-net` restarting live sibling web slot during blue-green deploy (`REL-013`). `dafe39a`: idempotent `sublet start` restarting a displaced live web-only app (`REL-022`). |
+| `fault_exit_boot_slow` | *(investigating)* | `20261205-231655-sublet-soak-2-chaos` (`debian-13`, `dafe39a`, seed `1796512614524673202`, batch 82): `EXIT_ON_BOOT=1` deploy took `22.895s` (`healthcheck_ms=14798`) vs `5.641s` median / `6.583s` 2nd slowest across 27 probes; `13.32s` gap between crash #1 and crash #2 preceded `async_daemon_reload` (`340ms`). Threshold kept at `18s`; bundle now captures `candidate-unit-journal.txt` for the attempted slot. |
 | `availability_window_violation` | `REL-001`, `REL-007`, `REL-013` | Offline wide-event prober check flagging unexcused `502` or timeout outside disruptive nemesis windows. |
 | `scale_route_body`, `deploy_body_settle`, `missing_route`, `http_status_mismatch` | `REL-001` | Route propagation / stale backend / `purging` status race before `publishRoute` confirmation & fencing. |
 | `scale_o11y_emit`, `isolation_o11y_sopeercred` | `REL-012` | OTLP UDS `503` or unauthorized UID slice not denied due to subuid base mismatch. |
@@ -76,6 +79,32 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ## 3. Detailed Incidents
 
 ### Rootless Podman Networking, NetNS & `aardvark-dns`
+
+#### `REL-022` — Idempotent `sublet start` restarts displaced web-only app, causing HTTP 502
+- **Status:** `verifying` (fixed in `28a767e`; awaiting fleet roll) · **Subsystem:** `deploy`
+- **Observed Symptoms:** `http_5xx` (10 shrunken bundles / 115 `http_5xx` in 1 `hegel` run).
+  - `unexpected HTTP 502 on live blue-green app soak-h-v2`
+  - `systemd-units.txt` at failure: `app_soak-h-v2_web-blue.service loaded activating start start`
+- **Representative Evidence:**
+  - `20261206-013355-sublet-soak-6-hegel` (`sublet-soak-6`, `debian-13`, `dafe39a`, seed `1796520834575905384`, batch `18`, `02:52:12Z`–`02:55:05Z`) — `soak-h-v2` was running a web-only (`addon=false`, `cron=true`) blue-green deployment on `web-blue`. After `podman kill` on `soak-h-v2` (revived by systemd) and a failed `soak-h` deploy, `sublet start soak-h-v2` ran on the already-running app and triggered HTTP 502 ~400 ms later.
+- **Root Cause:** `Engine.Start` (`internal/deploy/lifecycle.go`) permits idempotent `running -> running` transitions, then calls `ensureAppNetwork` and sets `startOrRestart(webSvc) = "restart"` whenever `displaced[webSvc]` is true — even when the app is already serving and has no addon, egress, or o11y peers to rejoin.
+- **Fix:** In `Engine.Start`, when `meta.Status` is already `running` or `maintenance` and the app has no declared/staged addon, egress, or o11y peers, use non-disruptive `"start"` for `webSvc` instead of `"restart"`. Multi-unit apps keep the conservative restart behavior because `DisplacedAppUnits` compares container start times against the live namespace's creation time and cannot prove two displaced units share the same old namespace.
+- **Regression Guard:** `TestStartIdempotentWebOnlyVsMultiUnitDisplaced` (covers displaced web-only app, displaced multi-unit app, and stopped addon + displaced web topology change).
+
+#### `REL-021` — Blue-green candidate `_rejoin-net` splits old-release addon from serving web slot & pre-cutover dependency verification gap
+- **Status:** `verifying` (fixed in `28a767e`; awaiting fleet roll) · **Subsystem:** `cmd/deploy`
+- **Observed Symptoms:** `addon_dns_err` (8 shrunken bundles in 1 `hegel` run).
+  - `addon check for soak-h-v2: GET http://127.0.0.1:18517/addon: context deadline exceeded; last probe: Get "http://127.0.0.1:18517/addon": context deadline exceeded; want 200 ADDON_OK`
+- **Representative Evidence:**
+  - `20261206-032721-sublet-soak-3-hegel` (`sublet-soak-3`, `ubuntu-26.04`, `dafe39a`, seed `1796527640446792926`, batch `11`, `04:19:57Z`–`04:29:11Z`) — `soak-h-v2` deployed `h3` (`blue-green`, `addon=true`), `podman kill` on sibling `soak-h` split `rootless-netns`, and `soak-h-v2` then attempted `h4` (`blue-green`, `addon=false`, `fault=healthcheck`) and rolled back to `h3`. In `podman-ps.txt`, `web-green` was `Up 21 seconds` (old netns) while `addon-cache` was `Up 10 seconds` (restarted during `h4` into the new netns).
+- **Root Cause:** Three interacting gaps around `REL-013` blue-green staging and rollback:
+  1. `shouldSkipRejoinUnit` (`cmd/sublet/cmd_internal.go`) only skipped `web-*` during `bothWebSlotsStaged`, so candidate `web-blue`'s `ExecStartPost` `_rejoin-net` restarted displaced old-release-only `addon-cache` into the new `rootless-netns` while leaving serving `web-green` in the old `rootless-netns`.
+  2. Because `h4` dropped `addon-cache`, `stageAndVerifyCandidate` never set `p.restartedDisplacedInfra`, so `restoreUnitSnapshot` did not heal `web-green` on rollback; in addition, `verifyBlueGreenCandidate` predicted `previous slot restarted...` before rollback ran and `restoreUnitSnapshot` set `rejoinedDisplacedWeb = true` before verifying the restart succeeded.
+  3. If a `rootless-netns` split occurred *after* `startStageInfraUnits` for a retained addon whose `/healthz` did not exercise `/addon`, `verifyBlueGreenCandidate` had no pre-cutover check and could switch Traefik traffic to a candidate unable to reach its addon.
+- **Fix:**
+  - `cmd/sublet/cmd_internal.go`: in `shouldSkipRejoinUnit`, skip all displaced siblings when invoked by a `web-*` unit while both web slots are staged (`blueGreenStaging`).
+  - `internal/deploy/deploy.go` & `internal/deploy/diagnostics.go`: verify declared candidate infra dependencies via `DisplacedAppUnits` before Traefik cutover (aborting before switching traffic when a prior slot is serving); on rollback, inspect surviving units *after* restoring infra (`shouldRejoinDisplacedOldWeb`), set `rejoinedDisplacedWeb = true` only after `resetAndStart("restart", oldWebSvc)` succeeds, and format the healthcheck rollback note from the actual post-rollback outcome.
+- **Regression Guards:** `TestInternalRejoinNetSkipsWebDuringBlueGreenStaging` (candidate `web-*` case), `TestBlueGreenRetainedAddonSplitFailsBeforeCutover`, `TestBlueGreenRollbackInspectsSurvivingUnitsAndReportsOnlyOnSuccessfulRestart`.
 
 #### `REL-020` — Addon connectivity during recovery
 - **Status:** `verifying` (checker updated in `534e50f`; rolled on `dafe39a`; 24.20h / 12 runs 100% green across all 6 hosts with 7,332 addon checks — 2,260 `hegel` — clean; awaiting overnight multi-slice soak) · **Subsystem:** `test/soak`
@@ -195,7 +224,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ### Deploy Lifecycle, Purge, State Locking & Reconciliation
 
 #### `REL-019` — Ubuntu 26.04 `user@` 5s stop timeout `SIGKILL`s Podman mid-teardown & `convergeOneUnit` lacks `restart` fallback
-- **Status:** `verifying` (fixed in `dd2952d`; rolled on `dafe39a`; 24.20h / 12 runs 100% green across all 6 hosts with `529/529` `user@` restarts clean — including `261/261` on Ubuntu 26.04 across `scale`/`chaos`; awaiting overnight multi-slice soak) · **Subsystem:** `packaging/deploy`
+- **Status:** `verified` (fixed in `dd2952d`; rolled on `dafe39a`; all 16 Ubuntu 26.04 `chaos` (9/9, 16.09h) and `scale` (7/7, 14.09h) runs — 30.18h total — passed with zero recurrences) · **Subsystem:** `packaging/deploy`
 - **Symptoms:** `nemesis_usermgr_converge` (1x / 1 `chaos` run on Ubuntu 26.04), `scale_boot_converge` (1x / 1 `scale` run on Ubuntu 26.04); plus `14,666` silent AppArmor `fusermount3` `umount` denials/24h on Ubuntu 26.04.
   - `boot converge failed after user@1002.service restart: sublet-boot-converge.service failed (ActiveState=failed SubState=failed Result=exit-code ... sublet: app "soak-a": addon "cache": start app_soak-a_addon-cache.service: systemctl [--user start app_soak-a_addon-cache.service] failed: exit status 1)`
   - `app_soak-a_addon-cache` journal: `Error: cleaning up container 6d73373e...: removing container 6d73373e... network: netavark: setns: IO error: Invalid argument (os error 22)`
