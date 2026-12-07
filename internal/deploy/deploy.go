@@ -81,6 +81,7 @@ type Result struct {
 	DomainDurabilityUncertain bool              `json:"DomainDurabilityUncertain,omitzero"`
 	ClaimID                   string            `json:"ClaimID,omitempty"`
 	AuthoritativeDomains      []string          `json:"AuthoritativeDomains,omitempty"`
+	Error                     string            `json:"error,omitempty"`
 }
 
 // Engine reconciles Quadlets, Traefik routes, secrets, and systemd lifecycle for deploys.

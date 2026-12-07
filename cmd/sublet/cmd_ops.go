@@ -19,63 +19,141 @@ import (
 	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/mcp"
-	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/sshclient"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
+type jsonErrorEnvelope struct {
+	Error string `json:"error"`
+}
+
+func writeJSONError(c *cli, err error) error {
+	if err == nil {
+		return nil
+	}
+	if out, mErr := json.Marshal(jsonErrorEnvelope{Error: err.Error()}); mErr == nil {
+		fmt.Fprintln(c.stdout, string(out))
+	}
+	return err
+}
+
+func writeJSONValue(c *cli, v any) error {
+	out, err := json.Marshal(v)
+	if err != nil {
+		return writeJSONError(c, err)
+	}
+	fmt.Fprintln(c.stdout, string(out))
+	return nil
+}
+
 type statusCmd struct {
-	App string `name:"app" short:"a" help:"Filter status output to a single app."`
-	Dir string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	App  string `name:"app" short:"a" help:"Show detailed status for a single app."`
+	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	JSON bool   `name:"json" help:"Emit machine-readable status as JSON."`
 }
 
 func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
-	store, err := c.openStore(cmd.Dir)
-	if err != nil {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
 		return err
 	}
-	defer store.Close()
+
+	if cmd.App != "" {
+		if err := validate.AppName(cmd.App); err != nil {
+			return fail(err)
+		}
+	}
+
+	eng, cleanup, err := c.openStatusEngine(cmd.Dir)
+	if err != nil {
+		return fail(err)
+	}
+	defer cleanup()
 
 	var apps []*state.Meta
 	if cmd.App != "" {
-		if err := validate.AppName(cmd.App); err != nil {
-			return err
-		}
-		meta, err := store.LoadMeta(cmd.App)
+		meta, err := eng.Store.LoadMeta(cmd.App)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("app %q not found", cmd.App)
+				return fail(fmt.Errorf("app %q not found", cmd.App))
 			}
-			return err
+			return fail(err)
 		}
 		apps = []*state.Meta{meta}
 	} else {
-		apps, err = store.ListApps()
+		apps, err = eng.Store.ListApps()
 		if err != nil {
-			return err
-		}
-		if len(apps) == 0 {
-			fmt.Fprintln(c.stdout, "No apps deployed.")
-			return nil
+			return fail(err)
 		}
 	}
 
-	var live map[string]deploy.LiveStatus
+	statuses := eng.CollectAppStatuses(ctx, apps)
+	if cmd.JSON {
+		if cmd.App != "" {
+			return writeJSONValue(c, statuses[0])
+		}
+		return writeJSONValue(c, statuses)
+	}
+
+	if cmd.App != "" {
+		printAppStatusDetail(c.stdout, statuses[0])
+		return nil
+	}
+	if len(statuses) == 0 {
+		fmt.Fprintln(c.stdout, "No apps deployed.")
+		return nil
+	}
+	printStatusTable(c, statuses)
+	return nil
+}
+
+func (c *cli) openStatusEngine(baseDir string) (*deploy.Engine, func(), error) {
+	if eng, cleanup, err := c.openEngine(baseDir); err == nil {
+		return eng, cleanup, nil
+	}
+	store, err := c.openStore(baseDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	eng := &deploy.Engine{
+		Store:            store,
+		Runner:           c.runner,
+		EgressConfigPath: c.egressConfigPath,
+	}
 	if b, bErr := c.backendFactory(); bErr == nil {
-		live = deploy.QueryLiveStatus(ctx, b.Systemd(), c.runner, apps)
+		eng.Backend = b
 	}
+	return eng, func() { _ = store.Close() }, nil
+}
 
-	egressByApp, hasAnyEgress := loadStatusEgressMap(c, cmd.Dir, apps)
-	pendingByApp, hasAnyPending := loadStatusPendingSecrets(store, apps)
-	hasAnyRoles := statusHasAnyRoles(live, apps)
+type statusColumns struct {
+	showRoles   bool
+	showEgress  bool
+	showSecrets bool
+}
 
-	printStatusRow(c, statusColumns{
-		showRoles:   hasAnyRoles,
-		showEgress:  hasAnyEgress,
-		showSecrets: hasAnyPending,
-	}, statusRow{
+type statusRow struct {
+	app, id, desired, live, roles, slot, port, egress, secrets, image string
+}
+
+func printStatusTable(c *cli, statuses []deploy.AppStatus) {
+	var cols statusColumns
+	for _, st := range statuses {
+		if len(st.Roles) > 0 {
+			cols.showRoles = true
+		}
+		if len(st.EgressServices) > 0 || st.EgressStale {
+			cols.showEgress = true
+		}
+		if st.PendingSecretsUnknown || st.PendingSecrets > 0 {
+			cols.showSecrets = true
+		}
+	}
+	printStatusRow(c, cols, statusRow{
 		app:     "APP",
 		id:      "ID",
 		desired: "DESIRED",
@@ -87,49 +165,128 @@ func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
 		secrets: "SECRETS",
 		image:   "IMAGE",
 	})
-	for _, a := range apps {
-		liveStr := formatLiveStatus(live, a.App)
-		rolesStr := formatRoleStatus(live, a.App)
+	for _, st := range statuses {
 		secretsStr := "-"
-		switch s := pendingByApp[a.App]; {
-		case s.unknown:
+		switch {
+		case st.PendingSecretsUnknown:
 			secretsStr = "unknown"
-		case s.count > 0:
-			secretsStr = fmt.Sprintf("%d pending", s.count)
+		case st.PendingSecrets > 0:
+			secretsStr = fmt.Sprintf("%d pending", st.PendingSecrets)
 		}
-		printStatusRow(c, statusColumns{
-			showRoles:   hasAnyRoles,
-			showEgress:  hasAnyEgress,
-			showSecrets: hasAnyPending,
-		}, statusRow{
-			app:     a.App,
-			id:      fmt.Sprintf("%d", a.ID),
-			desired: string(a.Status),
-			live:    liveStr,
-			roles:   rolesStr,
-			slot:    string(a.ActiveSlot),
-			port:    fmt.Sprintf("%d", a.ActivePort()),
-			egress:  cmp.Or(egressByApp[a.App], "-"),
+		printStatusRow(c, cols, statusRow{
+			app:     st.App,
+			id:      fmt.Sprintf("%d", st.ID),
+			desired: string(st.Status),
+			live:    formatAppLiveStatus(st),
+			roles:   formatAppRoleStatus(st),
+			slot:    string(st.ActiveSlot),
+			port:    fmt.Sprintf("%d", st.ActivePort),
+			egress:  formatAppEgressColumn(st),
 			secrets: secretsStr,
-			image:   cmp.Or(a.ActiveImage, "-"),
+			image:   cmp.Or(st.ActiveImage, "-"),
 		})
 	}
-	return nil
 }
 
-type statusSecretSummary struct {
-	count   int
-	unknown bool
+func printAppStatusDetail(w io.Writer, st deploy.AppStatus) {
+	fmt.Fprintf(w, "App:         %s (id %d)\n", st.App, st.ID)
+	live := cmp.Or(st.LiveDisplay, st.LiveState, "unknown")
+	if st.Drifted {
+		fmt.Fprintf(w, "Status:      %s (live: %s, drifted)\n", st.Status, live)
+	} else {
+		fmt.Fprintf(w, "Status:      %s (live: %s)\n", st.Status, live)
+	}
+	if st.Maintenance {
+		fmt.Fprintf(w, "Maintenance: on (503)\n")
+	} else {
+		fmt.Fprintf(w, "Maintenance: off\n")
+	}
+	fmt.Fprintf(w, "Release:     %s\n", cmp.Or(st.ActiveReleaseID, "-"))
+	if st.ActiveSlot != "" {
+		fmt.Fprintf(w, "Slot:        %s (port %d)\n", st.ActiveSlot, st.ActivePort)
+	} else {
+		fmt.Fprintf(w, "Slot:        -\n")
+	}
+	fmt.Fprintf(w, "Image:       %s\n", cmp.Or(st.ActiveImage, "-"))
+	fmt.Fprintf(w, "Domains:     %s\n", cmp.Or(strings.Join(st.Domains, ", "), "-"))
+	if len(st.Roles) > 0 {
+		fmt.Fprintf(w, "Roles:       %s\n", formatAppRoleStatus(st))
+	}
+	if len(st.Workers) > 0 {
+		fmt.Fprintf(w, "Workers:     %s\n", strings.Join(st.Workers, ", "))
+	}
+	if len(st.Cron) > 0 {
+		fmt.Fprintf(w, "Cron:        %s\n", strings.Join(st.Cron, ", "))
+	}
+	if len(st.Addons) > 0 {
+		fmt.Fprintf(w, "Addons:      %s\n", strings.Join(st.Addons, ", "))
+	}
+	if len(st.Volumes) > 0 {
+		fmt.Fprintf(w, "Volumes:     %s\n", strings.Join(st.Volumes, ", "))
+	}
+	fmt.Fprintf(w, "Secrets:     %s\n", formatAppSecretsDetail(st))
+	fmt.Fprintf(w, "Egress:      %s\n", formatAppEgressDetail(st))
+	fmt.Fprintf(w, "Last deploy: %s\n", formatAppLastDeploy(st.LastDeploy))
 }
 
-type statusColumns struct {
-	showRoles   bool
-	showEgress  bool
-	showSecrets bool
+func formatAppSecretsDetail(st deploy.AppStatus) string {
+	base := fmt.Sprintf("%d configured", len(st.SecretKeys))
+	if len(st.SecretKeys) > 0 {
+		base += " (" + strings.Join(st.SecretKeys, ", ") + ")"
+	}
+	switch {
+	case st.PendingSecretsUnknown:
+		return base + " [pending unknown]"
+	case st.PendingSecrets > 0:
+		return fmt.Sprintf("%s [%d pending]", base, st.PendingSecrets)
+	default:
+		return base
+	}
 }
 
-type statusRow struct {
-	app, id, desired, live, roles, slot, port, egress, secrets, image string
+func formatAppEgressDetail(st deploy.AppStatus) string {
+	switch {
+	case len(st.EgressServices) > 0 && st.EgressStale:
+		return strings.Join(st.EgressServices, ", ") + " (stale)"
+	case len(st.EgressServices) > 0:
+		return strings.Join(st.EgressServices, ", ") + " (applied)"
+	case st.EgressStale:
+		return "stale"
+	default:
+		return "none"
+	}
+}
+
+func formatAppLastDeploy(ev *telemetry.DeployEvent) string {
+	if ev == nil {
+		return "none"
+	}
+	parts := []string{}
+	if ev.Strategy != "" {
+		parts = append(parts, ev.Strategy)
+	}
+	parts = append(parts, fmt.Sprintf("%dms", ev.DurationMS))
+	if !ev.Timestamp.IsZero() {
+		parts = append(parts, ev.Timestamp.UTC().Format(time.RFC3339))
+	}
+	line := fmt.Sprintf("%s %s (%s)", cmp.Or(ev.Event, telemetry.EventDeploy), cmp.Or(ev.Result, "ok"), strings.Join(parts, ", "))
+	if ev.Error != "" {
+		line += " — " + ev.Error
+	}
+	return line
+}
+
+func formatAppEgressColumn(st deploy.AppStatus) string {
+	switch {
+	case len(st.EgressServices) > 0 && st.EgressStale:
+		return strings.Join(st.EgressServices, ",") + " (stale)"
+	case len(st.EgressServices) > 0:
+		return strings.Join(st.EgressServices, ",")
+	case st.EgressStale:
+		return "egress: stale"
+	default:
+		return "-"
+	}
 }
 
 func printStatusRow(c *cli, cols statusColumns, row statusRow) {
@@ -149,103 +306,20 @@ func printStatusRow(c *cli, cols statusColumns, row statusRow) {
 	_, _ = c.stdout.Write([]byte(b.String()))
 }
 
-func statusHasAnyRoles(live map[string]deploy.LiveStatus, apps []*state.Meta) bool {
-	for _, a := range apps {
-		if ls, ok := live[a.App]; ok && len(ls.Roles) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func loadStatusPendingSecrets(store *state.Store, apps []*state.Meta) (map[string]statusSecretSummary, bool) {
-	pending := make(map[string]statusSecretSummary, len(apps))
-	hasAny := false
-	for _, a := range apps {
-		var deployed map[string]string
-		if a.ActiveReleaseID != "" {
-			snap, _, err := store.LoadRelease(a.App, a.ActiveReleaseID)
-			if err != nil {
-				pending[a.App] = statusSecretSummary{unknown: true}
-				hasAny = true
-				continue
-			}
-			deployed = snap.DeployedSecrets
-		}
-		if n := len(secrets.DiffKeys(a.ActiveSecrets, deployed)); n > 0 {
-			pending[a.App] = statusSecretSummary{count: n}
-			hasAny = true
-		}
-	}
-	return pending, hasAny
-}
-
-func loadStatusEgressMap(c *cli, baseDir string, apps []*state.Meta) (map[string]string, bool) {
-	cfgPath := cmp.Or(c.egressConfigPath, egress.DefaultConfigPath)
-	var egCfg *egress.Config
-	if cfgPath != "" {
-		cfg, err := egress.LoadConfig(cfgPath)
-		if err == nil {
-			egCfg = cfg
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, false
-		}
-	}
-	eng, cleanup, engErr := c.openEngine(baseDir)
-	if engErr == nil {
-		defer cleanup()
-	}
-
-	egressByApp := make(map[string]string, len(apps))
-	for _, a := range apps {
-		var names []string
-		if egCfg != nil {
-			if spec := egCfg.SpecForApp(a.App); spec != nil {
-				for _, svc := range spec.Services {
-					names = append(names, svc.Name)
-				}
-			}
-		}
-		stale := false
-		if engErr == nil {
-			if st, cErr := eng.CheckAppEgressStatus(a.App, egCfg); cErr == nil && st.EgressStale {
-				stale = true
-			}
-		}
-		switch {
-		case len(names) > 0 && stale:
-			egressByApp[a.App] = strings.Join(names, ",") + " (stale)"
-		case len(names) > 0:
-			egressByApp[a.App] = strings.Join(names, ",")
-		case stale:
-			egressByApp[a.App] = "egress: stale"
-		}
-	}
-	return egressByApp, len(egressByApp) > 0
-}
-
-func formatLiveStatus(live map[string]deploy.LiveStatus, app string) string {
-	ls, ok := live[app]
-	if !ok {
-		return "unknown"
-	}
-	base := cmp.Or(ls.WebDisplay, ls.Display)
-	if base == "" {
-		return "unknown"
-	}
-	if ls.WebDrifted || (len(ls.Roles) == 0 && ls.Drifted) {
+func formatAppLiveStatus(st deploy.AppStatus) string {
+	base := cmp.Or(st.LiveWebDisplay, st.LiveDisplay, st.LiveState, "unknown")
+	if st.LiveWebDrifted || (len(st.Roles) == 0 && st.Drifted) {
 		return base + " !"
 	}
 	return base
 }
 
-func formatRoleStatus(live map[string]deploy.LiveStatus, app string) string {
-	ls, ok := live[app]
-	if !ok || len(ls.Roles) == 0 {
+func formatAppRoleStatus(st deploy.AppStatus) string {
+	if len(st.Roles) == 0 {
 		return "-"
 	}
-	parts := make([]string, 0, len(ls.Roles))
-	for _, r := range ls.Roles {
+	parts := make([]string, 0, len(st.Roles))
+	for _, r := range st.Roles {
 		if r.Drifted {
 			parts = append(parts, fmt.Sprintf("%s=%s !", r.Role, cmp.Or(r.Active, "unknown")))
 		} else {
@@ -299,6 +373,12 @@ type maintenanceCmd struct {
 }
 
 func (cmd *maintenanceCmd) Execute(ctx context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
 	var (
 		on bool
 		op string
@@ -311,17 +391,17 @@ func (cmd *maintenanceCmd) Execute(ctx context.Context, c *cli) error {
 		on = false
 		op = "maintenance_off"
 	default:
-		return fmt.Errorf("invalid maintenance state %q: expected on or off", cmd.State)
+		return fail(fmt.Errorf("invalid maintenance state %q: expected on or off", cmd.State))
 	}
 
 	app, err := c.resolveApp(cmd.App)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer cleanup()
 
@@ -347,13 +427,19 @@ type stopCmd struct {
 }
 
 func (cmd *stopCmd) Execute(ctx context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
 	app, err := c.resolveApp(cmd.App)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer cleanup()
 
@@ -375,13 +461,19 @@ type startCmd struct {
 }
 
 func (cmd *startCmd) Execute(ctx context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
 	app, err := c.resolveApp(cmd.App)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer cleanup()
 
@@ -405,15 +497,21 @@ type rmCmd struct {
 }
 
 func (cmd *rmCmd) Execute(ctx context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
 	if cmd.PurgeData && !cmd.Yes {
 		if err := confirmPurgeData(c, cmd.Dir, cmd.App); err != nil {
-			return err
+			return fail(err)
 		}
 	}
 
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer cleanup()
 
@@ -610,26 +708,27 @@ type historyCmd struct {
 }
 
 func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
 	tel, err := telemetry.Open(filepath.Join(cmd.Dir, "telemetry"))
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer tel.Close()
 
 	events, err := tel.ReadDeploys(cmd.App, cmd.Limit)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	if cmd.JSON {
 		if events == nil {
 			events = []telemetry.DeployEvent{}
 		}
-		out, err := json.Marshal(events)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintln(c.stdout, string(out))
-		return nil
+		return writeJSONValue(c, events)
 	}
 	if len(events) == 0 {
 		fmt.Fprintln(c.stdout, "No deploy history.")
@@ -677,23 +776,29 @@ type releaseListEntry struct {
 }
 
 func (cmd *releasesCmd) Execute(_ context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
 	app, err := c.resolveApp(cmd.App)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	store, err := c.openStore(cmd.Dir)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer store.Close()
 
 	meta, err := store.LoadMeta(app)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	rels, err := store.ListReleases(app)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 
 	entries := make([]releaseListEntry, 0, len(rels))
@@ -873,50 +978,107 @@ type egressCmd struct {
 type egressLsCmd struct {
 	Dir    string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Config string `name:"config" default:"${default_egress_config}" help:"Path to egress.toml."`
+	JSON   bool   `name:"json" help:"Emit host-authorized egress services as JSON."`
+}
+
+type egressListEntry struct {
+	Service   string   `json:"service"`
+	Mode      string   `json:"mode"`
+	Alias     string   `json:"alias"`
+	Port      int      `json:"port"`
+	Target    string   `json:"target"`
+	SNI       []string `json:"sni,omitempty"`
+	Applied   string   `json:"applied"`
+	AllowApps []string `json:"allow_apps"`
 }
 
 func (cmd *egressLsCmd) Execute(_ context.Context, c *cli) error {
 	cfg, err := egress.LoadConfig(cmd.Config)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintln(c.stdout, "No egress services configured.")
-			return nil
+			return emitEmptyEgressList(c, cmd.JSON)
+		}
+		if cmd.JSON {
+			return writeJSONError(c, err)
 		}
 		return err
 	}
 	svcs := cfg.ResolvedServices()
 	if len(svcs) == 0 {
-		fmt.Fprintln(c.stdout, "No egress services configured.")
-		return nil
+		return emitEmptyEgressList(c, cmd.JSON)
 	}
 
-	appStatus := map[string]deploy.AppEgressStatus{}
-	if eng, cleanup, engErr := c.openEngine(cmd.Dir); engErr == nil {
-		defer cleanup()
-		for _, s := range svcs {
-			for _, app := range s.AllowApps {
-				if _, seen := appStatus[app]; seen {
-					continue
-				}
-				if st, cErr := eng.CheckAppEgressStatus(app, cfg); cErr == nil {
-					appStatus[app] = st
-				}
-			}
-		}
+	appStatus := collectEgressAppStatuses(c, cmd.Dir, cfg, svcs)
+	entries := buildEgressListEntries(svcs, appStatus)
+	if cmd.JSON {
+		return writeJSONValue(c, entries)
 	}
 
 	fmt.Fprintf(c.stdout, "%-16s %-5s %-24s %-6s %-22s %-24s %-8s %s\n", "SERVICE", "MODE", "ALIAS", "PORT", "TARGET", "SNI", "APPLIED", "ALLOW_APPS")
-	for _, s := range svcs {
-		mode := "tcp"
+	for _, e := range entries {
 		sni := "-"
-		if s.IsTLS() {
-			mode = "tls"
-			sni = strings.Join(s.SNI, ",")
+		if len(e.SNI) > 0 {
+			sni = strings.Join(e.SNI, ",")
 		}
 		fmt.Fprintf(c.stdout, "%-16s %-5s %-24s %-6d %-22s %-24s %-8s %s\n",
-			s.Name, mode, s.Alias, s.Port, s.Target, sni, formatEgressServiceApplied(s.AllowApps, appStatus), strings.Join(s.AllowApps, ","))
+			e.Service, e.Mode, e.Alias, e.Port, e.Target, sni, e.Applied, strings.Join(e.AllowApps, ","))
 	}
 	return nil
+}
+
+func emitEmptyEgressList(c *cli, asJSON bool) error {
+	if asJSON {
+		return writeJSONValue(c, []egressListEntry{})
+	}
+	fmt.Fprintln(c.stdout, "No egress services configured.")
+	return nil
+}
+
+func collectEgressAppStatuses(c *cli, baseDir string, cfg *egress.Config, svcs []egress.ResolvedService) map[string]deploy.AppEgressStatus {
+	appStatus := map[string]deploy.AppEgressStatus{}
+	eng, cleanup, engErr := c.openEngine(baseDir)
+	if engErr != nil {
+		return appStatus
+	}
+	defer cleanup()
+	for _, s := range svcs {
+		for _, app := range s.AllowApps {
+			if _, seen := appStatus[app]; seen {
+				continue
+			}
+			if st, cErr := eng.CheckAppEgressStatus(app, cfg); cErr == nil {
+				appStatus[app] = st
+			}
+		}
+	}
+	return appStatus
+}
+
+func buildEgressListEntries(svcs []egress.ResolvedService, appStatus map[string]deploy.AppEgressStatus) []egressListEntry {
+	entries := make([]egressListEntry, 0, len(svcs))
+	for _, s := range svcs {
+		mode := "tcp"
+		var sni []string
+		if s.IsTLS() {
+			mode = "tls"
+			sni = slices.Clone(s.SNI)
+		}
+		allowApps := slices.Clone(s.AllowApps)
+		if allowApps == nil {
+			allowApps = []string{}
+		}
+		entries = append(entries, egressListEntry{
+			Service:   s.Name,
+			Mode:      mode,
+			Alias:     s.Alias,
+			Port:      s.Port,
+			Target:    s.Target,
+			SNI:       sni,
+			Applied:   formatEgressServiceApplied(s.AllowApps, appStatus),
+			AllowApps: allowApps,
+		})
+	}
+	return entries
 }
 
 func formatEgressServiceApplied(apps []string, appStatus map[string]deploy.AppEgressStatus) string {
@@ -946,32 +1108,43 @@ type egressApplyCmd struct {
 	JSON   bool     `name:"json" help:"Emit per-app results as JSON."`
 }
 
-func (cmd *egressApplyCmd) Execute(ctx context.Context, c *cli) error {
+func (cmd *egressApplyCmd) resolveTargets(c *cli) ([]string, error) {
 	if cmd.All && len(cmd.Apps) > 0 {
-		return fmt.Errorf("cannot specify both --all and -a/--app")
+		return nil, fmt.Errorf("cannot specify both --all and -a/--app")
 	}
-
-	var targets []string
-	if !cmd.All {
-		if len(cmd.Apps) == 0 {
-			app, err := c.resolveApp("")
-			if err != nil {
-				return err
-			}
-			targets = []string{app}
-		} else {
-			for _, app := range cmd.Apps {
-				if err := validate.AppName(app); err != nil {
-					return err
-				}
-			}
-			targets = cmd.Apps
+	if cmd.All {
+		return nil, nil
+	}
+	if len(cmd.Apps) == 0 {
+		app, err := c.resolveApp("")
+		if err != nil {
+			return nil, err
 		}
+		return []string{app}, nil
+	}
+	for _, app := range cmd.Apps {
+		if err := validate.AppName(app); err != nil {
+			return nil, err
+		}
+	}
+	return cmd.Apps, nil
+}
+
+func (cmd *egressApplyCmd) Execute(ctx context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
+	targets, err := cmd.resolveTargets(c)
+	if err != nil {
+		return fail(err)
 	}
 
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer cleanup()
 	eng.EgressConfigPath = cmd.Config
@@ -979,7 +1152,7 @@ func (cmd *egressApplyCmd) Execute(ctx context.Context, c *cli) error {
 	if cmd.All {
 		metas, listErr := eng.Store.ListApps()
 		if listErr != nil {
-			return listErr
+			return fail(listErr)
 		}
 		targets = make([]string, 0, len(metas))
 		for _, m := range metas {
@@ -1000,11 +1173,9 @@ func (cmd *egressApplyCmd) Execute(ctx context.Context, c *cli) error {
 	}
 
 	if cmd.JSON {
-		out, mErr := json.Marshal(results)
-		if mErr != nil {
-			return mErr
+		if err := writeJSONValue(c, results); err != nil {
+			return err
 		}
-		fmt.Fprintln(c.stdout, string(out))
 		return errors.Join(errs...)
 	}
 	if len(results) == 0 {

@@ -305,6 +305,9 @@ func (c *cli) run(ctx context.Context, args []string) (retErr error) {
 
 	target, err := clientcfg.Resolve(c.getenv, c.homeDir, root.Host, root.SSHPort)
 	if err != nil {
+		if kongBoolFlagTrue(kctx, "json") {
+			return writeJSONError(c, err)
+		}
 		return err
 	}
 	if target.Remote {
@@ -317,7 +320,11 @@ func (c *cli) run(ctx context.Context, args []string) (retErr error) {
 	}
 
 	if c.effectiveGOOS() != "linux" {
-		return fmt.Errorf("local server commands require Linux; pass --host <host>, set SUBLET_HOST, or set default_host in ~/.config/sublet/config.toml")
+		err := fmt.Errorf("local server commands require Linux; pass --host <host>, set SUBLET_HOST, or set default_host in ~/.config/sublet/config.toml")
+		if kongBoolFlagTrue(kctx, "json") {
+			return writeJSONError(c, err)
+		}
+		return err
 	}
 	err = cmd.Execute(ctx, c)
 	return c.maybeAppendWorkstationHint(err, kctx)

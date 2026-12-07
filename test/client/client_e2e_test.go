@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/diagnose"
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/state"
@@ -409,13 +410,20 @@ echo "sync-ok"
 	writeFile(".dockerignore", "*\n!app\n!Dockerfile\n!included.txt\n")
 	writeFile("sublet.toml", fmt.Sprintf(manifestTmpl, "v2"))
 
-	deployV2Args := append([]string{"deploy", "--file", manifestPath, "--tag", "v2", "-a", testAppName}, vm.portFlags()...)
+	deployV2Args := append([]string{"deploy", "--file", manifestPath, "--tag", "v2", "-a", testAppName, "--json"}, vm.portFlags()...)
 	stdout, stderr, err = runSublet(t, bin, []string{"SUBLET_HOST=" + vm.host}, deployV2Args...)
 	if err != nil {
-		t.Fatalf("remote deploy v2 (SUBLET_HOST + negation .dockerignore) failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		t.Fatalf("remote deploy v2 --json (SUBLET_HOST + negation .dockerignore) failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 	}
-	if !strings.Contains(stdout, "Deployed "+testAppName) {
-		t.Fatalf("unexpected deploy v2 stdout: %q", stdout)
+	if !strings.Contains(stderr, "sublet: target "+vm.host) {
+		t.Fatalf("expected stderr target banner on remote deploy --json, got stderr=%q", stderr)
+	}
+	var deployV2Res deploy.Result
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &deployV2Res); err != nil {
+		t.Fatalf("unmarshal remote deploy v2 --json stdout: %v\nstdout:\n%s", err, stdout)
+	}
+	if deployV2Res.App != testAppName || deployV2Res.ActiveSlot != state.SlotGreen || deployV2Res.ReleaseID != "000002" {
+		t.Fatalf("unexpected remote deploy v2 JSON result: %+v", deployV2Res)
 	}
 	syncCheckV2 := vm.runSSH(t, "sublet-builder", "sh", "-c", fmt.Sprintf(`
 set -eu
@@ -464,10 +472,45 @@ echo "sync-v2-ok"
 		return outBuf.String(), errBuf.String()
 	}
 
-	// status
+	// status (single-app detail view, host-wide --json, single-app --json, unknown app --json error)
 	stOut, _ := mustRemote("", "status", "-a", testAppName)
-	if !strings.Contains(stOut, testAppName) || !strings.Contains(stOut, "running") {
-		t.Fatalf("unexpected remote status output:\n%s", stOut)
+	for _, want := range []string{"App:", testAppName, "running", "Domains:", testAppDomain, "Last deploy:"} {
+		if !strings.Contains(stOut, want) {
+			t.Fatalf("remote status -a %s missing %q:\n%s", testAppName, want, stOut)
+		}
+	}
+	stAllJSON, _ := mustRemote("", "status", "--json")
+	var allStatuses []deploy.AppStatus
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stAllJSON)), &allStatuses); err != nil {
+		t.Fatalf("unmarshal remote status --json: %v\nstdout:\n%s", err, stAllJSON)
+	}
+	foundInHostStatus := false
+	for _, st := range allStatuses {
+		if st.App == testAppName {
+			foundInHostStatus = true
+			break
+		}
+	}
+	if !foundInHostStatus {
+		t.Fatalf("remote status --json did not contain %q: %+v", testAppName, allStatuses)
+	}
+	stOneJSON, _ := mustRemote("", "status", "-a", testAppName, "--json")
+	var oneStatus deploy.AppStatus
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stOneJSON)), &oneStatus); err != nil {
+		t.Fatalf("unmarshal remote status -a --json: %v\nstdout:\n%s", err, stOneJSON)
+	}
+	if oneStatus.App != testAppName || oneStatus.ActiveReleaseID != "000002" || len(oneStatus.Domains) == 0 || oneStatus.LastDeploy == nil {
+		t.Fatalf("unexpected remote single-app status --json: %+v", oneStatus)
+	}
+	missArgs := append([]string{"-H", vm.host}, vm.portFlags()...)
+	missArgs = append(missArgs, "status", "-a", "nonexistent-e2e-app", "--json")
+	missOut, _, missErr := runSublet(t, bin, nil, missArgs...)
+	if missErr == nil {
+		t.Fatalf("expected error for unknown app status --json, got stdout=%q", missOut)
+	}
+	var missEnv map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(missOut)), &missEnv); err != nil || missEnv["error"] == nil {
+		t.Fatalf("expected JSON error envelope for unknown app status --json, got err=%v stdout=%q", err, missOut)
 	}
 
 	// secret set (value with quotes/$VAR/backslash never in argv) + secret ls + secret import
@@ -487,6 +530,14 @@ echo "sync-v2-ok"
 	if !strings.Contains(lsOut, "E2E_KEY") || !strings.Contains(lsOut, "IMP_KEY") || strings.Contains(lsOut, "imported_secret_val") {
 		t.Fatalf("unexpected remote secret ls output:\n%s", lsOut)
 	}
+	lsJSON, _ := mustRemote("", "secret", "ls", "-a", testAppName, "--json")
+	var secItems []map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(lsJSON)), &secItems); err != nil || len(secItems) != 2 {
+		t.Fatalf("unexpected remote secret ls --json: err=%v stdout=%q", err, lsJSON)
+	}
+	if strings.Contains(lsJSON, "imported_secret_val") || strings.Contains(lsJSON, "e2e$secret") {
+		t.Fatalf("secret value leaked in remote secret ls --json")
+	}
 
 	// redeploy, rollback, releases, history, maintenance, stop/start, egress ls
 	mustRemote("", "redeploy", "-a", testAppName)
@@ -503,7 +554,11 @@ echo "sync-v2-ok"
 	mustRemote("", "maintenance", "-a", testAppName, "off")
 	mustRemote("", "stop", "-a", testAppName)
 	mustRemote("", "start", "-a", testAppName)
-	mustRemote("", "egress", "ls")
+	egJSON, _ := mustRemote("", "egress", "ls", "--json")
+	var egItems []map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(egJSON)), &egItems); err != nil {
+		t.Fatalf("unexpected remote egress ls --json: err=%v stdout=%q", err, egJSON)
+	}
 
 	// exec exit-code propagation (exit 7 -> exit 7 with zero duplicate `sublet: exit status 7` on stderr).
 	execArgs := append([]string{"-H", vm.host}, vm.portFlags()...)

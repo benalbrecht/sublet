@@ -1,25 +1,207 @@
 package deploy
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/egress"
+	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
+	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/telemetry"
 )
 
 // RoleStatus captures the live systemd state of an auxiliary unit (addon, worker, cron,
 // egress, o11y) or a stray active inactive web slot.
 type RoleStatus struct {
-	Role    string
-	Unit    string
-	Active  string
-	Sub     string
-	Drifted bool
+	Role    string `json:"role"`
+	Unit    string `json:"unit"`
+	Active  string `json:"active"`
+	Sub     string `json:"sub,omitempty"`
+	Drifted bool   `json:"drifted"`
+}
+
+// AppStatus is the canonical machine-readable status record for one app,
+// shared between `sublet status --json` and MCP `sublet_status`.
+type AppStatus struct {
+	App                   string                 `json:"app"`
+	ID                    int                    `json:"id"`
+	Status                state.AppStatus        `json:"status"`
+	LiveState             string                 `json:"live_state"`
+	LiveSubState          string                 `json:"live_sub_state,omitempty"`
+	LiveDisplay           string                 `json:"live_display"`
+	LiveWebDisplay        string                 `json:"-"`
+	LiveWebDrifted        bool                   `json:"-"`
+	Drifted               bool                   `json:"drifted"`
+	ActiveSlot            state.Slot             `json:"active_slot"`
+	ActivePort            int                    `json:"active_port"`
+	ActiveImage           string                 `json:"active_image,omitempty"`
+	ActiveReleaseID       string                 `json:"active_release_id,omitempty"`
+	Maintenance           bool                   `json:"maintenance"`
+	Domains               []string               `json:"domains,omitempty"`
+	Roles                 []RoleStatus           `json:"roles,omitempty"`
+	Workers               []string               `json:"workers,omitempty"`
+	Cron                  []string               `json:"cron,omitempty"`
+	Addons                []string               `json:"addons,omitempty"`
+	Volumes               []string               `json:"volumes,omitempty"`
+	SecretKeys            []string               `json:"secret_keys"`
+	PendingSecrets        int                    `json:"pending_secrets,omitzero"`
+	PendingSecretsUnknown bool                   `json:"pending_secrets_unknown,omitzero"`
+	EgressServices        []string               `json:"egress_services,omitempty"`
+	EgressStale           bool                   `json:"egress_stale,omitzero"`
+	LastDeploy            *telemetry.DeployEvent `json:"last_deploy,omitzero"`
+}
+
+// CollectAppStatuses builds canonical AppStatus records for apps by combining desired
+// metadata, batched live systemd state, active release details (domains, workers, cron,
+// addons, volumes, pending secrets), egress sync status, and latest deploy telemetry.
+func (e *Engine) CollectAppStatuses(ctx context.Context, apps []*state.Meta) []AppStatus {
+	out := make([]AppStatus, 0, len(apps))
+	if len(apps) == 0 {
+		return out
+	}
+
+	var live map[string]LiveStatus
+	if e.Backend != nil {
+		live = QueryLiveStatus(ctx, e.Backend.Systemd(), e.Runner, apps)
+	}
+
+	var (
+		egCfg       *egress.Config
+		checkEgress = e.Backend != nil
+	)
+	if strings.TrimSpace(e.EgressConfigPath) != "" {
+		cfg, err := egress.LoadConfig(e.EgressConfigPath)
+		if err == nil {
+			egCfg = cfg
+		} else if !errors.Is(err, os.ErrNotExist) {
+			checkEgress = false
+		}
+	}
+
+	lastDeploys := collectLastDeployByApp(e.Telemetry, apps)
+	for _, a := range apps {
+		out = append(out, e.buildAppStatus(a, live, egCfg, checkEgress, lastDeploys))
+	}
+	return out
+}
+
+func collectLastDeployByApp(tel *telemetry.Store, apps []*state.Meta) map[string]telemetry.DeployEvent {
+	if tel == nil || len(apps) == 0 {
+		return nil
+	}
+	appFilter := ""
+	limit := 0
+	if len(apps) == 1 {
+		appFilter = apps[0].App
+		limit = 1
+	}
+	events, err := tel.ReadDeploys(appFilter, limit)
+	if err != nil || len(events) == 0 {
+		return nil
+	}
+	latest := make(map[string]telemetry.DeployEvent, len(apps))
+	for _, ev := range events {
+		if _, seen := latest[ev.App]; !seen {
+			latest[ev.App] = ev
+		}
+	}
+	return latest
+}
+
+func (e *Engine) buildAppStatus(a *state.Meta, live map[string]LiveStatus, egCfg *egress.Config, checkEgress bool, lastDeploys map[string]telemetry.DeployEvent) AppStatus {
+	keys := slices.Sorted(maps.Keys(a.ActiveSecrets))
+	if keys == nil {
+		keys = []string{}
+	}
+
+	ls := live[a.App]
+	st := AppStatus{
+		App:             a.App,
+		ID:              a.ID,
+		Status:          a.Status,
+		LiveState:       cmp.Or(ls.Active, "unknown"),
+		LiveSubState:    ls.Sub,
+		LiveDisplay:     cmp.Or(ls.Display, "unknown"),
+		LiveWebDisplay:  ls.WebDisplay,
+		LiveWebDrifted:  ls.WebDrifted,
+		Drifted:         ls.Drifted,
+		ActiveSlot:      a.ActiveSlot,
+		ActivePort:      a.ActivePort(),
+		ActiveImage:     a.ActiveImage,
+		ActiveReleaseID: a.ActiveReleaseID,
+		Maintenance:     a.Maintenance,
+		Roles:           ls.Roles,
+		SecretKeys:      keys,
+	}
+
+	e.populateReleaseStatusDetails(a, &st)
+	if len(st.Domains) == 0 && e.Traefik != nil {
+		if d, exists, err := e.Traefik.ReadDomains(a.App); err == nil && exists && len(d) > 0 {
+			st.Domains = d
+		}
+	}
+	if checkEgress {
+		if egCfg != nil {
+			if spec := egCfg.SpecForApp(a.App); spec != nil {
+				st.EgressServices = egressServiceNames(spec)
+			}
+		}
+		if egSt, cErr := e.CheckAppEgressStatus(a.App, egCfg); cErr == nil && egSt.EgressStale {
+			st.EgressStale = true
+		}
+	}
+	if ev, ok := lastDeploys[a.App]; ok {
+		st.LastDeploy = new(ev)
+	}
+	return st
+}
+
+func (e *Engine) populateReleaseStatusDetails(a *state.Meta, st *AppStatus) {
+	if a.ActiveReleaseID == "" {
+		st.PendingSecrets = len(a.ActiveSecrets)
+		return
+	}
+	snap, rawManifest, err := e.Store.LoadRelease(a.App, a.ActiveReleaseID)
+	if err != nil {
+		st.PendingSecretsUnknown = true
+		return
+	}
+	st.PendingSecrets = len(secrets.DiffKeys(a.ActiveSecrets, snap.DeployedSecrets))
+	if len(rawManifest) == 0 {
+		return
+	}
+	m, err := manifest.Parse(rawManifest)
+	if err != nil {
+		return
+	}
+	if len(m.Domains) > 0 {
+		st.Domains = slices.Clone(m.Domains)
+	}
+	if len(m.Workers) > 0 {
+		st.Workers = slices.Sorted(maps.Keys(m.Workers))
+	}
+	if len(m.Cron) > 0 {
+		st.Cron = slices.Sorted(maps.Keys(m.Cron))
+	}
+	if len(m.Addons) > 0 {
+		st.Addons = slices.Sorted(maps.Keys(m.Addons))
+	}
+	if vols := m.AllUniqueVolumes(); len(vols) > 0 {
+		st.Volumes = make([]string, 0, len(vols))
+		for _, v := range vols {
+			st.Volumes = append(st.Volumes, v.Name+":"+v.Target)
+		}
+	}
 }
 
 // LiveStatus captures the live systemd runtime state for an app's units

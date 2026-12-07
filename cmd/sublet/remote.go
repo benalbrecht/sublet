@@ -82,6 +82,15 @@ func kongFlagIsSet(kctx *kong.Context, name string) bool {
 	return false
 }
 
+func kongBoolFlagTrue(kctx *kong.Context, name string) bool {
+	for _, p := range kctx.Path {
+		if p.Flag != nil && p.Flag.Name == name && p.Flag.Set && p.Flag.Target.Kind() == reflect.Bool {
+			return p.Flag.Target.Bool()
+		}
+	}
+	return false
+}
+
 func formatSSHReachError(target clientcfg.ResolvedTarget, sshDest string) error {
 	if target.ConfigExists && target.Alias == "" && target.Input != "" {
 		return fmt.Errorf("cannot reach host %s (no [hosts.%s] in config.toml; tried it as a hostname)", sshDest, target.Input)
@@ -106,14 +115,22 @@ func (c *cli) printTargetBanner(cmdPath string, target clientcfg.ResolvedTarget)
 }
 
 func (c *cli) forwardRemote(ctx context.Context, kctx *kong.Context, cmdPath string, target clientcfg.ResolvedTarget) error {
+	jsonMode := kongBoolFlagTrue(kctx, "json")
+	fail := func(err error) error {
+		if jsonMode {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
+
 	rtTarget, err := sshclient.Target(defaultRuntimeUser, target.Address)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 
 	spec, err := c.buildRemoteForwardSpec(kctx, cmdPath)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 
 	remoteArgs := append(sshclient.ProtocolPrefix(cliProtocol), "sublet")
@@ -126,7 +143,7 @@ func (c *cli) forwardRemote(ctx context.Context, kctx *kong.Context, cmdPath str
 	if spec.exitOnStdinEOF {
 		pr, pw, pipeErr := os.Pipe()
 		if pipeErr != nil {
-			return fmt.Errorf("create ssh stdin pipe: %w", pipeErr)
+			return fail(fmt.Errorf("create ssh stdin pipe: %w", pipeErr))
 		}
 		defer func() { _ = pr.Close() }()
 		defer func() { _ = pw.Close() }()
@@ -141,17 +158,17 @@ func (c *cli) forwardRemote(ctx context.Context, kctx *kong.Context, cmdPath str
 		Stdin:       stdin,
 	}, remoteArgs...)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 
 	if err := c.passthrough(ctx, sshCmd); err != nil {
 		if code, ok := sshclient.ExitCode(err); ok {
 			if code == 255 {
-				return formatSSHReachError(target, rtTarget)
+				return fail(formatSSHReachError(target, rtTarget))
 			}
 			return exitCodeError{code: code}
 		}
-		return err
+		return fail(err)
 	}
 	return nil
 }

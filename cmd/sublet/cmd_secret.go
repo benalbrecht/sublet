@@ -43,30 +43,40 @@ type secretSetResult struct {
 	DurabilityUncertain bool              `json:"durability_uncertain,omitzero"`
 	Keys                []string          `json:"keys,omitempty"`
 	Tokens              map[string]string `json:"tokens,omitempty"`
+	Error               string            `json:"error,omitempty"`
 }
 
 func (cmd *secretSetCmd) Execute(ctx context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
 	app, err := c.resolveApp(cmd.App)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	entries, err := parseSecretSetEntries(cmd.Items, cmd.Stdin, c.stdin)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	store, err := c.openStore(cmd.Dir)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer store.Close()
 
 	b, err := c.backendFactory()
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	mgr := secrets.NewManager(b, c.runner)
 	res, err := c.applySecretEntries(ctx, store, b, mgr, app, entries, true, !cmd.JSON)
 	if cmd.JSON {
+		if err != nil && res.Error == "" {
+			res.Error = err.Error()
+		}
 		if out, mErr := json.Marshal(res); mErr == nil {
 			fmt.Fprintln(c.stdout, string(out))
 		}
@@ -78,34 +88,68 @@ func (cmd *secretSetCmd) Execute(ctx context.Context, c *cli) error {
 type secretUnsetCmd struct {
 	App  string   `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir  string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	JSON bool     `name:"json" help:"Emit machine-readable disposition as JSON (key names only, never secret values)."`
 	Keys []string `arg:"" name:"keys" help:"Secret keys to unset."`
 }
 
+type secretUnsetResult struct {
+	App             string   `json:"app"`
+	Keys            []string `json:"keys,omitempty"`
+	MetaSaved       bool     `json:"meta_saved,omitzero"`
+	PurgingRejected bool     `json:"purging_rejected,omitzero"`
+	Error           string   `json:"error,omitempty"`
+}
+
 func (cmd *secretUnsetCmd) Execute(_ context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
 	app, err := c.resolveApp(cmd.App)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	store, err := c.openStore(cmd.Dir)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer store.Close()
 
 	b, err := c.backendFactory()
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	mgr := secrets.NewManager(b, c.runner)
-	if err := store.WithExistingApp(app, func(tx *state.AppTx) error {
+	err = store.WithExistingApp(app, func(tx *state.AppTx) error {
 		meta := tx.Meta()
 		for _, k := range cmd.Keys {
-			if _, err := mgr.Unset(meta, k); err != nil {
-				return err
+			if _, uErr := mgr.Unset(meta, k); uErr != nil {
+				return uErr
 			}
 		}
 		return tx.SaveMeta(meta)
-	}); err != nil {
+	})
+	if cmd.JSON {
+		res := secretUnsetResult{
+			App:       app,
+			Keys:      cmd.Keys,
+			MetaSaved: err == nil,
+		}
+		if err != nil {
+			res.Keys = nil
+			res.Error = err.Error()
+			if errors.Is(err, state.ErrAppPurging) {
+				res.PurgingRejected = true
+			}
+		}
+		if out, mErr := json.Marshal(res); mErr == nil {
+			fmt.Fprintln(c.stdout, string(out))
+		}
+		return err
+	}
+	if err != nil {
 		return err
 	}
 	for _, k := range cmd.Keys {
@@ -116,34 +160,58 @@ func (cmd *secretUnsetCmd) Execute(_ context.Context, c *cli) error {
 }
 
 type secretLsCmd struct {
-	App string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	App  string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
+	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	JSON bool   `name:"json" help:"Emit secret key metadata as JSON (never secret values)."`
+}
+
+type secretListEntry struct {
+	Key       string           `json:"key"`
+	State     secrets.KeyState `json:"state"`
+	UpdatedAt string           `json:"updated_at,omitempty"`
 }
 
 func (cmd *secretLsCmd) Execute(_ context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
 	app, err := c.resolveApp(cmd.App)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	store, err := c.openStore(cmd.Dir)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer store.Close()
 
 	meta, err := store.LoadMeta(app)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	var deployed map[string]string
 	if meta.ActiveReleaseID != "" {
 		snap, _, relErr := store.LoadRelease(app, meta.ActiveReleaseID)
 		if relErr != nil {
-			return fmt.Errorf("load active release %q: %w", meta.ActiveReleaseID, relErr)
+			return fail(fmt.Errorf("load active release %q: %w", meta.ActiveReleaseID, relErr))
 		}
 		deployed = snap.DeployedSecrets
 	}
 	items := secrets.StatusList(meta, deployed)
+	if cmd.JSON {
+		out := make([]secretListEntry, 0, len(items))
+		for _, it := range items {
+			out = append(out, secretListEntry{
+				Key:       it.Key,
+				State:     it.State,
+				UpdatedAt: it.UpdatedAt,
+			})
+		}
+		return writeJSONValue(c, out)
+	}
 	if len(items) == 0 {
 		fmt.Fprintln(c.stdout, "No secrets configured.")
 		return nil
@@ -163,9 +231,15 @@ type secretImportCmd struct {
 }
 
 func (cmd *secretImportCmd) Execute(ctx context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
 	app, err := c.resolveApp(cmd.App)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	var entries []secrets.Entry
 	switch cmd.Format {
@@ -175,31 +249,31 @@ func (cmd *secretImportCmd) Execute(ctx context.Context, c *cli) error {
 		entries, err = secrets.ParseDotEnv(c.stdin)
 	}
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	if len(entries) == 0 {
 		if cmd.JSON {
-			if out, mErr := json.Marshal(secretSetResult{App: app}); mErr == nil {
-				fmt.Fprintln(c.stdout, string(out))
-			}
-			return nil
+			return writeJSONValue(c, secretSetResult{App: app})
 		}
 		fmt.Fprintln(c.stdout, "No secrets found on stdin.")
 		return nil
 	}
 	store, err := c.openStore(cmd.Dir)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer store.Close()
 
 	b, err := c.backendFactory()
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	mgr := secrets.NewManager(b, c.runner)
 	res, err := c.applySecretEntries(ctx, store, b, mgr, app, entries, true, !cmd.JSON)
 	if cmd.JSON {
+		if err != nil && res.Error == "" {
+			res.Error = err.Error()
+		}
 		if out, mErr := json.Marshal(res); mErr == nil {
 			fmt.Fprintln(c.stdout, string(out))
 		}

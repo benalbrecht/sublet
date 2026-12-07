@@ -32,37 +32,44 @@ type deployCmd struct {
 	Image string `name:"image" help:"Pre-built OCI image tag or digest (skips remote build when set)."`
 	Tag   string `name:"tag" help:"Release image tag / git sha (auto-generated when empty)."`
 	Local bool   `name:"local" help:"Treat image as locally built (emits Pull=never)."`
+	JSON  bool   `name:"json" help:"Emit machine-readable deploy result as JSON."`
 }
 
 func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
 	if cmd.App != "" {
 		if err := validate.AppName(cmd.App); err != nil {
-			return err
+			return fail(err)
 		}
 	}
 
 	absManifest, err := c.resolveManifestPath(cmd.File)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	srcDir := filepath.Dir(absManifest)
 	manifestRoot, err := os.OpenRoot(srcDir)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer manifestRoot.Close()
 
 	raw, err := manifestRoot.ReadFile(filepath.Base(absManifest))
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	m, err := manifest.Parse(raw)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	app := m.App
 	if cmd.App != "" && m.App != cmd.App {
-		return fmt.Errorf("manifest app %q does not match requested app %q", m.App, cmd.App)
+		return fail(fmt.Errorf("manifest app %q does not match requested app %q", m.App, cmd.App))
 	}
 
 	if c.remoteTarget.Remote {
@@ -73,20 +80,21 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 			ManifestRaw: raw,
 			Image:       cmd.Image,
 			Tag:         cmd.Tag,
+			JSON:        cmd.JSON,
 		})
 	}
 
 	img := cmp.Or(cmd.Image, m.Build.Image)
 	if img == "" {
-		return fmt.Errorf("either --host (remote build & deploy) or --image / [build].image (local deploy) is required")
+		return fail(fmt.Errorf("either --host (remote build & deploy) or --image / [build].image (local deploy) is required"))
 	}
 	if err := validate.ImageRefForApp(img, app); err != nil {
-		return err
+		return fail(err)
 	}
 
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer cleanup()
 
@@ -100,6 +108,9 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 		ImageGID:       gid,
 		ImageUserKnown: known,
 	})
+	if cmd.JSON {
+		return writeDeployResultJSON(c, res, err)
+	}
 	if err != nil {
 		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
 			r := wErr.Result
@@ -111,6 +122,33 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 	}
 	c.printWarnings(res.Warnings)
 	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, %dms)\n", res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.DurationMS)
+	return nil
+}
+
+func writeDeployResultJSON(c *cli, res *deploy.Result, err error) error {
+	if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
+		r := *wErr.Result
+		if r.Error == "" {
+			r.Error = wErr.Error()
+		}
+		if out, mErr := json.Marshal(r); mErr == nil {
+			fmt.Fprintln(c.stdout, string(out))
+		}
+		return wErr
+	}
+	if res != nil {
+		r := *res
+		if err != nil && r.Error == "" {
+			r.Error = err.Error()
+		}
+		if out, mErr := json.Marshal(r); mErr == nil {
+			fmt.Fprintln(c.stdout, string(out))
+		}
+		return err
+	}
+	if err != nil {
+		return writeJSONError(c, err)
+	}
 	return nil
 }
 
@@ -127,6 +165,7 @@ type remoteDeployOptions struct {
 	ManifestRaw []byte
 	Image       string
 	Tag         string
+	JSON        bool
 }
 
 type remoteBuildResult struct {
@@ -213,10 +252,17 @@ func runRemoteBuild(ctx context.Context, client sshRunner, opts remoteDeployOpti
 }
 
 func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) error {
+	fail := func(err error) error {
+		if opts.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
+
 	client := c.sshFactory(opts.Target.Port)
 	runtimeTarget, err := sshclient.Target(defaultRuntimeUser, opts.Target.Address)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	protoPrefix := sshclient.ProtocolPrefix(cliProtocol)
 
@@ -239,7 +285,7 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 	if image == "" {
 		built, cleanupStage, err := runRemoteBuild(ctx, client, opts, releaseTag, protoPrefix)
 		if err != nil {
-			return err
+			return fail(err)
 		}
 		defer cleanupStage()
 		image = built.image
@@ -265,33 +311,56 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 	}
 
 	srvOut, err := client.Run(ctx, runtimeTarget, bytes.NewReader(opts.ManifestRaw), serverArgs...)
+	return c.finishRemoteDeploy(opts, runtimeTarget, srvOut, err)
+}
+
+func (c *cli) finishRemoteDeploy(opts remoteDeployOptions, runtimeTarget string, srvOut backend.Result, err error) error {
+	fail := func(e error) error {
+		if opts.JSON {
+			return writeJSONError(c, e)
+		}
+		return e
+	}
 	if err != nil {
 		if code, ok := sshclient.ExitCode(err); ok && code == 255 {
-			return formatSSHReachError(opts.Target, runtimeTarget)
+			return fail(formatSSHReachError(opts.Target, runtimeTarget))
 		}
 		var dres deploy.Result
-		if trimmed := strings.TrimSpace(srvOut.Stdout); trimmed != "" && json.Unmarshal([]byte(trimmed), &dres) == nil && dres.App != "" && dres.Warning != "" {
-			c.printWarnings(dres.Warnings)
-			fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, total=%dms rsync=%dms build=%dms transfer=%dms)\n",
-				dres.App, dres.Strategy, dres.ActiveSlot, dres.ActivePort,
-				dres.Event.DurationMS, dres.Event.RsyncMS, dres.Event.BuildMS, dres.Event.StageTransferMS)
-			return &deploy.PostCommitWarningError{
-				Result: &dres,
-				Stage:  dres.WarningStage,
-				Err:    errors.New(dres.Warning),
+		if trimmed := strings.TrimSpace(srvOut.Stdout); trimmed != "" && json.Unmarshal([]byte(trimmed), &dres) == nil && dres.App != "" {
+			if dres.Warning != "" {
+				wErr := &deploy.PostCommitWarningError{
+					Result: &dres,
+					Stage:  dres.WarningStage,
+					Err:    errors.New(dres.Warning),
+				}
+				if opts.JSON {
+					return writeDeployResultJSON(c, nil, wErr)
+				}
+				c.printRemoteDeploySummary(&dres)
+				return wErr
+			}
+			if opts.JSON {
+				return writeDeployResultJSON(c, &dres, fmt.Errorf("remote _server deploy failed: %w", err))
 			}
 		}
-		return fmt.Errorf("remote _server deploy failed: %w", err)
+		return fail(fmt.Errorf("remote _server deploy failed: %w", err))
 	}
 	var dres deploy.Result
 	if err := json.Unmarshal([]byte(strings.TrimSpace(srvOut.Stdout)), &dres); err != nil {
-		return fmt.Errorf("decode remote _server deploy response: %w (output: %s)", err, srvOut.Stdout)
+		return fail(fmt.Errorf("decode remote _server deploy response: %w (output: %s)", err, srvOut.Stdout))
 	}
+	if opts.JSON {
+		return writeDeployResultJSON(c, &dres, nil)
+	}
+	c.printRemoteDeploySummary(&dres)
+	return nil
+}
+
+func (c *cli) printRemoteDeploySummary(dres *deploy.Result) {
 	c.printWarnings(dres.Warnings)
 	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, total=%dms rsync=%dms build=%dms transfer=%dms)\n",
 		dres.App, dres.Strategy, dres.ActiveSlot, dres.ActivePort,
 		dres.Event.DurationMS, dres.Event.RsyncMS, dres.Event.BuildMS, dres.Event.StageTransferMS)
-	return nil
 }
 
 func (c *cli) inspectOrPullImageUser(ctx context.Context, b backend.Backend, img string, local bool) (uid, gid int, known bool) {
@@ -414,22 +483,32 @@ type rollbackCmd struct {
 	Dir            string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Release        string `name:"release" help:"Specific release ID to restore (defaults to previous release)."`
 	RunReleaseHook bool   `name:"run-release-hook" help:"Run manifest deploy.release hook during rollback (default skips it)."`
+	JSON           bool   `name:"json" help:"Emit machine-readable rollback result as JSON."`
 }
 
 func (cmd *rollbackCmd) Execute(ctx context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
 	app, err := c.resolveApp(cmd.App)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer cleanup()
 
 	res, err := eng.Rollback(ctx, app, cmd.Release, deploy.RollbackOptions{
 		RunReleaseHook: cmd.RunReleaseHook,
 	})
+	if cmd.JSON {
+		return writeDeployResultJSON(c, res, err)
+	}
 	if err != nil {
 		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
 			r := wErr.Result
@@ -454,13 +533,19 @@ type redeployCmd struct {
 }
 
 func (cmd *redeployCmd) Execute(ctx context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
 	app, err := c.resolveApp(cmd.App)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer cleanup()
 
@@ -468,18 +553,7 @@ func (cmd *redeployCmd) Execute(ctx context.Context, c *cli) error {
 		RunReleaseHook: cmd.RunReleaseHook,
 	})
 	if cmd.JSON {
-		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
-			if out, mErr := json.Marshal(wErr.Result); mErr == nil {
-				fmt.Fprintln(c.stdout, string(out))
-			}
-			return wErr
-		}
-		if res != nil {
-			if out, mErr := json.Marshal(res); mErr == nil {
-				fmt.Fprintln(c.stdout, string(out))
-			}
-		}
-		return err
+		return writeDeployResultJSON(c, res, err)
 	}
 	if err != nil {
 		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
