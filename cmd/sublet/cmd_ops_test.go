@@ -775,4 +775,20 @@ allow_apps = ["demo"]
 	if !strings.Contains(stdout.String(), "missing: error (") {
 		t.Fatalf("expected 'missing: error (' in output, got:\n%s", stdout.String())
 	}
+
+	// Plain rm -> redeploy --json still emits a populated deploy.Result alongside the undeployed error.
+	if err := c.run(ctx, []string{"rm", "--dir", baseDir, "demo"}); err != nil {
+		t.Fatalf("plain rm: %v", err)
+	}
+	stdout.Reset()
+	if err := c.run(ctx, []string{"redeploy", "--dir", baseDir, "--json", "demo"}); err == nil || !strings.Contains(err.Error(), "app is undeployed") {
+		t.Fatalf("expected undeployed error on redeploy after plain rm, got %v", err)
+	}
+	var rejRes deploy.Result
+	if err := json.Unmarshal(stdout.Bytes(), &rejRes); err != nil {
+		t.Fatalf("unmarshal rejected redeploy json: %v (%s)", err, stdout.String())
+	}
+	if rejRes.App != "demo" || rejRes.MetaEffect != deploy.MetaEffectNotAttempted {
+		t.Fatalf("unexpected rejected redeploy result: %+v", rejRes)
+	}
 }

@@ -122,9 +122,27 @@ func (e *Engine) applyEgressLocked(ctx context.Context, tx *state.AppTx, app str
 	res.TopologyAction = topoAction
 	res.DriftedUnits = drifted
 
+	var (
+		driftNote    string
+		forceRestart = true
+	)
 	switch class {
-	case EgressApplyUnchanged, EgressApplyStopped:
+	case EgressApplyStopped:
 		return res, nil
+	case EgressApplyUnchanged:
+		if plan.fullUnits[egFile] == "" {
+			return res, nil
+		}
+		needsConverge, note, err := e.egressSidecarNeedsConverge(ctx, egFile, plan.fullUnits[egFile])
+		if err != nil {
+			return res, fmt.Errorf("inspect egress sidecar for %q: %w", app, err)
+		}
+		if !needsConverge {
+			return res, nil
+		}
+		res.Classification = EgressApplySidecarOnly
+		driftNote = note
+		forceRestart = false
 	case EgressApplyTopology:
 		return res, fmt.Errorf("egress for %s was %s in egress.toml; run 'sublet redeploy %s' to change network topology", app, topoAction, app)
 	case EgressApplyOtherDrift:
@@ -133,7 +151,11 @@ func (e *Engine) applyEgressLocked(ctx context.Context, tx *state.AppTx, app str
 		// proceed below
 	}
 
-	res.Diff = diffUnitLines(prevUnits[egFile], plan.fullUnits[egFile])
+	if driftNote != "" {
+		res.Diff = driftNote
+	} else {
+		res.Diff = diffUnitLines(prevUnits[egFile], plan.fullUnits[egFile])
+	}
 	freshErr := e.checkEgressDaemonFresh(cfg, spec)
 	if freshErr != nil {
 		res.DaemonStale = true
@@ -146,13 +168,32 @@ func (e *Engine) applyEgressLocked(ctx context.Context, tx *state.AppTx, app str
 		return res, freshErr
 	}
 
-	commitErr := e.commitEgressSidecar(ctx, plan, prevUnits, res)
+	commitErr := e.commitEgressSidecar(ctx, plan, prevUnits, res, forceRestart)
 	res.DurationMS = time.Since(started).Milliseconds()
 	e.recordEgressApplyEvent(started, res, commitErr)
 	return res, commitErr
 }
 
-func (e *Engine) commitEgressSidecar(ctx context.Context, plan *committedRenderPlan, prevUnits map[string]string, res *EgressApplyResult) error {
+func (e *Engine) egressSidecarNeedsConverge(ctx context.Context, egFile, desiredContent string) (bool, string, error) {
+	running, got, inspected, err := e.inspectContainerUnitHash(ctx, egFile)
+	if err != nil {
+		return false, "", err
+	}
+	want := quadlet.ExtractUnitHash(desiredContent)
+	if inspected && running && (want == "" || got == want) {
+		return false, "", nil
+	}
+	switch {
+	case !inspected:
+		return true, "# egress sidecar container is missing; convergence required\n", nil
+	case !running:
+		return true, "# egress sidecar container is stopped; convergence required\n", nil
+	default:
+		return true, fmt.Sprintf("# running egress sidecar unit_hash (%s) differs from on-disk unit (%s); convergence required\n", cmp.Or(got, "none"), want), nil
+	}
+}
+
+func (e *Engine) commitEgressSidecar(ctx context.Context, plan *committedRenderPlan, prevUnits map[string]string, res *EgressApplyResult, forceRestart bool) error {
 	app := plan.meta.App
 	egFile := quadlet.EgressUnitFile(app)
 	egSvc := quadlet.EgressServiceName(app)
@@ -160,11 +201,17 @@ func (e *Engine) commitEgressSidecar(ctx context.Context, plan *committedRenderP
 	if err := e.Backend.ValidateQuadlets(ctx, plan.fullUnits, expectedQuadletServices(plan.fullUnits)); err != nil {
 		return fmt.Errorf("validate egress quadlets for %q: %w", app, err)
 	}
-	if err := quadlet.WriteTargetUnits(plan.sd, app, map[string]string{egFile: plan.fullUnits[egFile]}); err != nil {
-		return fmt.Errorf("write egress unit for %q: %w", app, err)
+	writeUnit := prevUnits[egFile] != plan.fullUnits[egFile]
+	if writeUnit {
+		if err := quadlet.WriteTargetUnits(plan.sd, app, map[string]string{egFile: plan.fullUnits[egFile]}); err != nil {
+			return fmt.Errorf("write egress unit for %q: %w", app, err)
+		}
 	}
 
 	restore := func(cause error) error {
+		if !writeUnit {
+			return cause
+		}
 		cleanCtx, cancel := detachRollbackCtx(ctx, 0)
 		defer cancel()
 		rollbackPlan := &deployPlan{
@@ -183,7 +230,7 @@ func (e *Engine) commitEgressSidecar(ctx context.Context, plan *committedRenderP
 	if err := e.runCmd(ctx, defaultCmdTimeout, plan.sd.SystemctlCmd("daemon-reload")); err != nil {
 		return restore(fmt.Errorf("systemd daemon-reload for %q: %w", app, err))
 	}
-	if err := e.convergeOneUnit(ctx, plan.sd, egFile, plan.fullUnits[egFile], egSvc, true); err != nil {
+	if err := e.convergeOneUnit(ctx, plan.sd, egFile, plan.fullUnits[egFile], egSvc, forceRestart); err != nil {
 		return restore(fmt.Errorf("restart %s: %w", egSvc, err))
 	}
 	res.Applied = true

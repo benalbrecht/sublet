@@ -561,7 +561,9 @@ func (e *Engine) inspectContainerUnitHash(ctx context.Context, unitFile string) 
 		return false, "", false, nil
 	}
 	ctrName := "systemd-" + base
-	res, err := e.Runner.Run(ctx, e.Backend.InspectContainerLabelCmd(ctrName, quadlet.UnitHashLabel))
+	cmdCtx, cancel := context.WithTimeout(ctx, defaultCmdTimeout)
+	defer cancel()
+	res, err := e.Runner.Run(cmdCtx, e.Backend.InspectContainerLabelCmd(ctrName, quadlet.UnitHashLabel))
 	if err != nil {
 		if isContainerNotFoundError(err) {
 			return false, "", false, nil

@@ -28,36 +28,67 @@ type RedeployOptions struct {
 	RunReleaseHook bool // default false: skip deploy.release during redeploy unless explicitly requested
 }
 
+func rejectUndeployedOrPurging(app, op string, meta *state.Meta) error {
+	if meta.Status == state.StatusPurging {
+		return fmt.Errorf("%s %q: %w", op, app, state.ErrAppPurging)
+	}
+	if meta.Status == state.StatusUndeployed {
+		return fmt.Errorf("%s %q: app is undeployed; run 'sublet deploy' instead", op, app)
+	}
+	return nil
+}
+
+func earlyStatusFailureResult(app string, err error) *Result {
+	res := earlyFailureResult(app, "")
+	if errors.Is(err, state.ErrAppPurging) {
+		res.MetaEffect = MetaEffectPurgingRejected
+	}
+	return res
+}
+
+func lockedRejectionResult(app string, strat manifest.Strategy, err error) *Result {
+	res := earlyFailureResult(app, strat)
+	if errors.Is(err, state.ErrAppPurging) {
+		res.MetaEffect = MetaEffectPurgingRejected
+	} else {
+		res.MetaEffect = MetaEffectRejected
+	}
+	return res
+}
+
 // Redeploy re-deploys an app's currently active committed release through the full
 // deploy pipeline (existing image + manifest snapshot) without requiring a local source
 // checkout or build. Domain leases are claimed before acquiring app.lock and
 // committed/notified after app.lock releases.
 func (e *Engine) Redeploy(ctx context.Context, app string, opts RedeployOptions) (*Result, error) {
 	if err := validate.AppName(app); err != nil {
-		return nil, err
+		return earlyFailureResult(app, ""), err
 	}
 	if err := e.Backend.Preflight(ctx); err != nil {
-		return nil, err
+		return earlyFailureResult(app, ""), err
 	}
 	if err := e.ensureBootReconciled(ctx, app); err != nil {
-		return nil, err
+		return earlyFailureResult(app, ""), err
 	}
 
 	preMeta, err := e.Store.LoadMeta(app)
 	if err != nil {
-		return nil, err
+		return earlyFailureResult(app, ""), err
+	}
+	if err := rejectUndeployedOrPurging(app, "redeploy", preMeta); err != nil {
+		return earlyStatusFailureResult(app, err), err
 	}
 	if preMeta.ActiveReleaseID == "" {
-		return nil, fmt.Errorf("redeploy %q: app has no active release", app)
+		return earlyFailureResult(app, ""), fmt.Errorf("redeploy %q: app has no active release", app)
 	}
 	preActiveID := preMeta.ActiveReleaseID
 	_, preRaw, err := e.Store.LoadRelease(app, preActiveID)
 	if err != nil {
-		return nil, err
+		return earlyFailureResult(app, ""), err
 	}
 	preManifest, err := manifest.Parse(preRaw)
 	if err != nil {
-		return nil, err
+		return earlyFailureResult(app, ""), err
 	}
 
 	claimID, err := e.Store.ClaimDomains(app, preManifest.Domains)
@@ -106,23 +137,31 @@ func (e *Engine) Redeploy(ctx context.Context, app string, opts RedeployOptions)
 }
 
 func (e *Engine) redeployLocked(ctx context.Context, tx *state.AppTx, app, preActiveID string, preManifest *manifest.Manifest, opts RedeployOptions) (*Result, error) {
-	activeID := tx.Meta().ActiveReleaseID
+	strat := preManifest.EffectiveStrategy()
+	meta := tx.Meta()
+	if err := rejectUndeployedOrPurging(app, "redeploy", meta); err != nil {
+		return lockedRejectionResult(app, strat, err), err
+	}
+	activeID := meta.ActiveReleaseID
 	if activeID == "" {
-		return nil, fmt.Errorf("redeploy %q: app has no active release", app)
+		err := fmt.Errorf("redeploy %q: app has no active release", app)
+		return lockedRejectionResult(app, strat, err), err
 	}
 	if activeID != preActiveID {
-		return nil, fmt.Errorf("redeploy %q: active release changed concurrently (%s -> %s); retry redeploy", app, preActiveID, activeID)
+		err := fmt.Errorf("redeploy %q: active release changed concurrently (%s -> %s); retry redeploy", app, preActiveID, activeID)
+		return lockedRejectionResult(app, strat, err), err
 	}
 	snap, raw, err := tx.LoadRelease(activeID)
 	if err != nil {
-		return nil, err
+		return lockedRejectionResult(app, strat, err), err
 	}
 	m, err := manifest.Parse(raw)
 	if err != nil {
-		return nil, err
+		return lockedRejectionResult(app, strat, err), err
 	}
 	if !slices.Equal(m.Domains, preManifest.Domains) {
-		return nil, fmt.Errorf("redeploy %q: active release domains changed concurrently; retry redeploy", app)
+		err := fmt.Errorf("redeploy %q: active release domains changed concurrently; retry redeploy", app)
+		return lockedRejectionResult(app, strat, err), err
 	}
 	return e.deployLocked(ctx, tx, m, Request{
 		ManifestRaw:     raw,
@@ -142,18 +181,26 @@ func (e *Engine) redeployLocked(ctx context.Context, tx *state.AppTx, app, preAc
 // Domain leases are claimed before acquiring app.lock and committed/notified after app.lock releases.
 func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts RollbackOptions) (*Result, error) {
 	if err := validate.AppName(app); err != nil {
-		return nil, err
+		return earlyFailureResult(app, ""), err
 	}
 	if releaseID != "" {
 		if err := validate.ReleaseID(releaseID); err != nil {
-			return nil, err
+			return earlyFailureResult(app, ""), err
 		}
 	}
 	if err := e.Backend.Preflight(ctx); err != nil {
-		return nil, err
+		return earlyFailureResult(app, ""), err
 	}
 	if err := e.ensureBootReconciled(ctx, app); err != nil {
-		return nil, err
+		return earlyFailureResult(app, ""), err
+	}
+
+	preMeta, err := e.Store.LoadMeta(app)
+	if err != nil {
+		return earlyFailureResult(app, ""), err
+	}
+	if err := rejectUndeployedOrPurging(app, "rollback", preMeta); err != nil {
+		return earlyStatusFailureResult(app, err), err
 	}
 
 	// Pre-read the target release outside app.lock so ClaimDomains strictly preserves
@@ -167,17 +214,15 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 	if releaseID != "" {
 		preSnap, preRaw, preErr = e.Store.LoadRelease(app, releaseID)
 	} else {
-		if preMeta, mErr := e.Store.LoadMeta(app); mErr == nil {
-			preActiveID = preMeta.ActiveReleaseID
-		}
+		preActiveID = preMeta.ActiveReleaseID
 		preSnap, preRaw, preErr = e.Store.PreviousRelease(app)
 	}
 	if preErr != nil {
-		return nil, preErr
+		return earlyFailureResult(app, ""), preErr
 	}
 	preManifest, err := manifest.Parse(preRaw)
 	if err != nil {
-		return nil, err
+		return earlyFailureResult(app, ""), err
 	}
 
 	claimID, err := e.Store.ClaimDomains(app, preManifest.Domains)
@@ -226,6 +271,10 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 }
 
 func (e *Engine) rollbackLocked(ctx context.Context, tx *state.AppTx, app, releaseID, preActiveID string, preSnap *state.ReleaseSnapshot, preManifest *manifest.Manifest, opts RollbackOptions) (*Result, error) {
+	strat := preManifest.EffectiveStrategy()
+	if err := rejectUndeployedOrPurging(app, "rollback", tx.Meta()); err != nil {
+		return lockedRejectionResult(app, strat, err), err
+	}
 	var (
 		snap *state.ReleaseSnapshot
 		raw  []byte
@@ -235,22 +284,25 @@ func (e *Engine) rollbackLocked(ctx context.Context, tx *state.AppTx, app, relea
 		snap, raw, err = tx.LoadRelease(releaseID)
 	} else {
 		if preActiveID != "" && tx.Meta().ActiveReleaseID != preActiveID {
-			return nil, fmt.Errorf("rollback %q: active release changed concurrently (%s -> %s); retry rollback", app, preActiveID, tx.Meta().ActiveReleaseID)
+			err := fmt.Errorf("rollback %q: active release changed concurrently (%s -> %s); retry rollback", app, preActiveID, tx.Meta().ActiveReleaseID)
+			return lockedRejectionResult(app, strat, err), err
 		}
 		snap, raw, err = tx.PreviousRelease()
 		if err == nil && preSnap != nil && snap.ID != preSnap.ID {
-			return nil, fmt.Errorf("rollback %q: target release changed concurrently (%s -> %s); retry rollback", app, preSnap.ID, snap.ID)
+			err := fmt.Errorf("rollback %q: target release changed concurrently (%s -> %s); retry rollback", app, preSnap.ID, snap.ID)
+			return lockedRejectionResult(app, strat, err), err
 		}
 	}
 	if err != nil {
-		return nil, err
+		return lockedRejectionResult(app, strat, err), err
 	}
 	m, err := manifest.Parse(raw)
 	if err != nil {
-		return nil, err
+		return lockedRejectionResult(app, strat, err), err
 	}
 	if !slices.Equal(m.Domains, preManifest.Domains) {
-		return nil, fmt.Errorf("rollback %q: target release domains changed concurrently; retry rollback", app)
+		err := fmt.Errorf("rollback %q: target release domains changed concurrently; retry rollback", app)
+		return lockedRejectionResult(app, strat, err), err
 	}
 	secretWarn := rollbackSecretWarning(tx, snap)
 	out, depErr := e.deployLocked(ctx, tx, m, Request{

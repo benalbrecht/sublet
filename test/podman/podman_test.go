@@ -744,10 +744,19 @@ func TestEgressApplyAndRedeploy(t *testing.T) {
 	)
 	cleanupApp(subletBin, appA, "v1")
 	cleanupApp(subletBin, appB, "v1")
+	cleanupApp(subletBin, appB, "v2")
 	t.Cleanup(func() {
 		cleanupApp(subletBin, appA, "v1")
 		cleanupApp(subletBin, appB, "v1")
+		cleanupApp(subletBin, appB, "v2")
 	})
+
+	// Fail closed if Traefik's sublet-internal entrypoint (127.0.0.1:17443) is unavailable.
+	if c, dErr := net.DialTimeout("tcp", "127.0.0.1:17443", 500*time.Millisecond); dErr != nil {
+		t.Fatalf("Traefik sublet-internal listener 127.0.0.1:17443 unreachable: %v", dErr)
+	} else {
+		_ = c.Close()
+	}
 
 	startBannerTCP := func(banner string) string {
 		t.Helper()
@@ -775,7 +784,7 @@ func TestEgressApplyAndRedeploy(t *testing.T) {
 
 	const cfgPath = "/etc/sublet/egress.toml"
 	origCfg, origErr := exec.CommandContext(t.Context(), "sudo", "-n", "cat", cfgPath).Output()
-	writeAndReloadEgress := func(body string) {
+	writeEgressCfg := func(body string) {
 		t.Helper()
 		writeCmd := exec.CommandContext(t.Context(), "sudo", "-n", "tee", cfgPath)
 		writeCmd.Stdin = strings.NewReader(body)
@@ -785,12 +794,22 @@ func TestEgressApplyAndRedeploy(t *testing.T) {
 		for _, args := range [][]string{
 			{"chown", "root:sublet-egress", cfgPath},
 			{"chmod", "0640", cfgPath},
-			{"systemctl", "reload", "sublet-egress.service"},
 		} {
 			if out, err := exec.CommandContext(t.Context(), "sudo", append([]string{"-n"}, args...)...).CombinedOutput(); err != nil {
 				t.Fatalf("sudo %v: %v\n%s", args, err, out)
 			}
 		}
+	}
+	reloadEgress := func() {
+		t.Helper()
+		if out, err := exec.CommandContext(t.Context(), "sudo", "-n", "systemctl", "reload", "sublet-egress.service").CombinedOutput(); err != nil {
+			t.Fatalf("sudo systemctl reload sublet-egress.service: %v\n%s", err, out)
+		}
+	}
+	writeAndReloadEgress := func(body string) {
+		t.Helper()
+		writeEgressCfg(body)
+		reloadEgress()
 	}
 	t.Cleanup(func() {
 		if origErr == nil {
@@ -815,14 +834,27 @@ allow_apps = [%q]
 
 	srcDir := buildScratchGoFixture(t, `package main
 import (
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"time"
 )
 func main() {
+	ver := os.Getenv("APP_VER")
+	if ver == "" {
+		ver = "v1"
+	}
+	httpsClient := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+	http.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, ver) })
 	http.HandleFunc("/dial", func(w http.ResponseWriter, r *http.Request) {
 		addr := r.URL.Query().Get("addr")
 		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
@@ -839,33 +871,61 @@ func main() {
 		}
 		fmt.Fprint(w, string(b))
 	})
+	http.HandleFunc("/https", func(w http.ResponseWriter, r *http.Request) {
+		targetURL := r.URL.Query().Get("url")
+		resp, err := httpsClient.Get(targetURL)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(b)
+	})
 	_ = http.ListenAndServe(":3000", nil)
 }
 `, "FROM scratch\nCOPY app /app\nENTRYPOINT [\"/app\"]\n")
 
-	deployApp := func(app, host string) {
+	deployApp := func(app, host, ver string, internalEgress bool) {
 		t.Helper()
-		img, stage := buildAndStage(t, subletBin, app, "v1", srcDir)
-		manifest := fmt.Sprintf("app = %q\ndomains = [%q]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n", app, host)
-		runAs(t, "sublet-runtime", manifest, subletBin, "_server", "deploy", "--app", app, "--stage", stage, "--image", img, "--git-sha", "v1")
+		img, stage := buildAndStage(t, subletBin, app, ver, srcDir)
+		var b strings.Builder
+		fmt.Fprintf(&b, "app = %q\ndomains = [%q]\n[env]\nAPP_VER = %q\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n", app, host, ver)
+		if internalEgress {
+			b.WriteString("[ingress]\ninternal_egress = true\n")
+		}
+		runAs(t, "sublet-runtime", b.String(), subletBin, "_server", "deploy", "--app", app, "--stage", stage, "--image", img, "--git-sha", ver)
 		runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stage)
 	}
 
-	deployApp(appA, hostA)
-	deployApp(appB, hostB)
+	deployApp(appA, hostA, "v1", false)
+	deployApp(appB, hostB, "v1", true)
 
-	dialViaWeb := func(host, target string) (int, string) {
+	fetchViaWebOnce := func(host, path string) (int, string, error) {
 		t.Helper()
 		client := traefikClient(host)
+		resp, err := client.Get("https://" + host + path)
+		if err != nil {
+			return 0, "", err
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, string(b), nil
+	}
+	fetchViaWeb := func(host, path string) (int, string) {
+		t.Helper()
 		var lastStatus int
 		var lastBody string
 		for range 20 {
-			resp, err := client.Get("https://" + host + "/dial?addr=" + target)
+			code, body, err := fetchViaWebOnce(host, path)
 			if err == nil {
-				b, _ := io.ReadAll(resp.Body)
-				_ = resp.Body.Close()
-				lastStatus, lastBody = resp.StatusCode, string(b)
-				if resp.StatusCode == http.StatusOK {
+				lastStatus, lastBody = code, body
+				if code == http.StatusOK {
 					return lastStatus, lastBody
 				}
 			}
@@ -873,22 +933,50 @@ func main() {
 		}
 		return lastStatus, lastBody
 	}
+	dialViaWeb := func(host, target string) (int, string) {
+		t.Helper()
+		return fetchViaWeb(host, "/dial?addr="+target)
+	}
 
 	if code, body := dialViaWeb(hostA, "svca:5432"); code != http.StatusOK || body != "banner-a" {
 		t.Fatalf("initial svca dial: status=%d body=%q", code, body)
 	}
 
 	runtimeUID := strings.TrimSpace(runAs(t, "sublet-runtime", "", "id", "-u"))
-	inspectWebID := func(app string) string {
+	inspectCtrField := func(ctrName, format string) string {
 		t.Helper()
 		return strings.TrimSpace(runAs(t, "sublet-runtime", "", "env",
 			"XDG_RUNTIME_DIR=/run/user/"+runtimeUID,
-			"podman", "inspect", "--format", "{{.Id}}", "systemd-app_"+app+"_web-blue",
+			"podman", "inspect", "--format", format, ctrName,
 		))
 	}
-	webIDBefore := inspectWebID(appA)
+	inspectWebID := func(app string) string {
+		t.Helper()
+		return inspectCtrField("systemd-app_"+app+"_web-blue", "{{.Id}}")
+	}
+	inspectSidecarHash := func(app string) string {
+		t.Helper()
+		return inspectCtrField("systemd-app_"+app+"_egress", `{{index .Config.Labels "sublet.unit_hash"}}`)
+	}
+	inspectSidecarID := func(app string) string {
+		t.Helper()
+		return inspectCtrField("systemd-app_"+app+"_egress", "{{.Id}}")
+	}
+	runExpectFail := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "sudo", append([]string{"-n", "-H", "-u", "sublet-runtime", "--"}, args...)...)
+		cmd.Dir = "/tmp"
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected failure for %v, succeeded with:\n%s", args, out)
+		}
+		return string(out)
+	}
 
-	// Add svcb to appA and svca to appB, reload daemon.
+	webIDBefore := inspectWebID(appA)
+	hashBefore := inspectSidecarHash(appA)
+
+	// 1. Fail-closed policy.sha256 staleness: mutate egress.toml WITHOUT reloading sublet-egress.service.
 	cfg2 := fmt.Sprintf(`
 [services.svca]
 target     = %q
@@ -902,9 +990,17 @@ alias      = "svcb"
 port       = 6379
 allow_apps = [%q]
 `, addrA, appA, appB, addrB, appA)
-	writeAndReloadEgress(cfg2)
+	writeEgressCfg(cfg2)
+	staleOut := runExpectFail(subletBin, "egress", "apply", appA)
+	if !strings.Contains(staleOut, "stale") || !strings.Contains(staleOut, "systemctl reload sublet-egress") {
+		t.Fatalf("expected stale daemon policy error, got:\n%s", staleOut)
+	}
+	if got := inspectSidecarHash(appA); got != hashBefore {
+		t.Fatalf("stale apply mutated sidecar unit_hash: before=%s after=%s", hashBefore, got)
+	}
 
-	// appA: egress apply updates sidecar without restarting web container.
+	// Reload daemon -> egress apply updates sidecar without restarting web container.
+	reloadEgress()
 	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", appA)
 	if webIDAfter := inspectWebID(appA); webIDAfter != webIDBefore {
 		t.Fatalf("web container restarted during egress apply: before=%s after=%s", webIDBefore, webIDAfter)
@@ -912,8 +1008,11 @@ allow_apps = [%q]
 	if code, body := dialViaWeb(hostA, "svcb:6379"); code != http.StatusOK || body != "banner-b" {
 		t.Fatalf("svcb dial after egress apply: status=%d body=%q", code, body)
 	}
+	egUnitPath := "/var/lib/sublet/runtime/.config/containers/systemd/" + quadlet.EgressUnitFile(appA)
+	unitV2 := runAs(t, "sublet-runtime", "", "cat", egUnitPath)
+	hashV2 := quadlet.ExtractUnitHash(unitV2)
 
-	// Remove svcb from appA -> egress apply drops alias.
+	// Remove svcb from appA -> egress apply drops alias without restarting web.
 	cfg3 := fmt.Sprintf(`
 [services.svca]
 target     = %q
@@ -926,19 +1025,202 @@ allow_apps = [%q, %q]
 	if webIDAfter := inspectWebID(appA); webIDAfter != webIDBefore {
 		t.Fatalf("web container restarted on alias removal: before=%s after=%s", webIDBefore, webIDAfter)
 	}
-	if code, body := dialViaWeb(hostA, "svcb:6379"); code == http.StatusOK {
+	if code, body, err := fetchViaWebOnce(hostA, "/dial?addr=svcb:6379"); err == nil && code == http.StatusOK {
 		t.Fatalf("expected svcb to fail after removal, got 200 %q", body)
 	}
+	unitV3 := runAs(t, "sublet-runtime", "", "cat", egUnitPath)
+	hashV3 := quadlet.ExtractUnitHash(unitV3)
 
-	// appB (non-egress -> egress): egress apply must refuse, redeploy must succeed.
-	refuseCmd := exec.CommandContext(t.Context(), "sudo", "-n", "-H", "-u", "sublet-runtime", "--", subletBin, "egress", "apply", appB)
-	refuseCmd.Dir = "/tmp"
-	refuseOut, refuseErr := refuseCmd.CombinedOutput()
-	if refuseErr == nil || !strings.Contains(string(refuseOut), "sublet redeploy "+appB) {
-		t.Fatalf("expected egress apply refusal for %s with redeploy hint, got err=%v out=%s", appB, refuseErr, refuseOut)
+	// 2. Deterministic post-write crash recovery:
+	// (a) Simulate SIGKILL right after WriteTargetUnits for cfg2 -> dry-run reports sidecar-only
+	//     and live `egress apply` retry converges running sidecar unit_hash to disk.
+	writeAndReloadEgress(cfg2)
+	runAs(t, "sublet-runtime", unitV2, "tee", egUnitPath)
+	if got := inspectSidecarHash(appA); got != hashV3 {
+		t.Fatalf("expected stale sidecar hash %s before crash retry, got %s", hashV3, got)
+	}
+	dryOut := runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", "--dry-run", appA)
+	if !strings.Contains(dryOut, "sidecar-only (dry-run)") {
+		t.Fatalf("expected dry-run to report pending sidecar convergence, got:\n%s", dryOut)
+	}
+	if got := inspectSidecarHash(appA); got != hashV3 {
+		t.Fatalf("dry-run mutated sidecar hash: want %s got %s", hashV3, got)
+	}
+	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", appA)
+	if got := inspectSidecarHash(appA); got != hashV2 {
+		t.Fatalf("crash-retry egress apply did not converge sidecar hash: got %s want %s", got, hashV2)
+	}
+	if webIDAfter := inspectWebID(appA); webIDAfter != webIDBefore {
+		t.Fatalf("web container restarted during crash-retry egress apply: before=%s after=%s", webIDBefore, webIDAfter)
+	}
+	if code, body := dialViaWeb(hostA, "svcb:6379"); code != http.StatusOK || body != "banner-b" {
+		t.Fatalf("svcb dial after crash-retry egress apply: status=%d body=%q", code, body)
+	}
+
+	// (b) Simulate SIGKILL right after WriteTargetUnits for cfg3 -> `sublet _reconcile --phase converge`
+	//     (using freshly built subletBin) converges running sidecar unit_hash to disk.
+	writeAndReloadEgress(cfg3)
+	runAs(t, "sublet-runtime", unitV3, "tee", egUnitPath)
+	if got := inspectSidecarHash(appA); got != hashV2 {
+		t.Fatalf("expected stale sidecar hash %s before _reconcile converge, got %s", hashV2, got)
+	}
+	runAs(t, "sublet-runtime", "", subletBin, "_reconcile", "--phase", "converge")
+	if got := inspectSidecarHash(appA); got != hashV3 {
+		t.Fatalf("_reconcile --phase converge did not converge sidecar hash: got %s want %s", got, hashV3)
+	}
+	if webIDAfter := inspectWebID(appA); webIDAfter != webIDBefore {
+		t.Fatalf("web container restarted during _reconcile converge: before=%s after=%s", webIDBefore, webIDAfter)
+	}
+
+	// 3. App-to-app internal_egress=true (127.0.0.1:17443) zero-downtime blue-green cutover
+	//    on appB without restarting appA's web container or egress sidecar. Keep appB out of
+	//    egress.toml here so appB remains non-egress (pasta) for Scenario 5's topology-on check.
+	cfgInternal := fmt.Sprintf(`
+[services.svca]
+target     = %q
+alias      = "svca"
+port       = 5432
+allow_apps = [%q]
+
+[services.callee]
+target     = "127.0.0.1:17443"
+sni        = [%q]
+alias      = %q
+port       = 443
+allow_apps = [%q]
+`, addrA, appA, hostB, hostB, appA)
+	writeAndReloadEgress(cfgInternal)
+	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", appA)
+	if code, body := fetchViaWeb(hostA, "/https?url=https://"+hostB+"/"); code != http.StatusOK || body != "v1" {
+		t.Fatalf("initial app-to-app internal_egress call: status=%d body=%q", code, body)
+	}
+	sidecarIDBefore := inspectSidecarID(appA)
+
+	// Continuous app-to-app HTTPS probe during appB blue-green v1 -> v2 deploy.
+	probeCtx, stopProbe := context.WithCancel(t.Context())
+	var probeWG sync.WaitGroup
+	var probeCount atomic.Int64
+	var probeErrMu sync.Mutex
+	var probeErrs []string
+	probeWG.Go(func() {
+		client := traefikClient(hostA)
+		for probeCtx.Err() == nil {
+			req, _ := http.NewRequestWithContext(probeCtx, http.MethodGet, "https://"+hostA+"/https?url=https://"+hostB+"/", nil)
+			resp, err := client.Do(req)
+			if err != nil {
+				if probeCtx.Err() != nil {
+					return
+				}
+				probeErrMu.Lock()
+				probeErrs = append(probeErrs, fmt.Sprintf("request err: %v", err))
+				probeErrMu.Unlock()
+			} else {
+				b, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				body := strings.TrimSpace(string(b))
+				probeCount.Add(1)
+				if resp.StatusCode != http.StatusOK || (body != "v1" && body != "v2") {
+					probeErrMu.Lock()
+					probeErrs = append(probeErrs, fmt.Sprintf("status=%d body=%q", resp.StatusCode, body))
+					probeErrMu.Unlock()
+				}
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+	})
+
+	deployApp(appB, hostB, "v2", true)
+	stopProbe()
+	probeWG.Wait()
+	if len(probeErrs) > 0 {
+		t.Fatalf("app-to-app blue-green cutover saw %d error(s) out of %d probes (first: %s)", len(probeErrs), probeCount.Load(), probeErrs[0])
+	}
+	if probeCount.Load() == 0 {
+		t.Fatal("expected >= 1 app-to-app probe during blue-green cutover")
+	}
+	if code, body := fetchViaWeb(hostA, "/https?url=https://"+hostB+"/"); code != http.StatusOK || body != "v2" {
+		t.Fatalf("post-cutover app-to-app call: status=%d body=%q", code, body)
+	}
+	if webIDAfter := inspectWebID(appA); webIDAfter != webIDBefore {
+		t.Fatalf("caller web container restarted during callee cutover: before=%s after=%s", webIDBefore, webIDAfter)
+	}
+	if sidecarIDAfter := inspectSidecarID(appA); sidecarIDAfter != sidecarIDBefore {
+		t.Fatalf("caller egress sidecar restarted during callee cutover: before=%s after=%s", sidecarIDBefore, sidecarIDAfter)
+	}
+
+	// 4. Concurrent egress apply vs stop/start lock serialization on appA:
+	//    every command must exit 0 regardless of lock interleaving.
+	writeAndReloadEgress(cfg2)
+	runSublet := func(args ...string) error {
+		cmd := exec.CommandContext(t.Context(), "sudo", append([]string{"-n", "-H", "-u", "sublet-runtime", "--", subletBin}, args...)...)
+		cmd.Dir = "/tmp"
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("sublet %v: %w\n%s", args, err, out)
+		}
+		return nil
+	}
+	var concWG sync.WaitGroup
+	var concErrMu sync.Mutex
+	var concErrs []error
+	recordConcErr := func(err error) {
+		if err == nil {
+			return
+		}
+		concErrMu.Lock()
+		concErrs = append(concErrs, err)
+		concErrMu.Unlock()
+	}
+	concWG.Go(func() {
+		recordConcErr(runSublet("egress", "apply", appA))
+	})
+	concWG.Go(func() {
+		recordConcErr(runSublet("stop", appA))
+		recordConcErr(runSublet("start", appA))
+	})
+	concWG.Wait()
+	if len(concErrs) > 0 {
+		t.Fatalf("concurrent egress apply vs stop/start failed (%d error(s)): %v", len(concErrs), concErrs[0])
+	}
+	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", appA)
+	if code, body := dialViaWeb(hostA, "svcb:6379"); code != http.StatusOK || body != "banner-b" {
+		t.Fatalf("svcb dial after concurrent egress apply vs stop/start: status=%d body=%q", code, body)
+	}
+
+	// 5. appB topology on (non-egress -> egress): egress apply must refuse, redeploy must succeed.
+	refuseOut := runExpectFail(subletBin, "egress", "apply", appB)
+	if !strings.Contains(refuseOut, "sublet redeploy "+appB) {
+		t.Fatalf("expected egress apply refusal for %s with redeploy hint, got:\n%s", appB, refuseOut)
 	}
 	runAs(t, "sublet-runtime", "", subletBin, "redeploy", appB)
 	if code, body := dialViaWeb(hostB, "svca:5432"); code != http.StatusOK || body != "banner-a" {
 		t.Fatalf("appB svca dial after redeploy: status=%d body=%q", code, body)
+	}
+
+	// 6. appB topology off (bridge -> pasta): remove appB from egress.toml -> egress apply refuses ->
+	//    redeploy removes sidecar unit while appB stays healthy.
+	writeAndReloadEgress(cfg1)
+	refuseOffOut := runExpectFail(subletBin, "egress", "apply", appB)
+	if !strings.Contains(refuseOffOut, "sublet redeploy "+appB) {
+		t.Fatalf("expected topology-off refusal for %s with redeploy hint, got:\n%s", appB, refuseOffOut)
+	}
+	runAs(t, "sublet-runtime", "", subletBin, "redeploy", appB)
+	egUnitB := "/var/lib/sublet/runtime/.config/containers/systemd/" + quadlet.EgressUnitFile(appB)
+	if existsOut := strings.TrimSpace(runAs(t, "sublet-runtime", "", "bash", "-c", fmt.Sprintf("test -e %q && echo exists || true", egUnitB))); existsOut != "" {
+		t.Fatalf("expected egress sidecar unit %s removed after topology-off redeploy", egUnitB)
+	}
+	if code, body := fetchViaWeb(hostB, "/"); code != http.StatusOK || body != "v2" {
+		t.Fatalf("appB health after topology-off redeploy: status=%d body=%q", code, body)
+	}
+
+	// 7. Plain `sublet rm` transitions to StatusUndeployed -> both redeploy and rollback must reject.
+	runAs(t, "sublet-runtime", "", subletBin, "rm", appB)
+	redeployRmOut := runExpectFail(subletBin, "redeploy", appB)
+	if !strings.Contains(redeployRmOut, "app is undeployed") {
+		t.Fatalf("expected undeployed rejection for redeploy after plain rm, got:\n%s", redeployRmOut)
+	}
+	rollbackRmOut := runExpectFail(subletBin, "rollback", appB)
+	if !strings.Contains(rollbackRmOut, "app is undeployed") {
+		t.Fatalf("expected undeployed rejection for rollback after plain rm, got:\n%s", rollbackRmOut)
 	}
 }

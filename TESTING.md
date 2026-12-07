@@ -28,6 +28,25 @@ flowchart TD
 | **Tier 3: Isolation & Chaos** | Debian 13 VM | `sublet-runtime` + host `nftables` egress policy | `make test-isolation` | `< 60s` |
 | **Overnight Soak (Tier 2/3 Hegel)** | Debian 13 VM | Full runtime + Traefik + `nftables` (`-tags=podman,soak`) | `make vm-soak` | `1–12h` (opt-in) |
 
+### Where a New Test Goes
+
+Place every new test at the **lowest tier that exercises the real seam**:
+
+| If the test verifies… | Put it in… | Runs automatically in |
+| :--- | :--- | :--- |
+| Pure logic, validation, Quadlet/Traefik rendering, state transitions, fake-runner crash/fault matrices, or `lincheck` model rules | **Tier 1** (`internal/.../*_test.go`, `*_hegel_test.go`, untagged `test/soak/*_test.go`) | `make test-unit` (every edit) |
+| Deterministic live Podman, Quadlet, Traefik, or CLI behavior (`deploy`, `redeploy`, `egress apply`, `logs -f`, `releases`, volumes, `SIGKILL` + retry) | **Tier 2** (`test/podman/`) | `make vm-test` |
+| Real SSH/rsync client → host workflows (`--host`, `.dockerignore`, remote `_build`) | **Tier 2 Client E2E** (`test/client/`, `-tags=client_e2e`) | `make vm-test` / `make vm-test-client` |
+| Kernel security boundaries (UID slices, `nftables`, `SO_PEERCRED`, privilege separation, `421` anti-fronting) | **Tier 3** (`test/isolation/`, `-tags=isolation`) | `make vm-test` |
+| `.deb` package install/upgrade or full VM reboot lifecycle | **Packaging** (`test/packaging/`) | `make test-deb-container` / `make vm-test-lifecycle` |
+| Long-running churn, randomized interleavings, race/leak discovery, or continuous availability under fault injection | **Fleet Soak** (`TestSoakChaosDuration`, `TestSoakHegelLifecycle`, `TestSoakScale` in `test/soak/`) | Always-on fleet (`chaos`, `hegel`, `scale`) |
+| Soak harness mechanics themselves (prober overlap, `/proc/locks` pause, watchdog survival, `lincheck` burst plumbing) | **`TestSoakJepsenSmoke`** (`test/soak/jepsen_smoke_test.go`) | `make vm-soak-jepsen` / `profile=default` |
+| Destructive host mutations unsafe on a shared VM (`ENOSPC`, real `sudo reboot`, controlled netns split-brain injection) | **Opt-in soak** (`make vm-soak-*`) | Manual only — **last resort** |
+
+**Placement guardrails:**
+- **Never put deterministic product tests in `TestSoakJepsenSmoke` or a new opt-in `make vm-soak-*` target** unless they require destructive host state — neither `make vm-test` nor the fleet (`chaos`/`hegel`/`scale`) runs them.
+- **Only add to `test/soak/`** when the bug class requires randomized sequences, concurrent contention, or multi-hour churn that Tier 1–3 will not surface.
+
 ---
 
 ## 2. Fast Mac -> Debian 13 VM Workflow
