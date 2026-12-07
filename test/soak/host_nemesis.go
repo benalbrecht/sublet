@@ -336,7 +336,7 @@ func nemesisRestartRuntimeUserManager(ctx context.Context, env *soakEnv, prober 
 			env.recordFailure(batch, "nemesis_usermgr_addon", "addon endpoint for %s did not recover after %s restart: %v", app, svc, err)
 		}
 	}
-	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "diagnose", "--json", env.wsApp); err != nil {
+	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "diagnose", "--json", "-a", env.wsApp); err != nil {
 		spanResult, spanErr = "error", err.Error()
 		env.recordFailure(batch, "nemesis_usermgr_diagnose", "sublet diagnose %s unhealthy after %s restart: %v (%s)", env.wsApp, svc, err, stderr)
 	}
@@ -363,7 +363,7 @@ func nemesisKillRollback(ctx context.Context, env *soakEnv, prober *liveProber, 
 	delay := time.Duration(50+rng.IntN(350)) * time.Millisecond
 	env.logAction("nemesis: SIGKILL rollback %s after %s", app, delay)
 
-	cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--", env.subletBin, "rollback", app)
+	cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--", env.subletBin, "rollback", "-a", app)
 	cmd.Dir = "/tmp"
 	if err := cmd.Start(); err == nil {
 		time.Sleep(delay)
@@ -375,7 +375,7 @@ func nemesisKillRollback(ctx context.Context, env *soakEnv, prober *liveProber, 
 	// Verify lock is released: a clean rollback (or recovery deploy if no previous release remains) must succeed.
 	recCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if _, stderr, err := env.runAs(recCtx, "sublet-runtime", "", env.subletBin, "rollback", app); err != nil {
+	if _, stderr, err := env.runAs(recCtx, "sublet-runtime", "", env.subletBin, "rollback", "-a", app); err != nil {
 		if !strings.Contains(strings.ToLower(stderr), "no previous release") {
 			// Fall back to a clean deploy to check whether the lock itself wedged.
 			recVer := fmt.Sprintf("rbrec%d", seq)
@@ -508,7 +508,7 @@ func nemesisKillSecret(ctx context.Context, env *soakEnv, rng *rand.Rand, batch,
 	delay := time.Duration(15+rng.IntN(120)) * time.Millisecond
 	env.logAction("nemesis: SIGKILL secret set --stdin %s API_KEY after %s", app, delay)
 
-	cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--", env.subletBin, "secret", "set", "--stdin", app, "API_KEY")
+	cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--", env.subletBin, "secret", "set", "--stdin", "-a", app, "API_KEY")
 	cmd.Dir = "/tmp"
 	cmd.Stdin = strings.NewReader(val + "\n")
 	if err := cmd.Start(); err == nil {
@@ -532,7 +532,7 @@ func nemesisKillSecret(ctx context.Context, env *soakEnv, rng *rand.Rand, batch,
 
 	recCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if _, stderr, err := env.runAs(recCtx, "sublet-runtime", val+"\n", env.subletBin, "secret", "set", "--stdin", app, "API_KEY"); err != nil {
+	if _, stderr, err := env.runAs(recCtx, "sublet-runtime", val+"\n", env.subletBin, "secret", "set", "--stdin", "-a", app, "API_KEY"); err != nil {
 		env.recordFailure(batch, "nemesis_secret_recover", "recovery secret set on %s after SIGKILL failed: %v (%s)", app, err, stderr)
 		return true
 	}

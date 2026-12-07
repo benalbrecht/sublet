@@ -25,14 +25,8 @@ import (
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
-type versionCmd struct{}
-
-func (*versionCmd) Execute(_ context.Context, c *cli) error {
-	_, err := fmt.Fprintf(c.stdout, "sublet %s\n", version)
-	return err
-}
-
 type statusCmd struct {
+	App string `name:"app" short:"a" help:"Filter status output to a single app."`
 	Dir string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 }
 
@@ -43,13 +37,28 @@ func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
 	}
 	defer store.Close()
 
-	apps, err := store.ListApps()
-	if err != nil {
-		return err
-	}
-	if len(apps) == 0 {
-		fmt.Fprintln(c.stdout, "No apps deployed.")
-		return nil
+	var apps []*state.Meta
+	if cmd.App != "" {
+		if err := validate.AppName(cmd.App); err != nil {
+			return err
+		}
+		meta, err := store.LoadMeta(cmd.App)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("app %q not found", cmd.App)
+			}
+			return err
+		}
+		apps = []*state.Meta{meta}
+	} else {
+		apps, err = store.ListApps()
+		if err != nil {
+			return err
+		}
+		if len(apps) == 0 {
+			fmt.Fprintln(c.stdout, "No apps deployed.")
+			return nil
+		}
 	}
 
 	var live map[string]deploy.LiveStatus
@@ -282,9 +291,9 @@ func writeLifecycleJSON(c *cli, app, op string, err error) error {
 }
 
 type maintenanceCmd struct {
+	App   string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir   string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	JSON  bool   `name:"json" help:"Emit machine-readable lifecycle disposition as JSON."`
-	App   string `arg:"" name:"app" help:"App name."`
 	State string `arg:"" name:"state" help:"Maintenance mode state: on or off."`
 }
 
@@ -304,72 +313,85 @@ func (cmd *maintenanceCmd) Execute(ctx context.Context, c *cli) error {
 		return fmt.Errorf("invalid maintenance state %q: expected on or off", cmd.State)
 	}
 
+	app, err := c.resolveApp(cmd.App)
+	if err != nil {
+		return err
+	}
+
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
 
-	err = eng.SetMaintenance(ctx, cmd.App, on)
+	err = eng.SetMaintenance(ctx, app, on)
 	if cmd.JSON {
-		return writeLifecycleJSON(c, cmd.App, op, err)
+		return writeLifecycleJSON(c, app, op, err)
 	}
 	if err != nil {
 		return err
 	}
 	if on {
-		fmt.Fprintf(c.stdout, "Maintenance mode ON for %s (Traefik serving 503)\n", cmd.App)
+		fmt.Fprintf(c.stdout, "Maintenance mode ON for %s (Traefik serving 503)\n", app)
 	} else {
-		fmt.Fprintf(c.stdout, "Maintenance mode OFF for %s (traffic restored)\n", cmd.App)
+		fmt.Fprintf(c.stdout, "Maintenance mode OFF for %s (traffic restored)\n", app)
 	}
 	return nil
 }
 
 type stopCmd struct {
+	App  string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	JSON bool   `name:"json" help:"Emit machine-readable lifecycle disposition as JSON."`
-	App  string `arg:"" name:"app" help:"App name."`
 }
 
 func (cmd *stopCmd) Execute(ctx context.Context, c *cli) error {
+	app, err := c.resolveApp(cmd.App)
+	if err != nil {
+		return err
+	}
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
 
-	err = eng.Stop(ctx, cmd.App)
+	err = eng.Stop(ctx, app)
 	if cmd.JSON {
-		return writeLifecycleJSON(c, cmd.App, "stop", err)
+		return writeLifecycleJSON(c, app, "stop", err)
 	}
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(c.stdout, "Stopped %s\n", cmd.App)
+	fmt.Fprintf(c.stdout, "Stopped %s\n", app)
 	return nil
 }
 
 type startCmd struct {
+	App  string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	JSON bool   `name:"json" help:"Emit machine-readable lifecycle disposition as JSON."`
-	App  string `arg:"" name:"app" help:"App name."`
 }
 
 func (cmd *startCmd) Execute(ctx context.Context, c *cli) error {
+	app, err := c.resolveApp(cmd.App)
+	if err != nil {
+		return err
+	}
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
 
-	err = eng.Start(ctx, cmd.App)
+	err = eng.Start(ctx, app)
 	if cmd.JSON {
-		return writeLifecycleJSON(c, cmd.App, "start", err)
+		return writeLifecycleJSON(c, app, "start", err)
 	}
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(c.stdout, "Started %s\n", cmd.App)
+	fmt.Fprintf(c.stdout, "Started %s\n", app)
 	return nil
 }
 
@@ -378,7 +400,7 @@ type rmCmd struct {
 	PurgeData bool   `name:"purge-data" help:"Permanently delete /var/lib/sublet/apps/<app> including persistent volumes."`
 	Yes       bool   `name:"yes" short:"y" help:"Skip interactive confirmation for --purge-data."`
 	JSON      bool   `name:"json" help:"Emit machine-readable removal disposition as JSON."`
-	App       string `arg:"" name:"app" help:"App name."`
+	App       string `arg:"" name:"app" help:"App name (always required explicitly)."`
 }
 
 func (cmd *rmCmd) Execute(ctx context.Context, c *cli) error {
@@ -431,25 +453,26 @@ func confirmPurgeData(c *cli, baseDir, app string) error {
 }
 
 type logsCmd struct {
+	App     string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir     string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Service string `name:"service" help:"Target role or log name (web, worker:<name>, cron:<name>, addon:<name>, or raw log name like web-blue). web follows both slots during a blue/green overlap."`
 	Lines   int    `name:"lines" default:"100" help:"Number of trailing log lines to print."`
 	Follow  bool   `name:"follow" short:"f" help:"Stream appended log lines until interrupted. Waits if the log file does not exist yet."`
-	App     string `arg:"" name:"app" help:"App name."`
 }
 
 func (cmd *logsCmd) Execute(ctx context.Context, c *cli) error {
 	if cmd.Lines < 0 {
 		return fmt.Errorf("--lines must be >= 0 (got %d)", cmd.Lines)
 	}
-	if err := validate.AppName(cmd.App); err != nil {
+	app, err := c.resolveApp(cmd.App)
+	if err != nil {
 		return err
 	}
 	if cmd.Follow {
-		return cmd.followLogs(ctx, c)
+		return cmd.followLogs(ctx, c, app)
 	}
 
-	logName, err := resolveLogTarget(c, cmd.Dir, cmd.App, cmd.Service)
+	logName, err := resolveLogTarget(c, cmd.Dir, app, cmd.Service)
 	if err != nil {
 		return err
 	}
@@ -464,7 +487,7 @@ func (cmd *logsCmd) Execute(ctx context.Context, c *cli) error {
 		return nil
 	}
 
-	logLines, err := tel.ReadAppLogs(cmd.App, logName, cmd.Lines)
+	logLines, err := tel.ReadAppLogs(app, logName, cmd.Lines)
 	if err != nil {
 		return err
 	}
@@ -474,12 +497,12 @@ func (cmd *logsCmd) Execute(ctx context.Context, c *cli) error {
 	return nil
 }
 
-func (cmd *logsCmd) followLogs(ctx context.Context, c *cli) error {
+func (cmd *logsCmd) followLogs(ctx context.Context, c *cli, app string) error {
 	store, err := c.openStore(cmd.Dir)
 	if err != nil {
 		return err
 	}
-	meta, err := store.LoadMeta(cmd.App)
+	meta, err := store.LoadMeta(app)
 	if err != nil {
 		_ = store.Close()
 		return err
@@ -490,7 +513,7 @@ func (cmd *logsCmd) followLogs(ctx context.Context, c *cli) error {
 	} else {
 		defer store.Close()
 		if !meta.ActiveSlot.Valid() {
-			return fmt.Errorf("app %q has no active web slot", cmd.App)
+			return fmt.Errorf("app %q has no active web slot", app)
 		}
 	}
 
@@ -502,16 +525,16 @@ func (cmd *logsCmd) followLogs(ctx context.Context, c *cli) error {
 
 	if followWeb {
 		return tel.FollowWebLogs(ctx, telemetry.WebLogFollow{
-			App:          cmd.App,
+			App:          app,
 			InitialLines: cmd.Lines,
-			ResolveSlot:  watchActiveSlot(store, cmd.App),
+			ResolveSlot:  watchActiveSlot(store, app),
 		}, c.stdout)
 	}
-	logName, err := resolveLogTarget(c, cmd.Dir, cmd.App, cmd.Service)
+	logName, err := resolveLogTarget(c, cmd.Dir, app, cmd.Service)
 	if err != nil {
 		return err
 	}
-	return tel.FollowAppLogs(ctx, cmd.App, logName, cmd.Lines, 0, c.stdout)
+	return tel.FollowAppLogs(ctx, app, logName, cmd.Lines, 0, c.stdout)
 }
 
 func followWebService(service string) bool {
@@ -579,10 +602,10 @@ func resolveLogTarget(c *cli, baseDir, app, service string) (string, error) {
 }
 
 type historyCmd struct {
+	App   string `name:"app" short:"a" help:"Optional app name filter."`
 	Dir   string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Limit int    `name:"limit" default:"20" help:"Maximum number of deploy events to show."`
 	JSON  bool   `name:"json" help:"Emit canonical deploy wide events as JSON."`
-	App   string `arg:"" optional:"" name:"app" help:"Optional app name filter."`
 }
 
 func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
@@ -638,9 +661,9 @@ func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
 }
 
 type releasesCmd struct {
+	App  string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	JSON bool   `name:"json" help:"Emit retained release snapshots as JSON."`
-	App  string `arg:"" name:"app" help:"App name."`
 }
 
 type releaseListEntry struct {
@@ -653,7 +676,8 @@ type releaseListEntry struct {
 }
 
 func (cmd *releasesCmd) Execute(_ context.Context, c *cli) error {
-	if err := validate.AppName(cmd.App); err != nil {
+	app, err := c.resolveApp(cmd.App)
+	if err != nil {
 		return err
 	}
 	store, err := c.openStore(cmd.Dir)
@@ -662,11 +686,11 @@ func (cmd *releasesCmd) Execute(_ context.Context, c *cli) error {
 	}
 	defer store.Close()
 
-	meta, err := store.LoadMeta(cmd.App)
+	meta, err := store.LoadMeta(app)
 	if err != nil {
 		return err
 	}
-	rels, err := store.ListReleases(cmd.App)
+	rels, err := store.ListReleases(app)
 	if err != nil {
 		return err
 	}
@@ -700,7 +724,7 @@ func (cmd *releasesCmd) Execute(_ context.Context, c *cli) error {
 		return nil
 	}
 	if len(entries) == 0 {
-		fmt.Fprintf(c.stdout, "No releases retained for %s.\n", cmd.App)
+		fmt.Fprintf(c.stdout, "No releases retained for %s.\n", app)
 		return nil
 	}
 
@@ -724,38 +748,30 @@ func (cmd *releasesCmd) Execute(_ context.Context, c *cli) error {
 }
 
 type execCmd struct {
+	App         string   `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir         string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Interactive bool     `name:"it" help:"Allocate interactive TTY (-it)."`
-	Args        []string `arg:"" optional:"" passthrough:"" name:"args" help:"<app> [web|worker-<name>|addon-<name>] -- <cmd...>"`
+	Args        []string `arg:"" optional:"" passthrough:"" name:"args" help:"[web|worker-<name>|addon-<name>] -- <cmd...>"`
 }
 
 func (cmd *execCmd) Execute(ctx context.Context, c *cli) error {
-	rest := cmd.Args
-	dashIdx := -1
-	for i, a := range rest {
-		if a == "--" {
-			dashIdx = i
-			break
-		}
+	dashIdx := slices.Index(cmd.Args, "--")
+	if dashIdx < 0 {
+		return fmt.Errorf("usage: sublet exec [-a <app>] [--it] [service] -- <cmd...>")
 	}
-	var app, svc string
-	var cmdArgs []string
-	if dashIdx >= 0 {
-		before := rest[:dashIdx]
-		cmdArgs = rest[dashIdx+1:]
-		if len(before) < 1 || len(before) > 2 || len(cmdArgs) == 0 {
-			return fmt.Errorf("usage: sublet exec [--it] <app> [web|worker-<name>|addon-<name>] -- <cmd...>")
-		}
-		app = before[0]
-		if len(before) == 2 {
-			svc = before[1]
-		}
-	} else {
-		if len(rest) < 2 {
-			return fmt.Errorf("usage: sublet exec [--it] <app> [web|worker-<name>|addon-<name>] -- <cmd...>")
-		}
-		app = rest[0]
-		cmdArgs = rest[1:]
+	before := cmd.Args[:dashIdx]
+	cmdArgs := cmd.Args[dashIdx+1:]
+	if len(before) > 1 || len(cmdArgs) == 0 {
+		return fmt.Errorf("usage: sublet exec [-a <app>] [--it] [service] -- <cmd...>")
+	}
+	var svc string
+	if len(before) == 1 {
+		svc = before[0]
+	}
+
+	app, err := c.resolveApp(cmd.App)
+	if err != nil {
+		return err
 	}
 
 	eng, cleanup, err := c.openEngine(cmd.Dir)
@@ -772,10 +788,11 @@ func (cmd *execCmd) Execute(ctx context.Context, c *cli) error {
 }
 
 type runCmd struct {
+	App         string   `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir         string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Interactive bool     `name:"it" help:"Allocate interactive TTY (-it)."`
 	Entrypoint  *string  `name:"entrypoint" help:"Override container ENTRYPOINT (pass --entrypoint \"\" to clear)."`
-	Args        []string `arg:"" optional:"" passthrough:"" name:"args" help:"<app> [-- <cmd...>]."`
+	Args        []string `arg:"" optional:"" passthrough:"" name:"args" help:"-- <cmd...>"`
 }
 
 func (cmd *runCmd) Execute(ctx context.Context, c *cli) error {
@@ -787,17 +804,21 @@ func (cmd *runCmd) Execute(ctx context.Context, c *cli) error {
 			return err
 		}
 	}
-	rest := cmd.Args
-	if len(rest) < 1 {
-		return fmt.Errorf("usage: sublet run [--it] [--entrypoint <cmd>] <app> -- <cmd...>")
+	hasEntrypoint := ep.IsSet() && !ep.IsCleared()
+	var cmdArgs []string
+	if len(cmd.Args) > 0 {
+		if cmd.Args[0] != "--" {
+			return fmt.Errorf("usage: sublet run [-a <app>] [--it] [--entrypoint <cmd>] -- <cmd...>")
+		}
+		cmdArgs = cmd.Args[1:]
 	}
-	app := rest[0]
-	cmdArgs := rest[1:]
-	if len(cmdArgs) > 0 && cmdArgs[0] == "--" {
-		cmdArgs = cmdArgs[1:]
+	if len(cmdArgs) == 0 && !hasEntrypoint {
+		return fmt.Errorf("usage: sublet run [-a <app>] [--it] [--entrypoint <cmd>] -- <cmd...>")
 	}
-	if len(cmdArgs) == 0 && (!ep.IsSet() || ep.IsCleared()) {
-		return fmt.Errorf("usage: sublet run [--it] [--entrypoint <cmd>] <app> -- <cmd...>")
+
+	app, err := c.resolveApp(cmd.App)
+	if err != nil {
+		return err
 	}
 
 	eng, cleanup, err := c.openEngine(cmd.Dir)
@@ -889,20 +910,35 @@ func formatEgressServiceApplied(apps []string, appStatus map[string]deploy.AppEg
 }
 
 type egressApplyCmd struct {
+	Apps   []string `name:"app" short:"a" sep:"none" help:"Target app name (repeatable; inferred from sublet.toml when omitted unless --all is set)."`
 	Dir    string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	All    bool     `name:"all" help:"Apply egress changes to all deployed apps."`
 	DryRun bool     `name:"dry-run" help:"Classify and print sidecar unit diffs without modifying units or restarting sidecars."`
 	Config string   `name:"config" default:"${default_egress_config}" help:"Path to egress.toml."`
 	JSON   bool     `name:"json" help:"Emit per-app results as JSON."`
-	Apps   []string `arg:"" optional:"" name:"app" help:"Target app name(s) (required unless --all is specified)."`
 }
 
 func (cmd *egressApplyCmd) Execute(ctx context.Context, c *cli) error {
 	if cmd.All && len(cmd.Apps) > 0 {
-		return fmt.Errorf("cannot specify both --all and explicit app names")
+		return fmt.Errorf("cannot specify both --all and -a/--app")
 	}
-	if !cmd.All && len(cmd.Apps) == 0 {
-		return fmt.Errorf("specify one or more app names or pass --all")
+
+	var targets []string
+	if !cmd.All {
+		if len(cmd.Apps) == 0 {
+			app, err := c.resolveApp("")
+			if err != nil {
+				return err
+			}
+			targets = []string{app}
+		} else {
+			for _, app := range cmd.Apps {
+				if err := validate.AppName(app); err != nil {
+					return err
+				}
+			}
+			targets = cmd.Apps
+		}
 	}
 
 	eng, cleanup, err := c.openEngine(cmd.Dir)
@@ -912,7 +948,6 @@ func (cmd *egressApplyCmd) Execute(ctx context.Context, c *cli) error {
 	defer cleanup()
 	eng.EgressConfigPath = cmd.Config
 
-	targets := cmd.Apps
 	if cmd.All {
 		metas, listErr := eng.Store.ListApps()
 		if listErr != nil {

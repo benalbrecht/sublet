@@ -161,7 +161,7 @@ func (m *liveHegelSM) RuleSecret(tc hegel.TestCase) {
 			return
 		}
 		m.env.logAction("hegel[r%d]: secret unset %s API_KEY", m.round, app)
-		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "secret", "unset", app, "API_KEY"); err != nil {
+		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "secret", "unset", "-a", app, "API_KEY"); err != nil {
 			m.failRule(tc, "hegel_secret", "secret unset %s failed: %v (%s)", app, err, stderr)
 			return
 		}
@@ -175,13 +175,13 @@ func (m *liveHegelSM) RuleSecret(tc hegel.TestCase) {
 	if useImport {
 		m.env.metrics.SecretImports.Add(1)
 		m.env.logAction("hegel[r%d]: secret import %s API_KEY=[REDACTED#%d]", m.round, app, m.seq)
-		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "API_KEY="+sentinel+"\n", m.env.subletBin, "secret", "import", app); err != nil {
+		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "API_KEY="+sentinel+"\n", m.env.subletBin, "secret", "import", "-a", app); err != nil {
 			m.failRule(tc, "hegel_secret", "secret import %s failed: %v (%s)", app, err, stderr)
 			return
 		}
 	} else {
 		m.env.logAction("hegel[r%d]: secret set --stdin %s API_KEY=[REDACTED#%d]", m.round, app, m.seq)
-		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", sentinel+"\n", m.env.subletBin, "secret", "set", "--stdin", app, "API_KEY"); err != nil {
+		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", sentinel+"\n", m.env.subletBin, "secret", "set", "--stdin", "-a", app, "API_KEY"); err != nil {
 			m.failRule(tc, "hegel_secret", "secret set --stdin %s failed: %v (%s)", app, err, stderr)
 			return
 		}
@@ -196,7 +196,7 @@ func (m *liveHegelSM) RuleRedeploy(tc hegel.TestCase) {
 	st := m.states[app]
 	if !st.deployed {
 		m.env.logAction("hegel[r%d]: redeploy %s (expect rejected: undeployed)", m.round, app)
-		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "redeploy", app)
+		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "redeploy", "-a", app)
 		if err == nil {
 			m.failRule(tc, "hegel_redeploy", "redeploy %s unexpectedly succeeded while undeployed", app)
 			return
@@ -232,7 +232,7 @@ func (m *liveHegelSM) RuleRedeploy(tc hegel.TestCase) {
 		Actor: "client", Op: "redeploy", App: app, Batch: m.round,
 		Strategy: curRel.strategy, Version: curRel.ver,
 	})
-	_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "redeploy", app)
+	_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "redeploy", "-a", app)
 	finishBlueGreenDeployGate(m.ctx, m.env, m.prober, redeploySpan, app, gitSHA, err, bgGateTok)
 	if err != nil {
 		if m.prober != nil {
@@ -284,7 +284,7 @@ func (m *liveHegelSM) RuleRollback(tc hegel.TestCase) {
 		}
 	}
 	m.env.logAction("hegel[r%d]: rollback %s", m.round, app)
-	if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "rollback", app); err != nil {
+	if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "rollback", "-a", app); err != nil {
 		if m.prober != nil {
 			m.prober.SetStrictHTTP(app, false)
 		}
@@ -324,7 +324,7 @@ func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
 			m.prober.SetStrictHTTP(app, false)
 		}
 		m.env.logAction("hegel[r%d]: maintenance %s on (expectOK=%v)", m.round, app, expectOK)
-		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "maintenance", app, "on")
+		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "maintenance", "-a", app, "on")
 		if expectOK {
 			if err != nil {
 				m.failRule(tc, "hegel_maint", "maintenance %s on failed: %v (%s)", app, err, stderr)
@@ -341,7 +341,7 @@ func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
 		m.env.metrics.Maintenance.Add(1)
 		expectOK := !st.stopped && !st.failed
 		m.env.logAction("hegel[r%d]: maintenance %s off (expectOK=%v)", m.round, app, expectOK)
-		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "maintenance", app, "off")
+		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "maintenance", "-a", app, "off")
 		if expectOK {
 			if err != nil {
 				m.failRule(tc, "hegel_maint", "maintenance %s off failed: %v (%s)", app, err, stderr)
@@ -369,7 +369,7 @@ func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
 			m.prober.SetStrictHTTP(app, false)
 		}
 		m.env.logAction("hegel[r%d]: stop %s (expectOK=%v)", m.round, app, expectOK)
-		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "stop", app)
+		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "stop", "-a", app)
 		if expectOK {
 			if err != nil {
 				m.failRule(tc, "hegel_stop", "stop %s failed: %v (%s)", app, err, stderr)
@@ -383,7 +383,7 @@ func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
 		m.env.metrics.StopStart.Add(1)
 		expectOK := !st.failed
 		m.env.logAction("hegel[r%d]: start %s (expectOK=%v)", m.round, app, expectOK)
-		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "start", app)
+		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "start", "-a", app)
 		if expectOK {
 			if err != nil {
 				m.failRule(tc, "hegel_start", "start %s failed: %v (%s)", app, err, stderr)
@@ -488,7 +488,7 @@ func (m *liveHegelSM) RuleNemesis(tc hegel.TestCase) {
 				m.failRule(tc, "hegel_nemesis_ext_stop", "hegel nemesis ext-stop: GET /addon on %s unexpectedly succeeded while %s was stopped: %v", app, svc, err)
 			}
 		}
-		if _, stderr, startErr := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "start", app); startErr != nil {
+		if _, stderr, startErr := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "start", "-a", app); startErr != nil {
 			m.failRule(tc, "hegel_nemesis_ext_stop", "hegel nemesis ext-stop: sublet start %s recovery failed: %v (%s)", app, startErr, stderr)
 			return
 		}

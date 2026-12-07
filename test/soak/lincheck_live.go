@@ -95,7 +95,7 @@ func (e *soakEnv) runBurstSecretSet(
 	versionToken, _ := secrets.VersionedName(app, key, secrets.NewSecretValue(sentinel))
 	span := e.events.Begin(soakEvent{Actor: "client", Op: "burst_secret_set", App: app, Batch: batch})
 	res := e.runAsResult(ctx, "sublet-runtime", sentinel+"\n",
-		e.subletBin, "secret", "set", "--stdin", "--json", app, key)
+		e.subletBin, "secret", "set", "--stdin", "--json", "-a", app, key)
 
 	var disp string
 	var sres soakSecretSetResult
@@ -195,16 +195,16 @@ func (e *soakEnv) runBurstLifecycle(ctx context.Context, batch, clientID int, ap
 	switch kind {
 	case burstOpStop:
 		evOp = "burst_stop"
-		args = []string{e.subletBin, "stop", "--json", app}
+		args = []string{e.subletBin, "stop", "--json", "-a", app}
 	case burstOpStart:
 		evOp = "burst_start"
-		args = []string{e.subletBin, "start", "--json", app}
+		args = []string{e.subletBin, "start", "--json", "-a", app}
 	case burstOpMaintenanceOn:
 		evOp = "burst_maintenance_on"
-		args = []string{e.subletBin, "maintenance", "--json", app, "on"}
+		args = []string{e.subletBin, "maintenance", "--json", "-a", app, "on"}
 	case burstOpMaintenanceOff:
 		evOp = "burst_maintenance_off"
-		args = []string{e.subletBin, "maintenance", "--json", app, "off"}
+		args = []string{e.subletBin, "maintenance", "--json", "-a", app, "off"}
 	default:
 		return burstOpRecord{Kind: kind, ClientID: clientID, App: app}
 	}

@@ -46,7 +46,7 @@ func TestRemoteDeployAndBadServerJSON(t *testing.T) {
 		return backend.Result{}, nil
 	}
 
-	if err := c.run(ctx, []string{"deploy", "web", "--host", "prod.example.com", "--file", manifestFile, "--tag", "abc1234"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "-a", "web", "--host", "prod.example.com", "--file", manifestFile, "--tag", "abc1234"}); err != nil {
 		t.Fatalf("remote deploy: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "Deployed web") {
@@ -64,7 +64,7 @@ func TestRemoteDeployAndBadServerJSON(t *testing.T) {
 		}
 		return backend.Result{Stdout: "corrupt output"}, nil
 	}
-	if err := c.run(ctx, []string{"deploy", "web", "--host", "prod.example.com", "--file", manifestFile, "--tag", "abc1234"}); err == nil {
+	if err := c.run(ctx, []string{"deploy", "-a", "web", "--host", "prod.example.com", "--file", manifestFile, "--tag", "abc1234"}); err == nil {
 		t.Fatal("expected error when remote _server deploy returns non-JSON")
 	}
 }
@@ -79,22 +79,26 @@ func TestDeployAppArgValidationAndMismatchRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Missing <app> positional argument.
-	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile}); err == nil || !strings.Contains(err.Error(), "<app>") {
-		t.Fatalf("expected missing <app> error, got %v", err)
+	// Omitting -a infers app name from --file.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile}); err != nil {
+		t.Fatalf("deploy inferring app from --file: %v", err)
 	}
-	// Invalid <app> name.
-	if err := c.run(ctx, []string{"deploy", "../bad", "--dir", baseDir, "--file", manifestFile}); err == nil {
+	if !strings.Contains(stdout.String(), "Deployed demo") {
+		t.Fatalf("unexpected deploy output: %q", stdout.String())
+	}
+	// Invalid -a app name.
+	if err := c.run(ctx, []string{"deploy", "-a", "../bad", "--dir", baseDir, "--file", manifestFile}); err == nil {
 		t.Fatal("expected invalid app name rejection")
 	}
-	// Mismatched <app> vs manifest app.
-	if err := c.run(ctx, []string{"deploy", "other", "--dir", baseDir, "--file", manifestFile}); err == nil || !strings.Contains(err.Error(), `manifest app "demo" does not match requested app "other"`) {
+	// Mismatched -a vs manifest app.
+	if err := c.run(ctx, []string{"deploy", "-a", "other", "--dir", baseDir, "--file", manifestFile}); err == nil || !strings.Contains(err.Error(), `manifest app "demo" does not match requested app "other"`) {
 		t.Fatalf("expected app mismatch rejection, got %v", err)
 	}
-	// Flags before <app> AND flags after <app> both work cleanly.
+	// Explicit matching -a works cleanly.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile, "demo"}); err != nil {
-		t.Fatalf("deploy with flags before <app>: %v", err)
+	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile, "-a", "demo"}); err != nil {
+		t.Fatalf("deploy with explicit -a: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "Deployed demo") {
 		t.Fatalf("unexpected deploy output: %q", stdout.String())
@@ -131,7 +135,7 @@ image = "ghcr.io/org/warn:v1"
 		t.Fatal(err)
 	}
 	// Initial deploy v1 succeeds.
-	if err := c.run(ctx, []string{"deploy", "warnapp", "--dir", baseDir, "--file", manifestFile}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "-a", "warnapp", "--dir", baseDir, "--file", manifestFile}); err != nil {
 		t.Fatalf("deploy v1: %v", err)
 	}
 
@@ -149,7 +153,7 @@ image = "ghcr.io/org/warn:v1"
 	}
 	stdout.Reset()
 	stderr.Reset()
-	err := c.run(ctx, []string{"deploy", "warnapp", "--dir", baseDir, "--file", manifestFile, "--image", "ghcr.io/org/warn:v2"})
+	err := c.run(ctx, []string{"deploy", "-a", "warnapp", "--dir", baseDir, "--file", manifestFile, "--image", "ghcr.io/org/warn:v2"})
 	if _, ok := errors.AsType[*deploy.PostCommitWarningError](err); !ok {
 		t.Fatalf("expected *deploy.PostCommitWarningError on post-commit warning, got %v", err)
 	}
@@ -188,13 +192,13 @@ image = "ghcr.io/org/warn:v1"
 		}
 		return backend.Result{}, false, nil
 	}
-	if err := c.run(ctx, []string{"rollback", "warnapp", "--dir", baseDir}); err != nil {
+	if err := c.run(ctx, []string{"rollback", "-a", "warnapp", "--dir", baseDir}); err != nil {
 		t.Fatalf("default rollback: %v", err)
 	}
 	if sawRelease {
 		t.Fatal("default rollback unexpectedly executed deploy.release")
 	}
-	if err := c.run(ctx, []string{"rollback", "warnapp", "--run-release-hook", "--dir", baseDir}); err != nil {
+	if err := c.run(ctx, []string{"rollback", "-a", "warnapp", "--run-release-hook", "--dir", baseDir}); err != nil {
 		t.Fatalf("rollback --run-release-hook: %v", err)
 	}
 	if !sawRelease {
@@ -219,7 +223,7 @@ image = "ghcr.io/org/warn:v1"
 		return backend.Result{}, nil
 	}
 	c2.sshFactory = func(int) sshRunner { return ssh }
-	err = c2.run(ctx, []string{"deploy", "warnapp", "--host", "prod.example.com", "--file", manifestFile})
+	err = c2.run(ctx, []string{"deploy", "-a", "warnapp", "--host", "prod.example.com", "--file", manifestFile})
 	if _, ok := errors.AsType[*deploy.PostCommitWarningError](err); !ok {
 		t.Fatalf("expected *deploy.PostCommitWarningError on remote post-commit warning, got %v", err)
 	}

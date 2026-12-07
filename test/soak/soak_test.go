@@ -499,7 +499,7 @@ func runChaosRedeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng
 		env.trackSentinel(sentinel)
 		env.metrics.Secrets.Add(1)
 		env.logAction("op: secret set --stdin %s API_KEY=[REDACTED#rd%d] (pre-redeploy)", target, seq)
-		if _, stderr, err := env.runAs(ctx, "sublet-runtime", sentinel+"\n", env.subletBin, "secret", "set", "--stdin", target, "API_KEY"); err != nil {
+		if _, stderr, err := env.runAs(ctx, "sublet-runtime", sentinel+"\n", env.subletBin, "secret", "set", "--stdin", "-a", target, "API_KEY"); err != nil {
 			env.recordFailure(batch, "redeploy_secret_set_err", "pre-redeploy secret set --stdin %s failed: %v (%s)", target, err, stderr)
 			return
 		}
@@ -526,7 +526,7 @@ func runChaosRedeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng
 		Actor: "client", Op: "redeploy", App: target, Batch: batch,
 		Strategy: curRel.strategy, Version: curRel.ver,
 	})
-	_, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "redeploy", target)
+	_, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "redeploy", "-a", target)
 	finishBlueGreenDeployGate(ctx, env, prober, redeploySpan, target, gitSHA, err, bgGateTok)
 	if err != nil {
 		env.recordFailure(batch, "redeploy_err", "redeploy %s (%s) failed: %v (%s)", target, curRel.strategy, err, stderr)
@@ -556,7 +556,7 @@ func runChaosSecret(ctx context.Context, env *soakEnv, rng *rand.Rand, batch, se
 	env.metrics.Secrets.Add(1)
 	if rng.IntN(3) == 0 && st.deployed {
 		env.logAction("op: secret unset %s API_KEY", app)
-		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "secret", "unset", app, "API_KEY"); err != nil {
+		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "secret", "unset", "-a", app, "API_KEY"); err != nil {
 			env.recordFailure(batch, "secret_unset_err", "secret unset %s failed: %v (%s)", app, err, stderr)
 			return
 		}
@@ -568,13 +568,13 @@ func runChaosSecret(ctx context.Context, env *soakEnv, rng *rand.Rand, batch, se
 	if rng.IntN(3) == 0 {
 		env.metrics.SecretImports.Add(1)
 		env.logAction("op: secret import %s API_KEY=[REDACTED#%d]", app, seq)
-		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "API_KEY="+sentinel+"\n", env.subletBin, "secret", "import", app); err != nil {
+		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "API_KEY="+sentinel+"\n", env.subletBin, "secret", "import", "-a", app); err != nil {
 			env.recordFailure(batch, "secret_import_err", "secret import %s failed: %v (%s)", app, err, stderr)
 			return
 		}
 	} else {
 		env.logAction("op: secret set --stdin %s API_KEY=[REDACTED#%d]", app, seq)
-		if _, stderr, err := env.runAs(ctx, "sublet-runtime", sentinel+"\n", env.subletBin, "secret", "set", "--stdin", app, "API_KEY"); err != nil {
+		if _, stderr, err := env.runAs(ctx, "sublet-runtime", sentinel+"\n", env.subletBin, "secret", "set", "--stdin", "-a", app, "API_KEY"); err != nil {
 			env.recordFailure(batch, "secret_set_err", "secret set --stdin %s failed: %v (%s)", app, err, stderr)
 			return
 		}
@@ -596,7 +596,7 @@ func runChaosRollback(ctx context.Context, env *soakEnv, prober *liveProber, bat
 		prober.SetStrictHTTP(app, false)
 	}
 	env.logAction("op: rollback %s", app)
-	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "rollback", app); err != nil {
+	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "rollback", "-a", app); err != nil {
 		// Rollback can legitimately fail if the previous release used a pruned builder tag or failed release;
 		// only flag unexpected errors on pre-baked images.
 		if !strings.Contains(stderr, "no previous release") {
@@ -637,7 +637,7 @@ func runChaosMaintenance(ctx context.Context, env *soakEnv, prober *liveProber, 
 		prober.SetStrictHTTP(app, false)
 	}
 	env.logAction("op: maintenance %s %s", app, mode)
-	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "maintenance", app, mode); err != nil {
+	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "maintenance", "-a", app, mode); err != nil {
 		env.recordFailure(batch, "maint_err", "maintenance %s %s failed: %v (%s)", app, mode, err, stderr)
 		return
 	}
@@ -664,7 +664,7 @@ func runChaosStopStart(ctx context.Context, env *soakEnv, prober *liveProber, rn
 	if st.failed {
 		// Verify `sublet start` rejects a failed recreate (auto_rollback=false) with an actionable error.
 		env.logAction("op: start %s (expect rejected in failed state)", app)
-		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "start", app); err == nil {
+		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "start", "-a", app); err == nil {
 			env.recordFailure(batch, "start_failed_app_succeeded", "start %s unexpectedly succeeded while app was in failed state", app)
 		} else if !strings.Contains(stderr, "failed state") && !strings.Contains(stderr, "no active web unit") {
 			env.recordFailure(batch, "start_err", "start %s on failed app returned unexpected error: %v (%s)", app, err, stderr)
@@ -675,14 +675,14 @@ func runChaosStopStart(ctx context.Context, env *soakEnv, prober *liveProber, rn
 	if !st.stopped {
 		prober.SetStrictHTTP(app, false)
 		env.logAction("op: stop %s", app)
-		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "stop", app); err != nil {
+		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "stop", "-a", app); err != nil {
 			env.recordFailure(batch, "stop_err", "stop %s failed: %v (%s)", app, err, stderr)
 			return
 		}
 		st.stopped = true
 	} else {
 		env.logAction("op: start %s", app)
-		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "start", app); err != nil {
+		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "start", "-a", app); err != nil {
 			env.recordFailure(batch, "start_err", "start %s failed: %v (%s)", app, err, stderr)
 			return
 		}
@@ -894,7 +894,7 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 				env.recordFailure(batch, "nemesis_addon_drift_probe", "GET /addon on %s unexpectedly succeeded while %s was stopped: %v", app, svc, err)
 			}
 		}
-		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "start", app); err != nil {
+		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "start", "-a", app); err != nil {
 			env.recordFailure(batch, "nemesis_drift_recover", "sublet start %s failed recovering from external stop of %s: %v (%s)", app, svc, err, stderr)
 			return
 		}
@@ -1030,7 +1030,7 @@ func killAndRecoverRedeploy(ctx context.Context, env *soakEnv, prober *liveProbe
 	delay := time.Duration(150+rng.IntN(900)) * time.Millisecond
 	env.logAction("nemesis: SIGKILL redeploy on %s after %s", target, delay)
 
-	cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--", env.subletBin, "redeploy", target)
+	cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--", env.subletBin, "redeploy", "-a", target)
 	cmd.Dir = "/tmp"
 	if err := cmd.Start(); err == nil {
 		time.Sleep(delay)
@@ -1042,7 +1042,7 @@ func killAndRecoverRedeploy(ctx context.Context, env *soakEnv, prober *liveProbe
 	// Recovery check: lock must NOT stay wedged, and a subsequent clean redeploy must converge cleanly.
 	recCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if _, stderr, err := env.runAs(recCtx, "sublet-runtime", "", env.subletBin, "redeploy", target); err != nil {
+	if _, stderr, err := env.runAs(recCtx, "sublet-runtime", "", env.subletBin, "redeploy", "-a", target); err != nil {
 		env.recordFailure(batch, "nemesis_redeploy_recover",
 			"recovery redeploy on %s after SIGKILL failed: %v (%s)", target, err, stderr)
 		return

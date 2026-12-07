@@ -164,7 +164,7 @@ EOF
     sleep 0.25
   done
   test \"\$BODY\" = \"v1:persisted-ok\"
-  DIAG_V1=\"\$(sudo -u sublet-runtime -- sublet diagnose --json '${APP_NAME}')\"
+  DIAG_V1=\"\$(sudo -u sublet-runtime -- sublet diagnose --json -a '${APP_NAME}')\"
   printf '%s' \"\$DIAG_V1\" | grep -Fq '\"egress\":'
   printf '%s' \"\$DIAG_V1\" | grep -Fq 'app_${APP_NAME}_worker-bg.service'
   echo \"    [OK] deployed multi-container + egress v1 and verified diagnose + response: \$BODY\"
@@ -183,7 +183,7 @@ echo "==> [5/8] Upgrading sublet .deb v0.1.0 -> v0.1.1..."
 UPGRADED_V011=1
 ssh "$SUBLET_VM" "set -eu
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall /tmp/sublet_0.1.1_amd64.deb
-  test \"\$(sublet version)\" = \"sublet 0.1.1\"
+  test \"\$(sublet --version)\" = \"sublet 0.1.1\"
   BODY=\"\$(curl -sk --resolve '${APP_DOMAIN}:443:127.0.0.1' 'https://${APP_DOMAIN}/')\"
   test \"\$BODY\" = \"v1:persisted-ok\"
   echo \"    [OK] upgraded to 0.1.1 with live app untouched\"
@@ -216,7 +216,7 @@ ssh "$SUBLET_VM" "set -eu
   done
   test \"\$BODY\" = \"v1:persisted-ok\"
   sudo sublet doctor --probe --json >/dev/null
-  sudo -u sublet-runtime -- sublet diagnose --json '${APP_NAME}' >/dev/null
+  sudo -u sublet-runtime -- sublet diagnose --json -a '${APP_NAME}' >/dev/null
   sudo -u sublet-runtime -- sublet _egress-probe
 
   # Follow-up blue/green deploy (v2) must preserve the volume marker written before reboot
@@ -239,7 +239,7 @@ EOF
   printf '%s' \"\$MANIFEST_V2\" | sudo -u sublet-runtime -- sublet _server deploy --app '${APP_NAME}' --local --image 'localhost/sublet-${APP_NAME}:v1' --git-sha v2 >/dev/null
   BODY2=\"\$(curl -sk --resolve '${APP_DOMAIN}:443:127.0.0.1' 'https://${APP_DOMAIN}/')\"
   test \"\$BODY2\" = \"v2:persisted-ok\"
-  DIAG_V2=\"\$(sudo -u sublet-runtime -- sublet diagnose --json '${APP_NAME}')\"
+  DIAG_V2=\"\$(sudo -u sublet-runtime -- sublet diagnose --json -a '${APP_NAME}')\"
   printf '%s' \"\$DIAG_V2\" | grep -Fq '\"egress\":'
   printf '%s' \"\$DIAG_V2\" | grep -Fq 'app_${APP_NAME}_worker-bg.service'
 
@@ -255,7 +255,7 @@ echo "==> [8/8] Downgrading sublet .deb back to v0.1.0 on ${SUBLET_VM}..."
 scp -q "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" "${SUBLET_VM}:/tmp/"
 ssh "$SUBLET_VM" 'set -eu
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --allow-downgrades /tmp/sublet_0.1.0_amd64.deb
-  test "$(sublet version)" = "sublet 0.1.0"
+  test "$(sublet --version)" = "sublet 0.1.0"
   rm -f /tmp/sublet_0.1.0_amd64.deb
   echo "    [OK] downgraded back to 0.1.0"
 '

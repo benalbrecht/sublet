@@ -162,6 +162,26 @@ func Parse(data []byte) (*Manifest, error) {
 	return &m, nil
 }
 
+// ParseAppName leniently extracts and validates only the top-level `app` key from
+// raw sublet.toml bytes, ignoring unknown fields and other manifest validation errors
+// so operational commands (logs, rollback, diagnose) still work while a manifest is
+// being edited.
+func ParseAppName(data []byte) (string, error) {
+	var doc struct {
+		App string `toml:"app"`
+	}
+	if _, err := toml.Decode(string(data), &doc); err != nil {
+		return "", fmt.Errorf("parse sublet.toml: %w", err)
+	}
+	if doc.App == "" {
+		return "", fmt.Errorf("sublet.toml does not set an 'app' name")
+	}
+	if err := validate.AppName(doc.App); err != nil {
+		return "", err
+	}
+	return doc.App, nil
+}
+
 func (m *Manifest) applyDefaultsAndValidate() error {
 	if err := m.validateIdentity(); err != nil {
 		return err

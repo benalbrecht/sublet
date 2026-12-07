@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -72,6 +73,7 @@ func newTestCLI(t *testing.T) (*cli, string, *backendtest.Runner, *bytes.Buffer,
 	t.Helper()
 	baseDir := t.TempDir()
 	homeDir := t.TempDir()
+	workDir := t.TempDir()
 	runner := backendtest.NewRunner()
 	var stdout, stderr bytes.Buffer
 
@@ -104,10 +106,12 @@ func newTestCLI(t *testing.T) (*cli, string, *backendtest.Runner, *bytes.Buffer,
 		doctorFixer: func(_ context.Context, _ string, dryRun bool) (doctor.FixReport, error) {
 			return doctor.FixReport{DryRun: dryRun, Actions: []doctor.FixAction{{Name: "tmpfiles", Status: "planned", Detail: "ok"}}}, nil
 		},
-		gitSHADetector: func(context.Context, string) string { return "abc1234" },
-		homeDir:        func() (string, error) { return homeDir, nil },
-		httpClient:     &http.Client{Transport: okRoundTripper{}},
-		cutoverDelay:   -1,
+		gitSHADetector:   func(context.Context, string) string { return "abc1234" },
+		homeDir:          func() (string, error) { return homeDir, nil },
+		getwd:            func() (string, error) { return workDir, nil },
+		egressConfigPath: filepath.Join(baseDir, "egress.toml"),
+		httpClient:       &http.Client{Transport: okRoundTripper{}},
+		cutoverDelay:     -1,
 	}
 	return c, baseDir, runner, &stdout, &stderr
 }
@@ -170,8 +174,8 @@ func TestKongSchemaAndEdgeCases(t *testing.T) {
 		}
 	}
 
-	// --version, -v, and version all print `sublet <version>` and return nil.
-	for _, argv := range [][]string{{"version"}, {"--version"}, {"-v"}} {
+	// --version and -v print `sublet <version>` and return nil; `version` subcommand is dropped.
+	for _, argv := range [][]string{{"--version"}, {"-v"}} {
 		stdout.Reset()
 		if err := c.run(ctx, argv); err != nil {
 			t.Fatalf("%v failed: %v", argv, err)
@@ -179,6 +183,9 @@ func TestKongSchemaAndEdgeCases(t *testing.T) {
 		if got := strings.TrimSpace(stdout.String()); got != "sublet "+version {
 			t.Fatalf("%v output = %q, want %q", argv, got, "sublet "+version)
 		}
+	}
+	if err := c.run(ctx, []string{"version"}); err == nil {
+		t.Fatal("expected dropped `version` subcommand to fail")
 	}
 
 	if err := c.run(ctx, []string{"nope"}); err == nil {

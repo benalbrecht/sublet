@@ -22,16 +22,20 @@ func TestSecretLifecycleAndRedaction(t *testing.T) {
 	}
 
 	const secretVal = "super-sensitive-api-key-999"
-	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "myapp", "API_KEY=" + secretVal}); err != nil {
+	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "-a", "myapp", "API_KEY=" + secretVal}); err != nil {
 		t.Fatalf("secret set: %v", err)
 	}
 	if strings.Contains(stdout.String(), secretVal) || strings.Contains(stderr.String(), secretVal) {
 		t.Fatalf("secret value leaked in output: stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
+	const wantHint = "Staged; run 'sublet redeploy -a myapp' (or 'sublet deploy') to apply."
+	if !strings.Contains(stdout.String(), wantHint) {
+		t.Fatalf("secret set missing unified staging hint %q:\n%s", wantHint, stdout.String())
+	}
 
 	// Invalid pair rejected cleanly before mutating Podman.
 	beforeCount := len(runner.SnapshotCmds())
-	err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "myapp", "VALID=1", "MALFORMED_TOKEN"})
+	err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "-a", "myapp", "VALID=1", "MALFORMED_TOKEN"})
 	if err == nil {
 		t.Fatal("expected error for malformed secret arg")
 	}
@@ -44,11 +48,14 @@ func TestSecretLifecycleAndRedaction(t *testing.T) {
 	stderr.Reset()
 	const stdinSecretVal = "stdin-only-token-line1\nline2"
 	c.stdin = strings.NewReader(stdinSecretVal + "\n")
-	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "--stdin", "myapp", "STDIN_KEY"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "--stdin", "-a", "myapp", "STDIN_KEY"}); err != nil {
 		t.Fatalf("secret set --stdin: %v", err)
 	}
 	if strings.Contains(stdout.String(), "stdin-only-token") || strings.Contains(stderr.String(), "stdin-only-token") {
 		t.Fatalf("--stdin secret leaked in output: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), wantHint) {
+		t.Fatalf("secret set --stdin missing unified staging hint %q:\n%s", wantHint, stdout.String())
 	}
 	// Verify stored secret name matches exact value with trailing newline stripped.
 	wantStdinName, err := secrets.VersionedName("myapp", "STDIN_KEY", secrets.NewSecretValue(stdinSecretVal))
@@ -68,26 +75,29 @@ func TestSecretLifecycleAndRedaction(t *testing.T) {
 		t.Fatalf("STDIN_KEY active secret = %q, want %q", got, wantStdinName)
 	}
 	// --stdin with wrong arg count or non-set subcommand fails cleanly.
-	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "--stdin", "myapp", "K1", "K2"}); err == nil {
+	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "--stdin", "-a", "myapp", "K1", "K2"}); err == nil {
 		t.Fatal("expected error for --stdin with extra positional args")
 	}
-	if err := c.run(ctx, []string{"secret", "unset", "--dir", baseDir, "--stdin", "myapp", "STDIN_KEY"}); err == nil {
+	if err := c.run(ctx, []string{"secret", "unset", "--dir", baseDir, "--stdin", "-a", "myapp", "STDIN_KEY"}); err == nil {
 		t.Fatal("expected error for --stdin on secret unset")
 	}
 
 	// Import via stdin.
 	stdout.Reset()
 	c.stdin = strings.NewReader("# comment\nexport DB_URL=postgres://user:topsecret@host/db\n")
-	if err := c.run(ctx, []string{"secret", "import", "--dir", baseDir, "myapp"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "import", "--dir", baseDir, "-a", "myapp"}); err != nil {
 		t.Fatalf("secret import: %v", err)
 	}
 	if strings.Contains(stdout.String(), "topsecret") {
 		t.Fatalf("imported secret leaked in stdout: %q", stdout.String())
 	}
+	if !strings.Contains(stdout.String(), wantHint) {
+		t.Fatalf("secret import missing unified staging hint %q:\n%s", wantHint, stdout.String())
+	}
 
 	// List shows keys only, never values.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "myapp"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "-a", "myapp"}); err != nil {
 		t.Fatalf("secret ls: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "API_KEY") || !strings.Contains(stdout.String(), "DB_URL") {
@@ -99,10 +109,10 @@ func TestSecretLifecycleAndRedaction(t *testing.T) {
 
 	// Unset.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"secret", "unset", "--dir", baseDir, "myapp", "API_KEY"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "unset", "--dir", baseDir, "-a", "myapp", "API_KEY"}); err != nil {
 		t.Fatalf("secret unset: %v", err)
 	}
-	if !strings.Contains(stdout.String(), "Unset API_KEY") {
+	if !strings.Contains(stdout.String(), "Unset API_KEY") || !strings.Contains(stdout.String(), wantHint) {
 		t.Fatalf("unexpected unset output: %q", stdout.String())
 	}
 }
@@ -137,11 +147,11 @@ healthcheck = "/healthz"
 	}
 
 	// Stage A and KEEP before first deploy -> secret ls shows staged, status shows pending.
-	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "demo", "API_KEY=secret-val-A", "KEEP=keep-v1", "DROP_ME=drop-v1"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "-a", "demo", "API_KEY=secret-val-A", "KEEP=keep-v1", "DROP_ME=drop-v1"}); err != nil {
 		t.Fatalf("secret set A: %v", err)
 	}
 	stdout.Reset()
-	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "demo"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "-a", "demo"}); err != nil {
 		t.Fatalf("secret ls undeployed: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "STATE") || !strings.Contains(stdout.String(), "staged") {
@@ -156,16 +166,16 @@ healthcheck = "/healthz"
 	}
 
 	// Deploy v1 and v2 with secret A deployed.
-	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile, "--image", "ghcr.io/org/demo:v1", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile, "--image", "ghcr.io/org/demo:v1", "-a", "demo"}); err != nil {
 		t.Fatalf("deploy v1: %v", err)
 	}
-	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile, "--image", "ghcr.io/org/demo:v2", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile, "--image", "ghcr.io/org/demo:v2", "-a", "demo"}); err != nil {
 		t.Fatalf("deploy v2: %v", err)
 	}
 
 	// After deploy: secret ls shows deployed and status omits SECRETS column (0 pending).
 	stdout.Reset()
-	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "demo"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "-a", "demo"}); err != nil {
 		t.Fatalf("secret ls after deploy: %v", err)
 	}
 	if strings.Contains(stdout.String(), "staged") || !strings.Contains(stdout.String(), "deployed") {
@@ -180,14 +190,14 @@ healthcheck = "/healthz"
 	}
 
 	// Stage B (update API_KEY), add NEW_KEY, unset DROP_ME -> verify all 4 states in secret ls and 3 pending in status.
-	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "demo", "API_KEY=secret-val-B", "NEW_KEY=new-v1"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "-a", "demo", "API_KEY=secret-val-B", "NEW_KEY=new-v1"}); err != nil {
 		t.Fatalf("secret set B: %v", err)
 	}
-	if err := c.run(ctx, []string{"secret", "unset", "--dir", baseDir, "demo", "DROP_ME"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "unset", "--dir", baseDir, "-a", "demo", "DROP_ME"}); err != nil {
 		t.Fatalf("secret unset DROP_ME: %v", err)
 	}
 	stdout.Reset()
-	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "demo"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "-a", "demo"}); err != nil {
 		t.Fatalf("secret ls mixed: %v", err)
 	}
 	lsOut := stdout.String()
@@ -208,7 +218,7 @@ healthcheck = "/healthz"
 	// and emits an explicit warning naming changed/staged keys without leaking values.
 	stdout.Reset()
 	stderr.Reset()
-	if err := c.run(ctx, []string{"rollback", "--dir", baseDir, "demo"}); err != nil {
+	if err := c.run(ctx, []string{"rollback", "--dir", baseDir, "-a", "demo"}); err != nil {
 		t.Fatalf("rollback: %v", err)
 	}
 	warnOut := stderr.String()
@@ -252,7 +262,7 @@ healthcheck = "/healthz"
 
 	// (c) Stage C after rollback, then run _prune and boot reconcile:
 	// rendered unit must stay on B, active_secrets must keep C, and neither B nor C may be deleted.
-	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "demo", "API_KEY=secret-val-C"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "-a", "demo", "API_KEY=secret-val-C"}); err != nil {
 		t.Fatalf("secret set C: %v", err)
 	}
 	stdout.Reset()
@@ -295,7 +305,7 @@ healthcheck = "/healthz"
 
 	// secret ls and status must reflect staged C vs deployed B.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "demo"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "-a", "demo"}); err != nil {
 		t.Fatalf("secret ls after C: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "staged (updated)") {
@@ -315,7 +325,7 @@ healthcheck = "/healthz"
 		t.Fatalf("remove active release.json: %v", err)
 	}
 	stdout.Reset()
-	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "demo"}); err == nil {
+	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "-a", "demo"}); err == nil {
 		t.Fatalf("expected secret ls to fail closed when active release is unreadable, got stdout:\n%s", stdout.String())
 	}
 	stdout.Reset()

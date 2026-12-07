@@ -412,13 +412,13 @@ healthcheck = "/healthz"
 		return hex.EncodeToString(sum[:8])
 	}
 
-	runAs(t, "sublet-runtime", "", subletBin, "secret", "set", app, "API_KEY=secret-one")
+	runAs(t, "sublet-runtime", "", subletBin, "secret", "set", "-a", app, "API_KEY=secret-one")
 	imgV1, stageV1 := buildAndStage(t, subletBin, app, "v1", srcDir)
 	runAs(t, "sublet-runtime", manifestRaw, subletBin, "_server", "deploy", "--app", app, "--stage", stageV1, "--image", imgV1)
 	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV1)
 
 	// Rotate secret and deploy v2.
-	runAs(t, "sublet-runtime", "", subletBin, "secret", "set", app, "API_KEY=secret-two")
+	runAs(t, "sublet-runtime", "", subletBin, "secret", "set", "-a", app, "API_KEY=secret-two")
 	imgV2, stageV2 := buildAndStage(t, subletBin, app, "v2", srcDir)
 	runAs(t, "sublet-runtime", manifestRaw, subletBin, "_server", "deploy", "--app", app, "--stage", stageV2, "--image", imgV2)
 	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageV2)
@@ -511,24 +511,24 @@ func main() {
 	waitStatusBody(http.StatusOK, "v2")
 
 	// Maintenance ON -> 503; Maintenance OFF -> 200 v2.
-	runAs(t, "sublet-runtime", "", subletBin, "maintenance", app, "on")
+	runAs(t, "sublet-runtime", "", subletBin, "maintenance", "-a", app, "on")
 	waitStatusBody(http.StatusServiceUnavailable, "")
-	runAs(t, "sublet-runtime", "", subletBin, "maintenance", app, "off")
+	runAs(t, "sublet-runtime", "", subletBin, "maintenance", "-a", app, "off")
 	waitStatusBody(http.StatusOK, "v2")
 
 	// Rollback restores v1 cleanly.
-	runAs(t, "sublet-runtime", "", subletBin, "rollback", app)
+	runAs(t, "sublet-runtime", "", subletBin, "rollback", "-a", app)
 	waitStatusBody(http.StatusOK, "v1")
 
 	// Stop -> 404 (route removed) and [Install] stripped; Start -> 200 v1 and [Install] restored.
 	unitPath := filepath.Join("/var/lib/sublet/runtime/.config/containers/systemd", "app_"+app+"_web-blue.container")
-	runAs(t, "sublet-runtime", "", subletBin, "stop", app)
+	runAs(t, "sublet-runtime", "", subletBin, "stop", "-a", app)
 	waitStatusBody(http.StatusNotFound, "")
 	stoppedUnit := runAs(t, "sublet-runtime", "", "cat", unitPath)
 	if strings.Contains(stoppedUnit, "[Install]") {
 		t.Fatalf("stopped web unit must not contain [Install]:\n%s", stoppedUnit)
 	}
-	runAs(t, "sublet-runtime", "", subletBin, "start", app)
+	runAs(t, "sublet-runtime", "", subletBin, "start", "-a", app)
 	waitStatusBody(http.StatusOK, "v1")
 	startedUnit := runAs(t, "sublet-runtime", "", "cat", unitPath)
 	if !strings.Contains(startedUnit, "[Install]") {
@@ -991,7 +991,7 @@ port       = 6379
 allow_apps = [%q]
 `, addrA, appA, appB, addrB, appA)
 	writeEgressCfg(cfg2)
-	staleOut := runExpectFail(subletBin, "egress", "apply", appA)
+	staleOut := runExpectFail(subletBin, "egress", "apply", "-a", appA)
 	if !strings.Contains(staleOut, "stale") || !strings.Contains(staleOut, "systemctl reload sublet-egress") {
 		t.Fatalf("expected stale daemon policy error, got:\n%s", staleOut)
 	}
@@ -1001,7 +1001,7 @@ allow_apps = [%q]
 
 	// Reload daemon -> egress apply updates sidecar without restarting web container.
 	reloadEgress()
-	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", appA)
+	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", "-a", appA)
 	if webIDAfter := inspectWebID(appA); webIDAfter != webIDBefore {
 		t.Fatalf("web container restarted during egress apply: before=%s after=%s", webIDBefore, webIDAfter)
 	}
@@ -1021,7 +1021,7 @@ port       = 5432
 allow_apps = [%q, %q]
 `, addrA, appA, appB)
 	writeAndReloadEgress(cfg3)
-	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", appA)
+	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", "-a", appA)
 	if webIDAfter := inspectWebID(appA); webIDAfter != webIDBefore {
 		t.Fatalf("web container restarted on alias removal: before=%s after=%s", webIDBefore, webIDAfter)
 	}
@@ -1039,14 +1039,14 @@ allow_apps = [%q, %q]
 	if got := inspectSidecarHash(appA); got != hashV3 {
 		t.Fatalf("expected stale sidecar hash %s before crash retry, got %s", hashV3, got)
 	}
-	dryOut := runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", "--dry-run", appA)
+	dryOut := runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", "--dry-run", "-a", appA)
 	if !strings.Contains(dryOut, "sidecar-only (dry-run)") {
 		t.Fatalf("expected dry-run to report pending sidecar convergence, got:\n%s", dryOut)
 	}
 	if got := inspectSidecarHash(appA); got != hashV3 {
 		t.Fatalf("dry-run mutated sidecar hash: want %s got %s", hashV3, got)
 	}
-	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", appA)
+	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", "-a", appA)
 	if got := inspectSidecarHash(appA); got != hashV2 {
 		t.Fatalf("crash-retry egress apply did not converge sidecar hash: got %s want %s", got, hashV2)
 	}
@@ -1090,7 +1090,7 @@ port       = 443
 allow_apps = [%q]
 `, addrA, appA, hostB, hostB, appA)
 	writeAndReloadEgress(cfgInternal)
-	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", appA)
+	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", "-a", appA)
 	if code, body := fetchViaWeb(hostA, "/https?url=https://"+hostB+"/"); code != http.StatusOK || body != "v1" {
 		t.Fatalf("initial app-to-app internal_egress call: status=%d body=%q", code, body)
 	}
@@ -1172,27 +1172,27 @@ allow_apps = [%q]
 		concErrMu.Unlock()
 	}
 	concWG.Go(func() {
-		recordConcErr(runSublet("egress", "apply", appA))
+		recordConcErr(runSublet("egress", "apply", "-a", appA))
 	})
 	concWG.Go(func() {
-		recordConcErr(runSublet("stop", appA))
-		recordConcErr(runSublet("start", appA))
+		recordConcErr(runSublet("stop", "-a", appA))
+		recordConcErr(runSublet("start", "-a", appA))
 	})
 	concWG.Wait()
 	if len(concErrs) > 0 {
 		t.Fatalf("concurrent egress apply vs stop/start failed (%d error(s)): %v", len(concErrs), concErrs[0])
 	}
-	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", appA)
+	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", "-a", appA)
 	if code, body := dialViaWeb(hostA, "svcb:6379"); code != http.StatusOK || body != "banner-b" {
 		t.Fatalf("svcb dial after concurrent egress apply vs stop/start: status=%d body=%q", code, body)
 	}
 
 	// 5. appB topology on (non-egress -> egress): egress apply must refuse, redeploy must succeed.
-	refuseOut := runExpectFail(subletBin, "egress", "apply", appB)
-	if !strings.Contains(refuseOut, "sublet redeploy "+appB) {
+	refuseOut := runExpectFail(subletBin, "egress", "apply", "-a", appB)
+	if !strings.Contains(refuseOut, "sublet redeploy -a "+appB) {
 		t.Fatalf("expected egress apply refusal for %s with redeploy hint, got:\n%s", appB, refuseOut)
 	}
-	runAs(t, "sublet-runtime", "", subletBin, "redeploy", appB)
+	runAs(t, "sublet-runtime", "", subletBin, "redeploy", "-a", appB)
 	if code, body := dialViaWeb(hostB, "svca:5432"); code != http.StatusOK || body != "banner-a" {
 		t.Fatalf("appB svca dial after redeploy: status=%d body=%q", code, body)
 	}
@@ -1200,11 +1200,11 @@ allow_apps = [%q]
 	// 6. appB topology off (bridge -> pasta): remove appB from egress.toml -> egress apply refuses ->
 	//    redeploy removes sidecar unit while appB stays healthy.
 	writeAndReloadEgress(cfg1)
-	refuseOffOut := runExpectFail(subletBin, "egress", "apply", appB)
-	if !strings.Contains(refuseOffOut, "sublet redeploy "+appB) {
+	refuseOffOut := runExpectFail(subletBin, "egress", "apply", "-a", appB)
+	if !strings.Contains(refuseOffOut, "sublet redeploy -a "+appB) {
 		t.Fatalf("expected topology-off refusal for %s with redeploy hint, got:\n%s", appB, refuseOffOut)
 	}
-	runAs(t, "sublet-runtime", "", subletBin, "redeploy", appB)
+	runAs(t, "sublet-runtime", "", subletBin, "redeploy", "-a", appB)
 	egUnitB := "/var/lib/sublet/runtime/.config/containers/systemd/" + quadlet.EgressUnitFile(appB)
 	if existsOut := strings.TrimSpace(runAs(t, "sublet-runtime", "", "bash", "-c", fmt.Sprintf("test -e %q && echo exists || true", egUnitB))); existsOut != "" {
 		t.Fatalf("expected egress sidecar unit %s removed after topology-off redeploy", egUnitB)
@@ -1215,11 +1215,11 @@ allow_apps = [%q]
 
 	// 7. Plain `sublet rm` transitions to StatusUndeployed -> both redeploy and rollback must reject.
 	runAs(t, "sublet-runtime", "", subletBin, "rm", appB)
-	redeployRmOut := runExpectFail(subletBin, "redeploy", appB)
+	redeployRmOut := runExpectFail(subletBin, "redeploy", "-a", appB)
 	if !strings.Contains(redeployRmOut, "app is undeployed") {
 		t.Fatalf("expected undeployed rejection for redeploy after plain rm, got:\n%s", redeployRmOut)
 	}
-	rollbackRmOut := runExpectFail(subletBin, "rollback", appB)
+	rollbackRmOut := runExpectFail(subletBin, "rollback", "-a", appB)
 	if !strings.Contains(rollbackRmOut, "app is undeployed") {
 		t.Fatalf("expected undeployed rejection for rollback after plain rm, got:\n%s", rollbackRmOut)
 	}
@@ -1336,7 +1336,7 @@ strategy = "blue-green"
 	}
 
 	// Set a secret before deploying so we can assert zero secret leakage in live log streams.
-	runAs(t, "sublet-runtime", secretSentinel+"\n", subletBin, "secret", "set", "--stdin", app, "API_KEY")
+	runAs(t, "sublet-runtime", secretSentinel+"\n", subletBin, "secret", "set", "--stdin", "-a", app, "API_KEY")
 
 	// Deploy v1 (blue-green) with web + worker:bg.
 	runAs(t, "sublet-runtime", manifestFor("v1"),
@@ -1358,11 +1358,11 @@ strategy = "blue-green"
 		return string(b)
 	}
 
-	// 1. Start `sublet logs -f <app>`, emit tag=pre, run blue-green deploy to v2, emit tag=post.
+	// 1. Start `sublet logs -f -a <app>`, emit tag=pre, run blue-green deploy to v2, emit tag=post.
 	webCtx, webCancel := context.WithCancel(t.Context())
 	defer webCancel()
 	var webOut syncLogBuffer
-	webCmd := exec.CommandContext(webCtx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--", subletBin, "logs", "-f", app)
+	webCmd := exec.CommandContext(webCtx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--", subletBin, "logs", "-f", "-a", app)
 	webCmd.Dir = "/tmp"
 	webCmd.Stdout = &webOut
 	webCmd.Stderr = &webOut
@@ -1388,7 +1388,7 @@ strategy = "blue-green"
 	fullWebLogs := waitLogOutput(t, &webOut, "web-emit ver=v2 tag=post", 10*time.Second)
 
 	webCancel()
-	runAsBestEffort("sublet-runtime", "pkill", "-f", "logs -f "+app)
+	runAsBestEffort("sublet-runtime", "pkill", "-f", "logs -f -a "+app)
 	<-webDone
 
 	if !strings.Contains(fullWebLogs, "[blue] ") || !strings.Contains(fullWebLogs, "[green] ") {
@@ -1408,12 +1408,12 @@ strategy = "blue-green"
 		t.Fatalf("secret sentinel leaked in web logs -f output")
 	}
 
-	// 2. Start `sublet logs -f --service worker:bg <app>` and assert live worker lines stream without exiting early.
+	// 2. Start `sublet logs -f --service worker:bg -a <app>` and assert live worker lines stream without exiting early.
 	workerCtx, workerCancel := context.WithCancel(t.Context())
 	defer workerCancel()
 	var workerOut syncLogBuffer
 	workerCmd := exec.CommandContext(workerCtx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--",
-		subletBin, "logs", "-f", "--service", "worker:bg", app)
+		subletBin, "logs", "-f", "--service", "worker:bg", "-a", app)
 	workerCmd.Dir = "/tmp"
 	workerCmd.Stdout = &workerOut
 	workerCmd.Stderr = &workerOut
@@ -1447,6 +1447,6 @@ strategy = "blue-green"
 	}
 
 	workerCancel()
-	runAsBestEffort("sublet-runtime", "pkill", "-f", "logs -f --service worker:bg "+app)
+	runAsBestEffort("sublet-runtime", "pkill", "-f", "logs -f --service worker:bg -a "+app)
 	<-workerDone
 }

@@ -109,7 +109,7 @@ func detectRemoteArch(t *testing.T, vm vmTarget) string {
 
 func detectRemoteVersion(t *testing.T, vm vmTarget) string {
 	t.Helper()
-	out := strings.TrimSpace(vm.runSSH(t, "sublet-runtime", "sublet", "version"))
+	out := strings.TrimSpace(vm.runSSH(t, "sublet-runtime", "sublet", "--version"))
 	ver, _ := strings.CutPrefix(out, "sublet ")
 	return cmp.Or(strings.TrimSpace(ver), "dev")
 }
@@ -331,7 +331,7 @@ healthcheck = "/healthz"
 	writeFile("sublet.toml", fmt.Sprintf(manifestTmpl, "v1"))
 
 	// 1. Deploy v1 over real SSH + rsync using explicit --host.
-	deployV1Args := append([]string{"deploy", testAppName, "--host", vm.host, "--file", manifestPath, "--tag", "v1"}, vm.portFlags()...)
+	deployV1Args := append([]string{"deploy", "-a", testAppName, "--host", vm.host, "--file", manifestPath, "--tag", "v1"}, vm.portFlags()...)
 	stdout, stderr, err := runSublet(t, bin, nil, deployV1Args...)
 	if err != nil {
 		t.Fatalf("remote deploy v1 failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
@@ -376,7 +376,7 @@ echo "sync-ok"
 	waitForHTTPSBody(t, httpClient, "https://"+testAppDomain+"/", "v1:marker-v1")
 
 	// Verify remote `sublet diagnose --host --json` and human-readable text output.
-	diagArgs := append([]string{"diagnose", "--host", vm.host, "--json", testAppName}, vm.portFlags()...)
+	diagArgs := append([]string{"diagnose", "--host", vm.host, "--json", "-a", testAppName}, vm.portFlags()...)
 	diagJSON, diagErrOut, err := runSublet(t, bin, nil, diagArgs...)
 	if err != nil {
 		t.Fatalf("remote diagnose v1 failed: %v\nstdout:\n%s\nstderr:\n%s", err, diagJSON, diagErrOut)
@@ -389,7 +389,7 @@ echo "sync-ok"
 		t.Fatalf("unexpected v1 diagnose report: %+v", diagRep)
 	}
 
-	diagTextArgs := append([]string{"diagnose", "--host", vm.host, testAppName}, vm.portFlags()...)
+	diagTextArgs := append([]string{"diagnose", "--host", vm.host, "-a", testAppName}, vm.portFlags()...)
 	diagText, diagTextErr, err := runSublet(t, bin, nil, diagTextArgs...)
 	if err != nil || !strings.Contains(diagText, "App: "+testAppName) {
 		t.Fatalf("remote diagnose text failed: err=%v stdout=%q stderr=%q", err, diagText, diagTextErr)
@@ -403,7 +403,7 @@ echo "sync-ok"
 	writeFile(".dockerignore", "*\n!app\n!Dockerfile\n!included.txt\n")
 	writeFile("sublet.toml", fmt.Sprintf(manifestTmpl, "v2"))
 
-	deployV2Args := append([]string{"deploy", "--file", manifestPath, "--tag", "v2", testAppName}, vm.portFlags()...)
+	deployV2Args := append([]string{"deploy", "--file", manifestPath, "--tag", "v2", "-a", testAppName}, vm.portFlags()...)
 	stdout, stderr, err = runSublet(t, bin, []string{"SUBLET_HOST=" + vm.host}, deployV2Args...)
 	if err != nil {
 		t.Fatalf("remote deploy v2 (SUBLET_HOST + negation .dockerignore) failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)

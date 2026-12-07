@@ -159,7 +159,7 @@ func runRemoteScopedDoctor(ctx context.Context, ssh sshRunner, target, baseDir, 
 }
 
 func checkRemoteSSHAccount(ctx context.Context, ssh sshRunner, name, target string) (doctor.CheckResult, string) {
-	verRes, err := ssh.Run(ctx, target, nil, "sublet", "version")
+	verRes, err := ssh.Run(ctx, target, nil, "sublet", "--version")
 	if err != nil {
 		return doctor.CheckResult{
 			Name:    name,

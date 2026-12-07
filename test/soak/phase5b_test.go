@@ -120,7 +120,7 @@ func TestSoakDiskFullENOSPC(t *testing.T) {
 	// 1. Real CLI secret set (writes meta.toml atomically) MUST fail closed with ENOSPC.
 	env.hasSentinels.Store(true)
 	_, stderr, secErr := env.runAs(ctx, "sublet-runtime", soakSentinelPrefix+"ENOSPC_FAIL\n",
-		env.subletBin, "secret", "set", "--dir", mntDir, "--stdin", app, "API_KEY")
+		env.subletBin, "secret", "set", "--dir", mntDir, "--stdin", "-a", app, "API_KEY")
 	if secErr == nil {
 		t.Fatal("expected sublet secret set to fail under ENOSPC, but it succeeded")
 	}
@@ -153,7 +153,7 @@ func TestSoakDiskFullENOSPC(t *testing.T) {
 		t.Fatalf("remove filler: %v (%s)", err, stderr)
 	}
 	if _, stderr, err := env.runAs(ctx, "sublet-runtime", soakSentinelPrefix+"ENOSPC_RECOVER\n",
-		env.subletBin, "secret", "set", "--dir", mntDir, "--stdin", app, "API_KEY"); err != nil {
+		env.subletBin, "secret", "set", "--dir", mntDir, "--stdin", "-a", app, "API_KEY"); err != nil {
 		t.Fatalf("recovery secret set after freeing space failed: %v (%s)", err, stderr)
 	}
 	if err := tw.WriteApp(updatedRoute); err != nil {
@@ -254,7 +254,7 @@ func TestSoakRebootPrep(t *testing.T) {
 		App: "soak-rb-a", Version: "rba1", Strategy: "blue-green", AutoRollback: true,
 		WithVolume: true, WithWorker: true, WithCron: true, WithAddonImg: env.fixtures.imageV1,
 	}, env.fixtures.imageV1)
-	if _, stderr, err := env.runAs(ctx, "sublet-runtime", secA+"\n", env.subletBin, "secret", "set", "--stdin", "soak-rb-a", "API_KEY"); err != nil {
+	if _, stderr, err := env.runAs(ctx, "sublet-runtime", secA+"\n", env.subletBin, "secret", "set", "--stdin", "-a", "soak-rb-a", "API_KEY"); err != nil {
 		t.Fatalf("secret set soak-rb-a: %v (%s)", err, stderr)
 	}
 	deployApp(manifestOpts{
@@ -289,16 +289,16 @@ func TestSoakRebootPrep(t *testing.T) {
 
 	// 2. soak-rb-b: deployed with secret, then stopped (must stay stopped across reboot).
 	deployApp(manifestOpts{App: "soak-rb-b", Version: "rbb1", Strategy: "blue-green", AutoRollback: true}, env.fixtures.imageV1)
-	if _, stderr, err := env.runAs(ctx, "sublet-runtime", secB+"\n", env.subletBin, "secret", "set", "--stdin", "soak-rb-b", "API_KEY"); err != nil {
+	if _, stderr, err := env.runAs(ctx, "sublet-runtime", secB+"\n", env.subletBin, "secret", "set", "--stdin", "-a", "soak-rb-b", "API_KEY"); err != nil {
 		t.Fatalf("secret set soak-rb-b: %v (%s)", err, stderr)
 	}
-	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "stop", "soak-rb-b"); err != nil {
+	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "stop", "-a", "soak-rb-b"); err != nil {
 		t.Fatalf("stop soak-rb-b: %v (%s)", err, stderr)
 	}
 
 	// 3. soak-rb-c: live app in maintenance mode (must stay 503 across reboot).
 	deployApp(manifestOpts{App: "soak-rb-c", Version: "rbc1", Strategy: "blue-green", AutoRollback: true}, env.fixtures.imageV1)
-	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "maintenance", "soak-rb-c", "on"); err != nil {
+	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "maintenance", "-a", "soak-rb-c", "on"); err != nil {
 		t.Fatalf("maintenance soak-rb-c on: %v (%s)", err, stderr)
 	}
 	if err := checkTraefikStatus(ctx, "soak-rb-c.sublet.test", http.StatusServiceUnavailable); err != nil {

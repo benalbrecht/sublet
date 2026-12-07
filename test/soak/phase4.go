@@ -156,7 +156,7 @@ func pickLiveTarget(app string, st *appTracker, states map[string]*appTracker) (
 // queryDiagnoseWebRestarts runs `sublet diagnose --json <app>` and returns the parsed report
 // alongside the total web-role NRestarts counter.
 func queryDiagnoseWebRestarts(ctx context.Context, env *soakEnv, app string) (diagnose.Report, int, error) {
-	diagOut, diagStderr, diagErr := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "diagnose", "--json", app)
+	diagOut, diagStderr, diagErr := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "diagnose", "--json", "-a", app)
 	if diagErr != nil {
 		return diagnose.Report{}, 0, fmt.Errorf("sublet diagnose --json %s failed: %w (%s)", app, diagErr, diagStderr)
 	}

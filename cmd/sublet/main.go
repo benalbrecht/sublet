@@ -54,26 +54,30 @@ type command interface {
 type rootCLI struct {
 	VersionFlag kong.VersionFlag `name:"version" short:"v" help:"Print version and exit."`
 
-	Deploy      deployCmd      `cmd:"" help:"Build and deploy <app> from sublet.toml (--host for remote SSH deploy)."`
-	Redeploy    redeployCmd    `cmd:"" help:"Re-deploy an app's active release without rebuilding (e.g. for egress topology changes)."`
-	Rollback    rollbackCmd    `cmd:"" help:"Roll back an app to the previous (or specified) release snapshot."`
-	Maintenance maintenanceCmd `cmd:"" help:"Toggle 503 maintenance mode (<app> on|off) without stopping containers."`
-	Stop        stopCmd        `cmd:"" help:"Stop an app's containers and remove its ingress route."`
-	Start       startCmd       `cmd:"" help:"Start a stopped app and restore its ingress route."`
-	Exec        execCmd        `cmd:"" help:"Execute a command inside a running app container."`
-	Run         runCmd         `cmd:"" help:"Run an isolated one-off command in an app's image/env/volumes."`
-	Status      statusCmd      `cmd:"" help:"Show deployed apps, active slots, and ports."`
-	Egress      egressCmd      `cmd:"" help:"Inspect and apply host-authorized internal egress services."`
-	History     historyCmd     `cmd:"" help:"Show canonical deploy wide events (--json for agents)."`
-	Releases    releasesCmd    `cmd:"" help:"List retained release snapshots for an app (--json for automation)."`
-	Logs        logsCmd        `cmd:"" help:"Read container k8s-file logs for an app."`
-	Diagnose    diagnoseCmd    `cmd:"" help:"Run hop-by-hop diagnostics for an app."`
-	Rm          rmCmd          `cmd:"" help:"Stop and remove an app (--purge-data to delete volumes)."`
-	Secret      secretCmd      `cmd:"" help:"Manage versioned podman secrets (set, unset, ls, import)."`
-	Registry    registryCmd    `cmd:"" help:"Authenticate Podman against private OCI registries (login, logout)."`
-	Doctor      doctorCmd      `cmd:"" help:"Verify host prerequisites (--json for automation)."`
-	MCP         mcpCmd         `cmd:"" help:"Start the agent-safe stdio MCP server."`
-	Version     versionCmd     `cmd:"" help:"Print version."`
+	Init        initCmd        `cmd:"" group:"Lifecycle" help:"Create a starter sublet.toml in the current directory."`
+	Deploy      deployCmd      `cmd:"" group:"Lifecycle" help:"Build and deploy an app from sublet.toml."`
+	Redeploy    redeployCmd    `cmd:"" group:"Lifecycle" help:"Re-apply the active release without rebuilding."`
+	Rollback    rollbackCmd    `cmd:"" group:"Lifecycle" help:"Roll back an app to a previous release."`
+	Stop        stopCmd        `cmd:"" group:"Lifecycle" help:"Stop an app and remove its route."`
+	Start       startCmd       `cmd:"" group:"Lifecycle" help:"Start a stopped app and restore its route."`
+	Maintenance maintenanceCmd `cmd:"" group:"Lifecycle" help:"Toggle 503 maintenance mode without stopping containers."`
+	Rm          rmCmd          `cmd:"" group:"Lifecycle" help:"Stop and remove an app."`
+
+	Status   statusCmd   `cmd:"" group:"Inspect" help:"Show deployed apps, status, and ports."`
+	Logs     logsCmd     `cmd:"" group:"Inspect" help:"Read container logs for an app."`
+	History  historyCmd  `cmd:"" group:"Inspect" help:"Show deploy and lifecycle event log."`
+	Releases releasesCmd `cmd:"" group:"Inspect" help:"List retained releases available for rollback."`
+	Diagnose diagnoseCmd `cmd:"" group:"Inspect" help:"Check an app's containers, routing, and health."`
+
+	Exec execCmd `cmd:"" group:"Containers" help:"Execute a command inside a running app container."`
+	Run  runCmd  `cmd:"" group:"Containers" help:"Run a one-off command in an app's environment."`
+
+	Secret   secretCmd   `cmd:"" group:"Config" help:"Manage versioned app secrets."`
+	Registry registryCmd `cmd:"" group:"Config" help:"Authenticate against private OCI registries."`
+	Egress   egressCmd   `cmd:"" group:"Config" help:"List and apply host-configured internal egress routes."`
+
+	Doctor doctorCmd `cmd:"" group:"System" help:"Verify host setup, isolation, and prerequisites."`
+	MCP    mcpCmd    `cmd:"" group:"System" help:"Start the stdio MCP server for AI agents."`
 
 	InternalBuild         internalBuildCmd         `cmd:"" name:"_build" hidden:""`
 	InternalPrune         internalPruneCmd         `cmd:"" name:"_prune" hidden:""`
@@ -104,6 +108,7 @@ type cli struct {
 	doctorFixer      func(ctx context.Context, baseDir string, dryRun bool) (doctor.FixReport, error)
 	gitSHADetector   func(ctx context.Context, dir string) string
 	homeDir          func() (string, error)
+	getwd            func() (string, error)
 	httpClient       *http.Client
 	healthURLFunc    func(port int, healthPath string) string
 	cutoverDelay     time.Duration
@@ -153,6 +158,7 @@ func defaultCLI() *cli {
 		},
 		gitSHADetector: detectGitSHA,
 		homeDir:        os.UserHomeDir,
+		getwd:          os.Getwd,
 	}
 	c.egressConfigPath = cmp.Or(c.getenv("SUBLET_EGRESS_CONFIG"), egress.DefaultConfigPath)
 	c.egressSocketDir = cmp.Or(c.getenv("SUBLET_EGRESS_SOCKET_DIR"), egress.DefaultSocketDir)
@@ -204,6 +210,10 @@ func (c *cli) newParser(root *rootCLI) (*kong.Kong, error) {
 		root,
 		kong.Name("sublet"),
 		kong.Description("Rootless-first Podman PaaS engine."),
+		kong.ConfigureHelp(kong.HelpOptions{
+			NoExpandSubcommands: true,
+			Compact:             true,
+		}),
 		kong.Writers(c.stdout, c.stderr),
 		kong.Exit(func(code int) { panic(kongExit(code)) }),
 		c.kongVars(),

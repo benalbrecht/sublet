@@ -144,9 +144,9 @@ func (e *Engine) applyEgressLocked(ctx context.Context, tx *state.AppTx, app str
 		driftNote = note
 		forceRestart = false
 	case EgressApplyTopology:
-		return res, fmt.Errorf("egress for %s was %s in egress.toml; run 'sublet redeploy %s' to change network topology", app, topoAction, app)
+		return res, fmt.Errorf("egress for %s was %s in egress.toml; run 'sublet redeploy -a %s' to change network topology", app, topoAction, app)
 	case EgressApplyOtherDrift:
-		return res, fmt.Errorf("refusing egress apply for %s: non-egress units differ on disk (%s); run 'sublet redeploy %s' to reconcile", app, strings.Join(drifted, ", "), app)
+		return res, fmt.Errorf("refusing egress apply for %s: non-egress units differ on disk (%s); run 'sublet redeploy -a %s' to reconcile", app, strings.Join(drifted, ", "), app)
 	case EgressApplySidecarOnly:
 		// proceed below
 	}

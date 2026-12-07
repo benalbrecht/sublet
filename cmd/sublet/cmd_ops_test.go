@@ -64,7 +64,7 @@ image = "ghcr.io/org/demo:v1"
 	}
 
 	// Deploy using [build].image without passing --image flag.
-	if err := c.run(ctx, []string{"deploy", "demo", "--dir", baseDir, "--file", manifestFile}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "-a", "demo", "--dir", baseDir, "--file", manifestFile}); err != nil {
 		t.Fatalf("deploy v1: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "Deployed demo") {
@@ -76,7 +76,7 @@ image = "ghcr.io/org/demo:v1"
 
 	// Second deploy with --image to enable rollback.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile, "--image", "ghcr.io/org/demo:v2", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile, "--image", "ghcr.io/org/demo:v2", "-a", "demo"}); err != nil {
 		t.Fatalf("deploy v2: %v", err)
 	}
 
@@ -90,18 +90,18 @@ image = "ghcr.io/org/demo:v1"
 	}
 
 	// Maintenance on / off / invalid.
-	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "demo", "maybe"}); err == nil {
+	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "-a", "demo", "maybe"}); err == nil {
 		t.Fatal("expected invalid maintenance state error")
 	}
-	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "demo", "on"}); err != nil {
+	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "-a", "demo", "on"}); err != nil {
 		t.Fatalf("maintenance on: %v", err)
 	}
-	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "demo", "off"}); err != nil {
+	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "-a", "demo", "off"}); err != nil {
 		t.Fatalf("maintenance off: %v", err)
 	}
 
 	// Stop -> status shows stopped -> start.
-	if err := c.run(ctx, []string{"stop", "--dir", baseDir, "demo"}); err != nil {
+	if err := c.run(ctx, []string{"stop", "--dir", baseDir, "-a", "demo"}); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
 	stdout.Reset()
@@ -111,13 +111,13 @@ image = "ghcr.io/org/demo:v1"
 	if !strings.Contains(stdout.String(), "stopped") {
 		t.Fatalf("expected stopped status, got:\n%s", stdout.String())
 	}
-	if err := c.run(ctx, []string{"start", "--dir", baseDir, "demo"}); err != nil {
+	if err := c.run(ctx, []string{"start", "--dir", baseDir, "-a", "demo"}); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 
 	// Rollback fires domain hook too.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"rollback", "--dir", baseDir, "demo"}); err != nil {
+	if err := c.run(ctx, []string{"rollback", "--dir", baseDir, "-a", "demo"}); err != nil {
 		t.Fatalf("rollback: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "Rolled back demo") {
@@ -136,7 +136,7 @@ image = "ghcr.io/org/demo:v1"
 	_ = tel.Close()
 
 	stdout.Reset()
-	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "--service", "web-blue", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "--service", "web-blue", "-a", "demo"}); err != nil {
 		t.Fatalf("logs empty: %v", err)
 	}
 	if stdout.String() != "" {
@@ -146,19 +146,19 @@ image = "ghcr.io/org/demo:v1"
 		t.Fatal(err)
 	}
 	stdout.Reset()
-	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "--service", "web-blue", "--lines", "2", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "--service", "web-blue", "--lines", "2", "-a", "demo"}); err != nil {
 		t.Fatalf("logs 2: %v", err)
 	}
 	if stdout.String() != "line2\nline3\n" {
 		t.Fatalf("expected last 2 lines, got %q", stdout.String())
 	}
-	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "--lines", "-1", "demo"}); err == nil {
+	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "--lines", "-1", "-a", "demo"}); err == nil {
 		t.Fatal("expected error for negative --lines")
 	}
 
 	// History JSON & table.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"history", "--dir", baseDir, "--json", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"history", "--dir", baseDir, "--json", "-a", "demo"}); err != nil {
 		t.Fatalf("history json: %v", err)
 	}
 	var events []telemetry.DeployEvent
@@ -172,16 +172,16 @@ image = "ghcr.io/org/demo:v1"
 		passedCmds = append(passedCmds, cmd)
 		return nil
 	}
-	if err := c.run(ctx, []string{"exec", "--dir", baseDir, "demo", "--"}); err == nil {
+	if err := c.run(ctx, []string{"exec", "--dir", baseDir, "-a", "demo", "--"}); err == nil {
 		t.Fatal("expected error for exec with empty command after --")
 	}
-	if err := c.run(ctx, []string{"run", "--dir", baseDir, "demo", "--"}); err == nil {
+	if err := c.run(ctx, []string{"run", "--dir", baseDir, "-a", "demo", "--"}); err == nil {
 		t.Fatal("expected error for run with empty command after --")
 	}
-	if err := c.run(ctx, []string{"exec", "--dir", baseDir, "--it", "demo", "web", "--", "sh", "-c", "id"}); err != nil {
+	if err := c.run(ctx, []string{"exec", "--dir", baseDir, "--it", "-a", "demo", "web", "--", "sh", "-c", "id"}); err != nil {
 		t.Fatalf("exec: %v", err)
 	}
-	if err := c.run(ctx, []string{"run", "--dir", baseDir, "demo", "--", "echo", "hi"}); err != nil {
+	if err := c.run(ctx, []string{"run", "--dir", baseDir, "-a", "demo", "--", "echo", "hi"}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if len(passedCmds) != 2 {
@@ -277,7 +277,7 @@ func TestLogsFollowUnknownAppFailsFast(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	start := time.Now()
-	err := c.run(ctx, []string{"logs", "--dir", baseDir, "-f", "missing"})
+	err := c.run(ctx, []string{"logs", "--dir", baseDir, "-f", "-a", "missing"})
 	if err == nil {
 		t.Fatal("expected unknown app follow to fail")
 	}
@@ -340,7 +340,7 @@ func TestLogsRoleTargetingAndFollow(t *testing.T) {
 		{"addon:cache", "addon-line"},
 	} {
 		stdout.Reset()
-		if err := c.run(ctx, []string{"logs", "--dir", baseDir, "--service", tc.service, "demo"}); err != nil {
+		if err := c.run(ctx, []string{"logs", "--dir", baseDir, "--service", tc.service, "-a", "demo"}); err != nil {
 			t.Fatalf("logs --service %s: %v", tc.service, err)
 		}
 		if strings.TrimSpace(stdout.String()) != tc.want {
@@ -348,7 +348,7 @@ func TestLogsRoleTargetingAndFollow(t *testing.T) {
 		}
 	}
 
-	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "--service", "bogus:x", "demo"}); err == nil {
+	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "--service", "bogus:x", "-a", "demo"}); err == nil {
 		t.Fatal("expected unsupported role to fail")
 	}
 
@@ -359,7 +359,7 @@ func TestLogsRoleTargetingAndFollow(t *testing.T) {
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- c.run(fCtx, []string{"logs", "--dir", baseDir, "--service", "worker:bg", "-f", "demo"})
+		errCh <- c.run(fCtx, []string{"logs", "--dir", baseDir, "--service", "worker:bg", "-f", "-a", "demo"})
 	}()
 
 	waitFor := func(substr string) {
@@ -506,7 +506,7 @@ func TestReleasesTableAndJSON(t *testing.T) {
 
 	// Table output: newest-first, active marker on 000002, sorted secret keys, no secret version names/values.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"releases", "--dir", baseDir, "demo"}); err != nil {
+	if err := c.run(ctx, []string{"releases", "--dir", baseDir, "-a", "demo"}); err != nil {
 		t.Fatalf("releases table: %v", err)
 	}
 	table := stdout.String()
@@ -521,7 +521,7 @@ func TestReleasesTableAndJSON(t *testing.T) {
 
 	// JSON output.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"releases", "--dir", baseDir, "--json", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"releases", "--dir", baseDir, "--json", "-a", "demo"}); err != nil {
 		t.Fatalf("releases --json: %v", err)
 	}
 	var entries []releaseListEntry
@@ -579,7 +579,7 @@ func TestLifecycleJSONDispositions(t *testing.T) {
 
 	// maintenance on --json
 	stdout.Reset()
-	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "--json", "demo", "on"}); err != nil {
+	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "--json", "-a", "demo", "on"}); err != nil {
 		t.Fatalf("maintenance on: %v", err)
 	}
 	if got := decode(t); got != (lifecycleResult{App: "demo", Op: "maintenance_on", MetaSaved: true}) {
@@ -588,7 +588,7 @@ func TestLifecycleJSONDispositions(t *testing.T) {
 
 	// maintenance off --json
 	stdout.Reset()
-	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "--json", "demo", "off"}); err != nil {
+	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "--json", "-a", "demo", "off"}); err != nil {
 		t.Fatalf("maintenance off: %v", err)
 	}
 	if got := decode(t); got != (lifecycleResult{App: "demo", Op: "maintenance_off", MetaSaved: true}) {
@@ -597,7 +597,7 @@ func TestLifecycleJSONDispositions(t *testing.T) {
 
 	// stop --json
 	stdout.Reset()
-	if err := c.run(ctx, []string{"stop", "--dir", baseDir, "--json", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"stop", "--dir", baseDir, "--json", "-a", "demo"}); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
 	if got := decode(t); got != (lifecycleResult{App: "demo", Op: "stop", MetaSaved: true}) {
@@ -606,7 +606,7 @@ func TestLifecycleJSONDispositions(t *testing.T) {
 
 	// maintenance on --json while stopped -> non-zero error + JSON with meta_saved=false
 	stdout.Reset()
-	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "--json", "demo", "on"}); err == nil {
+	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "--json", "-a", "demo", "on"}); err == nil {
 		t.Fatal("expected error enabling maintenance on stopped app")
 	}
 	if got := decode(t); got != (lifecycleResult{App: "demo", Op: "maintenance_on"}) {
@@ -615,7 +615,7 @@ func TestLifecycleJSONDispositions(t *testing.T) {
 
 	// start --json
 	stdout.Reset()
-	if err := c.run(ctx, []string{"start", "--dir", baseDir, "--json", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"start", "--dir", baseDir, "--json", "-a", "demo"}); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	if got := decode(t); got != (lifecycleResult{App: "demo", Op: "start", MetaSaved: true}) {
@@ -639,7 +639,7 @@ func TestLifecycleJSONDispositions(t *testing.T) {
 	_ = store.Close()
 
 	stdout.Reset()
-	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "--json", "demo", "on"}); !errors.Is(err, state.ErrAppPurging) {
+	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "--json", "-a", "demo", "on"}); !errors.Is(err, state.ErrAppPurging) {
 		t.Fatalf("expected ErrAppPurging, got %v", err)
 	}
 	if got := decode(t); got != (lifecycleResult{App: "demo", Op: "maintenance_on", PurgingRejected: true}) {
@@ -745,9 +745,9 @@ allow_apps = ["demo"]
 		t.Fatalf("unexpected dry-run results: %+v", dryResults)
 	}
 
-	// egress apply demo
+	// egress apply -a demo
 	stdout.Reset()
-	if err := c.run(ctx, []string{"egress", "apply", "--dir", baseDir, "--config", cfgPath, "demo"}); err != nil {
+	if err := c.run(ctx, []string{"egress", "apply", "--dir", baseDir, "--config", cfgPath, "-a", "demo"}); err != nil {
 		t.Fatalf("egress apply: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "applied egress sidecar") {
@@ -756,7 +756,7 @@ allow_apps = ["demo"]
 
 	// redeploy --json
 	stdout.Reset()
-	if err := c.run(ctx, []string{"redeploy", "--dir", baseDir, "--json", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"redeploy", "--dir", baseDir, "--json", "-a", "demo"}); err != nil {
 		t.Fatalf("redeploy: %v", err)
 	}
 	var redeployRes deploy.Result
@@ -769,7 +769,7 @@ allow_apps = ["demo"]
 
 	// Missing app prints "missing: error (...)" rather than an empty classification token.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"egress", "apply", "--dir", baseDir, "--config", cfgPath, "missing"}); err == nil {
+	if err := c.run(ctx, []string{"egress", "apply", "--dir", baseDir, "--config", cfgPath, "-a", "missing"}); err == nil {
 		t.Fatal("expected error applying egress to missing app")
 	}
 	if !strings.Contains(stdout.String(), "missing: error (") {
@@ -781,7 +781,7 @@ allow_apps = ["demo"]
 		t.Fatalf("plain rm: %v", err)
 	}
 	stdout.Reset()
-	if err := c.run(ctx, []string{"redeploy", "--dir", baseDir, "--json", "demo"}); err == nil || !strings.Contains(err.Error(), "app is undeployed") {
+	if err := c.run(ctx, []string{"redeploy", "--dir", baseDir, "--json", "-a", "demo"}); err == nil || !strings.Contains(err.Error(), "app is undeployed") {
 		t.Fatalf("expected undeployed error on redeploy after plain rm, got %v", err)
 	}
 	var rejRes deploy.Result

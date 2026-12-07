@@ -192,9 +192,9 @@ assert_base_install() {
   done
 
   # Verify sublet binary runs and reports expected version.
-  got_ver="$(/usr/bin/sublet version)"
+  got_ver="$(/usr/bin/sublet --version)"
   if [ "$got_ver" != "sublet ${want_ver}" ]; then
-    echo "FAIL: sublet version = '${got_ver}', want 'sublet ${want_ver}'" >&2
+    echo "FAIL: sublet --version = '${got_ver}', want 'sublet ${want_ver}'" >&2
     exit 1
   fi
 }

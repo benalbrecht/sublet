@@ -386,7 +386,7 @@ func (e *soakEnv) checkAdversarialInputs(ctx context.Context, batch int, liveApp
 	if _, _, err := e.runAs(ctx, "sublet-runtime", "", e.subletBin, "rm", "../"+liveApp); err == nil {
 		e.recordFailure(batch, "adversarial_rm_traversal", "hostile `sublet rm ../%s` unexpectedly succeeded", liveApp)
 	}
-	if _, _, err := e.runAs(ctx, "sublet-runtime", "", e.subletBin, "secret", "set", liveApp, "BAD-KEY=1"); err == nil {
+	if _, _, err := e.runAs(ctx, "sublet-runtime", "", e.subletBin, "secret", "set", "-a", liveApp, "BAD-KEY=1"); err == nil {
 		e.recordFailure(batch, "adversarial_secret_key", "hostile secret key BAD-KEY unexpectedly succeeded")
 	}
 	e.checkAppConsistency(ctx, batch, liveApp)

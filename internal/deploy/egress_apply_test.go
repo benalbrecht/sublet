@@ -471,7 +471,7 @@ port       = 5432
 allow_apps = ["demo"]
 `, true)
 	resTopo, err := eng.ApplyEgress(t.Context(), "demo", false)
-	if err == nil || resTopo.Classification != EgressApplyTopology || !strings.Contains(err.Error(), "sublet redeploy demo") {
+	if err == nil || resTopo.Classification != EgressApplyTopology || !strings.Contains(err.Error(), "sublet redeploy -a demo") {
 		t.Fatalf("expected topology refusal with redeploy hint, got res=%+v err=%v", resTopo, err)
 	}
 	if _, err := eng.Redeploy(t.Context(), "demo", RedeployOptions{}); err != nil {

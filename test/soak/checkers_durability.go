@@ -315,7 +315,7 @@ func (e *soakEnv) checkReleasesParity(ctx context.Context, batch int, app string
 		return
 	}
 
-	out, stderr, err := e.runAs(ctx, "sublet-runtime", "", e.subletBin, "releases", "--json", app)
+	out, stderr, err := e.runAs(ctx, "sublet-runtime", "", e.subletBin, "releases", "--json", "-a", app)
 	if err != nil {
 		e.recordFailure(batch, "releases_cmd_err", "sublet releases --json %s failed: %v (%s)", app, err, stderr)
 		return

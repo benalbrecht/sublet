@@ -25,6 +25,7 @@ import (
 )
 
 type deployCmd struct {
+	App         string `name:"app" short:"a" help:"Target app name (inferred from sublet.toml when omitted)."`
 	Dir         string `name:"dir" default:"${default_dir}" help:"Sublet state directory (local mode)."`
 	Host        string `name:"host" default:"${default_host}" help:"Remote Sublet server host (enables SSH rsync + _build + _server)."`
 	BuilderUser string `name:"builder-user" default:"sublet-builder" help:"Remote SSH user for builds."`
@@ -34,15 +35,16 @@ type deployCmd struct {
 	Image       string `name:"image" help:"Pre-built OCI image tag or digest (skips remote build when set)."`
 	Tag         string `name:"tag" help:"Release image tag / git sha (auto-generated when empty)."`
 	Local       bool   `name:"local" help:"Treat image as locally built (emits Pull=never)."`
-	App         string `arg:"" name:"app" help:"Target app name (must match sublet.toml)."`
 }
 
 func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
-	if err := validate.AppName(cmd.App); err != nil {
-		return err
+	if cmd.App != "" {
+		if err := validate.AppName(cmd.App); err != nil {
+			return err
+		}
 	}
 
-	absManifest, err := filepath.Abs(cmd.File)
+	absManifest, err := c.resolveManifestPath(cmd.File)
 	if err != nil {
 		return err
 	}
@@ -61,7 +63,8 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		return err
 	}
-	if m.App != cmd.App {
+	app := m.App
+	if cmd.App != "" && m.App != cmd.App {
 		return fmt.Errorf("manifest app %q does not match requested app %q", m.App, cmd.App)
 	}
 
@@ -83,7 +86,7 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 	if img == "" {
 		return fmt.Errorf("either --host (remote build & deploy) or --image / [build].image (local deploy) is required")
 	}
-	if err := validate.ImageRefForApp(img, cmd.App); err != nil {
+	if err := validate.ImageRefForApp(img, app); err != nil {
 		return err
 	}
 
@@ -384,20 +387,24 @@ func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
 }
 
 type rollbackCmd struct {
+	App            string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir            string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Release        string `name:"release" help:"Specific release ID to restore (defaults to previous release)."`
 	RunReleaseHook bool   `name:"run-release-hook" help:"Run manifest deploy.release hook during rollback (default skips it)."`
-	App            string `arg:"" name:"app" help:"App name."`
 }
 
 func (cmd *rollbackCmd) Execute(ctx context.Context, c *cli) error {
+	app, err := c.resolveApp(cmd.App)
+	if err != nil {
+		return err
+	}
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
 
-	res, err := eng.Rollback(ctx, cmd.App, cmd.Release, deploy.RollbackOptions{
+	res, err := eng.Rollback(ctx, app, cmd.Release, deploy.RollbackOptions{
 		RunReleaseHook: cmd.RunReleaseHook,
 	})
 	if err != nil {
@@ -417,20 +424,24 @@ func (cmd *rollbackCmd) Execute(ctx context.Context, c *cli) error {
 }
 
 type redeployCmd struct {
+	App            string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir            string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	RunReleaseHook bool   `name:"run-release-hook" help:"Run manifest deploy.release hook during redeploy (default skips it)."`
 	JSON           bool   `name:"json" help:"Emit machine-readable redeploy result as JSON."`
-	App            string `arg:"" name:"app" help:"App name."`
 }
 
 func (cmd *redeployCmd) Execute(ctx context.Context, c *cli) error {
+	app, err := c.resolveApp(cmd.App)
+	if err != nil {
+		return err
+	}
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
 
-	res, err := eng.Redeploy(ctx, cmd.App, deploy.RedeployOptions{
+	res, err := eng.Redeploy(ctx, app, deploy.RedeployOptions{
 		RunReleaseHook: cmd.RunReleaseHook,
 	})
 	if cmd.JSON {

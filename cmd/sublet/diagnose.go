@@ -8,26 +8,25 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/diagnose"
 	"github.com/benalbrecht/sublet/internal/sshclient"
-	"github.com/benalbrecht/sublet/internal/validate"
 )
 
 type diagnoseCmd struct {
+	App  string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	JSON bool   `name:"json" help:"Emit diagnostic report as JSON."`
 	Host string `name:"host" help:"Run remote diagnose against <host> via SSH."`
 	Port int    `name:"port" default:"0" help:"Optional SSH port when using --host."`
-	App  string `arg:"" name:"app" help:"App name."`
 }
 
 func (cmd *diagnoseCmd) Execute(ctx context.Context, c *cli) error {
-	if err := validate.AppName(cmd.App); err != nil {
+	app, err := c.resolveApp(cmd.App)
+	if err != nil {
 		return err
 	}
 
 	var rep *diagnose.Report
 	if cmd.Host != "" {
-		var err error
-		rep, err = c.runDiagnoseRemote(ctx, cmd.Host, cmd.Port, cmd.Dir, cmd.App)
+		rep, err = c.runDiagnoseRemote(ctx, cmd.Host, cmd.Port, cmd.Dir, app)
 		if err != nil {
 			return err
 		}
@@ -48,7 +47,7 @@ func (cmd *diagnoseCmd) Execute(ctx context.Context, c *cli) error {
 			EgressConfigPath: eng.EgressConfigPath,
 			HealthURLFunc:    eng.HealthURLFunc,
 		}
-		rep, err = diag.Run(ctx, cmd.App)
+		rep, err = diag.Run(ctx, app)
 		if err != nil {
 			return err
 		}
@@ -64,7 +63,7 @@ func (cmd *diagnoseCmd) Execute(ctx context.Context, c *cli) error {
 		c.printDiagnoseReport(rep)
 	}
 	if !rep.OK {
-		return fmt.Errorf("diagnostics detected unhealthy hop(s) for %q", cmd.App)
+		return fmt.Errorf("diagnostics detected unhealthy hop(s) for %q", app)
 	}
 	return nil
 }
@@ -75,7 +74,7 @@ func (c *cli) runDiagnoseRemote(ctx context.Context, host string, port int, base
 		return nil, err
 	}
 	ssh := c.sshFactory(port)
-	res, runErr := ssh.Run(ctx, target, nil, "sublet", "diagnose", "--dir", baseDir, "--json", app)
+	res, runErr := ssh.Run(ctx, target, nil, "sublet", "diagnose", "--dir", baseDir, "--json", "-a", app)
 	if strings.TrimSpace(res.Stdout) != "" {
 		var rep diagnose.Report
 		if json.Unmarshal([]byte(res.Stdout), &rep) == nil {

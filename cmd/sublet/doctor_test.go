@@ -50,9 +50,9 @@ func TestDoctorRemoteHostAndFixCLI(t *testing.T) {
 	c.sshFactory = func(_ int) sshRunner {
 		return &doctorFakeSSH{
 			responses: map[string]backend.Result{
-				"sublet-builder@paas.example.com sublet version":                                                     {Stdout: "sublet " + version + "\n"},
+				"sublet-builder@paas.example.com sublet --version":                                                   {Stdout: "sublet " + version + "\n"},
 				"sublet-builder@paas.example.com rsync --version":                                                    {Stdout: "rsync 3.4\n"},
-				"sublet-runtime@paas.example.com sublet version":                                                     {Stdout: "sublet " + version + "\n"},
+				"sublet-runtime@paas.example.com sublet --version":                                                   {Stdout: "sublet " + version + "\n"},
 				"sublet-runtime@paas.example.com rsync --version":                                                    {Stdout: "rsync 3.4\n"},
 				"sublet-runtime@paas.example.com sublet doctor --dir " + baseDir + " --scope runtime --json --probe": {Stdout: string(runtimeReport) + "\n"},
 				"sublet-builder@paas.example.com sublet doctor --dir " + baseDir + " --scope builder --json --probe": {Stdout: string(builderReport) + "\n"},
@@ -90,9 +90,9 @@ func TestDoctorRemoteHostAndFixCLI(t *testing.T) {
 	c.sshFactory = func(_ int) sshRunner {
 		return &doctorFakeSSH{
 			responses: map[string]backend.Result{
-				"sublet-builder@paas.example.com sublet version":                                             {Stdout: "sublet " + version + "\n"},
+				"sublet-builder@paas.example.com sublet --version":                                           {Stdout: "sublet " + version + "\n"},
 				"sublet-builder@paas.example.com rsync --version":                                            {Stdout: "rsync 3.4\n"},
-				"sublet-runtime@paas.example.com sublet version":                                             {Stdout: "sublet " + version + "\n"},
+				"sublet-runtime@paas.example.com sublet --version":                                           {Stdout: "sublet " + version + "\n"},
 				"sublet-runtime@paas.example.com rsync --version":                                            {Stdout: "rsync 3.4\n"},
 				"sublet-runtime@paas.example.com sublet doctor --dir " + baseDir + " --scope runtime --json": {Stdout: string(runtimeReport) + "\n"},
 				"sublet-builder@paas.example.com sublet doctor --dir " + baseDir + " --scope builder --json": {Stdout: string(builderStaticReport) + "\n"},
@@ -137,13 +137,13 @@ func TestDoctorRemoteHostAndFixCLI(t *testing.T) {
 	c.sshFactory = func(_ int) sshRunner {
 		return &doctorFakeSSH{
 			responses: map[string]backend.Result{
-				"sublet-runtime@paas.example.com sublet diagnose --dir " + baseDir + " --json web": {Stdout: diagPayload + "\n"},
+				"sublet-runtime@paas.example.com sublet diagnose --dir " + baseDir + " --json -a web": {Stdout: diagPayload + "\n"},
 			},
 			errs: map[string]error{},
 		}
 	}
 	stdout.Reset()
-	if err := c.run(t.Context(), []string{"diagnose", "--dir", baseDir, "--host", "paas.example.com", "web"}); err != nil {
+	if err := c.run(t.Context(), []string{"diagnose", "--dir", baseDir, "--host", "paas.example.com", "-a", "web"}); err != nil {
 		t.Fatalf("diagnose --host failed: %v\nstdout=%s", err, stdout.String())
 	}
 	if !strings.Contains(stdout.String(), "App: web") {

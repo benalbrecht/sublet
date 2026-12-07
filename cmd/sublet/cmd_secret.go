@@ -18,6 +18,8 @@ import (
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
+const stagingHintFmt = "Staged; run 'sublet redeploy -a %s' (or 'sublet deploy') to apply."
+
 type secretCmd struct {
 	Set    secretSetCmd    `cmd:"" help:"Set one or more versioned secrets (KEY=VALUE or --stdin KEY)."`
 	Unset  secretUnsetCmd  `cmd:"" help:"Remove one or more secrets from an app."`
@@ -26,10 +28,10 @@ type secretCmd struct {
 }
 
 type secretSetCmd struct {
+	App   string   `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir   string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
-	Stdin bool     `name:"stdin" help:"Read single secret value from stdin (with: secret set --stdin <app> <KEY>)."`
+	Stdin bool     `name:"stdin" help:"Read single secret value from stdin (with: secret set --stdin [-a <app>] <KEY>)."`
 	JSON  bool     `name:"json" help:"Emit machine-readable disposition as JSON (key names and version tokens only, never secret values)."`
-	App   string   `arg:"" name:"app" help:"App name."`
 	Items []string `arg:"" optional:"" name:"items" help:"KEY=VALUE pairs, or single KEY when --stdin is set."`
 }
 
@@ -44,6 +46,10 @@ type secretSetResult struct {
 }
 
 func (cmd *secretSetCmd) Execute(ctx context.Context, c *cli) error {
+	app, err := c.resolveApp(cmd.App)
+	if err != nil {
+		return err
+	}
 	entries, err := parseSecretSetEntries(cmd.Items, cmd.Stdin, c.stdin)
 	if err != nil {
 		return err
@@ -59,7 +65,7 @@ func (cmd *secretSetCmd) Execute(ctx context.Context, c *cli) error {
 		return err
 	}
 	mgr := secrets.NewManager(b, c.runner)
-	res, err := c.applySecretEntries(ctx, store, b, mgr, cmd.App, entries, true, !cmd.JSON)
+	res, err := c.applySecretEntries(ctx, store, b, mgr, app, entries, true, !cmd.JSON)
 	if cmd.JSON {
 		if out, mErr := json.Marshal(res); mErr == nil {
 			fmt.Fprintln(c.stdout, string(out))
@@ -70,12 +76,16 @@ func (cmd *secretSetCmd) Execute(ctx context.Context, c *cli) error {
 }
 
 type secretUnsetCmd struct {
+	App  string   `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir  string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
-	App  string   `arg:"" name:"app" help:"App name."`
 	Keys []string `arg:"" name:"keys" help:"Secret keys to unset."`
 }
 
 func (cmd *secretUnsetCmd) Execute(_ context.Context, c *cli) error {
+	app, err := c.resolveApp(cmd.App)
+	if err != nil {
+		return err
+	}
 	store, err := c.openStore(cmd.Dir)
 	if err != nil {
 		return err
@@ -87,37 +97,47 @@ func (cmd *secretUnsetCmd) Execute(_ context.Context, c *cli) error {
 		return err
 	}
 	mgr := secrets.NewManager(b, c.runner)
-	return store.WithExistingApp(cmd.App, func(tx *state.AppTx) error {
+	if err := store.WithExistingApp(app, func(tx *state.AppTx) error {
 		meta := tx.Meta()
 		for _, k := range cmd.Keys {
 			if _, err := mgr.Unset(meta, k); err != nil {
 				return err
 			}
-			fmt.Fprintf(c.stdout, "Unset %s (run `sublet deploy <app>` to roll containers and prune)\n", k)
 		}
 		return tx.SaveMeta(meta)
-	})
+	}); err != nil {
+		return err
+	}
+	for _, k := range cmd.Keys {
+		fmt.Fprintf(c.stdout, "Unset %s\n", k)
+	}
+	fmt.Fprintf(c.stdout, stagingHintFmt+"\n", app)
+	return nil
 }
 
 type secretLsCmd struct {
+	App string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
-	App string `arg:"" name:"app" help:"App name."`
 }
 
 func (cmd *secretLsCmd) Execute(_ context.Context, c *cli) error {
+	app, err := c.resolveApp(cmd.App)
+	if err != nil {
+		return err
+	}
 	store, err := c.openStore(cmd.Dir)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
 
-	meta, err := store.LoadMeta(cmd.App)
+	meta, err := store.LoadMeta(app)
 	if err != nil {
 		return err
 	}
 	var deployed map[string]string
 	if meta.ActiveReleaseID != "" {
-		snap, _, relErr := store.LoadRelease(cmd.App, meta.ActiveReleaseID)
+		snap, _, relErr := store.LoadRelease(app, meta.ActiveReleaseID)
 		if relErr != nil {
 			return fmt.Errorf("load active release %q: %w", meta.ActiveReleaseID, relErr)
 		}
@@ -136,11 +156,15 @@ func (cmd *secretLsCmd) Execute(_ context.Context, c *cli) error {
 }
 
 type secretImportCmd struct {
+	App string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
-	App string `arg:"" name:"app" help:"App name."`
 }
 
 func (cmd *secretImportCmd) Execute(ctx context.Context, c *cli) error {
+	app, err := c.resolveApp(cmd.App)
+	if err != nil {
+		return err
+	}
 	entries, err := secrets.ParseDotEnv(c.stdin)
 	if err != nil {
 		return err
@@ -160,17 +184,17 @@ func (cmd *secretImportCmd) Execute(ctx context.Context, c *cli) error {
 		return err
 	}
 	mgr := secrets.NewManager(b, c.runner)
-	if _, err := c.applySecretEntries(ctx, store, b, mgr, cmd.App, entries, false, true); err != nil {
+	if _, err := c.applySecretEntries(ctx, store, b, mgr, app, entries, false, true); err != nil {
 		return err
 	}
-	fmt.Fprintf(c.stdout, "Imported %d secret(s) for %s (run `sublet deploy <app>` to roll containers)\n", len(entries), cmd.App)
+	fmt.Fprintf(c.stdout, "Imported %d secret(s) for %s. "+stagingHintFmt+"\n", len(entries), app, app)
 	return nil
 }
 
 func parseSecretSetEntries(args []string, fromStdin bool, stdin io.Reader) ([]secrets.Entry, error) {
 	if fromStdin {
 		if len(args) != 1 {
-			return nil, fmt.Errorf("usage: sublet secret set --stdin <app> <KEY>")
+			return nil, fmt.Errorf("usage: sublet secret set --stdin [-a <app>] <KEY>")
 		}
 		key := args[0]
 		if err := validate.EnvKey(key); err != nil {
@@ -188,7 +212,7 @@ func parseSecretSetEntries(args []string, fromStdin bool, stdin io.Reader) ([]se
 		return []secrets.Entry{{Key: key, Value: secrets.NewSecretValue(val)}}, nil
 	}
 	if len(args) < 1 {
-		return nil, fmt.Errorf("usage: sublet secret set <app> KEY=VALUE [KEY2=VALUE2...]")
+		return nil, fmt.Errorf("usage: sublet secret set [-a <app>] KEY=VALUE [KEY2=VALUE2...]")
 	}
 	entries := make([]secrets.Entry, 0, len(args))
 	for i, pair := range args {
@@ -252,11 +276,10 @@ func (c *cli) applySecretEntries(ctx context.Context, store *state.Store, b back
 	}
 	if emitText && res.MetaSaved {
 		for _, k := range res.Keys {
-			if printDeployHint {
-				fmt.Fprintf(c.stdout, "Set %s (run `sublet deploy <app>` to roll containers)\n", k)
-			} else {
-				fmt.Fprintf(c.stdout, "Set %s\n", k)
-			}
+			fmt.Fprintf(c.stdout, "Set %s\n", k)
+		}
+		if printDeployHint && len(res.Keys) > 0 {
+			fmt.Fprintf(c.stdout, stagingHintFmt+"\n", app)
 		}
 	}
 	return res, err
