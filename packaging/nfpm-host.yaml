@@ -16,6 +16,7 @@ depends:
   - netavark
   - fuse-overlayfs
   - passt
+  - catatonit
   - uidmap
   - dbus-user-session
   - nftables
