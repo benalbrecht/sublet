@@ -18,6 +18,7 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/deploy"
+	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/mcp"
 	"github.com/benalbrecht/sublet/internal/secrets"
@@ -730,6 +731,99 @@ func TestLogsJSONSnapshotAndFollow(t *testing.T) {
 	if recLive != (telemetry.LogRecord{Timestamp: ts4, Stream: "stderr", Service: "web-blue", Line: "err-line"}) {
 		t.Fatalf("logs -f --json record = %+v", recLive)
 	}
+}
+
+func TestDiagnoseDoctorLifecycleRemoveHistoryJSONErrors(t *testing.T) {
+	ctx := t.Context()
+	c, baseDir, _, stdout, _ := newTestCLI(t)
+	emptyDir := t.TempDir()
+	c.getwd = func() (string, error) { return emptyDir, nil }
+
+	// 1. diagnose --json early failures: resolveApp, openEngine, diag.Run (unknown app).
+	stdout.Reset()
+	if err := c.run(ctx, []string{"diagnose", "--dir", baseDir, "--json"}); err == nil {
+		t.Fatal("expected diagnose --json without -a or sublet.toml to fail")
+	}
+	assertJSONErrorStdout(t, stdout.String(), "sublet.toml")
+
+	stdout.Reset()
+	badDir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(badDir, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.run(ctx, []string{"diagnose", "--dir", badDir, "-a", "demo", "--json"}); err == nil {
+		t.Fatal("expected diagnose --json with invalid --dir to fail")
+	}
+	assertJSONErrorStdout(t, stdout.String(), "")
+
+	stdout.Reset()
+	if err := c.run(ctx, []string{"diagnose", "--dir", baseDir, "-a", "missing", "--json"}); err == nil {
+		t.Fatal("expected diagnose --json for unknown app to fail")
+	}
+	assertJSONErrorStdout(t, stdout.String(), "")
+
+	// 2. doctor --json early failures: invalid --scope, --fix --host, doctorFixer error.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"doctor", "--scope", "bogus", "--json"}); err == nil {
+		t.Fatal("expected doctor --scope bogus --json to fail")
+	}
+	assertJSONErrorStdout(t, stdout.String(), "invalid --scope")
+
+	stdout.Reset()
+	if err := c.run(ctx, []string{"doctor", "--fix", "--host", "paas.example.com", "--json"}); err == nil {
+		t.Fatal("expected doctor --fix --host --json to fail")
+	}
+	assertJSONErrorStdout(t, stdout.String(), "--fix cannot be combined with --host")
+
+	origFixer := c.doctorFixer
+	c.doctorFixer = func(_ context.Context, _ string, _ bool) (doctor.FixReport, error) {
+		return doctor.FixReport{}, errors.New("doctor fix requires root")
+	}
+	stdout.Reset()
+	if err := c.run(ctx, []string{"doctor", "--fix", "--json"}); err == nil {
+		t.Fatal("expected doctor --fix --json fixer error to fail")
+	}
+	assertJSONErrorStdout(t, stdout.String(), "doctor fix requires root")
+	c.doctorFixer = origFixer
+
+	// 3. lifecycle (stop/start) and rm --json post-openEngine errors include "error".
+	stdout.Reset()
+	if err := c.run(ctx, []string{"stop", "--dir", baseDir, "-a", "missing", "--json"}); err == nil {
+		t.Fatal("expected stop --json for missing app to fail")
+	}
+	stopRes := decodeJSONStrict[lifecycleResult](t, stdout.String())
+	if stopRes.App != "missing" || stopRes.Op != "stop" || stopRes.MetaSaved || stopRes.Error == "" {
+		t.Fatalf("stop missing json = %+v", stopRes)
+	}
+
+	stdout.Reset()
+	if err := c.run(ctx, []string{"start", "--dir", baseDir, "-a", "missing", "--json"}); err == nil {
+		t.Fatal("expected start --json for missing app to fail")
+	}
+	startRes := decodeJSONStrict[lifecycleResult](t, stdout.String())
+	if startRes.App != "missing" || startRes.Op != "start" || startRes.MetaSaved || startRes.Error == "" {
+		t.Fatalf("start missing json = %+v", startRes)
+	}
+
+	stdout.Reset()
+	if err := c.run(ctx, []string{"rm", "--dir", baseDir, "--json", "missing"}); err == nil {
+		t.Fatal("expected rm --json for missing app to fail")
+	}
+	rmRes := decodeJSONStrict[deploy.RemoveResult](t, stdout.String())
+	if rmRes.App != "missing" || rmRes.AppDeleted || rmRes.Error == "" {
+		t.Fatalf("rm missing json = %+v", rmRes)
+	}
+
+	// 4. history -a validates app name locally (plain and --json).
+	stdout.Reset()
+	if err := c.run(ctx, []string{"history", "--dir", baseDir, "-a", "../bad"}); err == nil {
+		t.Fatal("expected history -a with invalid app name to fail")
+	}
+	stdout.Reset()
+	if err := c.run(ctx, []string{"history", "--dir", baseDir, "-a", "../bad", "--json"}); err == nil {
+		t.Fatal("expected history -a --json with invalid app name to fail")
+	}
+	assertJSONErrorStdout(t, stdout.String(), "")
 }
 
 type writerFunc func([]byte) (int, error)

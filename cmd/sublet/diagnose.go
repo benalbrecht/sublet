@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json/v2"
 	"fmt"
 
 	"github.com/benalbrecht/sublet/internal/diagnose"
@@ -15,14 +14,21 @@ type diagnoseCmd struct {
 }
 
 func (cmd *diagnoseCmd) Execute(ctx context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
+
 	app, err := c.resolveApp(cmd.App)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 
 	eng, cleanup, err := c.openEngine(cmd.Dir)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer cleanup()
 	diag := &diagnose.Diagnoser{
@@ -38,15 +44,13 @@ func (cmd *diagnoseCmd) Execute(ctx context.Context, c *cli) error {
 	}
 	rep, err := diag.Run(ctx, app)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 
 	if cmd.JSON {
-		out, err := json.Marshal(rep)
-		if err != nil {
+		if err := writeJSONValue(c, rep); err != nil {
 			return err
 		}
-		fmt.Fprintln(c.stdout, string(out))
 	} else {
 		c.printDiagnoseReport(rep)
 	}

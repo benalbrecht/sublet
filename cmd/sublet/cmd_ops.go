@@ -336,6 +336,7 @@ type lifecycleResult struct {
 	PurgingRejected     bool   `json:"purging_rejected,omitzero"`
 	DurabilityUncertain bool   `json:"durability_uncertain,omitzero"`
 	PostCommitWarning   bool   `json:"post_commit_warning,omitzero"`
+	Error               string `json:"error,omitempty"`
 }
 
 func classifyLifecycleResult(app, op string, err error) lifecycleResult {
@@ -344,6 +345,7 @@ func classifyLifecycleResult(app, op string, err error) lifecycleResult {
 		res.MetaSaved = true
 		return res
 	}
+	res.Error = err.Error()
 	if warn, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok {
 		res.MetaSaved = true
 		res.PostCommitWarning = true
@@ -517,6 +519,9 @@ func (cmd *rmCmd) Execute(ctx context.Context, c *cli) error {
 
 	res, err := eng.RemoveWithResult(ctx, cmd.App, cmd.PurgeData)
 	if cmd.JSON {
+		if err != nil && res.Error == "" {
+			res.Error = err.Error()
+		}
 		if out, mErr := json.Marshal(res); mErr == nil {
 			fmt.Fprintln(c.stdout, string(out))
 		}
@@ -740,6 +745,11 @@ func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
 			return writeJSONError(c, err)
 		}
 		return err
+	}
+	if cmd.App != "" {
+		if err := validate.AppName(cmd.App); err != nil {
+			return fail(err)
+		}
 	}
 	tel, err := telemetry.Open(filepath.Join(cmd.Dir, "telemetry"))
 	if err != nil {

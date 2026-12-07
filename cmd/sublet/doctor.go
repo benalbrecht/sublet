@@ -22,15 +22,21 @@ type doctorCmd struct {
 }
 
 func (cmd *doctorCmd) Execute(ctx context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
 	switch cmd.Scope {
 	case "", "all", "runtime", "builder":
 	default:
-		return fmt.Errorf("invalid --scope %q (must be all, runtime, or builder)", cmd.Scope)
+		return fail(fmt.Errorf("invalid --scope %q (must be all, runtime, or builder)", cmd.Scope))
 	}
 
 	if cmd.Fix {
 		if c.remoteTarget.Remote {
-			return fmt.Errorf("--fix cannot be combined with --host; run `sudo sublet doctor --fix` directly on the target host")
+			return fail(fmt.Errorf("--fix cannot be combined with --host; run `sudo sublet doctor --fix` directly on the target host"))
 		}
 		return c.runDoctorFix(ctx, cmd.Dir, cmd.DryRun, cmd.JSON)
 	}
@@ -53,12 +59,7 @@ func (cmd *doctorCmd) Execute(ctx context.Context, c *cli) error {
 
 func (c *cli) printDoctorReport(rep doctor.Report, asJSON bool) error {
 	if asJSON {
-		out, err := json.Marshal(rep)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintln(c.stdout, string(out))
-		return nil
+		return writeJSONValue(c, rep)
 	}
 	for _, chk := range rep.Checks {
 		tag := "[OK]  "
@@ -81,14 +82,15 @@ func (c *cli) printDoctorReport(rep doctor.Report, asJSON bool) error {
 func (c *cli) runDoctorFix(ctx context.Context, baseDir string, dryRun, asJSON bool) error {
 	rep, err := c.doctorFixer(ctx, baseDir, dryRun)
 	if err != nil {
+		if asJSON {
+			return writeJSONError(c, err)
+		}
 		return err
 	}
 	if asJSON {
-		out, mErr := json.Marshal(rep)
-		if mErr != nil {
+		if mErr := writeJSONValue(c, rep); mErr != nil {
 			return mErr
 		}
-		fmt.Fprintln(c.stdout, string(out))
 	} else {
 		for _, act := range rep.Actions {
 			fmt.Fprintf(c.stdout, "[%-7s] %-16s %s\n", strings.ToUpper(act.Status), act.Name, act.Detail)

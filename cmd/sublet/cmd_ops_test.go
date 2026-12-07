@@ -604,12 +604,13 @@ func TestLifecycleJSONDispositions(t *testing.T) {
 		t.Fatalf("stop json = %+v", got)
 	}
 
-	// maintenance on --json while stopped -> non-zero error + JSON with meta_saved=false
+	// maintenance on --json while stopped -> non-zero error + JSON with meta_saved=false and error populated
 	stdout.Reset()
 	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "--json", "-a", "demo", "on"}); err == nil {
 		t.Fatal("expected error enabling maintenance on stopped app")
 	}
-	if got := decode(t); got != (lifecycleResult{App: "demo", Op: "maintenance_on"}) {
+	got := decode(t)
+	if got.App != "demo" || got.Op != "maintenance_on" || got.MetaSaved || got.PurgingRejected || got.Error == "" {
 		t.Fatalf("maintenance on while stopped json = %+v", got)
 	}
 
@@ -642,7 +643,8 @@ func TestLifecycleJSONDispositions(t *testing.T) {
 	if err := c.run(ctx, []string{"maintenance", "--dir", baseDir, "--json", "-a", "demo", "on"}); !errors.Is(err, state.ErrAppPurging) {
 		t.Fatalf("expected ErrAppPurging, got %v", err)
 	}
-	if got := decode(t); got != (lifecycleResult{App: "demo", Op: "maintenance_on", PurgingRejected: true}) {
+	got = decode(t)
+	if got.App != "demo" || got.Op != "maintenance_on" || !got.PurgingRejected || got.MetaSaved || got.Error == "" {
 		t.Fatalf("purging maintenance json = %+v", got)
 	}
 }

@@ -223,7 +223,7 @@ internal/
   telemetry/            # Canonical deploy wide-event writer (deploys.jsonl via os.Root) + ring-buffered log reader
   sshclient/            # Client-side SSH ControlMaster (Lstat-verified dir) + rsync transport
   doctor/               # Host preflight validator (`sublet doctor [--json] [--probe] [--fix] [--host]`)
-  diagnose/             # Hop-by-hop app diagnostics (`sublet diagnose [--host] <app>` and MCP `sublet_diagnose`)
+  diagnose/             # Hop-by-hop app diagnostics (`sublet diagnose [--host] -a <app>` and MCP `sublet_diagnose`)
   mcp/                  # Agent-safe stdio JSON-RPC 2.0 MCP server (`sublet mcp`, local-user privilege boundary)
   registry/             # Password-stdin OCI registry login/logout (`sublet registry`)
   prune/                # Fail-closed builder & runtime image/stage/secret GC (`sublet _prune`, N=3 rollback tags)

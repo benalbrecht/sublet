@@ -26,6 +26,7 @@ type RemoveResult struct {
 	DomainsCleared      bool   `json:"domains_cleared,omitzero"`
 	AppDeleted          bool   `json:"app_deleted,omitzero"`
 	DurabilityUncertain bool   `json:"durability_uncertain,omitzero"`
+	Error               string `json:"error,omitempty"`
 }
 
 // Remove stops and removes an app's Quadlet units, Traefik route, versioned secrets,
