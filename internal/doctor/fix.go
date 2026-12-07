@@ -74,7 +74,7 @@ func (d *Doctor) fixRun(ctx context.Context, cmd backend.Cmd) error {
 }
 
 func (d *Doctor) fixTmpfiles(ctx context.Context, dryRun bool) FixAction {
-	const conf = "/usr/lib/tmpfiles.d/sublet.conf"
+	const conf = "/usr/lib/tmpfiles.d/sublet-host.conf"
 	if _, err := d.Stat(conf); err != nil {
 		return FixAction{Name: "tmpfiles", Status: "skipped", Detail: conf + " not installed"}
 	}

@@ -578,7 +578,7 @@ func (d *Doctor) checkDirectories() CheckResult {
 			Name:    "directories",
 			Status:  StatusFail,
 			Message: strings.Join(problems, "; "),
-			Hint:    "run `sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/sublet.conf`",
+			Hint:    "run `sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/sublet-host.conf`",
 		}
 	}
 	return CheckResult{

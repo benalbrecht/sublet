@@ -331,8 +331,8 @@ func TestDoctorFixGuardsRootSymlinkAndGroupNote(t *testing.T) {
 	d.UserGroups = func(string) ([]string, error) { return []string{"sublet-runtime"}, nil }
 	origStat := d.Stat
 	d.Stat = func(p string) (fs.FileInfo, error) {
-		if p == "/usr/lib/tmpfiles.d/sublet.conf" {
-			return fakeFileInfo{name: "sublet.conf", mode: 0o644}, nil
+		if p == "/usr/lib/tmpfiles.d/sublet-host.conf" {
+			return fakeFileInfo{name: "sublet-host.conf", mode: 0o644}, nil
 		}
 		return origStat(p)
 	}
