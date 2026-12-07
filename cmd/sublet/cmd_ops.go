@@ -20,6 +20,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/mcp"
 	"github.com/benalbrecht/sublet/internal/secrets"
+	"github.com/benalbrecht/sublet/internal/sshclient"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 	"github.com/benalbrecht/sublet/internal/validate"
@@ -754,19 +755,26 @@ type execCmd struct {
 	Args        []string `arg:"" optional:"" passthrough:"" name:"args" help:"[web|worker-<name>|addon-<name>] -- <cmd...>"`
 }
 
-func (cmd *execCmd) Execute(ctx context.Context, c *cli) error {
-	dashIdx := slices.Index(cmd.Args, "--")
+func parseExecArgs(args []string) (svc string, cmdArgs []string, err error) {
+	dashIdx := slices.Index(args, "--")
 	if dashIdx < 0 {
-		return fmt.Errorf("usage: sublet exec [-a <app>] [--it] [service] -- <cmd...>")
+		return "", nil, fmt.Errorf("usage: sublet exec [-a <app>] [--it] [service] -- <cmd...>")
 	}
-	before := cmd.Args[:dashIdx]
-	cmdArgs := cmd.Args[dashIdx+1:]
+	before := args[:dashIdx]
+	cmdArgs = args[dashIdx+1:]
 	if len(before) > 1 || len(cmdArgs) == 0 {
-		return fmt.Errorf("usage: sublet exec [-a <app>] [--it] [service] -- <cmd...>")
+		return "", nil, fmt.Errorf("usage: sublet exec [-a <app>] [--it] [service] -- <cmd...>")
 	}
-	var svc string
 	if len(before) == 1 {
 		svc = before[0]
+	}
+	return svc, cmdArgs, nil
+}
+
+func (cmd *execCmd) Execute(ctx context.Context, c *cli) error {
+	svc, cmdArgs, err := parseExecArgs(cmd.Args)
+	if err != nil {
+		return err
 	}
 
 	app, err := c.resolveApp(cmd.App)
@@ -784,7 +792,13 @@ func (cmd *execCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		return err
 	}
-	return c.passthrough(ctx, cmdSpec)
+	if err := c.passthrough(ctx, cmdSpec); err != nil {
+		if code, ok := sshclient.ExitCode(err); ok {
+			return exitCodeError{code: code}
+		}
+		return err
+	}
+	return nil
 }
 
 type runCmd struct {
@@ -795,25 +809,33 @@ type runCmd struct {
 	Args        []string `arg:"" optional:"" passthrough:"" name:"args" help:"-- <cmd...>"`
 }
 
-func (cmd *runCmd) Execute(ctx context.Context, c *cli) error {
+func parseRunArgs(rawEntrypoint *string, args []string) (manifest.Entrypoint, []string, error) {
 	var ep manifest.Entrypoint
-	if cmd.Entrypoint != nil {
+	if rawEntrypoint != nil {
 		var err error
-		ep, err = manifest.ParseEntrypointString(*cmd.Entrypoint)
+		ep, err = manifest.ParseEntrypointString(*rawEntrypoint)
 		if err != nil {
-			return err
+			return manifest.Entrypoint{}, nil, err
 		}
 	}
 	hasEntrypoint := ep.IsSet() && !ep.IsCleared()
 	var cmdArgs []string
-	if len(cmd.Args) > 0 {
-		if cmd.Args[0] != "--" {
-			return fmt.Errorf("usage: sublet run [-a <app>] [--it] [--entrypoint <cmd>] -- <cmd...>")
+	if len(args) > 0 {
+		if args[0] != "--" {
+			return manifest.Entrypoint{}, nil, fmt.Errorf("usage: sublet run [-a <app>] [--it] [--entrypoint <cmd>] -- <cmd...>")
 		}
-		cmdArgs = cmd.Args[1:]
+		cmdArgs = args[1:]
 	}
 	if len(cmdArgs) == 0 && !hasEntrypoint {
-		return fmt.Errorf("usage: sublet run [-a <app>] [--it] [--entrypoint <cmd>] -- <cmd...>")
+		return manifest.Entrypoint{}, nil, fmt.Errorf("usage: sublet run [-a <app>] [--it] [--entrypoint <cmd>] -- <cmd...>")
+	}
+	return ep, cmdArgs, nil
+}
+
+func (cmd *runCmd) Execute(ctx context.Context, c *cli) error {
+	ep, cmdArgs, err := parseRunArgs(cmd.Entrypoint, cmd.Args)
+	if err != nil {
+		return err
 	}
 
 	app, err := c.resolveApp(cmd.App)
@@ -834,7 +856,13 @@ func (cmd *runCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		return err
 	}
-	return c.passthrough(ctx, cmdSpec)
+	if err := c.passthrough(ctx, cmdSpec); err != nil {
+		if code, ok := sshclient.ExitCode(err); ok {
+			return exitCodeError{code: code}
+		}
+		return err
+	}
+	return nil
 }
 
 type egressCmd struct {

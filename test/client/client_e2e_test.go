@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -88,7 +89,7 @@ func (v vmTarget) runSSHBestEffort(user string, remoteCmd ...string) {
 
 func (v vmTarget) portFlags() []string {
 	if v.port > 0 {
-		return []string{"--port", strconv.Itoa(v.port)}
+		return []string{"--ssh-port", strconv.Itoa(v.port)}
 	}
 	return nil
 }
@@ -200,10 +201,15 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 )
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "--exit" {
+		code, _ := strconv.Atoi(os.Args[2])
+		os.Exit(code)
+	}
 	ver := os.Getenv("APP_VER")
 	raw, _ := os.ReadFile("/included.txt")
 	marker := strings.TrimSpace(string(raw))
@@ -436,6 +442,119 @@ echo "sync-v2-ok"
 	}
 	if !diagRep2.OK || diagRep2.State.ActiveSlot != state.SlotGreen {
 		t.Fatalf("expected v2 green slot OK, got: %+v", diagRep2)
+	}
+
+	// 3. Universal runtime SSH forwarding E2E over sublet-runtime@<vm>:
+	//    status, secret set/ls/import, redeploy, rollback, releases, history,
+	//    maintenance, stop/start, egress ls, exec exit-code propagation, logs -f orphan prevention, rm.
+	mustRemote := func(stdin string, extraArgs ...string) (string, string) {
+		t.Helper()
+		full := append([]string{"-H", vm.host}, vm.portFlags()...)
+		full = append(full, extraArgs...)
+		cmd := exec.CommandContext(t.Context(), bin, full...)
+		if stdin != "" {
+			cmd.Stdin = strings.NewReader(stdin)
+		}
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("remote sublet %v failed: %v\nstdout:\n%s\nstderr:\n%s", extraArgs, err, outBuf.String(), errBuf.String())
+		}
+		return outBuf.String(), errBuf.String()
+	}
+
+	// status
+	stOut, _ := mustRemote("", "status", "-a", testAppName)
+	if !strings.Contains(stOut, testAppName) || !strings.Contains(stOut, "running") {
+		t.Fatalf("unexpected remote status output:\n%s", stOut)
+	}
+
+	// secret set (value with quotes/$VAR/backslash never in argv) + secret ls + secret import
+	const secVal = `e2e$secret'quote"\`
+	setOut, setErr := mustRemote("", "secret", "set", "-a", testAppName, "E2E_KEY="+secVal)
+	if strings.Contains(setOut+setErr, "e2e$secret") {
+		t.Fatalf("secret value leaked in remote secret set output")
+	}
+	if !strings.Contains(setErr, "sublet: target "+vm.host) {
+		t.Fatalf("expected stderr target banner on remote secret set, got stderr=%q", setErr)
+	}
+	impOut, _ := mustRemote("IMP_KEY=imported_secret_val\n", "secret", "import", "-a", testAppName)
+	if strings.Contains(impOut, "imported_secret_val") {
+		t.Fatalf("imported secret leaked in stdout")
+	}
+	lsOut, _ := mustRemote("", "secret", "ls", "-a", testAppName)
+	if !strings.Contains(lsOut, "E2E_KEY") || !strings.Contains(lsOut, "IMP_KEY") || strings.Contains(lsOut, "imported_secret_val") {
+		t.Fatalf("unexpected remote secret ls output:\n%s", lsOut)
+	}
+
+	// redeploy, rollback, releases, history, maintenance, stop/start, egress ls
+	mustRemote("", "redeploy", "-a", testAppName)
+	mustRemote("", "rollback", "-a", testAppName)
+	relOut, _ := mustRemote("", "releases", "-a", testAppName)
+	if !strings.Contains(relOut, "000004") || !strings.Contains(relOut, "E2E_KEY,IMP_KEY") {
+		t.Fatalf("unexpected remote releases output:\n%s", relOut)
+	}
+	histOut, _ := mustRemote("", "history", "-a", testAppName)
+	if !strings.Contains(histOut, testAppName) {
+		t.Fatalf("unexpected remote history output:\n%s", histOut)
+	}
+	mustRemote("", "maintenance", "-a", testAppName, "on")
+	mustRemote("", "maintenance", "-a", testAppName, "off")
+	mustRemote("", "stop", "-a", testAppName)
+	mustRemote("", "start", "-a", testAppName)
+	mustRemote("", "egress", "ls")
+
+	// exec exit-code propagation (exit 7 -> exit 7 with zero duplicate `sublet: exit status 7` on stderr).
+	execArgs := append([]string{"-H", vm.host}, vm.portFlags()...)
+	execArgs = append(execArgs, "exec", "-a", testAppName, "--", "/app", "--exit", "7")
+	execOut, execErrOut, execErr := runSublet(t, bin, nil, execArgs...)
+	exitErr, ok := errors.AsType[*exec.ExitError](execErr)
+	if !ok || exitErr.ExitCode() != 7 {
+		t.Fatalf("remote exec exit code = %v, want exit 7 (stdout=%q stderr=%q)", execErr, execOut, execErrOut)
+	}
+	if strings.Contains(execErrOut, "sublet: exit status") {
+		t.Fatalf("remote exec printed duplicate exit status line on stderr: %q", execErrOut)
+	}
+
+	// logs -f orphan-prevention test: run with closed /dev/null stdin on quiet app, verify it stays running,
+	// cancel client context, and verify remote `sublet --exit-on-stdin-eof logs` exits promptly.
+	logCtx, logCancel := context.WithCancel(t.Context())
+	logArgs := append([]string{"-H", vm.host}, vm.portFlags()...)
+	logArgs = append(logArgs, "logs", "-f", "-a", testAppName)
+	logCmd := exec.CommandContext(logCtx, bin, logArgs...)
+	logCmd.Stdin = nil // /dev/null
+	if err := logCmd.Start(); err != nil {
+		t.Fatalf("start remote logs -f: %v", err)
+	}
+	logDone := make(chan error, 1)
+	go func() { logDone <- logCmd.Wait() }()
+	// Must stay alive for at least 1.5s despite /dev/null local stdin.
+	select {
+	case err := <-logDone:
+		t.Fatalf("remote logs -f exited prematurely with /dev/null stdin: %v", err)
+	case <-time.After(1500 * time.Millisecond):
+	}
+	logCancel()
+	<-logDone
+
+	var lingering string
+	for range 20 {
+		lingering = strings.TrimSpace(vm.runSSH(t, "sublet-runtime", "sh", "-c",
+			fmt.Sprintf(`pgrep -af 'sublet.*logs.*%s' || true`, testAppName)))
+		if lingering == "" {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if lingering != "" {
+		t.Fatalf("lingering remote sublet logs process after client cancel:\n%s", lingering)
+	}
+
+	// rm --purge-data --yes over SSH removes the app cleanly.
+	rmOut, rmErr := mustRemote("", "rm", "--purge-data", "--yes", testAppName)
+	if !strings.Contains(rmOut, "data purged") || !strings.Contains(rmErr, "sublet: target "+vm.host) {
+		t.Fatalf("unexpected remote rm output: stdout=%q stderr=%q", rmOut, rmErr)
 	}
 }
 

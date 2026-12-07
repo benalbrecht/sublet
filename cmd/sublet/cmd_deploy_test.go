@@ -30,11 +30,11 @@ func TestRemoteDeployAndBadServerJSON(t *testing.T) {
 	}
 
 	ssh.onRun = func(_ string, _ string, remoteArgs []string) (backend.Result, error) {
-		if len(remoteArgs) >= 2 && remoteArgs[1] == "_build" && !slices.Contains(remoteArgs, "--cleanup") && !slices.Contains(remoteArgs, "--cleanup-src") {
+		if slices.Contains(remoteArgs, "_build") && !slices.Contains(remoteArgs, "--cleanup") && !slices.Contains(remoteArgs, "--cleanup-src") {
 			b, _ := json.Marshal(build.Result{Image: "localhost/sublet-web:abc1234", StageName: "web_abc1234_1234", BuildMS: 55})
 			return backend.Result{Stdout: string(b) + "\n"}, nil
 		}
-		if len(remoteArgs) >= 3 && remoteArgs[1] == "_server" && remoteArgs[2] == "deploy" {
+		if slices.Contains(remoteArgs, "_server") && slices.Contains(remoteArgs, "deploy") {
 			b, _ := json.Marshal(deploy.Result{
 				App:        "web",
 				ActiveSlot: state.SlotBlue,
@@ -58,7 +58,7 @@ func TestRemoteDeployAndBadServerJSON(t *testing.T) {
 
 	// Non-JSON response from remote _server deploy must fail loudly instead of returning nil.
 	ssh.onRun = func(_ string, _ string, remoteArgs []string) (backend.Result, error) {
-		if len(remoteArgs) >= 2 && remoteArgs[1] == "_build" && !slices.Contains(remoteArgs, "--cleanup") && !slices.Contains(remoteArgs, "--cleanup-src") {
+		if slices.Contains(remoteArgs, "_build") && !slices.Contains(remoteArgs, "--cleanup") && !slices.Contains(remoteArgs, "--cleanup-src") {
 			b, _ := json.Marshal(build.Result{Image: "localhost/sublet-web:abc1234", StageName: "web_abc1234_9999"})
 			return backend.Result{Stdout: string(b) + "\n"}, nil
 		}
@@ -209,7 +209,7 @@ image = "ghcr.io/org/warn:v1"
 	c2, _, _, rOut, rErr := newTestCLI(t)
 	ssh := &fakeSSH{}
 	ssh.onRun = func(_ string, _ string, remoteArgs []string) (backend.Result, error) {
-		if len(remoteArgs) >= 3 && remoteArgs[1] == "_server" && remoteArgs[2] == "deploy" {
+		if slices.Contains(remoteArgs, "_server") && slices.Contains(remoteArgs, "deploy") {
 			b, _ := json.Marshal(deploy.Result{
 				App:          "warnapp",
 				ActiveSlot:   "green",

@@ -18,6 +18,7 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/build"
+	"github.com/benalbrecht/sublet/internal/clientcfg"
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/sshclient"
@@ -25,16 +26,12 @@ import (
 )
 
 type deployCmd struct {
-	App         string `name:"app" short:"a" help:"Target app name (inferred from sublet.toml when omitted)."`
-	Dir         string `name:"dir" default:"${default_dir}" help:"Sublet state directory (local mode)."`
-	Host        string `name:"host" default:"${default_host}" help:"Remote Sublet server host (enables SSH rsync + _build + _server)."`
-	BuilderUser string `name:"builder-user" default:"sublet-builder" help:"Remote SSH user for builds."`
-	RuntimeUser string `name:"runtime-user" default:"sublet-runtime" help:"Remote SSH user for runtime deploys."`
-	SSHPort     int    `name:"ssh-port" default:"0" help:"Optional SSH port."`
-	File        string `name:"file" default:"sublet.toml" help:"Path to sublet.toml."`
-	Image       string `name:"image" help:"Pre-built OCI image tag or digest (skips remote build when set)."`
-	Tag         string `name:"tag" help:"Release image tag / git sha (auto-generated when empty)."`
-	Local       bool   `name:"local" help:"Treat image as locally built (emits Pull=never)."`
+	App   string `name:"app" short:"a" help:"Target app name (inferred from sublet.toml when omitted)."`
+	Dir   string `name:"dir" default:"${default_dir}" help:"Sublet state directory (local mode)."`
+	File  string `name:"file" default:"sublet.toml" help:"Path to sublet.toml."`
+	Image string `name:"image" help:"Pre-built OCI image tag or digest (skips remote build when set)."`
+	Tag   string `name:"tag" help:"Release image tag / git sha (auto-generated when empty)."`
+	Local bool   `name:"local" help:"Treat image as locally built (emits Pull=never)."`
 }
 
 func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
@@ -68,12 +65,9 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 		return fmt.Errorf("manifest app %q does not match requested app %q", m.App, cmd.App)
 	}
 
-	if cmd.Host != "" {
+	if c.remoteTarget.Remote {
 		return c.runRemoteDeploy(ctx, remoteDeployOptions{
-			Host:        cmd.Host,
-			BuilderUser: cmd.BuilderUser,
-			RuntimeUser: cmd.RuntimeUser,
-			SSHPort:     cmd.SSHPort,
+			Target:      c.remoteTarget,
 			SrcDir:      srcDir,
 			Manifest:    m,
 			ManifestRaw: raw,
@@ -127,10 +121,7 @@ func (c *cli) printWarnings(warnings []string) {
 }
 
 type remoteDeployOptions struct {
-	Host        string
-	BuilderUser string
-	RuntimeUser string
-	SSHPort     int
+	Target      clientcfg.ResolvedTarget
 	SrcDir      string
 	Manifest    *manifest.Manifest
 	ManifestRaw []byte
@@ -138,12 +129,96 @@ type remoteDeployOptions struct {
 	Tag         string
 }
 
+type remoteBuildResult struct {
+	image     string
+	stageName string
+	rsyncMS   int64
+	buildMS   int64
+}
+
+func runRemoteBuild(ctx context.Context, client sshRunner, opts remoteDeployOptions, releaseTag string, protoPrefix []string) (remoteBuildResult, func(), error) {
+	builderTarget, err := sshclient.Target(defaultBuilderUser, opts.Target.Address)
+	if err != nil {
+		return remoteBuildResult{}, nil, err
+	}
+	if err := build.ValidateTag(releaseTag); err != nil {
+		return remoteBuildResult{}, nil, err
+	}
+	stageSrcBase := ".stage-" + opts.Manifest.App + "-" + releaseTag + "-" + strings.ToLower(rand.Text()[:8])
+	remoteSrc := path.Join("src", stageSrcBase)
+	rsyncMS, err := client.SyncSourceWithLinkDest(ctx, builderTarget, opts.SrcDir, remoteSrc, "../"+opts.Manifest.App)
+	if err != nil {
+		return remoteBuildResult{}, nil, mapSSHError(err, opts.Target, builderTarget)
+	}
+	buildSucceeded := false
+	defer func() {
+		// Only remove unpromoted staging dirs from failed builds; promoted dirs are
+		// reaped by `prune.Builder` after maxStageAge so concurrent `--link-dest`
+		// rsyncs never have their link-dest deleted mid-transfer.
+		if buildSucceeded {
+			return
+		}
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		cleanupArgs := append(append([]string{}, protoPrefix...), "sublet", "_build", "--cleanup-src", stageSrcBase)
+		_, _ = client.Run(cleanCtx, builderTarget, nil, cleanupArgs...)
+	}()
+
+	buildArgs := append(append([]string{}, protoPrefix...),
+		"sublet", "_build",
+		"--app", opts.Manifest.App,
+		"--tag", releaseTag,
+		"--src", remoteSrc,
+		"--dockerfile", cmp.Or(opts.Manifest.Build.Dockerfile, "Dockerfile"),
+	)
+	if opts.Manifest.Build.Target != "" {
+		buildArgs = append(buildArgs, "--target", opts.Manifest.Build.Target)
+	}
+	buildOut, err := client.Run(ctx, builderTarget, nil, buildArgs...)
+	if err != nil {
+		if code, ok := sshclient.ExitCode(err); ok && code == 255 {
+			return remoteBuildResult{}, nil, formatSSHReachError(opts.Target, builderTarget)
+		}
+		return remoteBuildResult{}, nil, fmt.Errorf("remote _build failed: %w", err)
+	}
+	buildSucceeded = true
+
+	var bres build.Result
+	if err := json.Unmarshal([]byte(strings.TrimSpace(buildOut.Stdout)), &bres); err != nil {
+		return remoteBuildResult{}, nil, fmt.Errorf("decode remote _build response: %w (output: %s)", err, buildOut.Stdout)
+	}
+	wantImage, err := build.ImageTag(opts.Manifest.App, releaseTag)
+	if err != nil {
+		return remoteBuildResult{}, nil, err
+	}
+	if bres.Image != wantImage {
+		return remoteBuildResult{}, nil, fmt.Errorf("remote _build returned unexpected image %q (expected %q)", bres.Image, wantImage)
+	}
+	if !build.StageBelongsToApp(bres.StageName, opts.Manifest.App) {
+		return remoteBuildResult{}, nil, fmt.Errorf("remote _build returned invalid stage_name %q for app %q", bres.StageName, opts.Manifest.App)
+	}
+	stageName := bres.StageName
+	cleanup := func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		cleanupArgs := append(append([]string{}, protoPrefix...), "sublet", "_build", "--cleanup", stageName)
+		_, _ = client.Run(cleanCtx, builderTarget, nil, cleanupArgs...)
+	}
+	return remoteBuildResult{
+		image:     bres.Image,
+		stageName: stageName,
+		rsyncMS:   rsyncMS,
+		buildMS:   bres.BuildMS,
+	}, cleanup, nil
+}
+
 func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) error {
-	client := c.sshFactory(opts.SSHPort)
-	runtimeTarget, err := sshclient.Target(opts.RuntimeUser, opts.Host)
+	client := c.sshFactory(opts.Target.Port)
+	runtimeTarget, err := sshclient.Target(defaultRuntimeUser, opts.Target.Address)
 	if err != nil {
 		return err
 	}
+	protoPrefix := sshclient.ProtocolPrefix(cliProtocol)
 
 	releaseTag := opts.Tag
 	if releaseTag == "" {
@@ -162,81 +237,26 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 	)
 
 	if image == "" {
-		builderTarget, err := sshclient.Target(opts.BuilderUser, opts.Host)
+		built, cleanupStage, err := runRemoteBuild(ctx, client, opts, releaseTag, protoPrefix)
 		if err != nil {
 			return err
 		}
-		if err := build.ValidateTag(releaseTag); err != nil {
-			return err
-		}
-		stageSrcBase := ".stage-" + opts.Manifest.App + "-" + releaseTag + "-" + strings.ToLower(rand.Text()[:8])
-		remoteSrc := path.Join("src", stageSrcBase)
-		rsyncMS, err = client.SyncSourceWithLinkDest(ctx, builderTarget, opts.SrcDir, remoteSrc, "../"+opts.Manifest.App)
-		if err != nil {
-			return err
-		}
-		buildSucceeded := false
-		defer func() {
-			// Only remove unpromoted staging dirs from failed builds; promoted dirs are
-			// reaped by `prune.Builder` after maxStageAge so concurrent `--link-dest`
-			// rsyncs never have their link-dest deleted mid-transfer.
-			if buildSucceeded {
-				return
-			}
-			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-			defer cancel()
-			_, _ = client.Run(cleanCtx, builderTarget, nil, "sublet", "_build", "--cleanup-src", stageSrcBase)
-		}()
-
-		buildArgs := []string{
-			"sublet", "_build",
-			"--app", opts.Manifest.App,
-			"--tag", releaseTag,
-			"--src", remoteSrc,
-			"--dockerfile", cmp.Or(opts.Manifest.Build.Dockerfile, "Dockerfile"),
-		}
-		if opts.Manifest.Build.Target != "" {
-			buildArgs = append(buildArgs, "--target", opts.Manifest.Build.Target)
-		}
-		buildOut, err := client.Run(ctx, builderTarget, nil, buildArgs...)
-		if err != nil {
-			return fmt.Errorf("remote _build failed: %w", err)
-		}
-		buildSucceeded = true
-		var bres build.Result
-		if err := json.Unmarshal([]byte(strings.TrimSpace(buildOut.Stdout)), &bres); err != nil {
-			return fmt.Errorf("decode remote _build response: %w (output: %s)", err, buildOut.Stdout)
-		}
-		wantImage, err := build.ImageTag(opts.Manifest.App, releaseTag)
-		if err != nil {
-			return err
-		}
-		if bres.Image != wantImage {
-			return fmt.Errorf("remote _build returned unexpected image %q (expected %q)", bres.Image, wantImage)
-		}
-		if !build.StageBelongsToApp(bres.StageName, opts.Manifest.App) {
-			return fmt.Errorf("remote _build returned invalid stage_name %q for app %q", bres.StageName, opts.Manifest.App)
-		}
-		image = bres.Image
-		stageName = bres.StageName
-		buildMS = bres.BuildMS
+		defer cleanupStage()
+		image = built.image
+		stageName = built.stageName
+		rsyncMS = built.rsyncMS
+		buildMS = built.buildMS
 		localImg = true
-
-		defer func() {
-			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-			defer cancel()
-			_, _ = client.Run(cleanCtx, builderTarget, nil, "sublet", "_build", "--cleanup", stageName)
-		}()
 	}
 
-	serverArgs := []string{
+	serverArgs := append(append([]string{}, protoPrefix...),
 		"sublet", "_server", "deploy",
 		"--app", opts.Manifest.App,
 		"--image", image,
 		"--git-sha", releaseTag,
 		"--rsync-ms", strconv.FormatInt(rsyncMS, 10),
 		"--build-ms", strconv.FormatInt(buildMS, 10),
-	}
+	)
 	if localImg {
 		serverArgs = append(serverArgs, "--local")
 	}
@@ -246,6 +266,9 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 
 	srvOut, err := client.Run(ctx, runtimeTarget, bytes.NewReader(opts.ManifestRaw), serverArgs...)
 	if err != nil {
+		if code, ok := sshclient.ExitCode(err); ok && code == 255 {
+			return formatSSHReachError(opts.Target, runtimeTarget)
+		}
 		var dres deploy.Result
 		if trimmed := strings.TrimSpace(srvOut.Stdout); trimmed != "" && json.Unmarshal([]byte(trimmed), &dres) == nil && dres.App != "" && dres.Warning != "" {
 			c.printWarnings(dres.Warnings)

@@ -4,18 +4,14 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
-	"strings"
 
 	"github.com/benalbrecht/sublet/internal/diagnose"
-	"github.com/benalbrecht/sublet/internal/sshclient"
 )
 
 type diagnoseCmd struct {
 	App  string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	JSON bool   `name:"json" help:"Emit diagnostic report as JSON."`
-	Host string `name:"host" help:"Run remote diagnose against <host> via SSH."`
-	Port int    `name:"port" default:"0" help:"Optional SSH port when using --host."`
 }
 
 func (cmd *diagnoseCmd) Execute(ctx context.Context, c *cli) error {
@@ -24,33 +20,25 @@ func (cmd *diagnoseCmd) Execute(ctx context.Context, c *cli) error {
 		return err
 	}
 
-	var rep *diagnose.Report
-	if cmd.Host != "" {
-		rep, err = c.runDiagnoseRemote(ctx, cmd.Host, cmd.Port, cmd.Dir, app)
-		if err != nil {
-			return err
-		}
-	} else {
-		eng, cleanup, err := c.openEngine(cmd.Dir)
-		if err != nil {
-			return err
-		}
-		defer cleanup()
-		diag := &diagnose.Diagnoser{
-			Store:            eng.Store,
-			Traefik:          eng.Traefik,
-			Telemetry:        eng.Telemetry,
-			Backend:          eng.Backend,
-			Runner:           eng.Runner,
-			HTTPClient:       eng.HTTPClient,
-			TraefikAPIURL:    eng.TraefikAPIURL,
-			EgressConfigPath: eng.EgressConfigPath,
-			HealthURLFunc:    eng.HealthURLFunc,
-		}
-		rep, err = diag.Run(ctx, app)
-		if err != nil {
-			return err
-		}
+	eng, cleanup, err := c.openEngine(cmd.Dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	diag := &diagnose.Diagnoser{
+		Store:            eng.Store,
+		Traefik:          eng.Traefik,
+		Telemetry:        eng.Telemetry,
+		Backend:          eng.Backend,
+		Runner:           eng.Runner,
+		HTTPClient:       eng.HTTPClient,
+		TraefikAPIURL:    eng.TraefikAPIURL,
+		EgressConfigPath: eng.EgressConfigPath,
+		HealthURLFunc:    eng.HealthURLFunc,
+	}
+	rep, err := diag.Run(ctx, app)
+	if err != nil {
+		return err
 	}
 
 	if cmd.JSON {
@@ -66,25 +54,6 @@ func (cmd *diagnoseCmd) Execute(ctx context.Context, c *cli) error {
 		return fmt.Errorf("diagnostics detected unhealthy hop(s) for %q", app)
 	}
 	return nil
-}
-
-func (c *cli) runDiagnoseRemote(ctx context.Context, host string, port int, baseDir, app string) (*diagnose.Report, error) {
-	target, err := sshclient.Target("sublet-runtime", host)
-	if err != nil {
-		return nil, err
-	}
-	ssh := c.sshFactory(port)
-	res, runErr := ssh.Run(ctx, target, nil, "sublet", "diagnose", "--dir", baseDir, "--json", "-a", app)
-	if strings.TrimSpace(res.Stdout) != "" {
-		var rep diagnose.Report
-		if json.Unmarshal([]byte(res.Stdout), &rep) == nil {
-			return &rep, nil
-		}
-	}
-	if runErr != nil {
-		return nil, fmt.Errorf("remote diagnose %q on %s: %w", app, target, runErr)
-	}
-	return nil, fmt.Errorf("remote diagnose %q returned empty output", app)
 }
 
 func (c *cli) printDiagnoseReport(rep *diagnose.Report) {

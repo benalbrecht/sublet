@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,6 +24,7 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/build"
+	"github.com/benalbrecht/sublet/internal/clientcfg"
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/egress"
@@ -52,7 +55,10 @@ type command interface {
 }
 
 type rootCLI struct {
-	VersionFlag kong.VersionFlag `name:"version" short:"v" help:"Print version and exit."`
+	VersionFlag    kong.VersionFlag `name:"version" short:"v" help:"Print version and exit."`
+	Host           *string          `name:"host" short:"H" help:"Remote Sublet host alias or address (pass --host= to force local)."`
+	SSHPort        int              `name:"ssh-port" default:"0" help:"Optional SSH port (overrides config.toml; defaults to ~/.ssh/config)."`
+	ExitOnStdinEOF bool             `name:"exit-on-stdin-eof" hidden:""`
 
 	Init        initCmd        `cmd:"" group:"Lifecycle" help:"Create a starter sublet.toml in the current directory."`
 	Deploy      deployCmd      `cmd:"" group:"Lifecycle" help:"Build and deploy an app from sublet.toml."`
@@ -109,6 +115,10 @@ type cli struct {
 	gitSHADetector   func(ctx context.Context, dir string) string
 	homeDir          func() (string, error)
 	getwd            func() (string, error)
+	statPath         func(string) (os.FileInfo, error)
+	goos             string
+	remoteTarget     clientcfg.ResolvedTarget
+	dirFlagSet       bool
 	httpClient       *http.Client
 	healthURLFunc    func(port int, healthPath string) string
 	cutoverDelay     time.Duration
@@ -159,6 +169,8 @@ func defaultCLI() *cli {
 		gitSHADetector: detectGitSHA,
 		homeDir:        os.UserHomeDir,
 		getwd:          os.Getwd,
+		statPath:       os.Stat,
+		goos:           runtime.GOOS,
 	}
 	c.egressConfigPath = cmp.Or(c.getenv("SUBLET_EGRESS_CONFIG"), egress.DefaultConfigPath)
 	c.egressSocketDir = cmp.Or(c.getenv("SUBLET_EGRESS_SOCKET_DIR"), egress.DefaultSocketDir)
@@ -177,10 +189,17 @@ func runMain() int {
 	defer stop()
 
 	if err := defaultCLI().run(ctx, os.Args[1:]); err != nil {
+		if ec, ok := errors.AsType[exitCodeError](err); ok {
+			return ec.code
+		}
 		fmt.Fprintf(os.Stderr, "sublet: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+func (c *cli) effectiveGOOS() string {
+	return cmp.Or(c.goos, runtime.GOOS)
 }
 
 func (c *cli) defaultBaseDir() string {
@@ -191,7 +210,6 @@ func (c *cli) kongVars() kong.Vars {
 	return kong.Vars{
 		"version":               "sublet " + version,
 		"default_dir":           c.defaultBaseDir(),
-		"default_host":          c.getenv("SUBLET_HOST"),
 		"default_egress_config": cmp.Or(c.egressConfigPath, egress.DefaultConfigPath),
 		"default_stage_root":    build.DefaultStageRoot,
 		"default_nftables_path": hostsync.DefaultNFTablesPath,
@@ -209,7 +227,7 @@ func (c *cli) newParser(root *rootCLI) (*kong.Kong, error) {
 	return kong.New(
 		root,
 		kong.Name("sublet"),
-		kong.Description("Rootless-first Podman PaaS engine."),
+		kong.Description("Rootless-first Podman PaaS engine (local on Linux, or remote via --host / SUBLET_HOST)."),
 		kong.ConfigureHelp(kong.HelpOptions{
 			NoExpandSubcommands: true,
 			Compact:             true,
@@ -221,6 +239,12 @@ func (c *cli) newParser(root *rootCLI) (*kong.Kong, error) {
 }
 
 func (c *cli) run(ctx context.Context, args []string) (retErr error) {
+	if rawProto := strings.TrimSpace(c.getenv("SUBLET_CLI_PROTOCOL")); rawProto != "" {
+		if rawProto != strconv.Itoa(cliProtocol) {
+			return fmt.Errorf("CLI protocol mismatch: client sent SUBLET_CLI_PROTOCOL=%s, server supports %d (upgrade sublet on both client and server)", rawProto, cliProtocol)
+		}
+	}
+
 	var root rootCLI
 	parser, err := c.newParser(&root)
 	if err != nil {
@@ -257,7 +281,46 @@ func (c *cli) run(ctx context.Context, args []string) (retErr error) {
 	if !ok {
 		return fmt.Errorf("internal error: command %q does not implement Execute", kctx.Command())
 	}
-	return cmd.Execute(ctx, c)
+
+	if root.ExitOnStdinEOF {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		stdin := c.stdin
+		go func() {
+			if stdin != nil {
+				_, _ = io.Copy(io.Discard, stdin)
+			}
+			cancel()
+		}()
+	}
+
+	cmdPath := kongCommandPath(kctx)
+	c.remoteTarget = clientcfg.ResolvedTarget{}
+	c.dirFlagSet = kongFlagIsSet(kctx, "dir")
+
+	if cmdPath == "init" || strings.HasPrefix(cmdPath, "_") {
+		return cmd.Execute(ctx, c)
+	}
+
+	target, err := clientcfg.Resolve(c.getenv, c.homeDir, root.Host, root.SSHPort)
+	if err != nil {
+		return err
+	}
+	if target.Remote {
+		c.printTargetBanner(cmdPath, target)
+		if specializedRemoteCommands[cmdPath] {
+			c.remoteTarget = target
+			return cmd.Execute(ctx, c)
+		}
+		return c.forwardRemote(ctx, kctx, cmdPath, target)
+	}
+
+	if c.effectiveGOOS() != "linux" {
+		return fmt.Errorf("local server commands require Linux; pass --host <host>, set SUBLET_HOST, or set default_host in ~/.config/sublet/config.toml")
+	}
+	err = cmd.Execute(ctx, c)
+	return c.maybeAppendWorkstationHint(err, kctx)
 }
 
 func resolveCommand(target reflect.Value) (command, bool) {
@@ -345,8 +408,21 @@ func (c *cli) runPassthrough(ctx context.Context, spec backend.Cmd) error {
 		cmd.Env = append(cmd.Environ(), spec.Env...)
 	}
 	cmd.Stdin = c.stdin
+	if spec.Stdin != nil {
+		cmd.Stdin = spec.Stdin
+	}
 	cmd.Stdout = c.stdout
 	cmd.Stderr = c.stderr
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
 	return cmd.Run()
 }
 

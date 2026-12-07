@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -147,24 +149,67 @@ func (c *Client) SSHOptions() []string {
 	return opts
 }
 
-// Run executes a remote command over the multiplexed SSH ControlMaster session.
-func (c *Client) Run(ctx context.Context, target string, stdin io.Reader, remoteArgs ...string) (backend.Result, error) {
+// ExecOptions configures an SSH passthrough command built by Client.Command.
+type ExecOptions struct {
+	AllocateTTY bool
+	Stdin       io.Reader
+}
+
+// ProtocolPrefix returns the remote `env` prefix setting loop-prevention and
+// CLI protocol version environment variables before invoking remote `sublet`.
+func ProtocolPrefix(protocol int) []string {
+	return []string{
+		"env",
+		"SUBLET_NO_REMOTE=1",
+		"SUBLET_CLI_PROTOCOL=" + strconv.Itoa(protocol),
+	}
+}
+
+// ExitCode extracts the process exit status from err (e.g. *exec.ExitError or custom exitCoder).
+func ExitCode(err error) (int, bool) {
+	if err == nil {
+		return 0, false
+	}
+	if ec, ok := errors.AsType[interface {
+		error
+		ExitCode() int
+	}](err); ok {
+		return ec.ExitCode(), true
+	}
+	return 0, false
+}
+
+// Command builds a multiplexed SSH backend.Cmd for passthrough execution (preserving stdio wiring).
+func (c *Client) Command(target string, opts ExecOptions, remoteArgs ...string) (backend.Cmd, error) {
 	if err := ValidateTarget(target); err != nil {
-		return backend.Result{}, err
+		return backend.Cmd{}, err
 	}
 	if len(remoteArgs) == 0 {
-		return backend.Result{}, fmt.Errorf("remote command is required")
+		return backend.Cmd{}, fmt.Errorf("remote command is required")
 	}
 	quoted := make([]string, len(remoteArgs))
 	for i, arg := range remoteArgs {
 		quoted[i] = ShellQuote(arg)
 	}
-	args := append(c.SSHOptions(), "--", target, strings.Join(quoted, " "))
-	return c.runner().Run(ctx, backend.Cmd{
+	args := c.SSHOptions()
+	if opts.AllocateTTY {
+		args = append(args, "-t")
+	}
+	args = append(args, "--", target, strings.Join(quoted, " "))
+	return backend.Cmd{
 		Name:  "ssh",
 		Args:  args,
-		Stdin: stdin,
-	})
+		Stdin: opts.Stdin,
+	}, nil
+}
+
+// Run executes a remote command over the multiplexed SSH ControlMaster session.
+func (c *Client) Run(ctx context.Context, target string, stdin io.Reader, remoteArgs ...string) (backend.Result, error) {
+	cmd, err := c.Command(target, ExecOptions{Stdin: stdin}, remoteArgs...)
+	if err != nil {
+		return backend.Result{}, err
+	}
+	return c.runner().Run(ctx, cmd)
 }
 
 // SyncSource uploads localDir to remoteDir on target using rsync over the multiplexed SSH

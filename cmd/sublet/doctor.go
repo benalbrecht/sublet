@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/benalbrecht/sublet/internal/clientcfg"
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/sshclient"
 )
@@ -18,8 +19,6 @@ type doctorCmd struct {
 	Scope  string `name:"scope" default:"all" help:"Check scope: all, runtime, or builder."`
 	Fix    bool   `name:"fix" help:"Run safe idempotent host repairs (requires root)."`
 	DryRun bool   `name:"dry-run" help:"Preview --fix actions without modifying the host."`
-	Host   string `name:"host" help:"Run client-side SSH/rsync + remote host doctor preflight against <host>."`
-	Port   int    `name:"port" default:"0" help:"Optional SSH port when using --host."`
 }
 
 func (cmd *doctorCmd) Execute(ctx context.Context, c *cli) error {
@@ -30,15 +29,15 @@ func (cmd *doctorCmd) Execute(ctx context.Context, c *cli) error {
 	}
 
 	if cmd.Fix {
-		if cmd.Host != "" {
+		if c.remoteTarget.Remote {
 			return fmt.Errorf("--fix cannot be combined with --host; run `sudo sublet doctor --fix` directly on the target host")
 		}
 		return c.runDoctorFix(ctx, cmd.Dir, cmd.DryRun, cmd.JSON)
 	}
 
 	var rep doctor.Report
-	if cmd.Host != "" {
-		rep = c.runDoctorRemote(ctx, cmd.Host, cmd.Port, cmd.Dir, cmd.Probe)
+	if c.remoteTarget.Remote {
+		rep = c.runDoctorRemote(ctx, c.remoteTarget, cmd.Dir, c.dirFlagSet, cmd.Probe)
 	} else {
 		rep = c.doctorRunner(ctx, cmd.Dir, cmd.Probe, cmd.Scope)
 	}
@@ -104,38 +103,41 @@ func (c *cli) runDoctorFix(ctx context.Context, baseDir string, dryRun, asJSON b
 	return nil
 }
 
-func (c *cli) runDoctorRemote(ctx context.Context, host string, port int, baseDir string, probe bool) doctor.Report {
-	ssh := c.sshFactory(port)
+func (c *cli) runDoctorRemote(ctx context.Context, target clientcfg.ResolvedTarget, baseDir string, dirExplicit, probe bool) doctor.Report {
+	ssh := c.sshFactory(target.Port)
 	var checks []doctor.CheckResult
 
-	bldTarget, bldErr := sshclient.Target("sublet-builder", host)
-	rtTarget, rtErr := sshclient.Target("sublet-runtime", host)
+	bldTarget, bldErr := sshclient.Target(defaultBuilderUser, target.Address)
+	rtTarget, rtErr := sshclient.Target(defaultRuntimeUser, target.Address)
 	if bldErr != nil || rtErr != nil {
 		return doctor.Report{Checks: []doctor.CheckResult{{
 			Name:    "ssh-host",
 			Status:  doctor.StatusFail,
-			Message: fmt.Sprintf("invalid host %q: %v", host, errors.Join(bldErr, rtErr)),
+			Message: fmt.Sprintf("invalid host %q: %v", target.Address, errors.Join(bldErr, rtErr)),
 		}}}
 	}
 
-	bldChk, bldVer := checkRemoteSSHAccount(ctx, ssh, "ssh-builder", bldTarget)
-	rtChk, rtVer := checkRemoteSSHAccount(ctx, ssh, "ssh-runtime", rtTarget)
+	bldChk, bldVer := checkRemoteSSHAccount(ctx, ssh, target, "ssh-builder", bldTarget)
+	rtChk, rtVer := checkRemoteSSHAccount(ctx, ssh, target, "ssh-runtime", rtTarget)
 	checks = append(checks, bldChk, rtChk)
 	if bldVer != "" || rtVer != "" {
 		checks = append(checks, checkRemoteVersionParity(bldVer, rtVer))
 	}
 
 	if rtChk.Status == doctor.StatusOK {
-		checks = append(checks, runRemoteScopedDoctor(ctx, ssh, rtTarget, baseDir, "runtime", probe)...)
+		checks = append(checks, runRemoteScopedDoctor(ctx, ssh, rtTarget, baseDir, dirExplicit, "runtime", probe)...)
 	}
 	if bldChk.Status == doctor.StatusOK {
-		checks = append(checks, runRemoteScopedDoctor(ctx, ssh, bldTarget, baseDir, "builder", probe)...)
+		checks = append(checks, runRemoteScopedDoctor(ctx, ssh, bldTarget, baseDir, dirExplicit, "builder", probe)...)
 	}
 	return doctor.Report{Checks: checks}
 }
 
-func runRemoteScopedDoctor(ctx context.Context, ssh sshRunner, target, baseDir, scope string, probe bool) []doctor.CheckResult {
-	remoteArgs := []string{"sublet", "doctor", "--dir", baseDir, "--scope", scope, "--json"}
+func runRemoteScopedDoctor(ctx context.Context, ssh sshRunner, target, baseDir string, dirExplicit bool, scope string, probe bool) []doctor.CheckResult {
+	remoteArgs := append(sshclient.ProtocolPrefix(cliProtocol), "sublet", "doctor", "--scope", scope, "--json")
+	if dirExplicit {
+		remoteArgs = append(remoteArgs, "--dir", baseDir)
+	}
 	if probe {
 		remoteArgs = append(remoteArgs, "--probe")
 	}
@@ -158,9 +160,11 @@ func runRemoteScopedDoctor(ctx context.Context, ssh sshRunner, target, baseDir, 
 	}}
 }
 
-func checkRemoteSSHAccount(ctx context.Context, ssh sshRunner, name, target string) (doctor.CheckResult, string) {
-	verRes, err := ssh.Run(ctx, target, nil, "sublet", "--version")
+func checkRemoteSSHAccount(ctx context.Context, ssh sshRunner, resolved clientcfg.ResolvedTarget, name, target string) (doctor.CheckResult, string) {
+	verArgs := append(sshclient.ProtocolPrefix(cliProtocol), "sublet", "--version")
+	verRes, err := ssh.Run(ctx, target, nil, verArgs...)
 	if err != nil {
+		err = mapSSHError(err, resolved, target)
 		return doctor.CheckResult{
 			Name:    name,
 			Status:  doctor.StatusFail,

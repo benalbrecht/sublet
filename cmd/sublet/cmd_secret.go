@@ -156,8 +156,10 @@ func (cmd *secretLsCmd) Execute(_ context.Context, c *cli) error {
 }
 
 type secretImportCmd struct {
-	App string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	App    string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
+	Dir    string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
+	Format string `name:"format" default:"dotenv" enum:"dotenv,json" help:"Input format: dotenv or json."`
+	JSON   bool   `name:"json" help:"Emit machine-readable disposition as JSON (key names and version tokens only, never secret values)."`
 }
 
 func (cmd *secretImportCmd) Execute(ctx context.Context, c *cli) error {
@@ -165,11 +167,23 @@ func (cmd *secretImportCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		return err
 	}
-	entries, err := secrets.ParseDotEnv(c.stdin)
+	var entries []secrets.Entry
+	switch cmd.Format {
+	case "json":
+		entries, err = secrets.ParseJSON(c.stdin)
+	default:
+		entries, err = secrets.ParseDotEnv(c.stdin)
+	}
 	if err != nil {
 		return err
 	}
 	if len(entries) == 0 {
+		if cmd.JSON {
+			if out, mErr := json.Marshal(secretSetResult{App: app}); mErr == nil {
+				fmt.Fprintln(c.stdout, string(out))
+			}
+			return nil
+		}
 		fmt.Fprintln(c.stdout, "No secrets found on stdin.")
 		return nil
 	}
@@ -184,11 +198,14 @@ func (cmd *secretImportCmd) Execute(ctx context.Context, c *cli) error {
 		return err
 	}
 	mgr := secrets.NewManager(b, c.runner)
-	if _, err := c.applySecretEntries(ctx, store, b, mgr, app, entries, false, true); err != nil {
+	res, err := c.applySecretEntries(ctx, store, b, mgr, app, entries, true, !cmd.JSON)
+	if cmd.JSON {
+		if out, mErr := json.Marshal(res); mErr == nil {
+			fmt.Fprintln(c.stdout, string(out))
+		}
 		return err
 	}
-	fmt.Fprintf(c.stdout, "Imported %d secret(s) for %s. "+stagingHintFmt+"\n", len(entries), app, app)
-	return nil
+	return err
 }
 
 func parseSecretSetEntries(args []string, fromStdin bool, stdin io.Reader) ([]secrets.Entry, error) {
@@ -290,15 +307,7 @@ type registryCmd struct {
 	Logout registryLogoutCmd `cmd:"" help:"Log out of an OCI registry."`
 }
 
-type registryRemoteFlags struct {
-	Host        string `name:"host" default:"${default_host}" help:"Remote Sublet host (configures both sublet-builder and sublet-runtime)."`
-	BuilderUser string `name:"builder-user" default:"sublet-builder" help:"Remote SSH user for builds."`
-	RuntimeUser string `name:"runtime-user" default:"sublet-runtime" help:"Remote SSH user for runtime."`
-	SSHPort     int    `name:"ssh-port" default:"0" help:"Optional SSH port."`
-}
-
 type registryLoginCmd struct {
-	registryRemoteFlags
 	Username string `name:"username" help:"Registry username (required for login)."`
 	Registry string `arg:"" name:"registry" help:"OCI registry hostname."`
 }
@@ -328,14 +337,14 @@ func (cmd *registryLoginCmd) Execute(ctx context.Context, c *cli) error {
 	if password.IsEmpty() {
 		return fmt.Errorf("registry password must be provided via stdin (e.g. echo \"$TOKEN\" | sublet registry login --username USER %s)", reg)
 	}
-	if cmd.Host != "" {
-		if err := c.runRegistryRemote(ctx, cmd.registryRemoteFlags, "login",
+	if c.remoteTarget.Remote {
+		if err := c.runRegistryRemote(ctx, "login",
 			func() io.Reader { return strings.NewReader(password.Reveal() + "\n") },
-			"sublet", "registry", "login", "--host=", "--username", string(userName), string(reg),
+			"sublet", "registry", "login", "--username", string(userName), string(reg),
 		); err != nil {
 			return err
 		}
-		fmt.Fprintf(c.stdout, "Logged in to %s on %s (builder + runtime)\n", reg, cmd.Host)
+		fmt.Fprintf(c.stdout, "Logged in to %s on %s (builder + runtime)\n", reg, c.remoteTarget.DisplayTarget())
 		return nil
 	}
 	b, err := c.backendFactory()
@@ -350,7 +359,6 @@ func (cmd *registryLoginCmd) Execute(ctx context.Context, c *cli) error {
 }
 
 type registryLogoutCmd struct {
-	registryRemoteFlags
 	Registry string `arg:"" name:"registry" help:"OCI registry hostname."`
 }
 
@@ -359,13 +367,13 @@ func (cmd *registryLogoutCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		return err
 	}
-	if cmd.Host != "" {
-		if err := c.runRegistryRemote(ctx, cmd.registryRemoteFlags, "logout", nil,
-			"sublet", "registry", "logout", "--host=", string(reg),
+	if c.remoteTarget.Remote {
+		if err := c.runRegistryRemote(ctx, "logout", nil,
+			"sublet", "registry", "logout", string(reg),
 		); err != nil {
 			return err
 		}
-		fmt.Fprintf(c.stdout, "Logged out of %s on %s (builder + runtime)\n", reg, cmd.Host)
+		fmt.Fprintf(c.stdout, "Logged out of %s on %s (builder + runtime)\n", reg, c.remoteTarget.DisplayTarget())
 		return nil
 	}
 	b, err := c.backendFactory()
@@ -379,10 +387,11 @@ func (cmd *registryLogoutCmd) Execute(ctx context.Context, c *cli) error {
 	return nil
 }
 
-func (c *cli) runRegistryRemote(ctx context.Context, remote registryRemoteFlags, op string, stdinPayload func() io.Reader, remoteArgs ...string) error {
-	client := c.sshFactory(remote.SSHPort)
-	for _, u := range []string{remote.BuilderUser, remote.RuntimeUser} {
-		target, err := sshclient.Target(u, remote.Host)
+func (c *cli) runRegistryRemote(ctx context.Context, op string, stdinPayload func() io.Reader, remoteArgs ...string) error {
+	client := c.sshFactory(c.remoteTarget.Port)
+	prefixed := append(sshclient.ProtocolPrefix(cliProtocol), remoteArgs...)
+	for _, u := range []string{defaultBuilderUser, defaultRuntimeUser} {
+		target, err := sshclient.Target(u, c.remoteTarget.Address)
 		if err != nil {
 			return err
 		}
@@ -390,7 +399,10 @@ func (c *cli) runRegistryRemote(ctx context.Context, remote registryRemoteFlags,
 		if stdinPayload != nil {
 			stdin = stdinPayload()
 		}
-		if _, err := client.Run(ctx, target, stdin, remoteArgs...); err != nil {
+		if _, err := client.Run(ctx, target, stdin, prefixed...); err != nil {
+			if code, ok := sshclient.ExitCode(err); ok && code == 255 {
+				return formatSSHReachError(c.remoteTarget, target)
+			}
 			return fmt.Errorf("remote registry %s for %s: %w", op, u, err)
 		}
 	}

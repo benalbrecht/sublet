@@ -109,6 +109,7 @@ func newTestCLI(t *testing.T) (*cli, string, *backendtest.Runner, *bytes.Buffer,
 		gitSHADetector:   func(context.Context, string) string { return "abc1234" },
 		homeDir:          func() (string, error) { return homeDir, nil },
 		getwd:            func() (string, error) { return workDir, nil },
+		goos:             "linux",
 		egressConfigPath: filepath.Join(baseDir, "egress.toml"),
 		httpClient:       &http.Client{Transport: okRoundTripper{}},
 		cutoverDelay:     -1,
@@ -132,15 +133,15 @@ func TestRegistryLocalAndRemote(t *testing.T) {
 		t.Fatalf("expected podman login cmd, got %+v", cmds)
 	}
 
-	// Remote login/logout passes --host= and returns errors on logout failure.
+	// Remote login/logout passes SUBLET_NO_REMOTE=1 + SUBLET_CLI_PROTOCOL=1 and returns errors on logout failure.
 	ssh := &fakeSSH{}
 	c.sshFactory = func(int) sshRunner { return ssh }
 	c.stdin = strings.NewReader(pw + "\n")
 	if err := c.run(ctx, []string{"registry", "login", "--host", "srv.example.com", "--username", "octocat", "ghcr.io"}); err != nil {
 		t.Fatalf("remote registry login: %v", err)
 	}
-	if len(ssh.calls) != 2 || !slices.Contains(ssh.calls[0].args, "--host=") {
-		t.Fatalf("expected --host= in remote registry login calls, got %+v", ssh.calls)
+	if len(ssh.calls) != 2 || !slices.Contains(ssh.calls[0].args, "SUBLET_NO_REMOTE=1") || !slices.Contains(ssh.calls[0].args, "SUBLET_CLI_PROTOCOL=1") {
+		t.Fatalf("expected SUBLET_NO_REMOTE=1 and SUBLET_CLI_PROTOCOL=1 in remote registry login calls, got %+v", ssh.calls)
 	}
 
 	ssh.onRun = func(target, _ string, _ []string) (backend.Result, error) {
