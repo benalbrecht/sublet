@@ -51,8 +51,7 @@ func TestSoakScale(t *testing.T) {
 	}
 	env.fixtures = fix
 
-	o11yOut, _, _ := env.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-o11y/otlp.sock && echo yes || true`)
-	hasO11y := strings.TrimSpace(o11yOut) == "yes"
+	hasO11y := env.hasO11y
 
 	start := time.Now()
 	var deadline time.Time
@@ -204,6 +203,7 @@ func checkScaleStatusAndRSS(ctx context.Context, t *testing.T, env *soakEnv, rou
 	}
 	env.checkStatusNoDrift(ctx, round, apps)
 	env.checkStatsHealth(ctx, round)
+	env.checkStatsIngestionAndSSE(ctx, round)
 	t.Logf("Scale round %d peak sublet-stats RSS (%d live apps): %d KB", round, nApps, env.metrics.PeakStatsRSSKB.Load())
 }
 
@@ -294,6 +294,8 @@ func verifyScaleAddons(ctx context.Context, env *soakEnv, batch int, addonApps m
 		if hasO11y {
 			if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/otlp-emit", "OTLP_OK", 15*time.Second); err != nil {
 				env.recordFailure(batch, "scale_o11y_emit", "o11y /otlp-emit failed for %s: %v", app, err)
+			} else {
+				env.metrics.O11yChecks.Add(1)
 			}
 		}
 	}

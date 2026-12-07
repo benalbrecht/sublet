@@ -57,7 +57,7 @@ func TestSoakJepsenSmoke(t *testing.T) {
 			env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", fx.imageV1, "--git-sha", "init"); err != nil {
 			t.Fatalf("initial deploy %s failed: %v (%s)", app, err, stderr)
 		}
-		states[app].recordDeployOK("init", "blue-green", app == "soak-a", false, false, false)
+		states[app].recordDeployOK(releaseExpectation{ver: "init", strategy: "blue-green", withVolume: app == "soak-a"})
 	}
 
 	prober := newLiveProber(env)
@@ -207,7 +207,7 @@ func TestSoakJepsenSmoke(t *testing.T) {
 			t.Fatalf("deploy %s under async nemesis failed: %v (%s)", ver, err, stderr)
 		}
 		span.End("ok", "")
-		states["soak-a"].recordDeployOK(ver, "blue-green", true, false, false, false)
+		states["soak-a"].recordDeployOK(releaseExpectation{ver: ver, strategy: "blue-green", withVolume: true})
 		prober.SetStrictHTTPBodies("soak-a", states["soak-a"].expectedBody())
 	}
 	asyncNem.StopBatch()

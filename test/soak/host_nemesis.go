@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/egress"
+	"github.com/benalbrecht/sublet/internal/state"
 )
 
 const distroNFTablesCooldown = 2500 * time.Millisecond
@@ -83,15 +84,15 @@ func nemesisReloadEgress(ctx context.Context, env *soakEnv, batch int) {
 }
 
 // nemesisRestartStats restarts sublet-stats.service (when active) and verifies
-// DuckDB reopens cleanly, /api/stats responds 200 OK, and /run/sublet-o11y/otlp.sock
-// is preserved/re-bound inside the preserved runtime directory.
-func nemesisRestartStats(ctx context.Context, env *soakEnv, batch int) {
+// DuckDB reopens cleanly, /api/stats responds 200 OK, /run/sublet-o11y/otlp.sock
+// is preserved/re-bound inside the preserved runtime directory, and any active
+// O11y soak apps reconnect over the UDS without restarting the app or sidecar.
+func nemesisRestartStats(ctx context.Context, env *soakEnv, batch int, states map[string]*appTracker) {
 	out, _, err := env.runAs(ctx, "root", "", "systemctl", "is-active", "sublet-stats.service")
 	if err != nil || strings.TrimSpace(out) != "active" {
 		return
 	}
-	hadSockOut, _, _ := env.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-o11y/otlp.sock && echo yes || true`)
-	hadSock := strings.TrimSpace(hadSockOut) == "yes"
+	hadSock := env.hasO11ySocket(ctx)
 
 	span := env.events.Begin(soakEvent{Actor: "nemesis", Op: "stats_restart", Batch: batch, Impact: "none"})
 	env.metrics.NemesisRestartStats.Add(1)
@@ -123,14 +124,42 @@ func nemesisRestartStats(ctx context.Context, env *soakEnv, batch int) {
 		return
 	}
 	if hadSock {
-		sockOut, _, _ := env.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-o11y/otlp.sock && echo yes || true`)
-		if strings.TrimSpace(sockOut) != "yes" {
+		if !env.hasO11ySocket(ctx) {
 			span.End("error", "o11y socket missing after restart")
 			env.recordFailure(batch, "nemesis_stats_o11y_sock", "/run/sublet-o11y/otlp.sock missing after sublet-stats.service restart")
 			return
 		}
+		if !verifyO11yReconnectAfterStatsRestart(ctx, env, batch, states) {
+			span.End("error", "o11y reconnect failed after stats restart")
+			return
+		}
 	}
 	span.End("ok", "")
+}
+
+func verifyO11yReconnectAfterStatsRestart(ctx context.Context, env *soakEnv, batch int, states map[string]*appTracker) bool {
+	allOK := true
+	for _, app := range slices.Sorted(maps.Keys(states)) {
+		st := states[app]
+		if st == nil || !st.deployed || st.stopped || st.failed || !st.withO11y {
+			continue
+		}
+		meta, pres, mErr := env.readMeta(ctx, app)
+		if mErr != nil || pres != PresencePresent || meta.ActivePort() < state.MinAppPort {
+			env.recordFailure(batch, "nemesis_stats_o11y_meta",
+				"cannot read active port for o11y app %s after sublet-stats.service restart: presence=%s err=%v", app, pres, mErr)
+			allOK = false
+			continue
+		}
+		if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/otlp-emit", "OTLP_OK", 5*time.Second); err != nil {
+			env.recordFailure(batch, "nemesis_stats_o11y_emit",
+				"o11y /otlp-emit for %s did not reconnect after sublet-stats.service restart: %v", app, err)
+			allOK = false
+			continue
+		}
+		env.metrics.O11yChecks.Add(1)
+	}
+	return allOK
 }
 
 // nemesisKillEgress sends SIGKILL to sublet-egress.service and verifies systemd

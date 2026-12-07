@@ -38,6 +38,10 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 	withWorker := hegel.Draw(tc, hegel.Booleans())
 	withCron := hegel.Draw(tc, hegel.Booleans())
 	withAddon := hegel.Draw(tc, hegel.Booleans())
+	withO11y := false
+	if m.env.hasO11y {
+		withO11y = hegel.Draw(tc, hegel.Booleans())
+	}
 	fault := hegel.Draw(tc, hegel.SampledFrom([]string{"none", "none", "none", "healthcheck", "release"}))
 
 	m.seq++
@@ -75,13 +79,14 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 		WithVolume:   withVol,
 		WithWorker:   withWorker,
 		WithCron:     withCron,
+		WithO11y:     withO11y,
 		WithAddonImg: addonImg,
 		FailHealth:   fault == "healthcheck",
 		ReleaseHook:  rel,
 	})
 
-	m.env.logAction("hegel[r%d]: deploy %s ver=%s strat=%s auto_rb=%v vol=%v worker=%v cron=%v addon=%v fault=%s",
-		m.round, app, ver, strat, autoRollback, withVol, withWorker, withCron, withAddon, fault)
+	m.env.logAction("hegel[r%d]: deploy %s ver=%s strat=%s auto_rb=%v vol=%v worker=%v cron=%v addon=%v o11y=%v fault=%s",
+		m.round, app, ver, strat, autoRollback, withVol, withWorker, withCron, withAddon, withO11y, fault)
 	deploySpan := m.env.events.Begin(soakEvent{
 		Actor: "client", Op: "deploy", App: app, Batch: m.round,
 		Strategy: strat, Version: ver, Detail: "fault=" + fault,
@@ -97,7 +102,15 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 			tc.Errorf("healthy deploy for %s (%s) failed: %v (%s)", app, strat, err, stderr)
 			return
 		}
-		st.recordDeployOK(ver, strat, withVol, withWorker, withCron, withAddon)
+		st.recordDeployOK(releaseExpectation{
+			ver:        ver,
+			strategy:   strat,
+			withVolume: withVol,
+			withWorker: withWorker,
+			withCron:   withCron,
+			withAddon:  withAddon,
+			withO11y:   withO11y,
+		})
 		if !st.maintenance {
 			wantBody := st.expectedBody()
 			if err := checkTraefikBody(m.ctx, app+".sublet.test", wantBody); err != nil {
@@ -600,7 +613,12 @@ func TestSoakHegelLifecycle(t *testing.T) {
 						env.subletBin, "_server", "deploy", "--app", targetApp, "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("hiso%d", round)); dErr != nil {
 						ht.Errorf("hegel isolation prep deploy %s failed: %v (%s)", targetApp, dErr, stderr)
 					} else {
-						targetSt.recordDeployOK(fmt.Sprintf("h-iso-%d", round), "blue-green", true, false, false, false)
+						targetSt.recordDeployOK(releaseExpectation{
+							ver:        fmt.Sprintf("h-iso-%d", round),
+							gitSHA:     fmt.Sprintf("hiso%d", round),
+							strategy:   "blue-green",
+							withVolume: true,
+						})
 					}
 				}
 				beforeIso := env.failureCount()
@@ -643,6 +661,10 @@ func TestSoakHegelLifecycle(t *testing.T) {
 			)
 		})
 
+		if !soakDrainRequested() {
+			env.checkStatsIngestionAndSSE(t.Context(), round)
+		}
+
 		totalPassed += passingBeforeFail
 		if !roundSubtestFailed && !roundSawFail {
 			if hegelDur > 0 {
@@ -660,7 +682,7 @@ func TestSoakHegelLifecycle(t *testing.T) {
 	prober.Stop()
 	elapsed := time.Since(start)
 	if !soakDrainRequested() && hegelDur >= 4*time.Minute {
-		env.checkCoverageGates(t, map[string]int64{
+		gates := map[string]int64{
 			"deploys":          env.metrics.Deploys.Load(),
 			"rollbacks":        env.metrics.Rollbacks.Load(),
 			"secrets":          env.metrics.Secrets.Load(),
@@ -672,7 +694,11 @@ func TestSoakHegelLifecycle(t *testing.T) {
 			"hegel_nemeses":    env.metrics.HegelNemeses.Load(),
 			"isolation_checks": env.metrics.IsolationChecks.Load(),
 			"zero_leak_sweeps": env.metrics.ZeroLeakSweeps.Load(),
-		})
+		}
+		if env.hasO11y {
+			gates["o11y_checks"] = env.metrics.O11yChecks.Load()
+		}
+		env.checkCoverageGates(t, gates)
 	}
 	if env.failureCount() > 0 {
 		t.Errorf("Hegel soak recorded %d background/checker failure(s) (http_5xx=%d body_err=%d ws_drops=%d)",
@@ -683,10 +709,10 @@ func TestSoakHegelLifecycle(t *testing.T) {
 		extraFailures = failedRounds
 	}
 	env.appendHistory("hegel", elapsed, int64(rounds), int64(totalPassed+failedRounds), prober, extraFailures)
-	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d rollbacks=%d secret_imports=%d hegel_nemeses=%d addon=%d worker=%d cron=%d http_req=%d http_5xx=%d body_assert=%d body_err=%d ws_frames=%d ws_drops=%d isolation=%d",
+	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d rollbacks=%d secret_imports=%d hegel_nemeses=%d addon=%d o11y=%d worker=%d cron=%d http_req=%d http_5xx=%d body_assert=%d body_err=%d ws_frames=%d ws_drops=%d isolation=%d",
 		seed, elapsed.Round(time.Millisecond), rounds, totalPassed, cases, hegelDur, failedRounds,
 		env.metrics.Rollbacks.Load(), env.metrics.SecretImports.Load(), env.metrics.HegelNemeses.Load(),
-		env.metrics.AddonChecks.Load(), env.metrics.WorkerChecks.Load(), env.metrics.CronChecks.Load(),
+		env.metrics.AddonChecks.Load(), env.metrics.O11yChecks.Load(), env.metrics.WorkerChecks.Load(), env.metrics.CronChecks.Load(),
 		prober.httpTotal.Load(), prober.httpUnexpected5xx.Load(), env.metrics.BodyAssertions.Load(), prober.httpBodyMismatches.Load(),
 		prober.wsFrames.Load(), prober.wsUnexpectedDrops.Load(),
 		env.metrics.IsolationChecks.Load())

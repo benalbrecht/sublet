@@ -22,6 +22,7 @@ type Record struct {
 	CrossAppBursts              int64   `json:"cross_app_bursts,omitzero"`
 	BodyAssertions              int64   `json:"body_assertions,omitzero"`
 	AddonChecks                 int64   `json:"addon_checks,omitzero"`
+	O11yChecks                  int64   `json:"o11y_checks,omitzero"`
 	WorkerChecks                int64   `json:"worker_checks,omitzero"`
 	CronChecks                  int64   `json:"cron_checks,omitzero"`
 	NetNSParityChecks           int64   `json:"netns_parity_checks,omitzero"`

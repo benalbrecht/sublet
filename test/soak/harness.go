@@ -62,6 +62,7 @@ type soakMetrics struct {
 	CrossAppBursts              atomic.Int64
 	BodyAssertions              atomic.Int64
 	AddonChecks                 atomic.Int64
+	O11yChecks                  atomic.Int64
 	WorkerChecks                atomic.Int64
 	CronChecks                  atomic.Int64
 	NetNSParityChecks           atomic.Int64
@@ -154,6 +155,7 @@ type soakEnv struct {
 	fixtures   *soakFixtures
 	soakApps   []string
 	wsApp      string
+	hasO11y    bool
 	events     *eventLog
 	linWriters *unresolvedWriterTracker
 
@@ -331,6 +333,7 @@ func newSoakEnv(t *testing.T, suite string, seed int64, soakApps []string, wsApp
 		events:     evLog,
 		linWriters: newUnresolvedWriterTracker(),
 	}
+	env.hasO11y = env.hasO11ySocket(t.Context())
 	t.Cleanup(func() {
 		_ = env.events.Close()
 		// Keep .soak/runs/<runID>/ clean on passing 24/7 fleet runs so fleet-collect only
@@ -513,6 +516,7 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 		CrossAppBursts:              e.metrics.CrossAppBursts.Load(),
 		BodyAssertions:              e.metrics.BodyAssertions.Load(),
 		AddonChecks:                 e.metrics.AddonChecks.Load(),
+		O11yChecks:                  e.metrics.O11yChecks.Load(),
 		WorkerChecks:                e.metrics.WorkerChecks.Load(),
 		CronChecks:                  e.metrics.CronChecks.Load(),
 		NetNSParityChecks:           e.metrics.NetNSParityChecks.Load(),
@@ -768,6 +772,11 @@ func (e *soakEnv) countFuseMounts(ctx context.Context) int {
 	return n
 }
 
+func (e *soakEnv) hasO11ySocket(ctx context.Context) bool {
+	out, _, _ := e.runAs(ctx, "root", "", "bash", "-c", `test -S /run/sublet-o11y/otlp.sock && echo yes || true`)
+	return strings.TrimSpace(out) == "yes"
+}
+
 func (e *soakEnv) hostHasSwap() bool {
 	data, err := os.ReadFile("/proc/swaps")
 	if err != nil {
@@ -865,10 +874,10 @@ func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
 		e.metrics.NemesisRestartStats.Load(), e.metrics.NemesisDriftCheck.Load(),
 		e.metrics.NemesisNFTables.Load(), e.metrics.NemesisEgress.Load(),
 		e.metrics.NemesisUserMgr.Load())
-	fmt.Fprintf(&b, "Checks:            isolation=%d security=%d adversarial=%d zero_leak=%d stats=%d addon=%d worker=%d cron=%d netns=%d(inconclusive=%d) vol_writes=%d (peak_stats_rss=%d KB)\n",
+	fmt.Fprintf(&b, "Checks:            isolation=%d security=%d adversarial=%d zero_leak=%d stats=%d addon=%d o11y=%d worker=%d cron=%d netns=%d(inconclusive=%d) vol_writes=%d (peak_stats_rss=%d KB)\n",
 		e.metrics.IsolationChecks.Load(), e.metrics.SecurityChecks.Load(), e.metrics.AdversarialChecks.Load(),
 		e.metrics.ZeroLeakSweeps.Load(), e.metrics.StatsChecks.Load(), e.metrics.AddonChecks.Load(),
-		e.metrics.WorkerChecks.Load(), e.metrics.CronChecks.Load(),
+		e.metrics.O11yChecks.Load(), e.metrics.WorkerChecks.Load(), e.metrics.CronChecks.Load(),
 		e.metrics.NetNSParityChecks.Load(), e.metrics.NetNSParityInconclusive.Load(),
 		e.metrics.VolWritesAcked.Load(), e.metrics.PeakStatsRSSKB.Load())
 	if prober != nil {

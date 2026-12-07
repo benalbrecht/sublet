@@ -308,6 +308,7 @@ type appUnitInventory struct {
 	workers map[string]struct{}
 	crons   map[string]struct{}
 	addons  map[string]struct{}
+	o11y    map[string]struct{}
 	timers  map[string]struct{}
 }
 
@@ -321,6 +322,7 @@ func (e *soakEnv) listAppActualUnits(ctx context.Context, app string) appUnitInv
 		workers: map[string]struct{}{},
 		crons:   map[string]struct{}{},
 		addons:  map[string]struct{}{},
+		o11y:    map[string]struct{}{},
 		timers:  map[string]struct{}{},
 	}
 	for line := range strings.SplitSeq(strings.TrimSpace(ctrOut), "\n") {
@@ -339,6 +341,8 @@ func (e *soakEnv) listAppActualUnits(ctx context.Context, app string) appUnitInv
 			inv.crons[base] = struct{}{}
 		case "addon":
 			inv.addons[base] = struct{}{}
+		case "o11y":
+			inv.o11y[base] = struct{}{}
 		}
 	}
 	for line := range strings.SplitSeq(strings.TrimSpace(timerOut), "\n") {
@@ -384,6 +388,8 @@ func (e *soakEnv) checkLiveUnitsActive(ctx context.Context, batch int, app strin
 			cat = "cron_timer_inactive"
 		case "addon":
 			cat = "addon_unit_inactive"
+		case "o11y":
+			cat = "o11y_unit_inactive"
 		case "web":
 			cat = "web_unit_inactive"
 		}
@@ -437,12 +443,20 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 	}
 	e.checkUnitSetParity(batch, app, "addon unit", "addon_unit_missing", "addon_unit_stale", wantAddons, inv.addons)
 
+	wantO11y := make(map[string]struct{}, 1)
+	if m.HasTelemetry() {
+		wantO11y[quadlet.O11yUnitFile(app)] = struct{}{}
+		liveUnits = append(liveUnits, quadlet.O11yServiceName(app))
+		liveRoles = append(liveRoles, "o11y")
+	}
+	e.checkUnitSetParity(batch, app, "o11y unit", "o11y_unit_missing", "o11y_unit_stale", wantO11y, inv.o11y)
+
 	if meta.ActiveSlot != "" && len(liveUnits) > 0 {
 		liveUnits = append(liveUnits, quadlet.WebServiceName(app, meta.ActiveSlot))
 		liveRoles = append(liveRoles, "web")
 	}
 
-	// Verify live systemd active state for all declared workers, cron timers, addons,
+	// Verify live systemd active state for all declared workers, cron timers, addons, o11y,
 	// and the active web unit (when companion units exist) in one batched call so
 	// transitional activating states from async _rejoin-net restarts settle first.
 	e.checkLiveUnitsActive(ctx, batch, app, liveUnits, liveRoles)
@@ -459,12 +473,28 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 		}
 	}
 
+	// Verify live OTLP sidecar forwarding via GET /otlp-emit -> 200 OTLP_OK when OTLP is enabled.
+	if m.Telemetry.OTLP && meta.ActivePort() >= state.MinAppPort && e.hasO11y {
+		e.checkAppO11yEmit(ctx, batch, app, meta.ActivePort())
+	}
+
 	// Independently verify intra-app rootless-netns bridge parity across all required
 	// long-running bridge containers (web + addons/egress/o11y/workers, excluding cron).
 	if meta.ActiveSlot != "" {
 		hasEgress := e.appHasHostEgress(ctx, app)
 		e.checkAppNetNSParity(ctx, batch, app, meta.ActiveSlot, m, hasEgress)
 	}
+}
+
+func (e *soakEnv) checkAppO11yEmit(ctx context.Context, batch int, app string, port int) {
+	span := e.events.Begin(soakEvent{Actor: "checker", Op: "o11y_emit", App: app, Batch: batch})
+	if err := pollLocalEndpoint(ctx, port, "/otlp-emit", "OTLP_OK", 5*time.Second); err != nil {
+		span.End("error", err.Error())
+		e.recordFailure(batch, "o11y_emit_err", "o11y /otlp-emit check for %s: %v", app, err)
+		return
+	}
+	e.metrics.O11yChecks.Add(1)
+	span.End("ok", "")
 }
 
 func pollLocalEndpoint(ctx context.Context, port int, path, wantBody string, timeout time.Duration) error {

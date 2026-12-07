@@ -271,3 +271,25 @@ func (e *soakEnv) checkStatsHealth(ctx context.Context, batch int) {
 		}
 	}
 }
+
+// checkStatsIngestionAndSSE verifies end-to-end sublet-stats rollup ingestion via
+// GET /api/stats (polling up to 7s to cover the 5s log-tailer interval) and exercises
+// one bounded Datastar SSE + /filter roundtrip. Called once per Chaos batch, once per
+// Hegel round (outside hegel.Test), and once per Scale round.
+func (e *soakEnv) checkStatsIngestionAndSSE(ctx context.Context, batch int) {
+	if _, _, catErr := e.runAs(ctx, "root", "", "systemctl", "cat", "sublet-stats.service"); catErr != nil {
+		return // sublet-stats not installed on this VM
+	}
+	out, _, err := e.runAs(ctx, "root", "", "systemctl", "is-active", "sublet-stats.service")
+	if err != nil || strings.TrimSpace(out) != "active" {
+		e.recordFailure(batch, "stats_inactive", "sublet-stats.service is installed but not active (state=%q err=%v)", strings.TrimSpace(out), err)
+		return
+	}
+	wantOTLP := e.metrics.O11yChecks.Load() > 0
+	if _, err := pollStatsIngestion(ctx, "http://127.0.0.1:9090", wantOTLP, 7*time.Second); err != nil {
+		e.recordFailure(batch, "stats_ingest", "sublet-stats ingestion check failed: %v", err)
+	}
+	if err := verifyStatsSSERoundtrip(ctx, "http://127.0.0.1:9090", 3*time.Second); err != nil {
+		e.recordFailure(batch, "stats_sse", "sublet-stats SSE/filter roundtrip failed: %v", err)
+	}
+}

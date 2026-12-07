@@ -128,7 +128,7 @@ func runChaosBuildVariant(ctx context.Context, env *soakEnv, prober *liveProber,
 		prober.SetStrictHTTP(app, false)
 		return
 	}
-	st.recordDeployOK(ver, "blue-green", withVol, false, false, false)
+	st.recordDeployOK(releaseExpectation{ver: ver, strategy: "blue-green", withVolume: withVol})
 	if !st.maintenance {
 		wantBody := st.expectedBody()
 		if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
@@ -261,7 +261,7 @@ func runFaultBootDelayOK(ctx context.Context, env *soakEnv, prober *liveProber, 
 		prober.SetStrictHTTP(app, false)
 		return
 	}
-	st.recordDeployOK(ver, "blue-green", withVol, false, false, false)
+	st.recordDeployOK(releaseExpectation{ver: ver, strategy: "blue-green", withVolume: withVol})
 	if !st.maintenance {
 		wantBody := st.expectedBody()
 		if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
@@ -525,7 +525,7 @@ func runFaultIgnoreSIGTERM(ctx context.Context, env *soakEnv, prober *liveProber
 		env.recordFailure(batch, "fault_ignore_sigterm_init", "IGNORE_SIGTERM=1 deploy on %s failed: %v (%s)", target, err, stderr)
 		return
 	}
-	targetSt.recordDeployOK(ver1, "blue-green", false, false, false, false)
+	targetSt.recordDeployOK(releaseExpectation{ver: ver1, strategy: "blue-green"})
 
 	// Immediately swap in a normal container so systemd must SIGKILL the IGNORE_SIGTERM=1 old slot after drain_timeout=5s.
 	ver2 := fmt.Sprintf("p4ignok%d", seq)
@@ -551,7 +551,7 @@ func runFaultIgnoreSIGTERM(ctx context.Context, env *soakEnv, prober *liveProber
 	if elapsed := time.Since(t0); elapsed < 4*time.Second {
 		env.recordFailure(batch, "fault_ignore_sigterm_fast", "replacement deploy over IGNORE_SIGTERM=1 on %s finished in %s (expected >=4s drain_timeout wait)", target, elapsed.Round(time.Millisecond))
 	}
-	targetSt.recordDeployOK(ver2, "blue-green", false, false, false, false)
+	targetSt.recordDeployOK(releaseExpectation{ver: ver2, strategy: "blue-green"})
 	if !targetSt.maintenance {
 		wantBody := targetSt.expectedBody()
 		if err := checkTraefikBody(ctx, target+".sublet.test", wantBody); err != nil {

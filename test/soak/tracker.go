@@ -14,12 +14,14 @@ import (
 
 type releaseExpectation struct {
 	ver        string
+	gitSHA     string
 	secretHash string
 	strategy   string
 	withVolume bool
 	withWorker bool
 	withCron   bool
 	withAddon  bool
+	withO11y   bool
 }
 
 func secretHash(val string) string {
@@ -36,6 +38,7 @@ type appTracker struct {
 	withWorker  bool
 	withCron    bool
 	withAddon   bool
+	withO11y    bool
 	deploysOK   int
 
 	pendingSecretHash string // updated immediately on secret set/import/unset
@@ -82,25 +85,22 @@ func (a *appTracker) unsetSecret() {
 	a.pendingSecretHash = secretHash("")
 }
 
-func (a *appTracker) recordDeployOK(ver, strategy string, withVol, withWorker, withCron, withAddon bool) {
+func (a *appTracker) recordDeployOK(rel releaseExpectation) {
 	a.deployed = true
 	a.stopped = false
 	a.failed = false
-	a.withVolume = withVol
-	a.withWorker = withWorker
-	a.withCron = withCron
-	a.withAddon = withAddon
+	a.withVolume = rel.withVolume
+	a.withWorker = rel.withWorker
+	a.withCron = rel.withCron
+	a.withAddon = rel.withAddon
+	a.withO11y = rel.withO11y
 	a.deploysOK++
 	a.liveSecretHash = a.pendingSecretHash
-	a.releases = append(a.releases, releaseExpectation{
-		ver:        ver,
-		secretHash: a.liveSecretHash,
-		strategy:   strategy,
-		withVolume: withVol,
-		withWorker: withWorker,
-		withCron:   withCron,
-		withAddon:  withAddon,
-	})
+	if rel.gitSHA == "" {
+		rel.gitSHA = rel.ver
+	}
+	rel.secretHash = a.liveSecretHash
+	a.releases = append(a.releases, rel)
 }
 
 func (a *appTracker) recordRollbackOK() {
@@ -113,14 +113,17 @@ func (a *appTracker) recordRollbackOK() {
 		a.withWorker = prev.withWorker
 		a.withCron = prev.withCron
 		a.withAddon = prev.withAddon
+		a.withO11y = prev.withO11y
 		a.releases = append(a.releases, releaseExpectation{
 			ver:        prev.ver,
+			gitSHA:     prev.gitSHA,
 			secretHash: a.liveSecretHash,
 			strategy:   prev.strategy,
 			withVolume: prev.withVolume,
 			withWorker: prev.withWorker,
 			withCron:   prev.withCron,
 			withAddon:  prev.withAddon,
+			withO11y:   prev.withO11y,
 		})
 	}
 }
@@ -197,6 +200,7 @@ func reconcileAppTracker(ctx context.Context, env *soakEnv, app string, st *appT
 			withWorker: len(m.Workers) > 0,
 			withCron:   len(m.Cron) > 0,
 			withAddon:  len(m.Addons) > 0,
+			withO11y:   m.HasTelemetry(),
 		})
 	}
 	if len(rebuilt) > 0 {
@@ -205,6 +209,7 @@ func reconcileAppTracker(ctx context.Context, env *soakEnv, app string, st *appT
 		st.withWorker = cur.withWorker
 		st.withCron = cur.withCron
 		st.withAddon = cur.withAddon
+		st.withO11y = cur.withO11y
 		if (meta.Status == state.StatusRunning || meta.Status == state.StatusMaintenance) && meta.ActivePort() >= state.MinAppPort {
 			if body, err := fetchDirectBody(ctx, meta.ActivePort()); err == nil {
 				if ver, hash, ok := strings.Cut(body, ":"); ok && ver != "" && hash != "" {
@@ -220,6 +225,7 @@ func reconcileAppTracker(ctx context.Context, env *soakEnv, app string, st *appT
 		st.withWorker = false
 		st.withCron = false
 		st.withAddon = false
+		st.withO11y = false
 	}
 }
 

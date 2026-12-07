@@ -6,13 +6,18 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/benalbrecht/sublet/internal/quadlet"
+	"github.com/benalbrecht/sublet/internal/state"
 )
 
 func TestSoakChaosDuration(t *testing.T) {
@@ -97,7 +102,12 @@ func TestSoakChaosDuration(t *testing.T) {
 			env.subletBin, "_server", "deploy", "--app", "soak-a", "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("b%di", batch)); err != nil {
 			env.recordFailure(batch, "batch_init_deploy", "initial deploy soak-a failed: %v (%s)", err, stderr)
 		} else {
-			states["soak-a"].recordDeployOK(initVer, "blue-green", true, false, false, false)
+			states["soak-a"].recordDeployOK(releaseExpectation{
+				ver:        initVer,
+				gitSHA:     fmt.Sprintf("b%di", batch),
+				strategy:   "blue-green",
+				withVolume: true,
+			})
 			wantBody := states["soak-a"].expectedBody()
 			if err := checkTraefikBody(t.Context(), "soak-a.sublet.test", wantBody); err != nil {
 				env.recordFailure(batch, "batch_init_body", "initial deploy soak-a immediate Traefik check failed: %v", err)
@@ -207,7 +217,12 @@ func TestSoakChaosDuration(t *testing.T) {
 				env.subletBin, "_server", "deploy", "--app", "soak-a", "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("b%diso", batch)); err != nil {
 				env.recordFailure(batch, "iso_prep_deploy", "end-of-batch isolation prep deploy for soak-a failed: %v (%s)", err, stderr)
 			} else {
-				soakA.recordDeployOK(isoVer, "blue-green", true, false, false, false)
+				soakA.recordDeployOK(releaseExpectation{
+					ver:        isoVer,
+					gitSHA:     fmt.Sprintf("b%diso", batch),
+					strategy:   "blue-green",
+					withVolume: true,
+				})
 			}
 		}
 		env.checkVolumeDurability(t.Context(), batch, "soak-a", fmt.Sprintf("init-b%d-init", batch))
@@ -218,6 +233,7 @@ func TestSoakChaosDuration(t *testing.T) {
 			env.checkAdversarialInputs(t.Context(), batch, "soak-a")
 		}
 		env.checkStatsHealth(t.Context(), batch)
+		env.checkStatsIngestionAndSSE(t.Context(), batch)
 
 		// Clean teardown of batch apps via normal `sublet rm --purge-data` -> verify zero leaks.
 		for _, app := range soakApps {
@@ -293,6 +309,9 @@ func TestSoakChaosDuration(t *testing.T) {
 		if !hostHasSwap {
 			gates["fault_oom_kill"] = env.metrics.FaultOOMKill.Load()
 		}
+		if env.hasO11y {
+			gates["o11y_checks"] = env.metrics.O11yChecks.Load()
+		}
 		env.checkCoverageGates(t, gates)
 	}
 	env.printSummary(elapsed, prober)
@@ -358,6 +377,7 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 	withWorker := rng.IntN(3) == 0
 	withCron := rng.IntN(4) == 0
 	withAddon := rng.IntN(5) == 0
+	withO11y := env.hasO11y && rng.IntN(100) < 35
 	addonImg := ""
 	if withAddon {
 		addonImg = env.fixtures.imageV1
@@ -370,6 +390,7 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 		WithVolume:   withVol,
 		WithWorker:   withWorker,
 		WithCron:     withCron,
+		WithO11y:     withO11y,
 		WithAddonImg: addonImg,
 		FailHealth:   fault == "healthcheck",
 		ReleaseHook:  rel,
@@ -394,7 +415,7 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 		args = append(args, "--local")
 	}
 
-	env.logAction("op: deploy %s strat=%s auto_rb=%v fault=%s stage=%s", app, strat, autoRollback, fault, stageName)
+	env.logAction("op: deploy %s strat=%s auto_rb=%v o11y=%v fault=%s stage=%s", app, strat, autoRollback, withO11y, fault, stageName)
 	deploySpan := env.events.Begin(soakEvent{
 		Actor: "client", Op: "deploy", App: app, Batch: batch,
 		Strategy: strat, Version: ver, Detail: "fault=" + fault,
@@ -407,7 +428,15 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 			prober.SetStrictHTTP(app, false)
 			return
 		}
-		st.recordDeployOK(ver, strat, withVol, withWorker, withCron, withAddon)
+		st.recordDeployOK(releaseExpectation{
+			ver:        ver,
+			strategy:   strat,
+			withVolume: withVol,
+			withWorker: withWorker,
+			withCron:   withCron,
+			withAddon:  withAddon,
+			withO11y:   withO11y,
+		})
 		if !st.maintenance {
 			wantBody := st.expectedBody()
 			if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
@@ -632,7 +661,12 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		}
 
 	case 1:
-		// SIGKILL a running soak container -> systemd Restart=on-failure should revive it or deploy recovers.
+		// SIGKILL a running soak container -> systemd Restart=always/on-failure should revive it.
+		// Occasionally kill an active O11y sidecar instead of web and verify revival + netns parity.
+		if o11yApp := pickActiveO11yApp(app, st, states, rng); o11yApp != "" && rng.IntN(3) == 0 {
+			killAndVerifyO11ySidecar(ctx, env, batch, o11yApp)
+			return
+		}
 		if !st.deployed || st.stopped || st.failed {
 			bag.Requeue(choice)
 			return
@@ -816,7 +850,7 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		nemesisPauseEgress(ctx, env, batch)
 
 	case 16:
-		nemesisRestartStats(ctx, env, batch)
+		nemesisRestartStats(ctx, env, batch, states)
 
 	case 17:
 		nemesisKillDeployAndRestartUserManager(ctx, env, prober, rng, batch, seq, app, states)
@@ -824,4 +858,70 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 	case 18:
 		nemesisPauseDeployContention(ctx, env, prober, rng, batch, seq, app, states, 2)
 	}
+}
+
+func pickActiveO11yApp(app string, st *appTracker, states map[string]*appTracker, rng *rand.Rand) string {
+	if st != nil && st.deployed && !st.stopped && !st.failed && st.withO11y {
+		return app
+	}
+	var cands []string
+	for _, name := range slices.Sorted(maps.Keys(states)) {
+		if cand := states[name]; cand != nil && cand.deployed && !cand.stopped && !cand.failed && cand.withO11y {
+			cands = append(cands, name)
+		}
+	}
+	if len(cands) == 0 {
+		return ""
+	}
+	return cands[rng.IntN(len(cands))]
+}
+
+func killAndVerifyO11ySidecar(ctx context.Context, env *soakEnv, batch int, target string) {
+	meta, pres, err := env.readMeta(ctx, target)
+	if err != nil || pres != PresencePresent || meta.ActiveSlot == "" || meta.ActiveReleaseID == "" {
+		return
+	}
+	m, mErr := env.readReleaseManifest(ctx, target, meta.ActiveReleaseID)
+	if mErr != nil || !m.HasTelemetry() {
+		return
+	}
+	env.metrics.NemesisKillCtr.Add(1)
+	env.logAction("nemesis: podman kill o11y sidecar for %s", target)
+
+	oldCIDOut, _, _ := env.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman ps -q --filter "name=app_%s_o11y" | head -n 1`, target))
+	oldCID := strings.TrimSpace(oldCIDOut)
+
+	_, _, _ = env.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+		`export XDG_RUNTIME_DIR=/run/user/$(id -u)
+		for c in $(podman ps -q --filter "name=app_%s_o11y"); do podman kill "$c" 2>/dev/null || true; done`, target))
+
+	o11ySvc := quadlet.O11yServiceName(target)
+	deadline := time.Now().Add(10 * time.Second)
+	revived := false
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		stOut, _, sErr := env.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user is-active %q || true`, o11ySvc))
+		cidOut, _, _ := env.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
+			`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman ps -q --filter "name=app_%s_o11y" | head -n 1`, target))
+		newCID := strings.TrimSpace(cidOut)
+		if sErr == nil && strings.TrimSpace(stOut) == "active" && newCID != "" && (oldCID == "" || newCID != oldCID) {
+			revived = true
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if !revived {
+		diag := env.describeInactiveUnit(ctx, o11ySvc)
+		env.recordFailure(batch, "nemesis_o11y_revive", "o11y sidecar %s for %s did not revive after podman kill%s", o11ySvc, target, diag)
+		return
+	}
+	if m.Telemetry.OTLP && env.hasO11y && meta.ActivePort() >= state.MinAppPort {
+		if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/otlp-emit", "OTLP_OK", 10*time.Second); err != nil {
+			env.recordFailure(batch, "nemesis_o11y_emit", "o11y /otlp-emit for %s failed after sidecar podman kill: %v", target, err)
+		} else {
+			env.metrics.O11yChecks.Add(1)
+		}
+	}
+	env.checkAppNetNSParity(ctx, batch, target, meta.ActiveSlot, m, env.appHasHostEgress(ctx, target))
 }
