@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benalbrecht/sublet/internal/state"
 	"hegel.dev/go/hegel"
 )
 
@@ -461,33 +462,51 @@ func (m *liveHegelSM) RuleNemesis(tc hegel.TestCase) {
 		}
 		m.env.metrics.HegelNemeses.Add(1)
 		m.env.metrics.NemesisDriftCheck.Add(1)
-		if m.prober != nil {
+
+		roles := []string{"web"}
+		if st.withWorker {
+			roles = append(roles, "worker:bg")
+		}
+		if st.withAddon {
+			roles = append(roles, "addon:cache")
+		}
+		targetRole := hegel.Draw(tc, hegel.SampledFrom(roles))
+		svc, wantToken := externalStopTargetInfo(app, meta.ActiveSlot, targetRole)
+		if targetRole == "web" && m.prober != nil {
 			m.prober.SetStrictHTTP(app, false)
 		}
-		svc := fmt.Sprintf("app_%s_web-%s.service", app, meta.ActiveSlot)
-		m.env.logAction("hegel[r%d]: nemesis external systemctl stop %s -> verify drift -> start", m.round, svc)
+		m.env.logAction("hegel[r%d]: nemesis external systemctl stop %s (role=%s) -> verify drift -> start", m.round, svc, targetRole)
 		_, _, _ = m.env.runAs(m.ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
 			`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user stop %q`, svc))
 
 		statusOut, _, sErr := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "status")
-		driftDetected := false
-		if sErr == nil {
-			for line := range strings.SplitSeq(statusOut, "\n") {
-				fields := strings.Fields(line)
-				if len(fields) >= 4 && fields[0] == app && strings.Contains(line, " !") {
-					driftDetected = true
-					break
-				}
-			}
+		if sErr != nil || !statusRowHasToken(statusOut, app, wantToken) {
+			m.failRule(tc, "hegel_nemesis_ext_stop", "hegel nemesis ext-stop: sublet status did not flag %q drift for %s:\n%s", wantToken, svc, statusOut)
 		}
-		if !driftDetected {
-			m.failRule(tc, "hegel_nemesis_ext_stop", "hegel nemesis ext-stop: sublet status did not flag `!` drift for %s:\n%s", svc, statusOut)
+		if targetRole == "addon:cache" && meta.ActivePort() >= state.MinAppPort {
+			if err := checkAddonEndpointDown(m.ctx, meta.ActivePort()); err != nil {
+				m.failRule(tc, "hegel_nemesis_ext_stop", "hegel nemesis ext-stop: GET /addon on %s unexpectedly succeeded while %s was stopped: %v", app, svc, err)
+			}
 		}
 		if _, stderr, startErr := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "start", app); startErr != nil {
 			m.failRule(tc, "hegel_nemesis_ext_stop", "hegel nemesis ext-stop: sublet start %s recovery failed: %v (%s)", app, startErr, stderr)
 			return
 		}
-		if !st.maintenance {
+		beforeDrift := m.env.failureCount()
+		m.env.checkStatusNoDrift(m.ctx, m.round, []string{app})
+		if m.env.failureCount() > beforeDrift {
+			if last, ok := m.env.lastFailure(); ok {
+				tc.Errorf("hegel nemesis ext-stop: status drift persisted after start [%s]: %s", last.Category, last.Message)
+			}
+			return
+		}
+		if targetRole == "addon:cache" && meta.ActivePort() >= state.MinAppPort {
+			if err := pollLocalEndpoint(m.ctx, meta.ActivePort(), "/addon", "ADDON_OK", 5*time.Second); err != nil {
+				m.failRule(tc, "hegel_nemesis_ext_stop", "hegel nemesis ext-stop: GET /addon on %s did not recover after start: %v", app, err)
+				return
+			}
+		}
+		if targetRole == "web" && !st.maintenance {
 			wantBody := st.expectedBody()
 			if err := checkTraefikBody(m.ctx, app+".sublet.test", wantBody); err != nil {
 				m.failRule(tc, "hegel_nemesis_ext_stop", "hegel nemesis ext-stop: post-start Traefik check for %s failed: %v", app, err)
@@ -703,6 +722,17 @@ func TestSoakHegelLifecycle(t *testing.T) {
 					prober.SetStrictHTTP(app, false)
 				}
 
+				// Verify exact `sublet releases --json` parity before the isolation prep deploy.
+				beforeRel := env.failureCount()
+				for _, app := range apps {
+					env.checkReleasesParity(t.Context(), round, app, sm.states[app], true)
+				}
+				if env.failureCount() > beforeRel {
+					if last, ok := env.lastFailure(); ok {
+						ht.Errorf("end-of-case releases parity check failed [%s]: %s", last.Category, last.Message)
+					}
+				}
+
 				// End-of-case Tier 3 isolation, privilege-separation, and stats checks under Hegel churn.
 				targetApp := apps[0]
 				targetSt := sm.states[targetApp]
@@ -797,6 +827,7 @@ func TestSoakHegelLifecycle(t *testing.T) {
 			"addon_checks":     env.metrics.AddonChecks.Load(),
 			"worker_checks":    env.metrics.WorkerChecks.Load(),
 			"cron_checks":      env.metrics.CronChecks.Load(),
+			"releases_checks":  env.metrics.ReleasesChecks.Load(),
 			"hegel_nemeses":    env.metrics.HegelNemeses.Load(),
 			"isolation_checks": env.metrics.IsolationChecks.Load(),
 			"zero_leak_sweeps": env.metrics.ZeroLeakSweeps.Load(),
@@ -815,10 +846,11 @@ func TestSoakHegelLifecycle(t *testing.T) {
 		extraFailures = failedRounds
 	}
 	env.appendHistory("hegel", elapsed, int64(rounds), int64(totalPassed+failedRounds), prober, extraFailures)
-	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d redeploys=%d rollbacks=%d secret_imports=%d hegel_nemeses=%d addon=%d o11y=%d worker=%d cron=%d http_req=%d http_5xx=%d body_assert=%d body_err=%d ws_frames=%d ws_drops=%d isolation=%d",
+	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d redeploys=%d rollbacks=%d secret_imports=%d hegel_nemeses=%d addon=%d o11y=%d worker=%d cron=%d releases=%d http_req=%d http_5xx=%d body_assert=%d body_err=%d ws_frames=%d ws_drops=%d isolation=%d",
 		seed, elapsed.Round(time.Millisecond), rounds, totalPassed, cases, hegelDur, failedRounds,
 		env.metrics.Redeploys.Load(), env.metrics.Rollbacks.Load(), env.metrics.SecretImports.Load(), env.metrics.HegelNemeses.Load(),
 		env.metrics.AddonChecks.Load(), env.metrics.O11yChecks.Load(), env.metrics.WorkerChecks.Load(), env.metrics.CronChecks.Load(),
+		env.metrics.ReleasesChecks.Load(),
 		prober.httpTotal.Load(), prober.httpUnexpected5xx.Load(), env.metrics.BodyAssertions.Load(), prober.httpBodyMismatches.Load(),
 		prober.wsFrames.Load(), prober.wsUnexpectedDrops.Load(),
 		env.metrics.IsolationChecks.Load())

@@ -202,6 +202,7 @@ func TestSoakChaosDuration(t *testing.T) {
 		for _, app := range soakApps {
 			prober.SetStrictHTTP(app, false)
 			env.checkAppConsistency(t.Context(), batch, app)
+			env.checkReleasesParity(t.Context(), batch, app, states[app], false)
 		}
 		env.checkStatusNoDrift(t.Context(), batch, soakApps)
 		env.checkCrossAppInvariants(t.Context(), batch, env.allManagedApps())
@@ -287,6 +288,7 @@ func TestSoakChaosDuration(t *testing.T) {
 			"addon_checks":                  env.metrics.AddonChecks.Load(),
 			"worker_checks":                 env.metrics.WorkerChecks.Load(),
 			"cron_checks":                   env.metrics.CronChecks.Load(),
+			"releases_checks":               env.metrics.ReleasesChecks.Load(),
 			"vol_writes_acked":              env.metrics.VolWritesAcked.Load(),
 			"slow_inflight_ok":              env.metrics.SlowInFlightOK.Load(),
 			"swap_ws_reconnects":            env.metrics.SwapWSReconnects.Load(),
@@ -863,8 +865,9 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		}
 
 	case 6:
-		// Negative drift detection check: stop active web unit directly via systemctl (bypassing sublet),
-		// verify `sublet status` flags `!` live drift, then recover with `sublet start` and verify drift clears.
+		// Negative drift detection check: stop active web, worker:bg, or addon:cache unit directly
+		// via systemctl (bypassing sublet), verify `sublet status` flags exact drift, then recover
+		// with `sublet start` and verify drift clears.
 		if !st.deployed || st.stopped || st.failed {
 			bag.Requeue(choice)
 			return
@@ -874,32 +877,34 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 			return
 		}
 		env.metrics.NemesisDriftCheck.Add(1)
-		prober.SetStrictHTTP(app, false)
-		svc := fmt.Sprintf("app_%s_web-%s.service", app, meta.ActiveSlot)
-		env.logAction("nemesis: external systemctl stop %s -> verify drift alert", svc)
+		targetRole, svc, wantToken := pickExternalStopTarget(ctx, env, app, meta, rng)
+		if targetRole == "web" {
+			prober.SetStrictHTTP(app, false)
+		}
+		env.logAction("nemesis: external systemctl stop %s (role=%s) -> verify drift alert", svc, targetRole)
 		_, _, _ = env.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
 			`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user stop %q`, svc))
 
 		statusOut, _, sErr := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "status")
-		driftDetected := false
-		if sErr == nil {
-			for line := range strings.SplitSeq(statusOut, "\n") {
-				fields := strings.Fields(line)
-				if len(fields) >= 4 && fields[0] == app && strings.Contains(line, " !") {
-					driftDetected = true
-					break
-				}
+		if sErr != nil || !statusRowHasToken(statusOut, app, wantToken) {
+			env.recordFailure(batch, "nemesis_drift_undetected", "sublet status did not flag %q drift after external stop of %s:\n%s", wantToken, svc, statusOut)
+		}
+		if targetRole == "addon:cache" && meta.ActivePort() >= state.MinAppPort {
+			if err := checkAddonEndpointDown(ctx, meta.ActivePort()); err != nil {
+				env.recordFailure(batch, "nemesis_addon_drift_probe", "GET /addon on %s unexpectedly succeeded while %s was stopped: %v", app, svc, err)
 			}
 		}
-		if !driftDetected {
-			env.recordFailure(batch, "nemesis_drift_undetected", "sublet status did not flag `!` drift after external stop of %s:\n%s", svc, statusOut)
-		}
 		if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "start", app); err != nil {
-			env.recordFailure(batch, "nemesis_drift_recover", "sublet start %s failed recovering from external stop: %v (%s)", app, err, stderr)
+			env.recordFailure(batch, "nemesis_drift_recover", "sublet start %s failed recovering from external stop of %s: %v (%s)", app, svc, err, stderr)
 			return
 		}
 		env.checkStatusNoDrift(ctx, batch, []string{app})
-		if !st.maintenance {
+		if targetRole == "addon:cache" && meta.ActivePort() >= state.MinAppPort {
+			if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/addon", "ADDON_OK", 5*time.Second); err != nil {
+				env.recordFailure(batch, "nemesis_addon_drift_recover", "GET /addon on %s did not recover after sublet start: %v", app, err)
+			}
+		}
+		if targetRole == "web" && !st.maintenance {
 			wantBody := st.expectedBody()
 			if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
 				env.recordFailure(batch, "nemesis_drift_body", "post-drift start immediate Traefik check for %s failed: %v", app, err)
@@ -1053,4 +1058,61 @@ func killAndRecoverRedeploy(ctx context.Context, env *soakEnv, prober *liveProbe
 			prober.SetStrictHTTPBodies(target, wantBody)
 		}
 	}
+}
+
+func statusRowHasToken(statusOut, app, wantToken string) bool {
+	for line := range strings.SplitSeq(statusOut, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 4 && fields[0] == app && strings.Contains(line, wantToken) {
+			return true
+		}
+	}
+	return false
+}
+
+func externalStopTargetInfo(app string, activeSlot state.Slot, role string) (svc, wantToken string) {
+	switch role {
+	case "worker:bg":
+		return quadlet.WorkerServiceName(app, "bg"), "worker:bg=inactive !"
+	case "addon:cache":
+		return quadlet.AddonServiceName(app, "cache"), "addon:cache=inactive !"
+	default:
+		return quadlet.WebServiceName(app, activeSlot), " !"
+	}
+}
+
+func pickExternalStopTarget(ctx context.Context, env *soakEnv, app string, meta state.Meta, rng *rand.Rand) (role, svc, wantToken string) {
+	roles := []string{"web"}
+	if meta.ActiveReleaseID != "" {
+		if m, err := env.readReleaseManifest(ctx, app, meta.ActiveReleaseID); err == nil {
+			if _, ok := m.Workers["bg"]; ok {
+				roles = append(roles, "worker:bg")
+			}
+			if _, ok := m.Addons["cache"]; ok {
+				roles = append(roles, "addon:cache")
+			}
+		}
+	}
+	role = roles[rng.IntN(len(roles))]
+	svc, wantToken = externalStopTargetInfo(app, meta.ActiveSlot, role)
+	return role, svc, wantToken
+}
+
+func checkAddonEndpointDown(ctx context.Context, port int) error {
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/addon", port), nil)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil // expected failure while addon:cache is stopped
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		return fmt.Errorf("HTTP 200 while addon:cache stopped")
+	}
+	return nil
 }

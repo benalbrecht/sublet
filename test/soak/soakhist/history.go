@@ -26,6 +26,7 @@ type Record struct {
 	O11yChecks                  int64   `json:"o11y_checks,omitzero"`
 	WorkerChecks                int64   `json:"worker_checks,omitzero"`
 	CronChecks                  int64   `json:"cron_checks,omitzero"`
+	ReleasesChecks              int64   `json:"releases_checks,omitzero"`
 	NetNSParityChecks           int64   `json:"netns_parity_checks,omitzero"`
 	NetNSParityInconclusive     int64   `json:"netns_parity_inconclusive,omitzero"`
 	VolWritesAcked              int64   `json:"vol_writes_acked,omitzero"`

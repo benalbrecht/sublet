@@ -1224,3 +1224,229 @@ allow_apps = [%q]
 		t.Fatalf("expected undeployed rejection for rollback after plain rm, got:\n%s", rollbackRmOut)
 	}
 }
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func waitLogOutput(t *testing.T, buf *syncLogBuffer, want string, timeout time.Duration) string {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		out := buf.String()
+		if strings.Contains(out, want) {
+			return out
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting %s for %q in logs output:\n%s", timeout, want, buf.String())
+	return ""
+}
+
+func TestLogsFollowBlueGreenAndWorker(t *testing.T) {
+	subletBin := buildSubletBinary(t)
+	const app = "t2logs"
+	const host = "t2logs.sublet.test"
+	const secretSentinel = "T2_LOGS_SECRET_DO_NOT_LEAK_9417"
+
+	cleanupApp(subletBin, app, "v1", "v2")
+	t.Cleanup(func() {
+		runAsBestEffort("sublet-runtime", "pkill", "-f", "logs -f.*"+app)
+		cleanupApp(subletBin, app, "v1", "v2")
+	})
+
+	srcDir := buildScratchGoFixture(t, `package main
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"slices"
+	"syscall"
+	"time"
+)
+func main() {
+	ver := os.Getenv("APP_VER")
+	if slices.Contains(os.Args[1:], "--worker") {
+		for i := 0; ; i++ {
+			fmt.Printf("worker-tick ver=%s seq=%d\n", ver, i)
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+	fmt.Printf("web-boot ver=%s\n", ver)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "ok")
+	})
+	mux.HandleFunc("/log-emit", func(w http.ResponseWriter, r *http.Request) {
+		tag := r.URL.Query().Get("tag")
+		fmt.Printf("web-emit ver=%s tag=%s\n", ver, tag)
+		fmt.Fprintf(w, "ok:%s:%s", ver, tag)
+	})
+	srv := &http.Server{Addr: ":8080", Handler: mux}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sigCh
+		fmt.Printf("web-stop ver=%s\n", ver)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		os.Exit(1)
+	}
+}
+`, "FROM scratch\nCOPY app /app\nEXPOSE 8080\nENTRYPOINT [\"/app\"]\n")
+
+	img1, stage1 := buildAndStage(t, subletBin, app, "v1", srcDir)
+	img2, stage2 := buildAndStage(t, subletBin, app, "v2", srcDir)
+
+	manifestFor := func(ver string) string {
+		return fmt.Sprintf(`app = "%s"
+domains = ["%s"]
+
+[web]
+port = 8080
+healthcheck = "/health"
+
+[workers.bg]
+command = ["--worker"]
+
+[env]
+APP_VER = "%s"
+
+[deploy]
+strategy = "blue-green"
+`, app, host, ver)
+	}
+
+	// Set a secret before deploying so we can assert zero secret leakage in live log streams.
+	runAs(t, "sublet-runtime", secretSentinel+"\n", subletBin, "secret", "set", "--stdin", app, "API_KEY")
+
+	// Deploy v1 (blue-green) with web + worker:bg.
+	runAs(t, "sublet-runtime", manifestFor("v1"),
+		subletBin, "_server", "deploy", "--app", app, "--stage", stage1, "--image", img1, "--git-sha", "v1")
+
+	client := traefikClient(host)
+	emitTag := func(tag string) string {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+host+"/log-emit?tag="+tag, nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET /log-emit?tag=%s: %v", tag, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /log-emit?tag=%s: status=%d body=%q", tag, resp.StatusCode, string(b))
+		}
+		return string(b)
+	}
+
+	// 1. Start `sublet logs -f <app>`, emit tag=pre, run blue-green deploy to v2, emit tag=post.
+	webCtx, webCancel := context.WithCancel(t.Context())
+	defer webCancel()
+	var webOut syncLogBuffer
+	webCmd := exec.CommandContext(webCtx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--", subletBin, "logs", "-f", app)
+	webCmd.Dir = "/tmp"
+	webCmd.Stdout = &webOut
+	webCmd.Stderr = &webOut
+	if err := webCmd.Start(); err != nil {
+		t.Fatalf("start sublet logs -f %s: %v", app, err)
+	}
+	webDone := make(chan error, 1)
+	go func() { webDone <- webCmd.Wait() }()
+
+	waitLogOutput(t, &webOut, "web-boot ver=v1", 10*time.Second)
+	if got := emitTag("pre"); got != "ok:v1:pre" {
+		t.Fatalf("pre emit got %q, want ok:v1:pre", got)
+	}
+	waitLogOutput(t, &webOut, "web-emit ver=v1 tag=pre", 10*time.Second)
+
+	runAs(t, "sublet-runtime", manifestFor("v2"),
+		subletBin, "_server", "deploy", "--app", app, "--stage", stage2, "--image", img2, "--git-sha", "v2")
+
+	waitLogOutput(t, &webOut, "web-boot ver=v2", 10*time.Second)
+	if got := emitTag("post"); got != "ok:v2:post" {
+		t.Fatalf("post emit got %q, want ok:v2:post", got)
+	}
+	fullWebLogs := waitLogOutput(t, &webOut, "web-emit ver=v2 tag=post", 10*time.Second)
+
+	webCancel()
+	runAsBestEffort("sublet-runtime", "pkill", "-f", "logs -f "+app)
+	<-webDone
+
+	if !strings.Contains(fullWebLogs, "[blue] ") || !strings.Contains(fullWebLogs, "[green] ") {
+		t.Fatalf("expected overlapped [blue] and [green] slot prefixes during blue-green cutover, got:\n%s", fullWebLogs)
+	}
+	prefixedV2Boot := false
+	for line := range strings.SplitSeq(fullWebLogs, "\n") {
+		if (strings.HasPrefix(line, "[green] ") || strings.HasPrefix(line, "[blue] ")) && strings.Contains(line, "web-boot ver=v2") {
+			prefixedV2Boot = true
+			break
+		}
+	}
+	if !prefixedV2Boot {
+		t.Fatalf("expected slot-prefixed web-boot ver=v2 line during overlap, got:\n%s", fullWebLogs)
+	}
+	if strings.Contains(fullWebLogs, secretSentinel) {
+		t.Fatalf("secret sentinel leaked in web logs -f output")
+	}
+
+	// 2. Start `sublet logs -f --service worker:bg <app>` and assert live worker lines stream without exiting early.
+	workerCtx, workerCancel := context.WithCancel(t.Context())
+	defer workerCancel()
+	var workerOut syncLogBuffer
+	workerCmd := exec.CommandContext(workerCtx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--",
+		subletBin, "logs", "-f", "--service", "worker:bg", app)
+	workerCmd.Dir = "/tmp"
+	workerCmd.Stdout = &workerOut
+	workerCmd.Stderr = &workerOut
+	if err := workerCmd.Start(); err != nil {
+		t.Fatalf("start sublet logs -f --service worker:bg %s: %v", app, err)
+	}
+	workerDone := make(chan error, 1)
+	go func() { workerDone <- workerCmd.Wait() }()
+
+	waitLogOutput(t, &workerOut, "worker-tick ver=v2", 10*time.Second)
+	beforeLen := len(workerOut.String())
+	deadline := time.Now().Add(5 * time.Second)
+	grew := false
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-workerDone:
+			t.Fatalf("sublet logs -f --service worker:bg exited early: %v\noutput:\n%s", err, workerOut.String())
+		default:
+		}
+		if len(workerOut.String()) > beforeLen && strings.Count(workerOut.String(), "worker-tick ver=v2") >= 2 {
+			grew = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !grew {
+		t.Fatalf("worker logs -f did not stream additional worker-tick ver=v2 lines:\n%s", workerOut.String())
+	}
+	if strings.Contains(workerOut.String(), secretSentinel) {
+		t.Fatalf("secret sentinel leaked in worker logs -f output")
+	}
+
+	workerCancel()
+	runAsBestEffort("sublet-runtime", "pkill", "-f", "logs -f --service worker:bg "+app)
+	<-workerDone
+}

@@ -17,6 +17,7 @@ type releaseExpectation struct {
 	ver        string
 	gitSHA     string
 	secretHash string
+	hasAPIKey  bool
 	strategy   string
 	withVolume bool
 	withWorker bool
@@ -43,6 +44,7 @@ type appTracker struct {
 	deploysOK   int
 
 	pendingSecretHash string // updated immediately on secret set/import/unset
+	pendingHasAPIKey  bool   // true when API_KEY is currently staged/active in meta.ActiveSecrets
 	liveSecretHash    string // updated only on successful deploy or rollback
 	releases          []releaseExpectation
 }
@@ -87,10 +89,12 @@ func (a *appTracker) prevRelease() (releaseExpectation, bool) {
 
 func (a *appTracker) setSecret(val string) {
 	a.pendingSecretHash = secretHash(val)
+	a.pendingHasAPIKey = true
 }
 
 func (a *appTracker) unsetSecret() {
 	a.pendingSecretHash = secretHash("")
+	a.pendingHasAPIKey = false
 }
 
 func (a *appTracker) recordDeployOK(rel releaseExpectation) {
@@ -108,6 +112,7 @@ func (a *appTracker) recordDeployOK(rel releaseExpectation) {
 		rel.gitSHA = rel.ver
 	}
 	rel.secretHash = a.liveSecretHash
+	rel.hasAPIKey = a.pendingHasAPIKey
 	a.releases = append(a.releases, rel)
 }
 
@@ -124,6 +129,7 @@ func (a *appTracker) recordRedeployOK() {
 		a.withAddon = cur.withAddon
 		a.withO11y = cur.withO11y
 		cur.secretHash = a.liveSecretHash
+		cur.hasAPIKey = a.pendingHasAPIKey
 		a.releases = append(a.releases, cur)
 	}
 }
@@ -143,6 +149,7 @@ func (a *appTracker) recordRollbackOK() {
 			ver:        prev.ver,
 			gitSHA:     prev.gitSHA,
 			secretHash: a.liveSecretHash,
+			hasAPIKey:  a.pendingHasAPIKey,
 			strategy:   prev.strategy,
 			withVolume: prev.withVolume,
 			withWorker: prev.withWorker,
@@ -190,6 +197,7 @@ func reconcileAppTracker(ctx context.Context, env *soakEnv, app string, st *appT
 			}
 		}
 		st.pendingSecretHash = prevPending
+		st.pendingHasAPIKey = true
 	}
 	if meta.Status == state.StatusUndeployed || meta.ActiveSlot == "" {
 		st.resetUndeployed()

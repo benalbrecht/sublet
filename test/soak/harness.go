@@ -66,6 +66,7 @@ type soakMetrics struct {
 	O11yChecks                  atomic.Int64
 	WorkerChecks                atomic.Int64
 	CronChecks                  atomic.Int64
+	ReleasesChecks              atomic.Int64
 	NetNSParityChecks           atomic.Int64
 	NetNSParityInconclusive     atomic.Int64
 	VolWritesAcked              atomic.Int64
@@ -530,6 +531,7 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 		O11yChecks:                  e.metrics.O11yChecks.Load(),
 		WorkerChecks:                e.metrics.WorkerChecks.Load(),
 		CronChecks:                  e.metrics.CronChecks.Load(),
+		ReleasesChecks:              e.metrics.ReleasesChecks.Load(),
 		NetNSParityChecks:           e.metrics.NetNSParityChecks.Load(),
 		NetNSParityInconclusive:     e.metrics.NetNSParityInconclusive.Load(),
 		VolWritesAcked:              e.metrics.VolWritesAcked.Load(),
@@ -885,10 +887,11 @@ func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
 		e.metrics.NemesisRestartStats.Load(), e.metrics.NemesisDriftCheck.Load(),
 		e.metrics.NemesisNFTables.Load(), e.metrics.NemesisEgress.Load(),
 		e.metrics.NemesisUserMgr.Load())
-	fmt.Fprintf(&b, "Checks:            isolation=%d security=%d adversarial=%d zero_leak=%d stats=%d addon=%d o11y=%d worker=%d cron=%d netns=%d(inconclusive=%d) vol_writes=%d (peak_stats_rss=%d KB)\n",
+	fmt.Fprintf(&b, "Checks:            isolation=%d security=%d adversarial=%d zero_leak=%d stats=%d addon=%d o11y=%d worker=%d cron=%d releases=%d netns=%d(inconclusive=%d) vol_writes=%d (peak_stats_rss=%d KB)\n",
 		e.metrics.IsolationChecks.Load(), e.metrics.SecurityChecks.Load(), e.metrics.AdversarialChecks.Load(),
 		e.metrics.ZeroLeakSweeps.Load(), e.metrics.StatsChecks.Load(), e.metrics.AddonChecks.Load(),
 		e.metrics.O11yChecks.Load(), e.metrics.WorkerChecks.Load(), e.metrics.CronChecks.Load(),
+		e.metrics.ReleasesChecks.Load(),
 		e.metrics.NetNSParityChecks.Load(), e.metrics.NetNSParityInconclusive.Load(),
 		e.metrics.VolWritesAcked.Load(), e.metrics.PeakStatsRSSKB.Load())
 	if prober != nil {

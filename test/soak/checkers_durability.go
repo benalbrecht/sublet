@@ -293,3 +293,47 @@ func (e *soakEnv) checkStatsIngestionAndSSE(ctx context.Context, batch int) {
 		e.recordFailure(batch, "stats_sse", "sublet-stats SSE/filter roundtrip failed: %v", err)
 	}
 }
+
+// checkReleasesParity runs `sublet releases --json <app>` and verifies newest-first ordering,
+// retention bounds, active release parity with meta.toml, image/timestamp validity, and
+// secret-key-only hygiene. When exact is true (Hegel), it also verifies exact parity against
+// st.releases' newest DefaultReleaseRetention entries.
+func (e *soakEnv) checkReleasesParity(ctx context.Context, batch int, app string, st *appTracker, exact bool) {
+	meta, pres, metaErr := e.readMeta(ctx, app)
+	switch pres {
+	case PresenceAbsent:
+		return
+	case PresenceCorrupt:
+		e.recordFailure(batch, "releases_meta_corrupt", "releases parity for %s: corrupt meta.toml: %v", app, metaErr)
+		return
+	case PresenceUnknown:
+		e.recordFailure(batch, "releases_meta_err", "releases parity for %s: read meta.toml failed: %v", app, metaErr)
+		return
+	case PresencePresent:
+	}
+	if meta.ActiveReleaseID == "" {
+		return
+	}
+
+	out, stderr, err := e.runAs(ctx, "sublet-runtime", "", e.subletBin, "releases", "--json", app)
+	if err != nil {
+		e.recordFailure(batch, "releases_cmd_err", "sublet releases --json %s failed: %v (%s)", app, err, stderr)
+		return
+	}
+
+	var expected []expectedReleaseSummary
+	if exact && st != nil {
+		expected = make([]expectedReleaseSummary, 0, len(st.releases))
+		for _, r := range st.releases {
+			expected = append(expected, expectedReleaseSummary{
+				GitSHA:    r.gitSHA,
+				HasAPIKey: r.hasAPIKey,
+			})
+		}
+	}
+	if _, err := validateReleasesJSON([]byte(out), app, meta.ActiveReleaseID, state.DefaultReleaseRetention, expected, exact); err != nil {
+		e.recordFailure(batch, "releases_parity", "%v\nraw=%s", err, strings.TrimSpace(out))
+		return
+	}
+	e.metrics.ReleasesChecks.Add(1)
+}
