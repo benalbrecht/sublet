@@ -75,13 +75,26 @@ sudo sublet doctor                        # Validate permissions, active daemon,
 - [`TESTING.md`](./TESTING.md) — Three-tier + packaging + overnight soak test strategy
 - [`docs/COMPARISON.md`](./docs/COMPARISON.md) — Candid comparison against Dokku, Kamal, Coolify, Incus, and Nomad
 
-## Workstation CLI Install (macOS & Linux)
+## Install
+
+### Workstation CLI (macOS & Linux)
 
 ```sh
+# macOS / Linux (Homebrew)
 brew install benalbrecht/tap/sublet
+
+# Debian / Ubuntu workstation (CLI only, zero server units/users)
+curl -fsSL https://sublet.dev/install.sh | sudo sh -s -- --client
 ```
 
-Prebuilt static tarballs for `darwin/{arm64,amd64}` and `linux/{arm64,amd64}` — plus standalone `sublet_*_{amd64,arm64}.deb` CLI packages (zero server units/users) — are also attached to every GitHub Release. Configure default remote hosts in `~/.config/sublet/config.toml` (or pass `-H/--host` / `SUBLET_HOST`) to drive all commands (`deploy`, `status`, `logs`, `exec`, `secret`, `rollback`, `diagnose`, `mcp`, etc.) directly from your workstation. For Linux host setup (`sublet-host` `.deb` packages), see [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md).
+### Linux Host (Debian 13 / Ubuntu 26.04)
+
+```sh
+curl -fsSL https://sublet.dev/install.sh | sudo sh
+sudo sublet doctor --probe
+```
+
+Prebuilt static tarballs for `darwin/{arm64,amd64}` and `linux/{arm64,amd64}` — plus standalone `sublet_*_{amd64,arm64}.deb` CLI packages — are also attached to every GitHub Release. Configure default remote hosts in `~/.config/sublet/config.toml` (or pass `-H/--host` / `SUBLET_HOST`) to drive all commands (`deploy`, `status`, `logs`, `exec`, `secret`, `rollback`, `diagnose`, `mcp`, etc.) directly from your workstation. For manual `apt` repository setup, SSH bootstrap, and TLS configuration, see [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md).
 
 ## Quick Commands
 

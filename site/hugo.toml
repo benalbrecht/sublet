@@ -1,4 +1,4 @@
-baseURL = "https://sublet.sh/"
+baseURL = "https://sublet.dev/"
 locale = "en-US"
 title = "Sublet"
 disableKinds = ["taxonomy", "term"]

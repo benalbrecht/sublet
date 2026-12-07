@@ -147,10 +147,60 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  apt-verify:
+    name: Verify Signed APT Repo (Dry Run)
+    needs: finalize
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Install apt-utils and sequoia-sq
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends apt-utils sq sqv xz-utils
+
+      - name: Build and verify signed APT repo with ephemeral RFC 9580 key
+        env:
+          VERSION: ${{ needs.finalize.outputs.version }}
+        run: |
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          sq --cert-store=none --key-store=none key generate \
+            --own-key --without-password --cannot-encrypt \
+            --profile rfc9580 --cipher-suite cv25519 \
+            --userid "Sublet Dry-Run <dryrun@sublet.dev>" \
+            --output "$tmp/key.pgp" --rev-cert "$tmp/key.rev"
+          suite="stable"
+          case "$VERSION" in
+            *-*) suite="testing" ;;
+          esac
+          ./packaging/apt/build_repo.sh \
+            --tag "v${VERSION}" \
+            --suite "$suite" \
+            --debs-dir dist \
+            --out-dir "$tmp/apt" \
+            --signing-key "$tmp/key.pgp"
+          sqv --keyring "$tmp/apt/sublet-archive-keyring.pgp" \
+            --cleartext --output "$tmp/inrelease.verified" "$tmp/apt/dists/${suite}/InRelease"
+          sqv --keyring "$tmp/apt/sublet-archive-keyring.pgp" \
+            "$tmp/apt/dists/${suite}/Release.gpg" "$tmp/apt/dists/${suite}/Release"
+          test -s "$tmp/apt/manifest.txt"
+
   publish:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: finalize
+    needs: [finalize, apt-verify]
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -170,6 +220,86 @@ jobs:
             *-*) flags+=(--prerelease) ;;
           esac
           gh release create "${GITHUB_REF_NAME}" dist/* "${flags[@]}"
+
+  apt-publish:
+    name: Publish Signed APT Repo (GitHub Pages)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [finalize, publish]
+    runs-on: ubuntu-26.04
+    environment:
+      name: apt-publish
+      url: https://sublet.dev/apt/
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Install Hugo, apt-utils, and sequoia-sq
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends hugo apt-utils sq sqv xz-utils
+
+      - name: Build website
+        run: make site-build
+
+      - name: Merge and sign APT repository metadata
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$APT_SIGNING_KEY" ]; then
+            echo "error: APT_SIGNING_KEY secret is not configured in the apt-publish environment" >&2
+            exit 1
+          fi
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          chmod 0700 "$tmp"
+          printf '%s\n' "$APT_SIGNING_KEY" > "$tmp/signing.key"
+          chmod 0600 "$tmp/signing.key"
+
+          suite="stable"
+          case "$TAG" in
+            *-*) suite="testing" ;;
+          esac
+          keyring_args=()
+          if [ -f packaging/apt/sublet-archive-keyring.pgp ]; then
+            keyring_args=(--keyring packaging/apt/sublet-archive-keyring.pgp)
+          fi
+          ./packaging/apt/build_repo.sh \
+            --tag "$TAG" \
+            --suite "$suite" \
+            --debs-dir dist \
+            --out-dir site/public/apt \
+            --live-url https://sublet.dev/apt \
+            --signing-key "$tmp/signing.key" \
+            "${keyring_args[@]}"
+
+          sqv --keyring site/public/apt/sublet-archive-keyring.pgp \
+            --cleartext --output "$tmp/inrelease.verified" "site/public/apt/dists/${suite}/InRelease"
+          sqv --keyring site/public/apt/sublet-archive-keyring.pgp \
+            "site/public/apt/dists/${suite}/Release.gpg" "site/public/apt/dists/${suite}/Release"
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+        with:
+          path: site/public
+
+      - name: Deploy to GitHub Pages
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
 
   homebrew-publish:
     name: Publish Homebrew Formula

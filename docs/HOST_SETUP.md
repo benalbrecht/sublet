@@ -20,7 +20,42 @@ Ubuntu 26.04 enables `kernel.apparmor_restrict_unprivileged_userns=1` by default
 
 ## 2. Package Installation
 
-Install the `sublet` CLI, `sublet-traefik` ingress, and `sublet-host` host-provisioning packages (and optional `sublet-stats` telemetry service):
+### Option A: Signed APT Repository (Recommended)
+
+Quick bootstrap on a Linux server (installs the signing keyring, `/etc/apt/sources.list.d/sublet.sources`, and `sublet-host`):
+
+```sh
+curl -fsSL https://sublet.dev/install.sh | sudo sh
+# Optional DuckDB + Parquet telemetry dashboard:
+# sudo apt-get install -y sublet-stats
+```
+
+Or configure the signed `apt` repository manually (deb822):
+
+```sh
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://sublet.dev/apt/sublet-archive-keyring.pgp \
+  | sudo tee /etc/apt/keyrings/sublet-archive-keyring.pgp >/dev/null
+sudo chmod 0644 /etc/apt/keyrings/sublet-archive-keyring.pgp
+
+sudo tee /etc/apt/sources.list.d/sublet.sources >/dev/null <<'EOF'
+Types: deb
+URIs: https://sublet.dev/apt/
+Suites: stable
+Components: main
+Architectures: amd64 arm64
+Signed-By: /etc/apt/keyrings/sublet-archive-keyring.pgp
+EOF
+
+sudo apt-get update
+sudo apt-get install -y sublet-host
+# Optional DuckDB + Parquet telemetry dashboard:
+# sudo apt-get install -y sublet-stats
+```
+
+> **Linux workstations:** pass `--client` to `install.sh` (or run `sudo apt-get install -y sublet` after configuring `sublet.sources`) to install `/usr/bin/sublet` with zero server users, systemd units, or host configuration (matching `brew install benalbrecht/tap/sublet`).
+
+### Option B: Direct `.deb` Files from GitHub Releases
 
 ```sh
 sudo apt-get update
@@ -28,8 +63,6 @@ sudo apt-get install -y ./sublet_*.deb ./sublet-traefik_*.deb ./sublet-host_*.de
 # Optional DuckDB + Parquet telemetry dashboard:
 # sudo apt-get install -y ./sublet-stats_*.deb
 ```
-
-> **Linux workstations:** installing only `./sublet_*.deb` installs `/usr/bin/sublet` with zero server users, systemd units, or host configuration (matching `brew install benalbrecht/tap/sublet`).
 
 What `sublet-host` (+ `sublet-traefik`) configures automatically:
 - **4 isolated host accounts:** `sublet-builder` (native `overlayfs` builds), `sublet-runtime` (`fuse-overlayfs` + 65,536,000 subordinate IDs), `sublet-ingress` (Traefik v3), and `sublet-egress` (UDS egress bridge); optional `sublet-stats` creates its own `sublet-stats` account when installed.

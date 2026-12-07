@@ -110,28 +110,28 @@ $(BIN_DIR)/traefik-linux-$(ARCH) $(BIN_DIR)/traefik-LICENSE.md:
 ## Build the sublet CLI Debian package for $(ARCH) (requires nfpm).
 $(DIST_DIR)/sublet_$(VERSION)_$(ARCH).deb: $(BIN_DIR)/sublet-linux-$(ARCH) $(SUBLET_CLI_PKG_SRCS)
 	mkdir -p $(DIST_DIR)
-	ARCH=$(ARCH) VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm-cli.yaml --packager deb --target $(DIST_DIR)/
+	ARCH=$(ARCH) VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm-cli.yaml --packager deb --target $@
 
 deb: $(DIST_DIR)/sublet_$(VERSION)_$(ARCH).deb
 
 ## Build the sublet-host Debian package (arch: all, requires nfpm).
 $(DIST_DIR)/sublet-host_$(VERSION)_all.deb: $(SUBLET_HOST_PKG_SRCS)
 	mkdir -p $(DIST_DIR)
-	VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm-host.yaml --packager deb --target $(DIST_DIR)/
+	VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm-host.yaml --packager deb --target $@
 
 deb-host: $(DIST_DIR)/sublet-host_$(VERSION)_all.deb
 
 ## Build the sublet-traefik companion Debian package for $(ARCH) (requires nfpm).
 $(DIST_DIR)/sublet-traefik_$(TRAEFIK_VERSION)-$(TRAEFIK_PKG_REV)_$(ARCH).deb: $(BIN_DIR)/traefik-linux-$(ARCH) $(BIN_DIR)/traefik-LICENSE.md $(TRAEFIK_PKG_SRCS)
 	mkdir -p $(DIST_DIR)
-	ARCH=$(ARCH) TRAEFIK_VERSION=$(TRAEFIK_VERSION) TRAEFIK_PKG_REV=$(TRAEFIK_PKG_REV) $(NFPM) package --config packaging/nfpm-traefik.yaml --packager deb --target $(DIST_DIR)/
+	ARCH=$(ARCH) TRAEFIK_VERSION=$(TRAEFIK_VERSION) TRAEFIK_PKG_REV=$(TRAEFIK_PKG_REV) $(NFPM) package --config packaging/nfpm-traefik.yaml --packager deb --target $@
 
 deb-traefik: $(DIST_DIR)/sublet-traefik_$(TRAEFIK_VERSION)-$(TRAEFIK_PKG_REV)_$(ARCH).deb
 
 ## Build the sublet-stats companion Debian package for $(ARCH) (requires linux/$(ARCH) binary + nfpm).
 $(DIST_DIR)/sublet-stats_$(VERSION)_$(ARCH).deb: $(BIN_DIR)/sublet-stats-linux-$(ARCH) $(STATS_PKG_SRCS)
 	mkdir -p $(DIST_DIR)
-	ARCH=$(ARCH) VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm-stats.yaml --packager deb --target $(DIST_DIR)/
+	ARCH=$(ARCH) VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm-stats.yaml --packager deb --target $@
 
 deb-stats: $(DIST_DIR)/sublet-stats_$(VERSION)_$(ARCH).deb
 

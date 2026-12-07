@@ -123,8 +123,10 @@ jobs:
       - name: Run make lint
         run: make lint
 
-      - name: Lint packaging test shell scripts
-        run: shellcheck -S warning test/packaging/*.sh
+      - name: Lint packaging and bootstrap shell scripts
+        run: |
+          shellcheck -S warning test/packaging/*.sh packaging/apt/build_repo.sh
+          shellcheck -s sh site/static/install.sh
 
   vulncheck:
     name: Vulnerability Check

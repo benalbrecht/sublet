@@ -300,6 +300,8 @@ allow_apps = [<span class="tok-s">"billing"</span>]
         <pre class="install-pre"><span class="tok-c"># 1. Install Sublet and Traefik HTTPS routing (optional: sublet-stats)</span>
 sudo apt-get update
 sudo apt-get install -y ./sublet_*.deb ./sublet-traefik_*.deb ./sublet-host_*.deb
+# Or via signed APT repo:
+# curl -fsSL https://sublet.dev/install.sh | sudo sh
 
 <span class="tok-c"># 2. Verify app isolation, firewall rules, and routing on the host</span>
 sudo sublet doctor --probe

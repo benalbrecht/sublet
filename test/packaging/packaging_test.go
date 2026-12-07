@@ -774,3 +774,132 @@ func TestHomebrewRenderFormulaOutputAndErrors(t *testing.T) {
 		t.Error("expected render_formula.sh to reject version with leading 'v'")
 	}
 }
+
+func TestAPTRepoScriptsAndInstallSh(t *testing.T) {
+	root := repoRoot(t)
+	shellcheckPath, _ := exec.LookPath("shellcheck")
+
+	installSh := filepath.Join(root, "site", "static", "install.sh")
+	raw, err := os.ReadFile(installSh)
+	if err != nil {
+		t.Fatalf("read install.sh: %v", err)
+	}
+	text := string(raw)
+	if !strings.HasPrefix(text, "#!/bin/sh\n") || !strings.Contains(text, "\nset -eu\n") {
+		t.Error("site/static/install.sh must start with #!/bin/sh and enable set -eu")
+	}
+	for _, want := range []string{
+		"https://sublet.dev/apt",
+		"/etc/apt/keyrings",
+		"sublet-archive-keyring.pgp",
+		"/etc/apt/sources.list.d/sublet.sources",
+		"Signed-By:",
+		"sublet-host",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("site/static/install.sh missing %q", want)
+		}
+	}
+	if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-n", installSh).CombinedOutput(); err != nil {
+		t.Fatalf("sh -n install.sh failed: %v\n%s", err, out)
+	}
+	if shellcheckPath != "" {
+		if out, err := exec.CommandContext(t.Context(), shellcheckPath, "-s", "sh", installSh).CombinedOutput(); err != nil {
+			t.Fatalf("shellcheck install.sh failed: %v\n%s", err, out)
+		}
+	}
+
+	buildSh := filepath.Join(root, "packaging", "apt", "build_repo.sh")
+	if out, err := exec.CommandContext(t.Context(), "bash", "-n", buildSh).CombinedOutput(); err != nil {
+		t.Fatalf("bash -n build_repo.sh failed: %v\n%s", err, out)
+	}
+	if shellcheckPath != "" {
+		if out, err := exec.CommandContext(t.Context(), shellcheckPath, "-S", "warning", buildSh).CombinedOutput(); err != nil {
+			t.Fatalf("shellcheck build_repo.sh failed: %v\n%s", err, out)
+		}
+	}
+}
+
+func TestAPTMergePackages(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed; skipping merge_packages.py test")
+	}
+	root := repoRoot(t)
+	merger := filepath.Join(root, "packaging", "apt", "merge_packages.py")
+	dir := t.TempDir()
+
+	stanza := func(pkg, ver, arch, filename, sha string) string {
+		return fmt.Sprintf("Package: %s\nVersion: %s\nArchitecture: %s\nFilename: %s\nSHA256: %s\n", pkg, ver, arch, filename, sha)
+	}
+	shaA := strings.Repeat("a", 64)
+	shaB := strings.Repeat("b", 64)
+	shaC := strings.Repeat("c", 64)
+	shaD := strings.Repeat("d", 64)
+
+	// 1. Fresh merge rewrites Filename to pool/<tag>/<basename>.
+	new1 := filepath.Join(dir, "new1.Packages")
+	out1 := filepath.Join(dir, "out1.Packages")
+	body1 := strings.Join([]string{
+		stanza("sublet", "0.1.0", "amd64", "./sublet_0.1.0_amd64.deb", shaA),
+		stanza("sublet-traefik", "3.8.0-1", "amd64", "./sublet-traefik_3.8.0-1_amd64.deb", shaB),
+	}, "\n")
+	if err := os.WriteFile(new1, []byte(body1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(t.Context(), py, merger, "--new", new1, "--tag", "v0.1.0", "--out", out1).CombinedOutput(); err != nil {
+		t.Fatalf("merge v0.1.0 failed: %v\n%s", err, out)
+	}
+	got1, err := os.ReadFile(out1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got1), "Filename: pool/v0.1.0/sublet_0.1.0_amd64.deb") ||
+		!strings.Contains(string(got1), "Filename: pool/v0.1.0/sublet-traefik_3.8.0-1_amd64.deb") {
+		t.Fatalf("unexpected v0.1.0 merged output:\n%s", got1)
+	}
+
+	// 2. Subsequent release v0.1.1: new sublet version added, unchanged sublet-traefik 3.8.0-1
+	//    with a different rebuild SHA256 reuses the original pool/v0.1.0 entry.
+	new2 := filepath.Join(dir, "new2.Packages")
+	out2 := filepath.Join(dir, "out2.Packages")
+	body2 := strings.Join([]string{
+		stanza("sublet", "0.1.1", "amd64", "./sublet_0.1.1_amd64.deb", shaC),
+		stanza("sublet-traefik", "3.8.0-1", "amd64", "./sublet-traefik_3.8.0-1_amd64.deb", shaD),
+	}, "\n")
+	if err := os.WriteFile(new2, []byte(body2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(t.Context(), py, merger, "--existing", out1, "--new", new2, "--tag", "v0.1.1", "--out", out2).CombinedOutput(); err != nil {
+		t.Fatalf("merge v0.1.1 failed: %v\n%s", err, out)
+	}
+	got2, err := os.ReadFile(out2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2 := string(got2)
+	if !strings.Contains(s2, "Filename: pool/v0.1.0/sublet_0.1.0_amd64.deb") ||
+		!strings.Contains(s2, "Filename: pool/v0.1.1/sublet_0.1.1_amd64.deb") ||
+		!strings.Contains(s2, "Filename: pool/v0.1.0/sublet-traefik_3.8.0-1_amd64.deb") ||
+		strings.Contains(s2, "pool/v0.1.1/sublet-traefik_3.8.0-1_amd64.deb") {
+		t.Fatalf("unexpected v0.1.1 merged output:\n%s", s2)
+	}
+
+	// 3. Conflicting SHA256 for non-traefik package with same (Package, Version, Arch) must fail.
+	conflict := filepath.Join(dir, "conflict.Packages")
+	if err := os.WriteFile(conflict, []byte(stanza("sublet", "0.1.0", "amd64", "./sublet_0.1.0_amd64.deb", shaD)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.CommandContext(t.Context(), py, merger, "--existing", out2, "--new", conflict, "--tag", "v0.1.2", "--out", filepath.Join(dir, "bad.Packages")).Run(); err == nil {
+		t.Error("expected merge_packages.py to fail on SHA256 conflict for sublet 0.1.0")
+	}
+
+	// 4. Asset filename containing '~' must fail (GitHub Releases rewrites '~' to '.').
+	tilde := filepath.Join(dir, "tilde.Packages")
+	if err := os.WriteFile(tilde, []byte(stanza("sublet", "0.2.0~rc.1", "amd64", "./sublet_0.2.0~rc.1_amd64.deb", shaD)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.CommandContext(t.Context(), py, merger, "--new", tilde, "--tag", "v0.2.0-rc.1", "--out", filepath.Join(dir, "tilde.out")).Run(); err == nil {
+		t.Error("expected merge_packages.py to reject '~' in asset filename")
+	}
+}
