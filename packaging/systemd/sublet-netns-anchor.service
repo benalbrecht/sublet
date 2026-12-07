@@ -1,0 +1,23 @@
+[Unit]
+Description=Keep rootless Podman network namespace anchored across app container restarts
+ConditionUser=sublet-runtime
+ConditionPathExists=/usr/bin/catatonit
+ConditionPathExists=/usr/lib/sublet/egress-rootfs
+Requires=sublet-dns-heal.service
+After=dbus.socket network-online.target sublet-dns-heal.service
+
+[Service]
+Type=notify
+NotifyAccess=all
+KillMode=mixed
+Delegate=yes
+ExecStart=/usr/bin/podman run --name sublet-netns-anchor --cidfile=%t/%N.cid --replace --rm --cgroups=split --sdnotify=conmon -d --network podman --read-only --security-opt no-new-privileges --cap-drop ALL -v /usr/bin/catatonit:/sublet:ro --entrypoint "[\"/sublet\",\"-P\"]" --rootfs /usr/lib/sublet/egress-rootfs
+ExecStop=/usr/bin/podman stop -t 2 --ignore --cidfile=%t/%N.cid
+ExecStopPost=-/usr/bin/podman rm -f -i --cidfile=%t/%N.cid
+Restart=always
+RestartSec=1s
+SuccessExitStatus=143
+MemoryMax=64M
+
+[Install]
+WantedBy=default.target

@@ -262,8 +262,11 @@ image = "docker.io/library/redis:7-alpine"
 	}
 
 	netUnit := units["app_api_net.network"]
-	if !strings.Contains(netUnit, "NetworkName=app_api_net") || !strings.Contains(netUnit, "Options=isolate=strict") {
-		t.Errorf("network unit missing NetworkName or isolate=strict:\n%s", netUnit)
+	if !strings.Contains(netUnit, "NetworkName=app_api_net") ||
+		!strings.Contains(netUnit, "Options=isolate=strict") ||
+		!strings.Contains(netUnit, "Wants=sublet-netns-anchor.service") ||
+		!strings.Contains(netUnit, "After=sublet-dns-heal.service sublet-reconcile@api.service sublet-netns-anchor.service") {
+		t.Errorf("network unit missing NetworkName, isolate=strict, or netns anchor ordering:\n%s", netUnit)
 	}
 	if !strings.Contains(units["app_api_addon-redis.container"], "MemoryMax=1G") {
 		t.Errorf("addon unit missing resource limits:\n%s", units["app_api_addon-redis.container"])

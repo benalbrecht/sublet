@@ -141,6 +141,8 @@ if [ -d /run/systemd/system ]; then
       install -d -o "$u" -g "$u" -m 0755 "$def_wants"
       ln -sf "/usr/lib/systemd/user/sublet-boot-converge.service" "${def_wants}/sublet-boot-converge.service"
       chown -h "${u}:${u}" "${def_wants}/sublet-boot-converge.service"
+      ln -sf "/usr/lib/systemd/user/sublet-netns-anchor.service" "${def_wants}/sublet-netns-anchor.service"
+      chown -h "${u}:${u}" "${def_wants}/sublet-netns-anchor.service"
     fi
     if systemctl start "user@${uid}.service" >/dev/null 2>&1; then
       systemctl --user -M "${u}@" set-environment \
@@ -151,6 +153,9 @@ if [ -d /run/systemd/system ]; then
         "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus" || true
       systemctl --user -M "${u}@" daemon-reload || true
       systemctl --user -M "${u}@" start "${timer}" || true
+      if [ "$u" = "sublet-runtime" ]; then
+        systemctl --user -M "${u}@" start "sublet-netns-anchor.service" || true
+      fi
     fi
   done
 fi

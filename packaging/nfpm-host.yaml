@@ -58,6 +58,10 @@ contents:
     dst: /usr/lib/systemd/user/sublet-dns-heal.service
     file_info:
       mode: 0644
+  - src: ./packaging/systemd/sublet-netns-anchor.service
+    dst: /usr/lib/systemd/user/sublet-netns-anchor.service
+    file_info:
+      mode: 0644
   - src: ./packaging/systemd/sublet-reconcile@.service
     dst: /usr/lib/systemd/user/sublet-reconcile@.service
     file_info:

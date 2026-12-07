@@ -194,7 +194,7 @@ func requireAllowedSectionsAndKeys(filename, role string, u *parsedUnit, allowed
 
 func validateNetworkUnit(app, filename string, u *parsedUnit) error {
 	allowed := map[string]map[string]struct{}{
-		"Unit":    keySet("Description", "Requires", "After"),
+		"Unit":    keySet("Description", "Requires", "Wants", "After"),
 		"Network": keySet("NetworkName", "Options"),
 	}
 	if err := requireAllowedSectionsAndKeys(filename, "net", u, allowed); err != nil {
@@ -207,7 +207,10 @@ func validateNetworkUnit(app, filename string, u *parsedUnit) error {
 	if err := requireExactSpecifier(filename, "net", u, "Unit", "Requires", deps); err != nil {
 		return err
 	}
-	if err := requireExactSpecifier(filename, "net", u, "Unit", "After", deps); err != nil {
+	if err := requireExactSpecifier(filename, "net", u, "Unit", "Wants", runtimeNetNSAnchor); err != nil {
+		return err
+	}
+	if err := requireExactSpecifier(filename, "net", u, "Unit", "After", deps+" "+runtimeNetNSAnchor); err != nil {
 		return err
 	}
 	if err := requireExactSpecifier(filename, "net", u, "Network", "NetworkName", "app_"+app+"_net"); err != nil {

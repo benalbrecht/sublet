@@ -517,7 +517,10 @@ func quoteSystemd(s string) string {
 	return `"` + s + `"`
 }
 
-const runtimeHealService = "sublet-dns-heal.service"
+const (
+	runtimeHealService = "sublet-dns-heal.service"
+	runtimeNetNSAnchor = "sublet-netns-anchor.service"
+)
 
 // ReconcileServiceName returns the per-app systemd template unit that reconciles
 // committed Quadlet units and Traefik routes before any workload of app starts.
@@ -547,7 +550,8 @@ func renderNetwork(app string) string {
 	w.section("Unit")
 	w.kv("Description", "Sublet network for "+app)
 	w.kv("Requires", appBootDeps(app))
-	w.kv("After", appBootDeps(app))
+	w.kv("Wants", runtimeNetNSAnchor)
+	w.kv("After", appBootDeps(app)+" "+runtimeNetNSAnchor)
 	w.section("Network")
 	w.kv("NetworkName", "app_"+app+"_net")
 	w.kv("Options", "isolate=strict")
