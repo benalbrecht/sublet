@@ -34,7 +34,7 @@ What `sublet.deb` configures automatically:
 - **Lingered `systemd --user` sessions** + per-UID cgroup v2 delegation (`/etc/systemd/system/user@<uid>.service.d/zz-sublet-delegate.conf` with `Delegate=cpu cpuset io memory pids`) + per-UID restart & stop-timeout drop-ins (`/etc/systemd/system/user@<uid>.service.d/zz-sublet-restart.conf`) strictly for `sublet-builder` and `sublet-runtime`.
 - **`sublet-nftables.service`** (`PartOf=nftables.service`, `ReloadPropagatedFrom=nftables.service`): dynamically resolves the live numeric UIDs of `sublet-runtime` and `sublet-builder` and loads `table inet sublet_egress` with rate-limited drop logging (`sublet-egress-drop:`) and unconditional `counter reject` rules (allowing loopback `127.0.0.0/8`/`::1` and UDP/TCP `:53` for host/DHCP/VPC DNS resolution while rejecting RFC1918, CGNAT, link-local, and IPv6 ULA/link-local).
 - **Daily prune timers:** `sublet-prune-builder.timer` and `sublet-prune-runtime.timer`.
-- **Trust boundaries for optional components:** `sublet-stats.service` binds strictly to `127.0.0.1:9090` with no built-in authentication (access via SSH port-forwarding or an authenticating reverse proxy). `sublet mcp` runs over stdio with the invoking OS user's permissions (`sublet-runtime` over SSH). For single secrets, prefer `sublet secret set --stdin <app> <KEY>` or `sublet secret import <app> < .env` so values never appear in shell history or `ps`.
+- **Trust boundaries for optional components:** `sublet-stats.service` binds strictly to `127.0.0.1:9090` with no built-in authentication (access via SSH port-forwarding or an authenticating reverse proxy). `sublet mcp` runs over stdio with the invoking OS user's permissions (`sublet mcp -H <host>` forwards over SSH as `sublet-runtime`). For single secrets, prefer `sublet secret set --stdin -a <app> <KEY>` or `sublet secret import -a <app> < .env` so values never appear in shell history or `ps`.
 
 Verify the fresh host immediately:
 
@@ -46,7 +46,7 @@ sudo sublet doctor --probe
 
 ## 3. Dual-Account SSH Bootstrap
 
-Remote `sublet deploy <app> --host <host>` connects over passwordless `BatchMode=yes` SSH (`ControlMaster=auto`) to **two** unprivileged accounts:
+Remote `sublet deploy --host <host>` (and `sublet doctor --host <host>`) connects over passwordless `BatchMode=yes` SSH (`ControlMaster=auto`) to **two** unprivileged accounts:
 - `sublet-builder@<host>` — uploads source via `rsync` and runs native-`overlayfs` builds.
 - `sublet-runtime@<host>` — pulls staged OCI layers and reconciles Quadlets, secrets, and Traefik routes.
 
@@ -82,10 +82,20 @@ Install the `sublet` CLI on your workstation (macOS or Linux via Homebrew, or do
 brew install benalbrecht/tap/sublet
 ```
 
+Optionally configure a default host alias in `~/.config/sublet/config.toml` so every `sublet` command targets your server without repeating `-H/--host`:
+
+```toml
+default_host = "prod"
+
+[hosts.prod]
+address = "paas.example.com"
+# ssh_port = 2222  # optional; defaults to ~/.ssh/config
+```
+
 Then verify both accounts, `rsync`, version parity, and live host probes in one command:
 
 ```sh
-sublet doctor --host paas.example.com --probe
+sublet doctor --host prod --probe
 ```
 
 ---
@@ -220,8 +230,8 @@ For hosts behind an external reverse proxy (Caddy/Cloudflare/Tailscale/etc.) or 
 | **Full host health + live synthetic probes** | `sudo sublet doctor --probe` | Verifies OS, AppArmor/userns, subuid/subgid, disk/inodes, linger buses, live cgroup v2 delegation, `podman unshare`, Quadlet dry-run, Traefik API (`127.0.0.1:18000`), live `nftables` UIDs, and live `169.254.1.2:22` egress block. |
 | **Client-side SSH + remote preflight** | `sublet doctor --host <host> --probe` | Verifies passwordless SSH + `rsync` + CLI version parity on both `sublet-builder` and `sublet-runtime`, plus remote probes. |
 | **Safe idempotent host repair** | `sudo sublet doctor --fix [--dry-run]` | Reconciles `tmpfiles.d`, per-UID cgroup v2 delegation drop-ins, linger & `user@<uid>.service`, `sublet-nftables.service`, `egress.toml` `0640` permissions/group, and prune timers. Never mutates `/etc/subuid`, `storage.conf`, `traefik.yml`, or foreign firewalls. |
-| **Pinpoint a broken app / 502 / crash** | `sublet diagnose [--host <host>] <app>` | Inspects every hop: `meta.toml` + `subuid` offset, systemd unit states/restarts/OOM, Quadlet dry-run, volume host UID/GID vs `Config.User`, `127.0.0.1:<port>` probe, Traefik router API, egress sidecar + `nft` counters, and recent logs. |
+| **Pinpoint a broken app / 502 / crash** | `sublet diagnose [-H <host>] -a <app>` | Inspects every hop: `meta.toml` + `subuid` offset, systemd unit states/restarts/OOM, Quadlet dry-run, volume host UID/GID vs `Config.User`, `127.0.0.1:<port>` probe, Traefik router API, egress sidecar + `nft` counters, and recent logs. |
 | **Check if an app hit the LAN egress firewall** | `sudo nft list table inet sublet_egress` and `sudo journalctl -k -g sublet-egress-drop` | Shows unconditional reject packet/byte counters and rate-limited blocked destination logs. Authorize legitimate internal targets in `/etc/sublet/egress.toml` and run `sudo systemctl reload sublet-egress`. |
-| **Update egress routes/aliases without rebuilding** | `sudo systemctl reload sublet-egress`, then `sublet egress apply --all --dry-run` and `sublet egress apply --all` | Reloads `sublet-egress` (`policy.sha256`) and restarts only affected egress sidecars with zero app-container restarts. For enabling/disabling egress on an app (network topology change), run `sublet redeploy <app>`. |
-| **Volume `EACCES` after changing `Dockerfile` `USER`** | `sublet diagnose <app>` | Reports exact actual vs expected host UID/GID (`subuidStart + (uidOffset - 1) + containerUID`) and the `:uid=U,gid=G` spec to add in `sublet.toml`. |
+| **Update egress routes/aliases without rebuilding** | `sudo systemctl reload sublet-egress`, then `sublet egress apply --all --dry-run` and `sublet egress apply --all` | Reloads `sublet-egress` (`policy.sha256`) and restarts only affected egress proxies with zero app-container restarts. For enabling/disabling egress on an app (network topology change), run `sublet redeploy -a <app>`. |
+| **Volume `EACCES` after changing `Dockerfile` `USER`** | `sublet diagnose -a <app>` | Reports exact actual vs expected host UID/GID (`subuidStart + (uidOffset - 1) + containerUID`) and the `:uid=U,gid=G` spec to add in `sublet.toml`. |
 | **Firewall reload wiped custom rules** | `sudo systemctl restart sublet-nftables.service` | Re-renders live numeric UIDs for `sublet-runtime`/`sublet-builder` and reloads `inet sublet_egress`. Also triggered automatically on `systemctl restart/reload nftables`. |

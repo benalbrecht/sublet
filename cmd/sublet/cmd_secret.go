@@ -24,7 +24,7 @@ type secretCmd struct {
 	Set    secretSetCmd    `cmd:"" help:"Set one or more versioned secrets (KEY=VALUE or --stdin KEY)."`
 	Unset  secretUnsetCmd  `cmd:"" help:"Remove one or more secrets from an app."`
 	Ls     secretLsCmd     `cmd:"" help:"List configured secret keys without revealing values."`
-	Import secretImportCmd `cmd:"" help:"Import KEY=VALUE secrets from stdin (.env format)."`
+	Import secretImportCmd `cmd:"" help:"Import KEY=VALUE secrets from stdin (.env or JSON format)."`
 }
 
 type secretSetCmd struct {

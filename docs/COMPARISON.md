@@ -76,7 +76,7 @@ flowchart LR
 - **Where Coolify / Dokploy win:** Polished web dashboards, GitHub webhook auto-deploys, one-click self-hosted app templates (Plausible, n8n, Ghost, etc.), team RBAC, and click-ops ergonomics for users who prefer a browser UI over SSH/CLI.
 - **Where Sublet wins:**
   - **Zero control-plane overhead:** No Postgres + Redis + web UI daemon sitting on your server consuming RAM and exposing another attack surface.
-  - **SSH / AI-agent native:** Designed for terminal, CI, and MCP workflows (`sublet deploy <app>`, `sublet secret ls`, `sublet logs`).
+  - **SSH / AI-agent native:** Designed for terminal, CI, and MCP workflows (`sublet deploy`, `sublet secret ls`, `sublet logs --json`).
   - **Isolation & speed:** Rootless UID-sliced Podman + ~3–8s deploys instead of root Docker + heavy UI orchestration loops.
 - **Pick Coolify / Dokploy if:** You want a Heroku/Vercel-like web dashboard with one-click templates for a team.
 

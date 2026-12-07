@@ -999,7 +999,7 @@ func (cmd *runCmd) Execute(ctx context.Context, c *cli) error {
 
 type egressCmd struct {
 	Ls    egressLsCmd    `cmd:"" help:"List host-authorized internal egress services."`
-	Apply egressApplyCmd `cmd:"" help:"Apply host egress.toml route/alias changes to running sidecars without restarting app containers."`
+	Apply egressApplyCmd `cmd:"" help:"Apply host egress.toml route and alias changes live without restarting app containers."`
 }
 
 type egressLsCmd struct {
@@ -1130,7 +1130,7 @@ type egressApplyCmd struct {
 	Apps   []string `name:"app" short:"a" sep:"none" help:"Target app name (repeatable; inferred from sublet.toml when omitted unless --all is set)."`
 	Dir    string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	All    bool     `name:"all" help:"Apply egress changes to all deployed apps."`
-	DryRun bool     `name:"dry-run" help:"Classify and print sidecar unit diffs without modifying units or restarting sidecars."`
+	DryRun bool     `name:"dry-run" help:"Preview egress unit diffs without modifying units or restarting egress proxies."`
 	Config string   `name:"config" default:"${default_egress_config}" help:"Path to egress.toml."`
 	JSON   bool     `name:"json" help:"Emit per-app results as JSON."`
 }

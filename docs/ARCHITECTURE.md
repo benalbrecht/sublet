@@ -156,7 +156,7 @@ internal_egress = true               # optional: also expose on Traefik `sublet-
 ### Secrets
 - Immutable, domain-separated versioned names: `<app>_<KEY>_<16-char-sha256>` computed from `sha256(app + "\x00" + key + "\x00" + value)` (`sum[:8]`) so neither `meta.toml` nor `podman secret ls` acts as an unsalted cross-app value oracle, and blue/green cutovers/rollbacks never mutate running containers' secrets in place.
 - Created via `podman secret create --label sublet.digest=<full-sha256> <name> -` (`0600` owned by `sublet-runtime`, unreachable by `sublet-ingress` and all container UID slices). On `podman secret exists` hits, `sublet` inspects and strictly verifies `sublet.digest` in constant time, failing closed if missing or mismatched.
-- CLI input: use `sublet secret set --stdin <app> <KEY>` or `sublet secret import <app> < .env` so secret values never appear in argv, `ps`, or shell history.
+- CLI input: use `sublet secret set --stdin -a <app> <KEY>` or `sublet secret import -a <app> < .env` so secret values never appear in argv, `ps`, or shell history.
 - Active key→version map tracked in `meta.toml`; superseded secret versions are pruned after old slot drain.
 - **Container log caveat:** Sublet never prints secret values in CLI output, telemetry, or errors, but does not scrub container `stdout`/`stderr` `k8s-file` logs — apps must not print their own secrets to stdout/stderr.
 
@@ -270,11 +270,11 @@ test/
 - [x] Host support-surface hardening: fail-fast crash-loop/OOM healthchecks with secret-safe telemetry summaries, Phase 3 Traefik cutover confirmation before `SaveMeta`, context-gated domain error classifier, app-isolated Quadlet dry-run gate, `.alloc.state` `subuid` drift guard, `oci-stage` disk/inode preflight, `sublet-nftables.service` (`PartOf=` + `ReloadPropagatedFrom=`) with separate rate-limited log + unconditional `counter reject`, `sublet doctor --probe`/`--fix`/`--host`, and hop-by-hop `sublet diagnose` (+ `sublet_diagnose` MCP tool)
 
 ### v0.2 — Production Ergonomics & Built-in Observability
-- [x] `sublet rollback [--release ID] <app>` (monotonic release snapshots under `apps/<app>/releases/`, blue/green or recreate cutover, `sublet.rollback` wide event)
-- [x] `sublet maintenance <app> on|off` (live Traefik `503` maintenance toggle without stopping containers)
-- [x] `sublet stop|start <app>` (stop/start Quadlets & restore ingress cleanly)
-- [x] `sublet secret import <app> < .env` (agent-safe `.env` importer without echoing secret values)
-- [x] `sublet exec <app> [svc] -- <cmd>` and `sublet run <app> -- <cmd>`
+- [x] `sublet rollback [--release ID] -a <app>` (monotonic release snapshots under `apps/<app>/releases/`, blue/green or recreate cutover, `sublet.rollback` wide event)
+- [x] `sublet maintenance -a <app> on|off` (live Traefik `503` maintenance toggle without stopping containers)
+- [x] `sublet stop|start -a <app>` (stop/start Quadlets & restore ingress cleanly)
+- [x] `sublet secret import -a <app> < .env` (agent-safe `.env`/JSON importer without echoing secret values)
+- [x] `sublet exec -a <app> [svc] -- <cmd>` and `sublet run -a <app> -- <cmd>`
 - [x] Optional 5-field cron `schedule` parser alongside native `on_calendar`
 - [x] Built-in agent-safe MCP server (`sublet mcp`: `sublet_status`, `sublet_history`, `sublet_logs`, `sublet_secret_ls`, `sublet_rollback`, `sublet_maintenance`, `sublet_doctor`)
 - [x] `sublet registry {login|logout}` (password-stdin, supports local or remote `--host` configuring both `sublet-builder` & `sublet-runtime`)

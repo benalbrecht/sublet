@@ -35,34 +35,34 @@
   [[cli.steps]]
     id = "manifest"
     title = "Define web, workers, cron jobs, and addons in one file"
-    commands = ["sublet deploy billing --host paas.example.com"]
+    commands = ["sublet deploy --host paas.example.com"]
     note = "Lives in your app repository. Covers web services, background workers, scheduled jobs, persistent volumes, and private databases like Redis."
 
   [[cli.steps]]
     id = "secrets"
     title = "Import secrets without ever printing their values"
     commands = [
-      "sublet secret import billing < .env",
-      "sublet secret ls billing",
+      "sublet secret import -a billing --host paas.example.com < .env",
+      "sublet secret ls -a billing --host paas.example.com",
     ]
     note = "New secrets wait safely until your next deploy so running apps are never surprised mid-request. Secret values are never echoed in terminal or MCP output."
 
   [[cli.steps]]
     id = "rollback"
     title = "Roll back to the previous release in one command"
-    commands = ["sublet rollback billing --host paas.example.com"]
+    commands = ["sublet rollback -a billing --host paas.example.com"]
     note = "Switches traffic back to the prior build immediately while keeping current secrets and skipping release migrations unless you opt in."
 
   [[cli.steps]]
     id = "history"
     title = "Read structured deploy history as JSON"
-    commands = ["sublet history billing --json | jq '.[0]'"]
+    commands = ["sublet history -a billing --json | jq '.[0]'"]
     note = "Every deploy, rollback, and removal writes a wide JSON event with per-phase timings and slot changes."
 
   [[cli.steps]]
     id = "mcp"
     title = "Connect a coding agent over MCP"
-    commands = ["ssh sublet-runtime@paas.example.com sublet mcp"]
+    commands = ["sublet mcp --host paas.example.com"]
     note = "Exposes secret-free inspection and recovery tools (`sublet_status`, `sublet_logs`, `sublet_diagnose`, `sublet_rollback`) over stdio without ever returning secret values."
 
   [[cli.steps]]

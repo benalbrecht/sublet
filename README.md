@@ -5,9 +5,9 @@ A single-host Linux PaaS engine written in Go — built for fast server-side dep
 ## Why Sublet
 
 - **Fast server-side builds (~3–8s cached):** Syncs source over SSH (`rsync`) and builds directly on the host with native kernel `overlayfs` — no external registry daemon or remote CI required.
-- **Safe cutovers and instant rollbacks:** Hitless blue/green switching (`sublet deploy <app>`, Traefik v3 per-app file watch, zero global reloads, WebSocket-safe) and exclusive `recreate` deploys (stops old web, workers, and cron before running `deploy.release` for SQLite/exclusive-lock migrations, with `auto_rollback` recovery) plus immutable release snapshots (`sublet rollback <app>`, which skips `deploy.release` by default unless `--run-release-hook` is passed).
+- **Safe cutovers and instant rollbacks:** Hitless blue/green switching (`sublet deploy`, Traefik v3 per-app file watch, zero global reloads, WebSocket-safe) and exclusive `recreate` deploys (stops old web, workers, and cron before running `deploy.release` for SQLite/exclusive-lock migrations, with `auto_rollback` recovery) plus immutable release snapshots (`sublet rollback`, which skips `deploy.release` by default unless `--run-release-hook` is passed).
 - **Low-control-plane operation:** One static Go binary (`CGO_ENABLED=0`), SSH, and native `systemd` Quadlets — no web UI daemon, metadata database, or cluster orchestrator to maintain.
-- **Agent-native ergonomics:** Declarative `sublet.toml` manifests, immutable domain-separated `podman secret`s (`sublet secret set --stdin <app> <KEY>` / `sublet secret import <app> < .env`, never printing values; note container stdout/stderr logs are not scrubbed if an app prints its own secrets), structured `sublet history --json` wide events, and a built-in stdio MCP server (`sublet mcp`, running at the invoking OS user's privilege boundary). Optional `sublet-stats` binds strictly to `127.0.0.1:9090` with no built-in auth (front with SSH tunneling or an authenticating proxy).
+- **Agent-native ergonomics:** Declarative `sublet.toml` manifests (`sublet init`), immutable domain-separated `podman secret`s (`sublet secret set --stdin -a <app> <KEY>` / `sublet secret import -a <app> < .env`, never printing values; note container stdout/stderr logs are not scrubbed if an app prints its own secrets), structured `--json` across commands (including `sublet status --json`, `sublet logs --json` JSONL, and `sublet history --json` wide events), and a built-in stdio MCP server (`sublet mcp`, forwardable over SSH with `-H <host>`). Optional `sublet-stats` binds strictly to `127.0.0.1:9090` with no built-in auth (front with SSH tunneling or an authenticating proxy).
 - **Strict isolation between apps, host, and LAN:** Separate unprivileged users for builds (`sublet-builder`), runtime (`sublet-runtime`), ingress (`sublet-ingress`), optional per-app egress bridging (`sublet-egress`), and optional telemetry (`sublet-stats`), deterministic 65k `--uidmap` slices per app, isolated per-app networks (`isolate=strict`), loopback blocking (`pasta:--no-map-gw`), and host `nftables` egress filtering.
 - **Zero-hole internal egress allowlisting (`sublet-egress`):** Grant specific apps access to internal services (such as a Sublet-hosted Keycloak or a LAN/Tailscale Postgres) without punching `nftables` holes — using a host-managed `/etc/sublet/egress.toml` (`0640 root:sublet-egress`), kernel `SO_PEERCRED` UID-slice verification, TLS `ClientHello` SNI inspection (no TLS MITM), and Traefik `sublet-internal` anti-domain-fronting (`421 Misdirected Request`).
 
@@ -55,7 +55,7 @@ allow_apps = ["myapp"]
 sudo systemctl reload sublet-egress       # Synchronous Type=notify-reload; revokes removed sessions immediately
 sublet egress apply --all --dry-run       # Preview sidecar-only route/alias diffs without restarting app containers
 sublet egress apply --all                 # Apply sidecar-only changes live (zero app-container restart)
-sublet redeploy myapp                     # Re-deploy active release when toggling egress on/off for an app
+sublet redeploy -a myapp                  # Re-deploy active release when toggling egress on/off for an app
 sublet egress ls                          # Inspect configured internal egress services and APPLIED state
 sudo sublet doctor                        # Validate permissions, active daemon, and local Traefik entrypoint
 ```
@@ -81,7 +81,7 @@ sudo sublet doctor                        # Validate permissions, active daemon,
 brew install benalbrecht/tap/sublet
 ```
 
-Prebuilt static tarballs for `darwin/{arm64,amd64}` and `linux/{arm64,amd64}` are also attached to every GitHub Release. For Linux host setup (`.deb` packages), see [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md).
+Prebuilt static tarballs for `darwin/{arm64,amd64}` and `linux/{arm64,amd64}` are also attached to every GitHub Release. Configure default remote hosts in `~/.config/sublet/config.toml` (or pass `-H/--host` / `SUBLET_HOST`) to drive all commands (`deploy`, `status`, `logs`, `exec`, `secret`, `rollback`, `diagnose`, `mcp`, etc.) directly from your workstation. For Linux host setup (`.deb` packages), see [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md).
 
 ## Quick Commands
 

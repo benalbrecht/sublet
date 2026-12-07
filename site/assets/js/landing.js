@@ -91,8 +91,8 @@
       const stepMs = reduced ? 0 : 380;
 
       stageCmd.textContent = kind === 'rollback'
-        ? '$ sublet rollback billing --host paas.example.com'
-        : '$ sublet deploy billing --host paas.example.com';
+        ? '$ sublet rollback -a billing --host paas.example.com'
+        : '$ sublet deploy --host paas.example.com';
       stageDot.className = 'run-dot is-busy';
 
       const lines = [];
@@ -222,7 +222,7 @@ command  = <span class="tok-s">"./bin/reconcile-ledger"</span>
 image = <span class="tok-s">"docker.io/library/redis:7-alpine"</span>`
       },
       secrets: {
-        file: 'sublet secret ls billing',
+        file: 'sublet secret ls -a billing',
         meta: 'versioned · non-echoing',
         html: `<span class="tok-c">KEY                STATE              PODMAN SECRET</span>
 DATABASE_URL       <span class="tok-s">deployed</span>           billing_DATABASE_URL_9a4c1e0b
@@ -250,7 +250,7 @@ LEGACY_TOKEN       <span class="tok-c">staged (removed)</span>   <span class="to
 }`
       },
       history: {
-        file: 'sublet history billing --json',
+        file: 'sublet history -a billing --json',
         meta: 'wide event',
         html: `{
   <span class="tok-k">"op"</span>: <span class="tok-s">"deploy"</span>,

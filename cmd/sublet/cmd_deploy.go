@@ -31,7 +31,7 @@ type deployCmd struct {
 	File  string `name:"file" default:"sublet.toml" help:"Path to sublet.toml."`
 	Image string `name:"image" help:"Pre-built OCI image tag or digest (skips remote build when set)."`
 	Tag   string `name:"tag" help:"Release image tag / git sha (auto-generated when empty)."`
-	Local bool   `name:"local" help:"Treat image as locally built (emits Pull=never)."`
+	Local bool   `name:"local" help:"Use a local container image without pulling from a remote registry."`
 	JSON  bool   `name:"json" help:"Emit machine-readable deploy result as JSON."`
 }
 

@@ -24,7 +24,7 @@
           <div class="stage-bar">
             <div class="stage-cmd-wrap">
               <i class="run-dot" id="stage-dot" aria-hidden="true"></i>
-              <span class="stage-cmd" id="stage-cmd">$ sublet deploy billing --host paas.example.com</span>
+              <span class="stage-cmd" id="stage-cmd">$ sublet deploy --host paas.example.com</span>
             </div>
             <div class="stage-actions">
               <button class="btn-dark" type="button" id="btn-deploy">Deploy v42</button>
@@ -249,7 +249,7 @@ allow_apps = [<span class="tok-s">"billing"</span>]
 
 <span class="tok-c"># Apply changes without restarting running apps:</span>
 <span class="tok-c"># $ sudo systemctl reload sublet-egress</span>
-<span class="tok-c"># $ sublet deploy billing</span></pre>
+<span class="tok-c"># $ sublet egress apply -a billing</span></pre>
         </div>
       </div>
     </div>
@@ -306,8 +306,8 @@ sudo sublet doctor --probe
 
 <span class="tok-c"># 3. Install the CLI locally, load secrets, and deploy over SSH</span>
 brew install benalbrecht/tap/sublet
-sublet secret import myapp --host paas.example.com &lt; .env
-sublet deploy myapp --host paas.example.com</pre>
+sublet secret import -a myapp --host paas.example.com &lt; .env
+sublet deploy --host paas.example.com</pre>
       </div>
     </div>
   </section>
