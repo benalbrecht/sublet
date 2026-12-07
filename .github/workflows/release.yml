@@ -24,15 +24,19 @@ jobs:
       contents: read
 
   build:
-    name: Build Release Artifacts
+    name: Build Release Artifacts (${{ matrix.arch }})
     needs: verify
-    runs-on: ubuntu-26.04
-    outputs:
-      version: ${{ steps.meta.outputs.version }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,19 +60,64 @@ jobs:
           fi
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
 
-      - name: Build Debian packages (sublet, sublet-host, sublet-traefik, sublet-stats)
+      - name: Build Debian packages (${{ matrix.arch }})
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          make deb VERSION="$VERSION"
-          make deb-host VERSION="$VERSION"
-          make deb-traefik
-          make deb-stats VERSION="$VERSION"
+          make deb ARCH=${{ matrix.arch }} VERSION="$VERSION"
+          make deb-traefik ARCH=${{ matrix.arch }}
+          make deb-stats ARCH=${{ matrix.arch }} VERSION="$VERSION"
+          if [ "${{ matrix.arch }}" = "amd64" ]; then
+            make deb-host VERSION="$VERSION"
+          fi
 
       - name: Build cross-platform sublet CLI tarballs
+        if: matrix.arch == 'amd64'
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: make dist-cli VERSION="$VERSION"
+
+      - name: Upload per-arch release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  finalize:
+    name: Merge, Checksum & Attest Release Artifacts
+    needs: build
+    runs-on: ubuntu-26.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve release version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="${INPUT_VERSION#v}"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Download per-arch release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-dist-*
+          merge-multiple: true
+          path: dist
 
       - name: Generate SHA256SUMS
         run: |
@@ -91,7 +140,7 @@ jobs:
             dist/*.tar.gz
             dist/SHA256SUMS
 
-      - name: Upload release artifacts
+      - name: Upload merged release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dist
@@ -101,7 +150,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: finalize
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -125,7 +174,7 @@ jobs:
   homebrew-publish:
     name: Publish Homebrew Formula
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
-    needs: [build, publish]
+    needs: [finalize, publish]
     runs-on: ubuntu-26.04
     environment: homebrew-publish
     permissions:
@@ -151,7 +200,7 @@ jobs:
 
       - name: Render and verify Formula/sublet.rb
         env:
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.finalize.outputs.version }}
         run: |
           mkdir -p homebrew-tap/Formula
           ./packaging/homebrew/render_formula.sh "$VERSION" dist/SHA256SUMS homebrew-tap/Formula/sublet.rb
@@ -159,7 +208,7 @@ jobs:
 
       - name: Commit and push formula update
         env:
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.finalize.outputs.version }}
         working-directory: homebrew-tap
         run: |
           git config user.name "github-actions[bot]"
@@ -175,14 +224,14 @@ jobs:
   homebrew-verify:
     name: Verify Homebrew Install (macOS)
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
-    needs: [build, homebrew-publish]
+    needs: [finalize, homebrew-publish]
     runs-on: macos-latest
     permissions:
       contents: read
     steps:
       - name: Install and test formula from tap
         env:
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.finalize.outputs.version }}
         run: |
           brew install benalbrecht/tap/sublet
           brew test sublet

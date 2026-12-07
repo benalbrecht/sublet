@@ -6,11 +6,12 @@ This document covers the automated release pipeline (`.github/workflows/release.
 
 Pushing a semver tag matching `v*` triggers `.github/workflows/release.yml`:
 
-1. **`verify`** — runs `.github/workflows/ci.yml` with `run_macos: true`.
-2. **`build`** — builds Debian packages (`sublet`, `sublet-host`, `sublet-traefik`, `sublet-stats`) and cross-platform static CLI tarballs (`make dist-cli`: `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`), generates `dist/SHA256SUMS`, dry-run renders and syntax-checks `Formula/sublet.rb`, and attests build provenance.
-3. **`publish`** — creates the GitHub Release and attaches `dist/*`. Tags containing `-` (e.g. `v0.1.0-rc.1`) are marked `--prerelease`.
-4. **`homebrew-publish`** — **stable tags only** (skips prereleases containing `-`). Renders `Formula/sublet.rb` via `packaging/homebrew/render_formula.sh` against `dist/SHA256SUMS`, validates syntax with `ruby -c`, and commits/pushes to `benalbrecht/homebrew-tap`.
-5. **`homebrew-verify`** — **stable tags only**. Runs `brew install benalbrecht/tap/sublet && brew test sublet` on `macos-latest`.
+1. **`verify`** — runs `.github/workflows/ci.yml` with `run_macos: true` (including `amd64` + `arm64` packaging matrix and Linux integration).
+2. **`build`** — matrix over `amd64` (`ubuntu-26.04`) and `arm64` (`ubuntu-26.04-arm`), building Debian packages (`sublet`, `sublet-traefik`, `sublet-stats` per arch, plus `sublet-host` `all` and cross-platform `make dist-cli` tarballs on `amd64`).
+3. **`finalize`** — merges per-arch artifacts, generates unified `dist/SHA256SUMS`, dry-run renders and syntax-checks `Formula/sublet.rb`, and attests build provenance.
+4. **`publish`** — creates the GitHub Release and attaches `dist/*`. Tags containing `-` (e.g. `v0.1.0-rc.1`) are marked `--prerelease`.
+5. **`homebrew-publish`** — **stable tags only** (skips prereleases containing `-`). Renders `Formula/sublet.rb` via `packaging/homebrew/render_formula.sh` against `dist/SHA256SUMS`, validates syntax with `ruby -c`, and commits/pushes to `benalbrecht/homebrew-tap`.
+6. **`homebrew-verify`** — **stable tags only**. Runs `brew install benalbrecht/tap/sublet && brew test sublet` on `macos-latest`.
 
 ### Dry Run
 

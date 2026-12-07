@@ -1,5 +1,5 @@
 name: sublet-stats
-arch: amd64
+arch: "${ARCH}"
 platform: linux
 version: "${VERSION}"
 section: utils
@@ -16,8 +16,9 @@ depends:
   - libstdc++6
 
 contents:
-  - src: ./bin/sublet-stats-linux-amd64
+  - src: ./bin/sublet-stats-linux-${ARCH}
     dst: /usr/bin/sublet-stats
+    expand: true
     file_info:
       mode: 0755
   - src: ./packaging/systemd/sublet-stats.service

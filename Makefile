@@ -2,12 +2,15 @@ GO ?= go
 BIN_DIR ?= bin
 DIST_DIR ?= dist
 VERSION ?= 0.1.0
+ARCH ?= amd64
 CLI_OS ?= $(shell $(GO) env GOOS)
 CLI_ARCH ?= $(shell $(GO) env GOARCH)
 CLI_TARGETS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 TRAEFIK_VERSION ?= 3.8.0
 TRAEFIK_PKG_REV ?= 1
-TRAEFIK_SHA256 ?= 266f4b02a3c9d16880c6d913053c6358df8163e296b6f0899ed4544d0a742bd6
+TRAEFIK_SHA256_amd64 ?= 266f4b02a3c9d16880c6d913053c6358df8163e296b6f0899ed4544d0a742bd6
+TRAEFIK_SHA256_arm64 ?= 3c85f6f40ef10eddcdcce6f5416b2ba9a818ddcd900b1f9e4955b7bbb744a9fc
+TRAEFIK_SHA256 ?= $(TRAEFIK_SHA256_$(ARCH))
 NFPM_VERSION ?= v2.49.0
 NFPM ?= $(shell command -v nfpm 2>/dev/null || echo $(HOME)/go/bin/nfpm)
 GOLANGCI_LINT ?= $(shell command -v golangci-lint 2>/dev/null || echo $(HOME)/go/bin/golangci-lint)
@@ -46,12 +49,12 @@ print-nfpm-version:
 build:
 	$(GO) build ./...
 
-## Cross-compile a static linux/amd64 binary for deployment to Debian servers.
-$(BIN_DIR)/sublet-linux-amd64: $(SUBLET_GO_SRCS)
+## Cross-compile a static linux/$(ARCH) binary for deployment to Debian servers.
+$(BIN_DIR)/sublet-linux-$(ARCH): $(SUBLET_GO_SRCS)
 	mkdir -p $(BIN_DIR)
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o $@ ./cmd/sublet
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o $@ ./cmd/sublet
 
-build-linux: $(BIN_DIR)/sublet-linux-amd64
+build-linux: $(BIN_DIR)/sublet-linux-$(ARCH)
 
 ## Compile a static sublet CLI binary for CLI_OS/CLI_ARCH (defaults to current host).
 build-cli:
@@ -78,37 +81,38 @@ build-stats:
 	mkdir -p $(BIN_DIR)
 	cd stats && $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o ../$(BIN_DIR)/sublet-stats ./cmd/sublet-stats
 
-## Compile sublet-stats linux/amd64 binary (must run on linux/amd64 with gcc for CGO libduckdb).
-$(BIN_DIR)/sublet-stats-linux-amd64: $(STATS_GO_SRCS)
-	@test "$$($(GO) env GOOS)" = linux -a "$$($(GO) env GOARCH)" = amd64 || { echo "build-stats-linux requires linux/amd64 with gcc for CGO DuckDB" >&2; exit 1; }
+## Compile sublet-stats linux/$(ARCH) binary (must run natively on linux/$(ARCH) with gcc for CGO libduckdb).
+$(BIN_DIR)/sublet-stats-linux-$(ARCH): $(STATS_GO_SRCS)
+	@test "$$($(GO) env GOOS)" = linux -a "$$($(GO) env GOARCH)" = "$(ARCH)" || { echo "build-stats-linux requires native linux/$(ARCH) with gcc for CGO DuckDB" >&2; exit 1; }
 	mkdir -p $(BIN_DIR)
 	cd stats && CGO_ENABLED=1 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o ../$@ ./cmd/sublet-stats
 
-build-stats-linux: $(BIN_DIR)/sublet-stats-linux-amd64
+build-stats-linux: $(BIN_DIR)/sublet-stats-linux-$(ARCH)
 
-## Download and SHA256-verify official Traefik v3 linux/amd64 binary and LICENSE.md into bin/ for companion .deb packaging.
-$(BIN_DIR)/traefik-linux-amd64 $(BIN_DIR)/traefik-LICENSE.md:
+## Download and SHA256-verify official Traefik v3 linux/$(ARCH) binary and LICENSE.md into bin/ for companion .deb packaging.
+$(BIN_DIR)/traefik-linux-$(ARCH) $(BIN_DIR)/traefik-LICENSE.md:
+	@test -n "$(TRAEFIK_SHA256)" || { echo "no pinned TRAEFIK_SHA256 for ARCH=$(ARCH)" >&2; exit 1; }
 	mkdir -p $(BIN_DIR)
-	curl -fsSL "https://github.com/traefik/traefik/releases/download/v$(TRAEFIK_VERSION)/traefik_v$(TRAEFIK_VERSION)_linux_amd64.tar.gz" \
-		-o "$(BIN_DIR)/traefik_v$(TRAEFIK_VERSION)_linux_amd64.tar.gz"
+	curl -fsSL "https://github.com/traefik/traefik/releases/download/v$(TRAEFIK_VERSION)/traefik_v$(TRAEFIK_VERSION)_linux_$(ARCH).tar.gz" \
+		-o "$(BIN_DIR)/traefik_v$(TRAEFIK_VERSION)_linux_$(ARCH).tar.gz"
 	@if command -v sha256sum >/dev/null 2>&1; then \
-		echo "$(TRAEFIK_SHA256)  $(BIN_DIR)/traefik_v$(TRAEFIK_VERSION)_linux_amd64.tar.gz" | sha256sum -c -; \
+		echo "$(TRAEFIK_SHA256)  $(BIN_DIR)/traefik_v$(TRAEFIK_VERSION)_linux_$(ARCH).tar.gz" | sha256sum -c -; \
 	else \
-		echo "$(TRAEFIK_SHA256)  $(BIN_DIR)/traefik_v$(TRAEFIK_VERSION)_linux_amd64.tar.gz" | shasum -a 256 -c -; \
+		echo "$(TRAEFIK_SHA256)  $(BIN_DIR)/traefik_v$(TRAEFIK_VERSION)_linux_$(ARCH).tar.gz" | shasum -a 256 -c -; \
 	fi
-	tar -xzf "$(BIN_DIR)/traefik_v$(TRAEFIK_VERSION)_linux_amd64.tar.gz" -C $(BIN_DIR) traefik LICENSE.md
-	rm -f "$(BIN_DIR)/traefik_v$(TRAEFIK_VERSION)_linux_amd64.tar.gz"
-	mv $(BIN_DIR)/traefik $(BIN_DIR)/traefik-linux-amd64
+	tar -xzf "$(BIN_DIR)/traefik_v$(TRAEFIK_VERSION)_linux_$(ARCH).tar.gz" -C $(BIN_DIR) traefik LICENSE.md
+	rm -f "$(BIN_DIR)/traefik_v$(TRAEFIK_VERSION)_linux_$(ARCH).tar.gz"
+	mv $(BIN_DIR)/traefik $(BIN_DIR)/traefik-linux-$(ARCH)
 	mv $(BIN_DIR)/LICENSE.md $(BIN_DIR)/traefik-LICENSE.md
-	chmod 0755 $(BIN_DIR)/traefik-linux-amd64
+	chmod 0755 $(BIN_DIR)/traefik-linux-$(ARCH)
 	chmod 0644 $(BIN_DIR)/traefik-LICENSE.md
 
-## Build the sublet CLI Debian package (requires nfpm).
-$(DIST_DIR)/sublet_$(VERSION)_amd64.deb: $(BIN_DIR)/sublet-linux-amd64 $(SUBLET_CLI_PKG_SRCS)
+## Build the sublet CLI Debian package for $(ARCH) (requires nfpm).
+$(DIST_DIR)/sublet_$(VERSION)_$(ARCH).deb: $(BIN_DIR)/sublet-linux-$(ARCH) $(SUBLET_CLI_PKG_SRCS)
 	mkdir -p $(DIST_DIR)
-	VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm-cli.yaml --packager deb --target $(DIST_DIR)/
+	ARCH=$(ARCH) VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm-cli.yaml --packager deb --target $(DIST_DIR)/
 
-deb: $(DIST_DIR)/sublet_$(VERSION)_amd64.deb
+deb: $(DIST_DIR)/sublet_$(VERSION)_$(ARCH).deb
 
 ## Build the sublet-host Debian package (arch: all, requires nfpm).
 $(DIST_DIR)/sublet-host_$(VERSION)_all.deb: $(SUBLET_HOST_PKG_SRCS)
@@ -117,27 +121,29 @@ $(DIST_DIR)/sublet-host_$(VERSION)_all.deb: $(SUBLET_HOST_PKG_SRCS)
 
 deb-host: $(DIST_DIR)/sublet-host_$(VERSION)_all.deb
 
-## Build the sublet-traefik companion Debian package (requires nfpm).
-$(DIST_DIR)/sublet-traefik_$(TRAEFIK_VERSION)-$(TRAEFIK_PKG_REV)_amd64.deb: $(BIN_DIR)/traefik-linux-amd64 $(BIN_DIR)/traefik-LICENSE.md $(TRAEFIK_PKG_SRCS)
+## Build the sublet-traefik companion Debian package for $(ARCH) (requires nfpm).
+$(DIST_DIR)/sublet-traefik_$(TRAEFIK_VERSION)-$(TRAEFIK_PKG_REV)_$(ARCH).deb: $(BIN_DIR)/traefik-linux-$(ARCH) $(BIN_DIR)/traefik-LICENSE.md $(TRAEFIK_PKG_SRCS)
 	mkdir -p $(DIST_DIR)
-	TRAEFIK_VERSION=$(TRAEFIK_VERSION) TRAEFIK_PKG_REV=$(TRAEFIK_PKG_REV) $(NFPM) package --config packaging/nfpm-traefik.yaml --packager deb --target $(DIST_DIR)/
+	ARCH=$(ARCH) TRAEFIK_VERSION=$(TRAEFIK_VERSION) TRAEFIK_PKG_REV=$(TRAEFIK_PKG_REV) $(NFPM) package --config packaging/nfpm-traefik.yaml --packager deb --target $(DIST_DIR)/
 
-deb-traefik: $(DIST_DIR)/sublet-traefik_$(TRAEFIK_VERSION)-$(TRAEFIK_PKG_REV)_amd64.deb
+deb-traefik: $(DIST_DIR)/sublet-traefik_$(TRAEFIK_VERSION)-$(TRAEFIK_PKG_REV)_$(ARCH).deb
 
-## Build the sublet-stats companion Debian package (requires linux/amd64 binary + nfpm).
-$(DIST_DIR)/sublet-stats_$(VERSION)_amd64.deb: $(BIN_DIR)/sublet-stats-linux-amd64 $(STATS_PKG_SRCS)
+## Build the sublet-stats companion Debian package for $(ARCH) (requires linux/$(ARCH) binary + nfpm).
+$(DIST_DIR)/sublet-stats_$(VERSION)_$(ARCH).deb: $(BIN_DIR)/sublet-stats-linux-$(ARCH) $(STATS_PKG_SRCS)
 	mkdir -p $(DIST_DIR)
-	VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm-stats.yaml --packager deb --target $(DIST_DIR)/
+	ARCH=$(ARCH) VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm-stats.yaml --packager deb --target $(DIST_DIR)/
 
-deb-stats: $(DIST_DIR)/sublet-stats_$(VERSION)_amd64.deb
+deb-stats: $(DIST_DIR)/sublet-stats_$(VERSION)_$(ARCH).deb
 
-## Build sublet, sublet-traefik, and sublet-host Debian packages.
+## Build sublet, sublet-traefik, and sublet-host Debian packages for $(ARCH).
 debs: deb deb-traefik deb-host
 
-## Cross-compile and vet Linux packages and Linux-tagged test suites (podman, isolation, soak, client_e2e).
+## Cross-compile and vet Linux packages (amd64 + arm64) and Linux-tagged test suites (podman, isolation, soak, client_e2e).
 vet-linux:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) vet ./...
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) vet -tags=podman,isolation,soak,client_e2e ./test/...
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) vet ./...
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) vet -tags=podman,isolation,soak,client_e2e ./test/...
 
 ## Run static Go analysis for host and linux/amd64 (including Linux build-tagged test suites).
 vet: vet-linux
@@ -251,13 +257,13 @@ vm-sync:
 ## Copy and install sublet, sublet-traefik, and sublet-host .deb packages on the Debian 13 test VM.
 vm-install-deb: debs
 	$(_vm_check_no_soak)
-	scp $(DIST_DIR)/sublet_$(VERSION)_amd64.deb $(DIST_DIR)/sublet-traefik_$(TRAEFIK_VERSION)-$(TRAEFIK_PKG_REV)_amd64.deb $(DIST_DIR)/sublet-host_$(VERSION)_all.deb $(SUBLET_VM):/tmp/
-	ssh $(SUBLET_VM) 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --reinstall -o Dpkg::Options::="--force-confnew" /tmp/sublet_$(VERSION)_amd64.deb /tmp/sublet-traefik_$(TRAEFIK_VERSION)-$(TRAEFIK_PKG_REV)_amd64.deb /tmp/sublet-host_$(VERSION)_all.deb && rm -f /tmp/sublet_$(VERSION)_amd64.deb /tmp/sublet-traefik_$(TRAEFIK_VERSION)-$(TRAEFIK_PKG_REV)_amd64.deb /tmp/sublet-host_$(VERSION)_all.deb'
+	scp $(DIST_DIR)/sublet_$(VERSION)_$(ARCH).deb $(DIST_DIR)/sublet-traefik_$(TRAEFIK_VERSION)-$(TRAEFIK_PKG_REV)_$(ARCH).deb $(DIST_DIR)/sublet-host_$(VERSION)_all.deb $(SUBLET_VM):/tmp/
+	ssh $(SUBLET_VM) 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --reinstall -o Dpkg::Options::="--force-confnew" /tmp/sublet_$(VERSION)_$(ARCH).deb /tmp/sublet-traefik_$(TRAEFIK_VERSION)-$(TRAEFIK_PKG_REV)_$(ARCH).deb /tmp/sublet-host_$(VERSION)_all.deb && rm -f /tmp/sublet_$(VERSION)_$(ARCH).deb /tmp/sublet-traefik_$(TRAEFIK_VERSION)-$(TRAEFIK_PKG_REV)_$(ARCH).deb /tmp/sublet-host_$(VERSION)_all.deb'
 
 ## Build and install all four .deb packages (sublet, sublet-traefik, sublet-host, sublet-stats) directly on the Linux VM (CGO + gcc available).
 vm-install-all-debs: vm-sync
 	$(_vm_check_no_soak)
-	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && command -v nfpm >/dev/null 2>&1 || go install github.com/goreleaser/nfpm/v2/cmd/nfpm@$(NFPM_VERSION) && cd $(VM_DIR) && make deb deb-traefik deb-host deb-stats && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --reinstall -o Dpkg::Options::="--force-confnew" ./dist/sublet_$(VERSION)_amd64.deb ./dist/sublet-traefik_$(TRAEFIK_VERSION)-$(TRAEFIK_PKG_REV)_amd64.deb ./dist/sublet-host_$(VERSION)_all.deb ./dist/sublet-stats_$(VERSION)_amd64.deb'
+	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" && command -v nfpm >/dev/null 2>&1 || go install github.com/goreleaser/nfpm/v2/cmd/nfpm@$(NFPM_VERSION) && cd $(VM_DIR) && make deb deb-traefik deb-host deb-stats ARCH=$(ARCH) && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --reinstall -o Dpkg::Options::="--force-confnew" ./dist/sublet_$(VERSION)_$(ARCH).deb ./dist/sublet-traefik_$(TRAEFIK_VERSION)-$(TRAEFIK_PKG_REV)_$(ARCH).deb ./dist/sublet-host_$(VERSION)_all.deb ./dist/sublet-stats_$(VERSION)_$(ARCH).deb'
 
 ## Run build, vet, and Tier 1 unit/stats tests on the Debian 13 VM (safe while a background soak is active).
 vm-test-unit: vm-sync

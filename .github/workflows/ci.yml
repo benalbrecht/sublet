@@ -56,6 +56,7 @@ jobs:
       - name: Verify Linux builds and build-tagged test suites
         run: |
           make build-linux
+          make build-linux ARCH=arm64
           make build-stats-linux
           go vet -tags=podman ./test/podman/...
           go vet -tags=isolation ./test/isolation/...
@@ -144,16 +145,28 @@ jobs:
         run: make vulncheck
 
   packaging-matrix:
-    name: Packaging (${{ matrix.distro }})
-    runs-on: ubuntu-26.04
+    name: Packaging (${{ matrix.distro }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        distro:
-          - debian:trixie
-          - debian:sid
-          - ubuntu:26.04
+        include:
+          - distro: debian:trixie
+            arch: amd64
+            runner: ubuntu-26.04
+          - distro: debian:sid
+            arch: amd64
+            runner: ubuntu-26.04
+          - distro: ubuntu:26.04
+            arch: amd64
+            runner: ubuntu-26.04
+          - distro: debian:trixie
+            arch: arm64
+            runner: ubuntu-26.04-arm
+          - distro: ubuntu:26.04
+            arch: arm64
+            runner: ubuntu-26.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -167,18 +180,27 @@ jobs:
 
       - name: Build companion binaries for matrix
         run: |
-          make build-stats-linux
-          make bin/traefik-linux-amd64 bin/traefik-LICENSE.md
+          make build-stats-linux ARCH=${{ matrix.arch }}
+          make bin/traefik-linux-${{ matrix.arch }} bin/traefik-LICENSE.md ARCH=${{ matrix.arch }}
 
       - name: Run Layer 2 .deb lifecycle tests
         env:
           DISTROS: ${{ matrix.distro }}
+          DEB_ARCH: ${{ matrix.arch }}
         run: ./test/packaging/container_matrix.sh
 
   linux-integration:
-    name: Linux Integration (Tier 2, Tier 3 & Client E2E)
-    runs-on: ubuntu-26.04
+    name: Linux Integration (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -203,13 +225,13 @@ jobs:
 
       - name: Build and install .deb packages
         run: |
-          make debs deb-stats
+          make debs deb-stats ARCH=${{ matrix.arch }}
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            ./dist/sublet_*.deb \
-            ./dist/sublet-traefik_*.deb \
-            ./dist/sublet-host_*.deb \
-            ./dist/sublet-stats_*.deb
+            ./dist/sublet_*_${{ matrix.arch }}.deb \
+            ./dist/sublet-traefik_*_${{ matrix.arch }}.deb \
+            ./dist/sublet-host_*_all.deb \
+            ./dist/sublet-stats_*_${{ matrix.arch }}.deb
 
       - name: Verify installed services and sublet doctor --probe
         run: |

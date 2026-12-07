@@ -380,9 +380,12 @@ func TestDebArchiveBuildAndInspect(t *testing.T) {
 	}
 	for _, f := range []string{
 		"sublet-linux-amd64",
+		"sublet-linux-arm64",
 		"traefik-linux-amd64",
+		"traefik-linux-arm64",
 		"traefik-LICENSE.md",
 		"sublet-stats-linux-amd64",
+		"sublet-stats-linux-arm64",
 	} {
 		if err := os.WriteFile(filepath.Join(binDir, f), []byte("stub-"+f+"\n"), 0o755); err != nil {
 			t.Fatal(err)
@@ -396,7 +399,7 @@ func TestDebArchiveBuildAndInspect(t *testing.T) {
 	cases := []struct {
 		config        string
 		pkgName       string
-		arch          string
+		arches        []string
 		version       string
 		wantScripts   []string
 		forbidScripts []string
@@ -406,7 +409,7 @@ func TestDebArchiveBuildAndInspect(t *testing.T) {
 		{
 			config:        "packaging/nfpm-cli.yaml",
 			pkgName:       "sublet",
-			arch:          "amd64",
+			arches:        []string{"amd64", "arm64"},
 			version:       "0.1.0",
 			forbidScripts: []string{"preinst", "postinst", "prerm", "postrm"},
 			wantDepends:   []string{"openssh-client", "rsync"},
@@ -415,7 +418,7 @@ func TestDebArchiveBuildAndInspect(t *testing.T) {
 		{
 			config:      "packaging/nfpm-host.yaml",
 			pkgName:     "sublet-host",
-			arch:        "all",
+			arches:      []string{"all"},
 			version:     "0.1.0",
 			wantScripts: []string{"postinst", "postrm"},
 			wantDepends: []string{"sublet (= 0.1.0)", "sublet-traefik", "podman (>= 5.4)", "netavark", "fuse-overlayfs", "passt", "uidmap", "nftables"},
@@ -423,7 +426,7 @@ func TestDebArchiveBuildAndInspect(t *testing.T) {
 		{
 			config:        "packaging/nfpm-traefik.yaml",
 			pkgName:       "sublet-traefik",
-			arch:          "amd64",
+			arches:        []string{"amd64", "arm64"},
 			version:       "3.8.0-1",
 			wantScripts:   []string{"postinst", "prerm", "postrm"},
 			wantDepends:   []string{"systemd"},
@@ -432,7 +435,7 @@ func TestDebArchiveBuildAndInspect(t *testing.T) {
 		{
 			config:      "packaging/nfpm-stats.yaml",
 			pkgName:     "sublet-stats",
-			arch:        "amd64",
+			arches:      []string{"amd64", "arm64"},
 			version:     "0.1.0",
 			wantScripts: []string{"postinst", "prerm", "postrm"},
 			wantDepends: []string{"sublet-host", "systemd"},
@@ -440,105 +443,108 @@ func TestDebArchiveBuildAndInspect(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		t.Run(tc.pkgName, func(t *testing.T) {
-			cfg := loadNFPMConfig(t, filepath.Join(root, tc.config))
+		for _, arch := range tc.arches {
+			t.Run(tc.pkgName+"/"+arch, func(t *testing.T) {
+				cfg := loadNFPMConfig(t, filepath.Join(root, tc.config))
 
-			cmd := exec.CommandContext(t.Context(), nfpmBin, "package",
-				"--config", tc.config,
-				"--packager", "deb",
-				"--target", distDir,
-			)
-			cmd.Dir = stageDir
-			cmd.Env = append(os.Environ(),
-				"VERSION=0.1.0",
-				"TRAEFIK_VERSION=3.8.0",
-				"TRAEFIK_PKG_REV=1",
-			)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("nfpm package %s failed: %v\n%s", tc.pkgName, err, out)
-			}
-
-			debPath := filepath.Join(distDir, fmt.Sprintf("%s_%s_%s.deb", tc.pkgName, tc.version, tc.arch))
-			members := readDebArchive(t, debPath)
-
-			if string(members["debian-binary"]) != "2.0\n" {
-				t.Fatalf("unexpected debian-binary: %q", string(members["debian-binary"]))
-			}
-			ctrlGz, ok := members["control.tar.gz"]
-			if !ok {
-				t.Fatalf("control.tar.gz missing from %s (members: %v)", debPath, members)
-			}
-			dataGz, ok := members["data.tar.gz"]
-			if !ok {
-				t.Fatalf("data.tar.gz missing from %s", debPath)
-			}
-
-			ctrlEntries := readTarGz(t, ctrlGz)
-			controlText := string(ctrlEntries["control"].body)
-			for _, want := range append([]string{
-				"Package: " + tc.pkgName,
-				"Version: " + tc.version,
-				"Architecture: " + tc.arch,
-			}, tc.wantDepends...) {
-				if !strings.Contains(controlText, want) {
-					t.Errorf("%s control missing %q:\n%s", tc.pkgName, want, controlText)
+				cmd := exec.CommandContext(t.Context(), nfpmBin, "package",
+					"--config", tc.config,
+					"--packager", "deb",
+					"--target", distDir,
+				)
+				cmd.Dir = stageDir
+				cmd.Env = append(os.Environ(),
+					"ARCH="+arch,
+					"VERSION=0.1.0",
+					"TRAEFIK_VERSION=3.8.0",
+					"TRAEFIK_PKG_REV=1",
+				)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("nfpm package %s (%s) failed: %v\n%s", tc.pkgName, arch, err, out)
 				}
-			}
-			for line := range strings.SplitSeq(controlText, "\n") {
-				if !strings.HasPrefix(line, "Depends:") {
-					continue
+
+				debPath := filepath.Join(distDir, fmt.Sprintf("%s_%s_%s.deb", tc.pkgName, tc.version, arch))
+				members := readDebArchive(t, debPath)
+
+				if string(members["debian-binary"]) != "2.0\n" {
+					t.Fatalf("unexpected debian-binary: %q", string(members["debian-binary"]))
 				}
-				for _, forbid := range tc.forbidDepends {
-					if strings.Contains(line, forbid) {
-						t.Errorf("%s Depends line must not contain %q:\n%s", tc.pkgName, forbid, line)
+				ctrlGz, ok := members["control.tar.gz"]
+				if !ok {
+					t.Fatalf("control.tar.gz missing from %s (members: %v)", debPath, members)
+				}
+				dataGz, ok := members["data.tar.gz"]
+				if !ok {
+					t.Fatalf("data.tar.gz missing from %s", debPath)
+				}
+
+				ctrlEntries := readTarGz(t, ctrlGz)
+				controlText := string(ctrlEntries["control"].body)
+				for _, want := range append([]string{
+					"Package: " + tc.pkgName,
+					"Version: " + tc.version,
+					"Architecture: " + arch,
+				}, tc.wantDepends...) {
+					if !strings.Contains(controlText, want) {
+						t.Errorf("%s control missing %q:\n%s", tc.pkgName, want, controlText)
 					}
 				}
-			}
-
-			for _, script := range tc.wantScripts {
-				ent, ok := ctrlEntries[script]
-				if !ok {
-					t.Errorf("%s control archive missing maintainer script %q", tc.pkgName, script)
-					continue
-				}
-				if ent.mode&0o111 == 0 {
-					t.Errorf("%s maintainer script %q not executable (mode %04o)", tc.pkgName, script, ent.mode)
-				}
-				if len(ent.body) == 0 {
-					t.Errorf("%s maintainer script %q is empty", tc.pkgName, script)
-				}
-			}
-			for _, script := range tc.forbidScripts {
-				if _, ok := ctrlEntries[script]; ok {
-					t.Errorf("%s control archive must not contain maintainer script %q", tc.pkgName, script)
-				}
-			}
-
-			// Verify conffiles contains every /etc/ file from nfpm config.
-			var conffiles []string
-			if cf, ok := ctrlEntries["conffiles"]; ok {
-				for line := range strings.SplitSeq(strings.TrimSpace(string(cf.body)), "\n") {
-					if line != "" {
-						conffiles = append(conffiles, line)
+				for line := range strings.SplitSeq(controlText, "\n") {
+					if !strings.HasPrefix(line, "Depends:") {
+						continue
+					}
+					for _, forbid := range tc.forbidDepends {
+						if strings.Contains(line, forbid) {
+							t.Errorf("%s Depends line must not contain %q:\n%s", tc.pkgName, forbid, line)
+						}
 					}
 				}
-			}
-			dataEntries := readTarGz(t, dataGz)
-			for _, item := range cfg.Contents {
-				rel := strings.TrimPrefix(item.Dst, "/")
-				ent, ok := dataEntries[rel]
-				if !ok {
-					t.Errorf("%s data.tar.gz missing %q", tc.pkgName, item.Dst)
-					continue
+
+				for _, script := range tc.wantScripts {
+					ent, ok := ctrlEntries[script]
+					if !ok {
+						t.Errorf("%s control archive missing maintainer script %q", tc.pkgName, script)
+						continue
+					}
+					if ent.mode&0o111 == 0 {
+						t.Errorf("%s maintainer script %q not executable (mode %04o)", tc.pkgName, script, ent.mode)
+					}
+					if len(ent.body) == 0 {
+						t.Errorf("%s maintainer script %q is empty", tc.pkgName, script)
+					}
 				}
-				if item.FileInfo.Mode != 0 && ent.mode != int64(item.FileInfo.Mode) {
-					t.Errorf("%s %q mode = %04o, want %04o", tc.pkgName, item.Dst, ent.mode, item.FileInfo.Mode)
+				for _, script := range tc.forbidScripts {
+					if _, ok := ctrlEntries[script]; ok {
+						t.Errorf("%s control archive must not contain maintainer script %q", tc.pkgName, script)
+					}
 				}
-				if strings.HasPrefix(item.Dst, "/etc/") && !slices.Contains(conffiles, item.Dst) {
-					t.Errorf("%s conffiles missing %q (got %v)", tc.pkgName, item.Dst, conffiles)
+
+				// Verify conffiles contains every /etc/ file from nfpm config.
+				var conffiles []string
+				if cf, ok := ctrlEntries["conffiles"]; ok {
+					for line := range strings.SplitSeq(strings.TrimSpace(string(cf.body)), "\n") {
+						if line != "" {
+							conffiles = append(conffiles, line)
+						}
+					}
 				}
-			}
-		})
+				dataEntries := readTarGz(t, dataGz)
+				for _, item := range cfg.Contents {
+					rel := strings.TrimPrefix(item.Dst, "/")
+					ent, ok := dataEntries[rel]
+					if !ok {
+						t.Errorf("%s data.tar.gz missing %q", tc.pkgName, item.Dst)
+						continue
+					}
+					if item.FileInfo.Mode != 0 && ent.mode != int64(item.FileInfo.Mode) {
+						t.Errorf("%s %q mode = %04o, want %04o", tc.pkgName, item.Dst, ent.mode, item.FileInfo.Mode)
+					}
+					if strings.HasPrefix(item.Dst, "/etc/") && !slices.Contains(conffiles, item.Dst) {
+						t.Errorf("%s conffiles missing %q (got %v)", tc.pkgName, item.Dst, conffiles)
+					}
+				}
+			})
+		}
 	}
 }
 func TestTraefikConfigKeepsAnalyticsHeaders(t *testing.T) {

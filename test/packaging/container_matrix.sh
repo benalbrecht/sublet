@@ -60,11 +60,11 @@ echo "==> Building sublet linux/${DEB_ARCH} v0.1.0 and v0.1.1 .deb packages..."
   ln -s "${ROOT_DIR}/packaging" "${STAGE}/packaging"
 
   cp "${WORK_DIR}/sublet-v1" "${STAGE}/bin/sublet-linux-${DEB_ARCH}"
-  (cd "$STAGE" && VERSION=0.1.0 "$NFPM" package --config packaging/nfpm-cli.yaml --packager deb --target "$DEBS_DIR")
+  (cd "$STAGE" && ARCH="$DEB_ARCH" VERSION=0.1.0 "$NFPM" package --config packaging/nfpm-cli.yaml --packager deb --target "$DEBS_DIR")
   (cd "$STAGE" && VERSION=0.1.0 "$NFPM" package --config packaging/nfpm-host.yaml --packager deb --target "$DEBS_DIR")
 
   cp "${WORK_DIR}/sublet-v2" "${STAGE}/bin/sublet-linux-${DEB_ARCH}"
-  (cd "$STAGE" && VERSION=0.1.1 "$NFPM" package --config packaging/nfpm-cli.yaml --packager deb --target "$DEBS_DIR")
+  (cd "$STAGE" && ARCH="$DEB_ARCH" VERSION=0.1.1 "$NFPM" package --config packaging/nfpm-cli.yaml --packager deb --target "$DEBS_DIR")
   (cd "$STAGE" && VERSION=0.1.1 "$NFPM" package --config packaging/nfpm-host.yaml --packager deb --target "$DEBS_DIR")
 
   # sublet-host depends on sublet-traefik; use real binary when present in bin/, else a stub.
@@ -76,11 +76,11 @@ echo "==> Building sublet linux/${DEB_ARCH} v0.1.0 and v0.1.1 .deb packages..."
     chmod 0755 "${STAGE}/bin/traefik-linux-${DEB_ARCH}"
     printf 'MIT License (stub for packaging matrix)\n' > "${STAGE}/bin/traefik-LICENSE.md"
   fi
-  (cd "$STAGE" && TRAEFIK_VERSION="${TRAEFIK_VERSION:-3.8.0}" TRAEFIK_PKG_REV="${TRAEFIK_PKG_REV:-1}" "$NFPM" package --config packaging/nfpm-traefik.yaml --packager deb --target "$DEBS_DIR")
+  (cd "$STAGE" && ARCH="$DEB_ARCH" TRAEFIK_VERSION="${TRAEFIK_VERSION:-3.8.0}" TRAEFIK_PKG_REV="${TRAEFIK_PKG_REV:-1}" "$NFPM" package --config packaging/nfpm-traefik.yaml --packager deb --target "$DEBS_DIR")
 
   if [[ -f "${ROOT_DIR}/bin/sublet-stats-linux-${DEB_ARCH}" ]]; then
     cp "${ROOT_DIR}/bin/sublet-stats-linux-${DEB_ARCH}" "${STAGE}/bin/"
-    (cd "$STAGE" && VERSION=0.1.0 "$NFPM" package --config packaging/nfpm-stats.yaml --packager deb --target "$DEBS_DIR")
+    (cd "$STAGE" && ARCH="$DEB_ARCH" VERSION=0.1.0 "$NFPM" package --config packaging/nfpm-stats.yaml --packager deb --target "$DEBS_DIR")
   fi
 )
 

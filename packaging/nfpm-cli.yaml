@@ -1,5 +1,5 @@
 name: sublet
-arch: amd64
+arch: "${ARCH}"
 platform: linux
 version: "${VERSION}"
 section: admin
@@ -14,7 +14,8 @@ depends:
   - rsync
 
 contents:
-  - src: ./bin/sublet-linux-amd64
+  - src: ./bin/sublet-linux-${ARCH}
     dst: /usr/bin/sublet
+    expand: true
     file_info:
       mode: 0755

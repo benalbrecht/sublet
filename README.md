@@ -81,7 +81,7 @@ sudo sublet doctor                        # Validate permissions, active daemon,
 brew install benalbrecht/tap/sublet
 ```
 
-Prebuilt static tarballs for `darwin/{arm64,amd64}` and `linux/{arm64,amd64}` — plus a standalone `sublet_*_amd64.deb` CLI package (zero server units/users) — are also attached to every GitHub Release. Configure default remote hosts in `~/.config/sublet/config.toml` (or pass `-H/--host` / `SUBLET_HOST`) to drive all commands (`deploy`, `status`, `logs`, `exec`, `secret`, `rollback`, `diagnose`, `mcp`, etc.) directly from your workstation. For Linux host setup (`sublet-host` `.deb` packages), see [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md).
+Prebuilt static tarballs for `darwin/{arm64,amd64}` and `linux/{arm64,amd64}` — plus standalone `sublet_*_{amd64,arm64}.deb` CLI packages (zero server units/users) — are also attached to every GitHub Release. Configure default remote hosts in `~/.config/sublet/config.toml` (or pass `-H/--host` / `SUBLET_HOST`) to drive all commands (`deploy`, `status`, `logs`, `exec`, `secret`, `rollback`, `diagnose`, `mcp`, etc.) directly from your workstation. For Linux host setup (`sublet-host` `.deb` packages), see [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md).
 
 ## Quick Commands
 

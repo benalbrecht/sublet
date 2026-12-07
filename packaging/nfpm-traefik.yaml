@@ -1,5 +1,5 @@
 name: sublet-traefik
-arch: amd64
+arch: "${ARCH}"
 platform: linux
 version: "${TRAEFIK_VERSION}"
 release: "${TRAEFIK_PKG_REV}"
@@ -14,8 +14,9 @@ depends:
   - systemd
 
 contents:
-  - src: ./bin/traefik-linux-amd64
+  - src: ./bin/traefik-linux-${ARCH}
     dst: /usr/bin/sublet-traefik
+    expand: true
     file_info:
       mode: 0755
   - src: ./bin/traefik-LICENSE.md
