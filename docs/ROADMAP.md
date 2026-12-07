@@ -4,7 +4,8 @@ Open work only. Shipped phases are recorded in [`ARCHITECTURE.md`](./ARCHITECTUR
 
 ## Verification
 
-- **Offline linearizability checker and soak-history integration:** in progress, see [`LINEARIZABILITY_PLAN.md`](./LINEARIZABILITY_PLAN.md) and [`VERIFICATION_PLAN.md`](./VERIFICATION_PLAN.md) §4.
+- **Offline linearizability checker (`LINEARIZABILITY_PLAN.md` Slices 1–4 + Post-Slice 4):** shipped (`c623522`, `d27bce9`); remaining write-op expansion (`secret unset`, `rollback`, `redeploy`, plain `rm`) is folded into [`SOAK_COVERAGE_PLAN.md`](./SOAK_COVERAGE_PLAN.md) Slice 4.
+- **Soak coverage gaps (O11y, `redeploy`, `egress apply`, `lincheck` write ops, `stats` UI/feeds, `logs -f`/`releases`/per-role drift):** planned, see [`SOAK_COVERAGE_PLAN.md`](./SOAK_COVERAGE_PLAN.md).
 
 ## v0.3: Performance, Dual-Mode and Ops
 

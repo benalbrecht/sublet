@@ -47,6 +47,21 @@ func (e *soakEnv) readReleaseManifest(ctx context.Context, app, releaseID string
 	return manifest.Parse([]byte(raw))
 }
 
+func (e *soakEnv) readReleaseGitSHA(ctx context.Context, app, releaseID string) string {
+	raw, _, err := e.runAs(ctx, "sublet-runtime", "", "cat",
+		filepath.Join("/var/lib/sublet/apps", app, "releases", releaseID, "release.json"))
+	if err != nil {
+		return ""
+	}
+	var snap struct {
+		GitSHA string `json:"git_sha"`
+	}
+	if json.Unmarshal([]byte(raw), &snap) != nil {
+		return ""
+	}
+	return snap.GitSHA
+}
+
 // checkCrossAppInvariants verifies pairwise disjoint UID offsets, loopback ports, and domains
 // across all active soak apps, confirms Traefik routes and live HTTP bodies match each app's
 // own active loopback backend (zero cross-app route overwrites), and checks uidmap.json parity.

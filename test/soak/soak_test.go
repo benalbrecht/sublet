@@ -3,6 +3,7 @@
 package soak_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"fmt"
@@ -126,29 +127,33 @@ func TestSoakChaosDuration(t *testing.T) {
 
 			roll := rng.IntN(100)
 			switch {
-			case roll < 28:
+			case roll < 24:
 				// Deploy (blue-green, recreate, auto_rollback, occasional fault or full builder rebuild)
 				seq++
 				runChaosDeploy(t.Context(), env, prober, rng, batch, seq, app, st)
-			case roll < 37:
+			case roll < 32:
+				// Redeploy active release (clean or with staged secret pickup)
+				seq++
+				runChaosRedeploy(t.Context(), env, prober, rng, batch, seq, app, st, states)
+			case roll < 41:
 				// Phase 4.1: misbehaving apps (BOOT_DELAY, EXIT_ON_BOOT, OOM-kill, GET /crash, IGNORE_SIGTERM)
 				seq++
 				runChaosMisbehavingApp(t.Context(), env, prober, rng, batch, seq, app, st, states, hostHasSwap, &batchIgnoreSIGTERM)
-			case roll < 43:
+			case roll < 47:
 				// Phase 4.2: offline build diversity (multi-stage, ~24MB multi-layer, deterministic failing build)
 				seq++
 				runChaosBuildVariant(t.Context(), env, prober, rng, batch, seq, app, st)
-			case roll < 53:
+			case roll < 55:
 				// Secret set / import / unset with tracked sentinel
 				seq++
 				runChaosSecret(t.Context(), env, rng, batch, seq, app, st)
-			case roll < 62:
+			case roll < 63:
 				// Rollback
 				runChaosRollback(t.Context(), env, prober, batch, app, st)
-			case roll < 68:
+			case roll < 69:
 				// Maintenance on / off
 				runChaosMaintenance(t.Context(), env, prober, rng, batch, app, st)
-			case roll < 74:
+			case roll < 75:
 				// Stop / Start
 				runChaosStopStart(t.Context(), env, prober, rng, batch, app, st)
 			case roll < 80:
@@ -266,6 +271,7 @@ func TestSoakChaosDuration(t *testing.T) {
 	if !soakDrainRequested() && duration >= 4*time.Minute {
 		gates := map[string]int64{
 			"deploys":                       env.metrics.Deploys.Load(),
+			"redeploys":                     env.metrics.Redeploys.Load(),
 			"rollbacks":                     env.metrics.Rollbacks.Load(),
 			"secrets":                       env.metrics.Secrets.Load(),
 			"secret_imports":                env.metrics.SecretImports.Load(),
@@ -461,6 +467,89 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 	env.checkAppConsistency(ctx, batch, app)
 }
 
+func pickDeployedApp(app string, st *appTracker, states map[string]*appTracker, rng *rand.Rand) (string, *appTracker) {
+	if st != nil && st.deployed {
+		return app, st
+	}
+	var cands []string
+	for _, name := range slices.Sorted(maps.Keys(states)) {
+		if cand := states[name]; cand != nil && cand.deployed {
+			cands = append(cands, name)
+		}
+	}
+	if len(cands) == 0 {
+		return "", nil
+	}
+	chosen := cands[rng.IntN(len(cands))]
+	return chosen, states[chosen]
+}
+
+func runChaosRedeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch, seq int, app string, st *appTracker, states map[string]*appTracker) {
+	target, targetSt := pickDeployedApp(app, st, states, rng)
+	if target == "" {
+		return
+	}
+	env.metrics.Redeploys.Add(1)
+
+	stagedSecret := false
+	if rng.IntN(5) < 2 {
+		sentinel := fmt.Sprintf("SOAK_SENTINEL_RD_%d", seq)
+		env.trackSentinel(sentinel)
+		env.metrics.Secrets.Add(1)
+		env.logAction("op: secret set --stdin %s API_KEY=[REDACTED#rd%d] (pre-redeploy)", target, seq)
+		if _, stderr, err := env.runAs(ctx, "sublet-runtime", sentinel+"\n", env.subletBin, "secret", "set", "--stdin", target, "API_KEY"); err != nil {
+			env.recordFailure(batch, "redeploy_secret_set_err", "pre-redeploy secret set --stdin %s failed: %v (%s)", target, err, stderr)
+			return
+		}
+		targetSt.setSecret(sentinel)
+		stagedSecret = true
+	}
+
+	curRel, hasCur := targetSt.activeRelease()
+	oldBody := targetSt.expectedBody()
+	candBody := curRel.ver + ":" + targetSt.pendingSecretHash
+	wasLiveBG := targetSt.isLive() && hasCur && curRel.strategy == "blue-green"
+	var bgGateTok uint64
+	if wasLiveBG {
+		prober.SetStrictHTTPBodies(target, oldBody, candBody)
+		bgGateTok = prober.BeginBlueGreenDeploy(target)
+	} else {
+		prober.SetStrictHTTP(target, false)
+	}
+
+	gitSHA := cmp.Or(curRel.gitSHA, curRel.ver)
+	env.logAction("op: redeploy %s strat=%s ver=%s staged_secret=%v stopped=%v maint=%v failed=%v",
+		target, curRel.strategy, curRel.ver, stagedSecret, targetSt.stopped, targetSt.maintenance, targetSt.failed)
+	redeploySpan := env.events.Begin(soakEvent{
+		Actor: "client", Op: "redeploy", App: target, Batch: batch,
+		Strategy: curRel.strategy, Version: curRel.ver,
+	})
+	_, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "redeploy", target)
+	finishBlueGreenDeployGate(ctx, env, prober, redeploySpan, target, gitSHA, err, bgGateTok)
+	if err != nil {
+		env.recordFailure(batch, "redeploy_err", "redeploy %s (%s) failed: %v (%s)", target, curRel.strategy, err, stderr)
+		prober.SetStrictHTTP(target, false)
+		env.checkAppConsistency(ctx, batch, target)
+		return
+	}
+
+	targetSt.recordRedeployOK()
+	if targetSt.maintenance {
+		if err := checkTraefikStatus(ctx, target+".sublet.test", http.StatusServiceUnavailable); err != nil {
+			env.recordFailure(batch, "redeploy_maint_503", "redeploy %s in maintenance immediate 503 check failed: %v", target, err)
+		}
+	} else {
+		wantBody := targetSt.expectedBody()
+		if err := checkTraefikBody(ctx, target+".sublet.test", wantBody); err != nil {
+			env.recordFailure(batch, "redeploy_body_settle", "redeploy %s immediate Traefik check failed: %v", target, err)
+			prober.SetStrictHTTP(target, false)
+		} else {
+			prober.SetStrictHTTPBodies(target, wantBody)
+		}
+	}
+	env.checkAppConsistency(ctx, batch, target)
+}
+
 func runChaosSecret(ctx context.Context, env *soakEnv, rng *rand.Rand, batch, seq int, app string, st *appTracker) {
 	env.metrics.Secrets.Add(1)
 	if rng.IntN(3) == 0 && st.deployed {
@@ -616,7 +705,11 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 	choice := bag.Next()
 	switch choice {
 	case 0:
-		// SIGKILL `sublet _server deploy` mid-flight, then verify .lock recovers and next deploy converges.
+		// SIGKILL `sublet _server deploy` or `sublet redeploy` mid-flight, then verify .lock recovers and next deploy/redeploy converges.
+		if target, targetSt := pickDeployedApp(app, st, states, rng); target != "" && rng.IntN(2) == 0 {
+			killAndRecoverRedeploy(ctx, env, prober, rng, batch, target, targetSt)
+			return
+		}
 		env.metrics.NemesisKillSrv.Add(1)
 		prober.SetStrictHTTP(app, false)
 		delay := time.Duration(150+rng.IntN(900)) * time.Millisecond
@@ -924,4 +1017,40 @@ func killAndVerifyO11ySidecar(ctx context.Context, env *soakEnv, batch int, targ
 		}
 	}
 	env.checkAppNetNSParity(ctx, batch, target, meta.ActiveSlot, m, env.appHasHostEgress(ctx, target))
+}
+
+func killAndRecoverRedeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *rand.Rand, batch int, target string, targetSt *appTracker) {
+	env.metrics.NemesisKillSrv.Add(1)
+	prober.SetStrictHTTP(target, false)
+	delay := time.Duration(150+rng.IntN(900)) * time.Millisecond
+	env.logAction("nemesis: SIGKILL redeploy on %s after %s", target, delay)
+
+	cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--", env.subletBin, "redeploy", target)
+	cmd.Dir = "/tmp"
+	if err := cmd.Start(); err == nil {
+		time.Sleep(delay)
+		_, _, _ = env.runAs(ctx, "root", "", "kill", "-9", strconv.Itoa(cmd.Process.Pid))
+		_, _, _ = env.runAs(ctx, "sublet-runtime", "", "pkill", "-9", "-f", "redeploy "+target)
+		_ = cmd.Wait()
+	}
+
+	// Recovery check: lock must NOT stay wedged, and a subsequent clean redeploy must converge cleanly.
+	recCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if _, stderr, err := env.runAs(recCtx, "sublet-runtime", "", env.subletBin, "redeploy", target); err != nil {
+		env.recordFailure(batch, "nemesis_redeploy_recover",
+			"recovery redeploy on %s after SIGKILL failed: %v (%s)", target, err, stderr)
+		return
+	}
+	reconcileAppTracker(ctx, env, target, targetSt, "")
+	env.checkAppConsistency(ctx, batch, target)
+	if targetSt.isLive() {
+		wantBody := targetSt.expectedBody()
+		if err := checkTraefikBody(ctx, target+".sublet.test", wantBody); err != nil {
+			env.recordFailure(batch, "nemesis_redeploy_body", "post-SIGKILL recovery redeploy immediate Traefik check for %s failed: %v", target, err)
+			prober.SetStrictHTTP(target, false)
+		} else {
+			prober.SetStrictHTTPBodies(target, wantBody)
+		}
+	}
 }

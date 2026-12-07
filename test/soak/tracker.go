@@ -3,6 +3,7 @@
 package soak_test
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -70,6 +71,13 @@ func (a *appTracker) expectedBodyFor(ver string) string {
 	return ver + ":" + a.pendingSecretHash
 }
 
+func (a *appTracker) activeRelease() (releaseExpectation, bool) {
+	if len(a.releases) == 0 {
+		return releaseExpectation{}, false
+	}
+	return a.releases[len(a.releases)-1], true
+}
+
 func (a *appTracker) prevRelease() (releaseExpectation, bool) {
 	if len(a.releases) < 2 {
 		return releaseExpectation{}, false
@@ -101,6 +109,23 @@ func (a *appTracker) recordDeployOK(rel releaseExpectation) {
 	}
 	rel.secretHash = a.liveSecretHash
 	a.releases = append(a.releases, rel)
+}
+
+func (a *appTracker) recordRedeployOK() {
+	a.stopped = false
+	a.failed = false
+	a.deploysOK++
+	a.liveSecretHash = a.pendingSecretHash
+	if len(a.releases) > 0 {
+		cur := a.releases[len(a.releases)-1]
+		a.withVolume = cur.withVolume
+		a.withWorker = cur.withWorker
+		a.withCron = cur.withCron
+		a.withAddon = cur.withAddon
+		a.withO11y = cur.withO11y
+		cur.secretHash = a.liveSecretHash
+		a.releases = append(a.releases, cur)
+	}
 }
 
 func (a *appTracker) recordRollbackOK() {
@@ -194,6 +219,7 @@ func reconcileAppTracker(ctx context.Context, env *soakEnv, app string, st *appT
 		}
 		rebuilt = append(rebuilt, releaseExpectation{
 			ver:        m.Env["APP_VER"],
+			gitSHA:     cmp.Or(env.readReleaseGitSHA(ctx, app, relID), m.Env["APP_VER"]),
 			secretHash: st.liveSecretHash,
 			strategy:   strat,
 			withVolume: len(m.Web.Volumes) > 0,

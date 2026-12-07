@@ -51,6 +51,7 @@ type soakMetrics struct {
 	Batches                     atomic.Int64
 	OpsTotal                    atomic.Int64
 	Deploys                     atomic.Int64
+	Redeploys                   atomic.Int64
 	Rollbacks                   atomic.Int64
 	Secrets                     atomic.Int64
 	SecretImports               atomic.Int64
@@ -511,6 +512,7 @@ func (e *soakEnv) appendHistory(suite string, elapsed time.Duration, batches, ca
 		Cases:                       cases,
 		OpsTotal:                    e.metrics.OpsTotal.Load(),
 		Deploys:                     e.metrics.Deploys.Load(),
+		Redeploys:                   e.metrics.Redeploys.Load(),
 		Rollbacks:                   e.metrics.Rollbacks.Load(),
 		SecretImports:               e.metrics.SecretImports.Load(),
 		CrossAppBursts:              e.metrics.CrossAppBursts.Load(),
@@ -847,8 +849,8 @@ func (e *soakEnv) printSummary(elapsed time.Duration, prober *liveProber) {
 	fmt.Fprintf(&b, "Seed:              %d\n", e.seed)
 	fmt.Fprintf(&b, "Elapsed:           %s\n", elapsed.Round(time.Millisecond))
 	fmt.Fprintf(&b, "Batches:           %d\n", e.metrics.Batches.Load())
-	fmt.Fprintf(&b, "Operations:        %d (deploy=%d rollback=%d secret=%d secret_import=%d maint=%d stop/start=%d prune=%d rm=%d)\n",
-		e.metrics.OpsTotal.Load(), e.metrics.Deploys.Load(), e.metrics.Rollbacks.Load(),
+	fmt.Fprintf(&b, "Operations:        %d (deploy=%d redeploy=%d rollback=%d secret=%d secret_import=%d maint=%d stop/start=%d prune=%d rm=%d)\n",
+		e.metrics.OpsTotal.Load(), e.metrics.Deploys.Load(), e.metrics.Redeploys.Load(), e.metrics.Rollbacks.Load(),
 		e.metrics.Secrets.Load(), e.metrics.SecretImports.Load(), e.metrics.Maintenance.Load(), e.metrics.StopStart.Load(),
 		e.metrics.Prunes.Load(), e.metrics.Removes.Load())
 	fmt.Fprintf(&b, "Contention bursts: %d (cross_app=%d) | Builds: rebuild=%d multi_stage=%d multi_layer=%d fail=%d prune=%d\n",

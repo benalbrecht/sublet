@@ -302,6 +302,17 @@ func TestAvailabilityWindowsBlueGreenRollbackNetNSRejoin(t *testing.T) {
 	if log.IsCoveredByDisruptiveNemesis("soak-a", nowMS, nowMS+10, 500) {
 		t.Fatal("expected live grace tail NOT to cover sibling soak-a")
 	}
+
+	// Verify blue-green redeploy rollback rejoin windows behave identically.
+	redeployEvents := []soakEvent{
+		{Actor: "client", Op: "redeploy", App: "soak-b", Strategy: "blue-green", Result: "error", Impact: "app", TStartMS: 1000, TEndMS: 1600, StartSeq: 1, Seq: 4},
+		{Actor: "prober", Op: "http_5xx", App: "soak-b", HTTPStatus: 502, Result: "event", TStartMS: 1400, TEndMS: 1410, Seq: 2},
+		{Actor: "prober", Op: "http_5xx", App: "soak-a", HTTPStatus: 502, Result: "event", TStartMS: 1420, TEndMS: 1430, Seq: 3},
+	}
+	redeployViolations := checkAvailabilityWindows(redeployEvents, 500)
+	if len(redeployViolations) != 1 || redeployViolations[0].Event.App != "soak-a" {
+		t.Fatalf("expected only sibling soak-a violation during redeploy rollback rejoin, got %+v", redeployViolations)
+	}
 }
 
 func TestBlueGreenProbeGateDeferAndResolve(t *testing.T) {

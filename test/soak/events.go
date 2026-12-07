@@ -445,10 +445,10 @@ func isExcusableAvailabilityOp(op string) bool {
 }
 
 // isRollbackRejoinWindowEvent reports whether ev is a failed blue-green deploy
-// whose rollback explicitly restarted a displaced live web slot to rejoin a
-// restarted addon/egress/o11y unit in the live rootless-netns (REL-013/REL-007).
+// or redeploy whose rollback explicitly restarted a displaced live web slot to
+// rejoin a restarted addon/egress/o11y unit in the live rootless-netns (REL-013/REL-007).
 func isRollbackRejoinWindowEvent(ev soakEvent) bool {
-	return ev.Actor == "client" && ev.Op == "deploy" && ev.Strategy == "blue-green" &&
+	return ev.Actor == "client" && (ev.Op == "deploy" || ev.Op == "redeploy") && ev.Strategy == "blue-green" &&
 		ev.Result == "error" && ev.Impact == "app" && ev.App != ""
 }
 

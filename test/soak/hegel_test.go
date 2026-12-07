@@ -3,6 +3,7 @@
 package soak_test
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -22,6 +23,7 @@ type liveHegelSM struct {
 	seq    int
 	states map[string]*appTracker
 }
+
 
 func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 	m.env.metrics.OpsTotal.Add(1)
@@ -178,6 +180,78 @@ func (m *liveHegelSM) RuleSecret(tc hegel.TestCase) {
 		}
 	}
 	st.setSecret(sentinel)
+}
+
+func (m *liveHegelSM) RuleRedeploy(tc hegel.TestCase) {
+	m.env.metrics.OpsTotal.Add(1)
+
+	app := hegel.Draw(tc, hegel.SampledFrom(m.apps))
+	st := m.states[app]
+	if !st.deployed {
+		m.env.logAction("hegel[r%d]: redeploy %s (expect rejected: undeployed)", m.round, app)
+		_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "redeploy", app)
+		if err == nil {
+			tc.Errorf("redeploy %s unexpectedly succeeded while undeployed", app)
+			return
+		}
+		low := strings.ToLower(stderr)
+		if !strings.Contains(low, "no such file") && !strings.Contains(low, "not exist") &&
+			!strings.Contains(low, "not found") && !strings.Contains(low, "undeployed") &&
+			!strings.Contains(low, "no active release") {
+			tc.Errorf("redeploy %s on undeployed app returned unexpected error: %v (%s)", app, err, stderr)
+		}
+		return
+	}
+
+	m.env.metrics.Redeploys.Add(1)
+	curRel, hasCur := st.activeRelease()
+	oldBody := st.expectedBody()
+	candBody := curRel.ver + ":" + st.pendingSecretHash
+	wasLiveBG := st.isLive() && hasCur && curRel.strategy == "blue-green"
+	var bgGateTok uint64
+	if m.prober != nil {
+		if wasLiveBG {
+			m.prober.SetStrictHTTPBodies(app, oldBody, candBody)
+			bgGateTok = m.prober.BeginBlueGreenDeploy(app)
+		} else {
+			m.prober.SetStrictHTTP(app, false)
+		}
+	}
+
+	gitSHA := cmp.Or(curRel.gitSHA, curRel.ver)
+	m.env.logAction("hegel[r%d]: redeploy %s ver=%s strat=%s stopped=%v maint=%v failed=%v",
+		m.round, app, curRel.ver, curRel.strategy, st.stopped, st.maintenance, st.failed)
+	redeploySpan := m.env.events.Begin(soakEvent{
+		Actor: "client", Op: "redeploy", App: app, Batch: m.round,
+		Strategy: curRel.strategy, Version: curRel.ver,
+	})
+	_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "redeploy", app)
+	finishBlueGreenDeployGate(m.ctx, m.env, m.prober, redeploySpan, app, gitSHA, err, bgGateTok)
+	if err != nil {
+		if m.prober != nil {
+			m.prober.SetStrictHTTP(app, false)
+		}
+		tc.Errorf("redeploy %s (%s) failed: %v (%s)", app, curRel.strategy, err, stderr)
+		return
+	}
+	st.recordRedeployOK()
+	if st.maintenance {
+		if err := checkTraefikStatus(m.ctx, app+".sublet.test", http.StatusServiceUnavailable); err != nil {
+			tc.Errorf("post-redeploy maintenance 503 check for %s failed: %v", app, err)
+		}
+		return
+	}
+	wantBody := st.expectedBody()
+	if err := checkTraefikBody(m.ctx, app+".sublet.test", wantBody); err != nil {
+		if m.prober != nil {
+			m.prober.SetStrictHTTP(app, false)
+		}
+		tc.Errorf("post-redeploy immediate Traefik check for %s failed: %v", app, err)
+		return
+	}
+	if m.prober != nil {
+		m.prober.SetStrictHTTPBodies(app, wantBody)
+	}
 }
 
 func (m *liveHegelSM) RuleRollback(tc hegel.TestCase) {
@@ -477,6 +551,7 @@ func (m *liveHegelSM) InvariantNoSecretLeaks(tc hegel.TestCase) {
 	}
 }
 
+
 func TestSoakHegelLifecycle(t *testing.T) {
 	if soakDrainRequested() {
 		t.Skip("drain requested before test start")
@@ -684,6 +759,7 @@ func TestSoakHegelLifecycle(t *testing.T) {
 	if !soakDrainRequested() && hegelDur >= 4*time.Minute {
 		gates := map[string]int64{
 			"deploys":          env.metrics.Deploys.Load(),
+			"redeploys":        env.metrics.Redeploys.Load(),
 			"rollbacks":        env.metrics.Rollbacks.Load(),
 			"secrets":          env.metrics.Secrets.Load(),
 			"secret_imports":   env.metrics.SecretImports.Load(),
@@ -709,9 +785,9 @@ func TestSoakHegelLifecycle(t *testing.T) {
 		extraFailures = failedRounds
 	}
 	env.appendHistory("hegel", elapsed, int64(rounds), int64(totalPassed+failedRounds), prober, extraFailures)
-	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d rollbacks=%d secret_imports=%d hegel_nemeses=%d addon=%d o11y=%d worker=%d cron=%d http_req=%d http_5xx=%d body_assert=%d body_err=%d ws_frames=%d ws_drops=%d isolation=%d",
+	t.Logf("Hegel soak summary: seed=%d elapsed=%s rounds=%d passed_cases=%d cases_budget=%d duration_budget=%s failed_rounds=%d redeploys=%d rollbacks=%d secret_imports=%d hegel_nemeses=%d addon=%d o11y=%d worker=%d cron=%d http_req=%d http_5xx=%d body_assert=%d body_err=%d ws_frames=%d ws_drops=%d isolation=%d",
 		seed, elapsed.Round(time.Millisecond), rounds, totalPassed, cases, hegelDur, failedRounds,
-		env.metrics.Rollbacks.Load(), env.metrics.SecretImports.Load(), env.metrics.HegelNemeses.Load(),
+		env.metrics.Redeploys.Load(), env.metrics.Rollbacks.Load(), env.metrics.SecretImports.Load(), env.metrics.HegelNemeses.Load(),
 		env.metrics.AddonChecks.Load(), env.metrics.O11yChecks.Load(), env.metrics.WorkerChecks.Load(), env.metrics.CronChecks.Load(),
 		prober.httpTotal.Load(), prober.httpUnexpected5xx.Load(), env.metrics.BodyAssertions.Load(), prober.httpBodyMismatches.Load(),
 		prober.wsFrames.Load(), prober.wsUnexpectedDrops.Load(),

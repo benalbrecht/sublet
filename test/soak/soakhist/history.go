@@ -17,6 +17,7 @@ type Record struct {
 	Cases                       int64   `json:"cases,omitzero"`
 	OpsTotal                    int64   `json:"ops_total"`
 	Deploys                     int64   `json:"deploys"`
+	Redeploys                   int64   `json:"redeploys,omitzero"`
 	Rollbacks                   int64   `json:"rollbacks"`
 	SecretImports               int64   `json:"secret_imports,omitzero"`
 	CrossAppBursts              int64   `json:"cross_app_bursts,omitzero"`
