@@ -166,6 +166,8 @@ type soakEnv struct {
 	skipCleanupOnExit   bool        // set by TestSoakRebootPrep so deployed apps survive into reboot
 	failures            []failureRecord
 	bundleCount         int
+	maxBundlesPerBatch  int
+	bundlesByBatch      map[int]int
 	baselineMount       int
 	metrics             soakMetrics
 	nftablesMu          sync.Mutex
@@ -409,9 +411,16 @@ func (e *soakEnv) recordFailureWithArtifacts(batch int, category string, artifac
 
 	e.mu.Lock()
 	shouldBundle := e.bundleCount < maxFailureBundles
+	if shouldBundle && e.maxBundlesPerBatch > 0 && e.bundlesByBatch[batch] >= e.maxBundlesPerBatch {
+		shouldBundle = false
+	}
 	bundleIdx := e.bundleCount + 1
 	if shouldBundle {
 		e.bundleCount++
+		if e.bundlesByBatch == nil {
+			e.bundlesByBatch = make(map[int]int)
+		}
+		e.bundlesByBatch[batch]++
 	}
 	e.mu.Unlock()
 

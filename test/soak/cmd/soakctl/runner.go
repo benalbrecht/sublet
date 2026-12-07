@@ -104,7 +104,7 @@ func (e loopExitError) Error() string {
 }
 
 func runLoop(ctx context.Context) error {
-	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR1)
 	defer stop()
 
 	soakDir := os.Getenv("SOAK_DIR_ABS")
@@ -150,6 +150,7 @@ func runLoop(ctx context.Context) error {
 		SoakTimeout:       cfg.Timeout,
 		SoakRun:           cfg.Run,
 		StartedAt:         now.Format(time.RFC3339),
+		DrainSignal:       "USR1",
 	}
 	envPath := filepath.Join(soakDir, ".soak", "last-run.env")
 	lastRes := 1
@@ -324,8 +325,9 @@ func runSoakSlice(
 }
 
 // runSliceCommand starts cmd in its own process group and, when ctx is canceled
-// (SIGTERM from systemctl stop), writes drainFile so the running soak test can
-// finish its current step/round, flush logs, and append history.jsonl before exiting.
+// (SIGUSR1 from vmStop/fleet-roll or SIGTERM from systemctl stop / host shutdown),
+// writes drainFile so the running soak test can finish its current step/round,
+// flush logs, and append history.jsonl before exiting.
 // Only if cmd outlives drainTimeout does it escalate to SIGTERM on the process group.
 func runSliceCommand(
 	ctx context.Context,

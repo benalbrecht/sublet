@@ -275,6 +275,7 @@ type lastRunEnv struct {
 	SoakRun           string
 	LogRel            string
 	StartedAt         string
+	DrainSignal       string
 }
 
 func (e lastRunEnv) format() string {
@@ -302,6 +303,9 @@ func (e lastRunEnv) format() string {
 	fmt.Fprintf(&b, "SOAK_RUN=%s\n", e.SoakRun)
 	fmt.Fprintf(&b, "LOG_REL=%s\n", e.LogRel)
 	fmt.Fprintf(&b, "STARTED_AT=%s\n", e.StartedAt)
+	if e.DrainSignal != "" {
+		fmt.Fprintf(&b, "DRAIN_SIGNAL=%s\n", e.DrainSignal)
+	}
 	return b.String()
 }
 

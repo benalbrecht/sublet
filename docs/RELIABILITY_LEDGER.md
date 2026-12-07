@@ -16,6 +16,7 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| [`REL-024`](#rel-024--soakctl-after-drain-deadlock-on-user-restart--hegel-drain-replay-short-circuit) | `verifying` | `test/soak` | `soakctl` `After=` drain deadlock on `user@` restart & Hegel drain replay short-circuit | `ade5178` | *(pending SHA)* |
 | [`REL-023`](#rel-023--blue-green-post-commit-drain-before-worker-order-drops-rootless-netns-ref-count-to-0-splitting-web-and-worker) | `verifying` | `deploy` | Blue-green post-commit drain-before-worker order drops `rootless-netns` `ref-count` to `0`, splitting web and worker | `cd6d5c8` | `a31353a` |
 | [`REL-022`](#rel-022--idempotent-sublet-start-restarts-displaced-web-only-app-causing-http-502) | `verified` | `deploy` | Idempotent `sublet start` restarts displaced web-only app, causing HTTP 502 | `dafe39a` | `28a767e` (verified on `35b99e6`/`cd6d5c8`) |
 | [`REL-021`](#rel-021--blue-green-candidate-_rejoin-net-splits-old-release-addon-from-serving-web-slot-and-pre-cutover-dependency-gap) | `verified` | `cmd/deploy` | Blue-green candidate `_rejoin-net` splits old-release addon from serving web slot & pre-cutover dependency verification gap | `dafe39a` | `28a767e` (verified on `35b99e6`/`cd6d5c8`) |
@@ -50,6 +51,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 | :--- | :--- | :--- |
 | `nemesis_stats_recover` | `REL-018` | `sublet-stats.service /api/stats` (default 24h window) exceeding 2s per-request HTTP timeout after ~3M accumulated `http_requests` rows in `stats.duckdb`. |
 | `nemesis_usermgr_converge`, `scale_boot_converge` | `REL-019` | `sublet-boot-converge.service` failing after `user@<uid>.service` restart when Ubuntu 26.04's 5s `TimeoutStopSec` `SIGKILL`s Podman mid-teardown and `convergeOneUnit` fails on the joined first boot `start` job (`netavark: setns EINVAL` or sidecar start race) instead of falling through to `restart`. |
+| `scale_usermgr_restart` | `REL-024` | `systemctl restart user@<uid>.service` hanging 60s during `drained=true` `fleet-roll` / `vm-soak-stop` when `systemctl stop sublet-soak.service` holds an active stop job ordered `After=user@<uid>.service`. |
 | `app_netns_split_brain` | `REL-023`, `REL-007` | Direct two-stage `rootless-netns` bridge parity check confirming persistent split across bridge namespaces (e.g. `web-green` in unmounted `aardvark` netns while `worker-bg` started in new `live` netns after post-commit drain drove drifted `ref-count` to `0`). |
 | `addon_dns_err` | `REL-007`, `REL-020`, `REL-021` | Private-network DNS split-brain (`REL-007`), transient post-restart recovery (`REL-020`), or blue-green candidate `_rejoin-net` moving an old-release addon without rollback heal (`REL-021`). |
 | `scale_addon_dns` | `REL-017` | Private-network DNS (`lookup cache on 10.89.1.1:53: server misbehaving`) after `user@<uid>.service` restart at scale when concurrent `_heal-dns` wipes newly written `aardvark-dns` files. |
@@ -377,6 +379,23 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ### Diagnostics, OOM Detection & Harness Calibration
 
+#### `REL-024` — `soakctl` `After=` drain deadlock on `user@` restart & Hegel drain replay short-circuit
+- **Status:** `verifying` (fixed; awaiting fleet roll) · **Subsystem:** `test/soak`
+- **Observed Symptoms:** `scale_usermgr_restart` (2× on `drained=true` `scale` runs, cascading into 25× `scale_rm` + 80× leak assertions = 106 failures each); Hegel `unconfirmed failure: failed 0 of 10 replays` with no captured bundle on 1× `drained=true` `hegel` run (`0` Sublet bugs across 39/39 non-drained `ade5178` runs).
+  - `systemctl restart user@1002.service failed: signal: killed` (after 60.0s `env.runAs` timeout)
+  - `unconfirmed failure: failed 0 of 10 replays` (`round_19`, `sublet-soak-3`)
+- **Representative Evidence:**
+  - `20261207-073149-sublet-soak-1-scale` (`sublet-soak-1`, `debian-13`, `ade5178`, seed `1796628708764121849`, batch `106`, `drained=true`).
+  - `20261207-093352-sublet-soak-4-scale` (`sublet-soak-4`, `ubuntu-26.04`, `ade5178`, seed `1796636031248398679`, batch `3`, `drained=true`).
+  - `20261207-075335-sublet-soak-3-hegel` (`sublet-soak-3`, `ubuntu-26.04`, `ade5178`, seed `1796630014219031946`, `round_19`, `drained=true`).
+- **Root Cause:**
+  1. `sublet-soak.service` is ordered `After=sublet-traefik.service sublet-stats.service sublet-egress.service sublet-nftables.service user@<runtime_uid>.service` (needed during host shutdown/reboot). Because `vmStop` invoked `systemctl stop sublet-soak.service` directly, systemd held an active `stop` job on `sublet-soak.service` during the 4m drain window, which by systemd reverse-ordering deadlocked any in-flight `systemctl restart user@<runtime_uid>.service` (or restart of the other 4 `After=` units).
+  2. In `TestSoakHegelLifecycle` (`test/soak/hegel_test.go`), `if soakDrainRequested() { completed = true; return }` ran unconditionally on every `hegel.Test` callback, turning libhegel's 10 confirmation/shrinking replays into fake passes once drain started; and direct `liveHegelSM` rule failures called `tc.Errorf` without `env.recordFailure`, leaving no forensic bundle or event record.
+- **Fix:**
+  - `test/soak/cmd/soakctl/{config,runner,vm}.go`: add `SIGUSR1` graceful-drain handling in `runLoop` (advertised via `DRAIN_SIGNAL=USR1` in `.soak/last-run.env`). `vmStop` now signals `SIGUSR1` and waits for `sublet-soak.service` to exit cleanly before falling back to `systemctl stop`, eliminating the active systemd `stop` job during planned drains while keeping `After=` intact for host shutdown/reboot.
+  - `test/soak/hegel_test.go`, `test/soak/harness.go`: route all `liveHegelSM` rule failures (and isolation prep deploy failures) through `failRule` → `env.recordFailure` before `tc.Errorf`, cap forensic bundles uniformly per batch (`maxBundlesPerBatch = 3` in Hegel), and bound drain-time confirmation/shrinking via `shouldStopHegelCaseOnDrain` (60s shrink budget, then `ht.Assume(false)` instead of returning a fake pass).
+- **Regression Guards:** `TestBuildRemoteStopScriptSIGUSR1DrainAndFallback`.
+
 #### `REL-003` — OOM-kill diagnostics missed on Ubuntu / cgroup v2 & stale container logs
 - **Status:** `verified` · **Subsystem:** `deploy/backend`
 - **Symptoms:** `fault_oom_diag` (17x / 5 runs).
@@ -408,7 +427,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ## 4. Fleet Verification Milestones
 
-Summary of cumulative soak history from `.soak/history.jsonl` (**379 runs · 493.26 h · 734,035 ops · 24,705,320 live HTTP probes · 0 body errors · 90 WS drops** — all 90 WS drops occurred during the `1cbc536` host-shutdown ordering race fixed in `1e78a46` — as of `2026-12-06`):
+Summary of cumulative soak history from `.soak/history.jsonl` (**431 runs · 578.71 h · 835,676 ops · 29,551,360 live HTTP probes · 0 body errors · 90 WS drops** — all 90 WS drops occurred during the `1cbc536` host-shutdown ordering race fixed in `1e78a46` — as of `2026-12-07`):
 
 | SHA | Window (UTC) | Hours | Runs (P/F) | Key Reliability Changes / Findings |
 | :--- | :--- | ---: | :--- | :--- |
@@ -434,7 +453,7 @@ Summary of cumulative soak history from `.soak/history.jsonl` (**379 runs · 493
 | `c623522` | `2026-12-06 09:00–10:15` | 4.16 h | 6 (6p / 0f) | Fleet-wide 100% green validating linearizability coverage gates & Jepsen smoke bursts. |
 | `35b99e6` | `2026-12-06 10:15–12:40` | 14.70 h | 12 (11p / 1f) | Rolled `28a767e` (`REL-021`/`REL-022` clean, `0` `http_5xx`, `0` `addon_dns_err`); 1× `async_nftables_restart` 15s `cmdCtx` timeout on `sublet-soak-5` under concurrent multi-layer build load. |
 | `cd6d5c8` | `2026-12-06 12:45–19:20` | 39.55 h | 24 (23p / 1f) | First multi-hour soak with `netns-parity` checker active (`0` `http_5xx`, `0` `addon_dns_err`, confirming `REL-020`–`REL-022` verified); `sublet-soak-6` `hegel` exposed `REL-023` (`app_netns_split_brain` between `web-green` and `worker-bg`, fixed in `a31353a`). |
-| `ade5178` | `2026-12-06 19:20–19:22` | 0.32 h | 6 (6p / 0f) | Drained across all 6 hosts after `fleet-roll` / `fleet-stop` (also exposed `fleet-roll` missing `sublet-egress.service` restart, fixed in `724671e`). |
+| `ade5178` | `2026-12-06 19:20–2026-12-07 09:40` | 85.07 h | 51 (48p / 3f) | 85h 6-host fleet soak (`39/39` non-drained steady-state runs green; `4.80M` HTTP probes, `0` 5xx, `0` body mismatches, `0` WS drops, `20,966` NetNS parity checks / `0` split-brains, `1,944` linearizability checks / `0` inconclusive); all 3 failures occurred only on `drained=true` slices during `fleet-roll` (`REL-024`: 2× `scale_usermgr_restart` `After=` stop-job deadlock, 1× Hegel `round_19` drain replay short-circuit). Also exposed `fleet-roll` missing `sublet-egress.service` restart (fixed in `724671e`). |
 
 ---
 

@@ -468,3 +468,28 @@ func TestRunSliceCommandGracefulDrainAndEscalation(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildRemoteStopScriptSIGUSR1DrainAndFallback(t *testing.T) {
+	t.Parallel()
+
+	cfg := soakConfig{
+		VMSoakDir: "~/sublet-soak",
+		Unit:      "sublet-soak",
+	}
+	script := buildRemoteStopScript(cfg, 270*time.Second)
+	for _, want := range []string{
+		`grep -qx 'DRAIN_SIGNAL=USR1' "${soak_dir}/.soak/last-run.env"`,
+		`sudo systemctl kill --kill-who=main --signal=SIGUSR1 "${soak_unit}.service"`,
+		`wait_secs=270`,
+		`sudo systemctl stop "${soak_unit}.service"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("remote stop script missing %q", want)
+		}
+	}
+
+	envText := lastRunEnv{SoakUnit: "sublet-soak", DrainSignal: "USR1"}.format()
+	if !strings.Contains(envText, "DRAIN_SIGNAL=USR1\n") {
+		t.Errorf("lastRunEnv.format() missing DRAIN_SIGNAL=USR1:\n%s", envText)
+	}
+}

@@ -239,8 +239,49 @@ func vmLogs(ctx context.Context, cfg soakConfig) error {
 	return sshInteractive(ctx, cfg.VM, "journalctl", "-u", cfg.Unit+".service", "-n", "100", "-f")
 }
 
+func buildRemoteStopScript(cfg soakConfig, waitTimeout time.Duration) string {
+	waitSecs := max(int(waitTimeout.Seconds()), 1)
+	return fmt.Sprintf(`set -euo pipefail
+soak_dir=%s
+soak_dir="${soak_dir/#\~/$HOME}"
+soak_unit=%s
+wait_secs=%d
+
+state="$(systemctl is-active "${soak_unit}.service" 2>/dev/null || true)"
+if [[ "$state" == "inactive" || "$state" == "failed" || "$state" == "unknown" || -z "$state" ]]; then
+	exit 0
+fi
+
+# When the running soakctl advertises DRAIN_SIGNAL=USR1, trigger graceful drain via
+# SIGUSR1 before falling back to systemctl stop. This avoids holding an active systemd
+# stop job on sublet-soak.service during the drain window, which would otherwise deadlock
+# with After= ordering if the draining slice runs systemctl restart on user@<uid>.service
+# or another After= Sublet unit.
+if [[ "$state" == "active" ]] && grep -qx 'DRAIN_SIGNAL=USR1' "${soak_dir}/.soak/last-run.env" 2>/dev/null; then
+	sudo systemctl kill --kill-who=main --signal=SIGUSR1 "${soak_unit}.service" 2>/dev/null || true
+	deadline=$((SECONDS + wait_secs))
+	while (( SECONDS < deadline )); do
+		cur="$(systemctl is-active "${soak_unit}.service" 2>/dev/null || true)"
+		if [[ "$cur" != "active" && "$cur" != "reloading" ]]; then
+			break
+		fi
+		sleep 1
+	done
+fi
+
+cur="$(systemctl is-active "${soak_unit}.service" 2>/dev/null || true)"
+if [[ "$cur" == "active" || "$cur" == "activating" || "$cur" == "reloading" || "$cur" == "deactivating" ]]; then
+	sudo systemctl stop "${soak_unit}.service"
+fi
+`, shellQuote(cfg.VMSoakDir), shellQuote(cfg.Unit), waitSecs)
+}
+
 func vmStop(ctx context.Context, cfg soakConfig) error {
-	out, err := sshRunOutput(ctx, cfg.VM, "sudo", "systemctl", "stop", cfg.Unit+".service")
+	script := buildRemoteStopScript(cfg, defaultDrainTimeout+30*time.Second)
+	cmd := exec.CommandContext(ctx, "ssh", cfg.VM, "bash", "-s") // #nosec G204 -- ssh to configured soak VM
+	cmd.Stdin = strings.NewReader(script)
+	rawOut, err := cmd.CombinedOutput()
+	out := strings.TrimSpace(string(rawOut))
 	if err != nil {
 		if out != "" {
 			return fmt.Errorf("stop %s.service on %s: %w (%s)", cfg.Unit, cfg.VM, err, out)
