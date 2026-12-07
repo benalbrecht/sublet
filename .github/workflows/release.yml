@@ -27,6 +27,8 @@ jobs:
     name: Build Release Artifacts
     needs: verify
     runs-on: ubuntu-26.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     permissions:
       contents: read
       id-token: write
@@ -65,24 +67,20 @@ jobs:
       - name: Build cross-platform sublet CLI tarballs
         env:
           VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
-            os="${target%/*}"
-            arch="${target#*/}"
-            stage="$(mktemp -d)"
-            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath \
-              -ldflags="-s -w -X main.version=${VERSION}" \
-              -o "${stage}/sublet" ./cmd/sublet
-            cp LICENSE README.md "${stage}/"
-            tar -C "$stage" -czf "dist/sublet_${VERSION}_${os}_${arch}.tar.gz" sublet LICENSE README.md
-            rm -rf "$stage"
-          done
+        run: make dist-cli VERSION="$VERSION"
 
       - name: Generate SHA256SUMS
         run: |
           cd dist
           sha256sum ./*.deb ./*.tar.gz > SHA256SUMS
           cat SHA256SUMS
+
+      - name: Verify Homebrew formula rendering
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          ./packaging/homebrew/render_formula.sh "$VERSION" dist/SHA256SUMS /tmp/sublet.rb
+          ruby -c /tmp/sublet.rb
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -122,3 +120,69 @@ jobs:
             *-*) flags+=(--prerelease) ;;
           esac
           gh release create "${GITHUB_REF_NAME}" dist/* "${flags[@]}"
+
+  homebrew-publish:
+    name: Publish Homebrew Formula
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    needs: [build, publish]
+    runs-on: ubuntu-26.04
+    environment: homebrew-publish
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout sublet
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Checkout homebrew-tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: benalbrecht/homebrew-tap
+          path: homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+      - name: Render and verify Formula/sublet.rb
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          mkdir -p homebrew-tap/Formula
+          ./packaging/homebrew/render_formula.sh "$VERSION" dist/SHA256SUMS homebrew-tap/Formula/sublet.rb
+          ruby -c homebrew-tap/Formula/sublet.rb
+
+      - name: Commit and push formula update
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        working-directory: homebrew-tap
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/sublet.rb
+          if git diff --cached --quiet; then
+            echo "Formula/sublet.rb already up to date for ${VERSION}"
+            exit 0
+          fi
+          git commit -m "sublet ${VERSION}"
+          git push
+
+  homebrew-verify:
+    name: Verify Homebrew Install (macOS)
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    needs: [build, homebrew-publish]
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Install and test formula from tap
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          brew install benalbrecht/tap/sublet
+          brew test sublet
+          sublet --version | grep -F "$VERSION"

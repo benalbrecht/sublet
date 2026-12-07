@@ -2,6 +2,9 @@ GO ?= go
 BIN_DIR ?= bin
 DIST_DIR ?= dist
 VERSION ?= 0.1.0
+CLI_OS ?= $(shell $(GO) env GOOS)
+CLI_ARCH ?= $(shell $(GO) env GOARCH)
+CLI_TARGETS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 TRAEFIK_VERSION ?= 3.8.0
 TRAEFIK_SHA256 ?= 266f4b02a3c9d16880c6d913053c6358df8163e296b6f0899ed4544d0a742bd6
 NFPM_VERSION ?= v2.49.0
@@ -31,7 +34,7 @@ TRAEFIK_PKG_SRCS := packaging/nfpm-traefik.yaml packaging/systemd/sublet-traefik
 STATS_GO_SRCS    := $(shell find stats -type f -name '*.go') stats/go.mod stats/go.sum
 STATS_PKG_SRCS   := packaging/nfpm-stats.yaml packaging/systemd/sublet-stats.service $(wildcard packaging/scripts/stats-*.sh) $(shell find packaging/stats -type f)
 
-.PHONY: build build-linux build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-client test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-unit vm-test-client vm-test-lifecycle vm-soak vm-soak-start vm-soak-status vm-soak-logs vm-soak-stop vm-soak-collect vm-soak-enospc vm-soak-reboot vm-soak-scale vm-soak-jepsen vm-soak-netns-neg fleet-status fleet-start fleet-stop fleet-roll fleet-collect fleet-doctor vm-doctor vm-runtime vm-builder site-build site-dev clean print-nfpm-version
+.PHONY: build build-linux build-cli dist-cli build-stats build-stats-linux deb deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-client test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-unit vm-test-client vm-test-lifecycle vm-soak vm-soak-start vm-soak-status vm-soak-logs vm-soak-stop vm-soak-collect vm-soak-enospc vm-soak-reboot vm-soak-scale vm-soak-jepsen vm-soak-netns-neg fleet-status fleet-start fleet-stop fleet-roll fleet-collect fleet-doctor vm-doctor vm-runtime vm-builder site-build site-dev clean print-nfpm-version
 
 ## Print the nfpm version pinned for Debian package builds.
 print-nfpm-version:
@@ -47,6 +50,26 @@ $(BIN_DIR)/sublet-linux-amd64: $(SUBLET_GO_SRCS)
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o $@ ./cmd/sublet
 
 build-linux: $(BIN_DIR)/sublet-linux-amd64
+
+## Compile a static sublet CLI binary for CLI_OS/CLI_ARCH (defaults to current host).
+build-cli:
+	mkdir -p $(BIN_DIR)
+	CGO_ENABLED=0 GOOS=$(CLI_OS) GOARCH=$(CLI_ARCH) $(GO) build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o $(BIN_DIR)/sublet-$(CLI_OS)-$(CLI_ARCH) ./cmd/sublet
+
+## Package static sublet CLI tarballs for all CLI_TARGETS into dist/.
+dist-cli:
+	mkdir -p $(DIST_DIR)
+	@for target in $(CLI_TARGETS); do \
+		os="$${target%/*}"; \
+		arch="$${target#*/}"; \
+		stage="$$(mktemp -d)"; \
+		CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath \
+			-ldflags="-s -w -X main.version=$(VERSION)" \
+			-o "$${stage}/sublet" ./cmd/sublet || { rm -rf "$$stage"; exit 1; }; \
+		cp LICENSE README.md "$$stage/" || { rm -rf "$$stage"; exit 1; }; \
+		tar -C "$$stage" -czf "$(DIST_DIR)/sublet_$(VERSION)_$${os}_$${arch}.tar.gz" sublet LICENSE README.md || { rm -rf "$$stage"; exit 1; }; \
+		rm -rf "$$stage"; \
+	done
 
 ## Compile sublet-stats (CGO DuckDB + templ + Datastar) for the current host.
 build-stats:

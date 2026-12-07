@@ -71,14 +71,25 @@ sudo sublet doctor                        # Validate permissions, active daemon,
 - [`docs/README.md`](./docs/README.md) — Index of all documentation
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — Architecture, threat model, manifest spec, and shipped-phase history
 - [`docs/ROADMAP.md`](./docs/ROADMAP.md) — Open work
+- [`docs/RELEASING.md`](./docs/RELEASING.md) — Release workflow, Homebrew tap setup, and manual recovery
 - [`TESTING.md`](./TESTING.md) — Three-tier + packaging + overnight soak test strategy
 - [`docs/COMPARISON.md`](./docs/COMPARISON.md) — Candid comparison against Dokku, Kamal, Coolify, Incus, and Nomad
+
+## Workstation CLI Install (macOS & Linux)
+
+```sh
+brew install benalbrecht/tap/sublet
+```
+
+Prebuilt static tarballs for `darwin/{arm64,amd64}` and `linux/{arm64,amd64}` are also attached to every GitHub Release. For Linux host setup (`.deb` packages), see [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md).
 
 ## Quick Commands
 
 ```sh
 make build              # Compile all Go packages
 make build-linux        # Cross-compile static linux/amd64 binary to bin/sublet-linux-amd64
+make build-cli          # Build static CLI binary for CLI_OS/CLI_ARCH (defaults to current host)
+make dist-cli           # Package static CLI tarballs for linux & darwin (amd64/arm64) in dist/
 make vet                # Static analysis
 make test-unit          # Tier 1 pure-Go race tests + Layer 1 packaging checks (macOS & Linux)
 make test-stats         # sublet-stats module tests (DuckDB, tailer, UI)

@@ -76,7 +76,13 @@ EOF
 sudo sshd -t && sudo systemctl reload ssh
 ```
 
-From your workstation (where `sublet` is installed), verify both accounts, `rsync`, version parity, and live host probes in one command:
+Install the `sublet` CLI on your workstation (macOS or Linux via Homebrew, or download a prebuilt tarball from GitHub Releases):
+
+```sh
+brew install benalbrecht/tap/sublet
+```
+
+Then verify both accounts, `rsync`, version parity, and live host probes in one command:
 
 ```sh
 sublet doctor --host paas.example.com --probe

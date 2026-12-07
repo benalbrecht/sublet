@@ -304,7 +304,8 @@ sudo apt-get install -y ./sublet_*.deb ./sublet-traefik_*.deb
 <span class="tok-c"># 2. Verify app isolation, firewall rules, and routing on the host</span>
 sudo sublet doctor --probe
 
-<span class="tok-c"># 3. Load secrets and deploy from your laptop over SSH</span>
+<span class="tok-c"># 3. Install the CLI locally, load secrets, and deploy over SSH</span>
+brew install benalbrecht/tap/sublet
 sublet secret import myapp --host paas.example.com &lt; .env
 sublet deploy myapp --host paas.example.com</pre>
       </div>

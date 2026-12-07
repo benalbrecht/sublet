@@ -605,3 +605,103 @@ func TestPostinstallRestartTimeoutAndAppArmorFusermount3(t *testing.T) {
 		}
 	}
 }
+
+func TestHomebrewRenderFormulaScript(t *testing.T) {
+	root := repoRoot(t)
+	script := filepath.Join(root, "packaging", "homebrew", "render_formula.sh")
+
+	raw, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatalf("read render_formula.sh: %v", err)
+	}
+	text := string(raw)
+	if !strings.HasPrefix(text, "#!/bin/sh\n") {
+		t.Error("render_formula.sh must start with #!/bin/sh")
+	}
+	if !strings.Contains(text, "\nset -eu\n") {
+		t.Error("render_formula.sh must enable set -eu")
+	}
+	if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-n", script).CombinedOutput(); err != nil {
+		t.Fatalf("sh -n render_formula.sh failed: %v\n%s", err, out)
+	}
+	if shellcheckPath, err := exec.LookPath("shellcheck"); err == nil {
+		if out, err := exec.CommandContext(t.Context(), shellcheckPath, "-s", "sh", script).CombinedOutput(); err != nil {
+			t.Fatalf("shellcheck render_formula.sh failed: %v\n%s", err, out)
+		}
+	}
+}
+
+func TestHomebrewRenderFormulaOutputAndErrors(t *testing.T) {
+	root := repoRoot(t)
+	script := filepath.Join(root, "packaging", "homebrew", "render_formula.sh")
+	dir := t.TempDir()
+
+	shaDarwinArm := strings.Repeat("a", 64)
+	shaDarwinAmd := strings.Repeat("b", 64)
+	shaLinuxArm := strings.Repeat("c", 64)
+	shaLinuxAmd := strings.Repeat("d", 64)
+
+	sums := strings.Join([]string{
+		strings.Repeat("0", 64) + "  ./sublet_0.2.3_amd64.deb",
+		shaDarwinArm + "  ./sublet_0.2.3_darwin_arm64.tar.gz",
+		shaDarwinAmd + "  sublet_0.2.3_darwin_amd64.tar.gz",
+		shaLinuxArm + "  *sublet_0.2.3_linux_arm64.tar.gz",
+		shaLinuxAmd + "  ./sublet_0.2.3_linux_amd64.tar.gz",
+	}, "\n") + "\n"
+
+	sumsPath := filepath.Join(dir, "SHA256SUMS")
+	if err := os.WriteFile(sumsPath, []byte(sums), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(dir, "sublet.rb")
+
+	if out, err := exec.CommandContext(t.Context(), script, "0.2.3", sumsPath, outPath).CombinedOutput(); err != nil {
+		t.Fatalf("render_formula.sh failed: %v\n%s", err, out)
+	}
+	gotBytes, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(gotBytes)
+	for _, want := range []string{
+		`class Sublet < Formula`,
+		`homepage "https://sublet.dev"`,
+		`version "0.2.3"`,
+		`license "Apache-2.0"`,
+		`url "https://github.com/benalbrecht/sublet/releases/download/v0.2.3/sublet_0.2.3_darwin_arm64.tar.gz"`,
+		`sha256 "` + shaDarwinArm + `"`,
+		`url "https://github.com/benalbrecht/sublet/releases/download/v0.2.3/sublet_0.2.3_darwin_amd64.tar.gz"`,
+		`sha256 "` + shaDarwinAmd + `"`,
+		`url "https://github.com/benalbrecht/sublet/releases/download/v0.2.3/sublet_0.2.3_linux_arm64.tar.gz"`,
+		`sha256 "` + shaLinuxArm + `"`,
+		`url "https://github.com/benalbrecht/sublet/releases/download/v0.2.3/sublet_0.2.3_linux_amd64.tar.gz"`,
+		`sha256 "` + shaLinuxAmd + `"`,
+		`bin.install "sublet"`,
+		`assert_match version.to_s, shell_output("#{bin}/sublet --version")`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("rendered formula missing %q\n%s", want, got)
+		}
+	}
+
+	if rubyPath, err := exec.LookPath("ruby"); err == nil {
+		if out, err := exec.CommandContext(t.Context(), rubyPath, "-c", outPath).CombinedOutput(); err != nil {
+			t.Fatalf("ruby -c failed: %v\n%s", err, out)
+		}
+	}
+
+	// Missing checksum must fail.
+	incompletePath := filepath.Join(dir, "SHA256SUMS.incomplete")
+	incomplete := shaDarwinArm + "  ./sublet_0.2.3_darwin_arm64.tar.gz\n"
+	if err := os.WriteFile(incompletePath, []byte(incomplete), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.CommandContext(t.Context(), script, "0.2.3", incompletePath).Run(); err == nil {
+		t.Error("expected render_formula.sh to fail when checksums are missing")
+	}
+
+	// Leading 'v' in version must fail.
+	if err := exec.CommandContext(t.Context(), script, "v0.2.3", sumsPath).Run(); err == nil {
+		t.Error("expected render_formula.sh to reject version with leading 'v'")
+	}
+}
