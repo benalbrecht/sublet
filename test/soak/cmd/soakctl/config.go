@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	defaultVM                 = "debian@192.0.2.60"
+	defaultLocalVMEnv         = "local/vm.env"
 	defaultVMSoakDir          = "~/sublet-soak"
 	defaultSoakUnit           = "sublet-soak"
 	defaultFleetConf          = ".soak/fleet.conf"
@@ -68,7 +68,7 @@ func configFromEnv(getenv func(string) string, lookupEnv func(string) (string, b
 	scaleRaw, hasScale := lookupEnv("SOAK_SCALE_APPS")
 
 	return soakConfig{
-		VM:                   cmp.Or(strings.TrimSpace(getenv("SUBLET_VM")), defaultVM),
+		VM:                   cmp.Or(strings.TrimSpace(getenv("SUBLET_VM")), readLocalVM(defaultLocalVMEnv)),
 		VMSoakDir:            cmp.Or(strings.TrimSpace(getenv("VM_SOAK_DIR")), defaultVMSoakDir),
 		Unit:                 cmp.Or(strings.TrimSpace(getenv("SOAK_UNIT")), defaultSoakUnit),
 		Host:                 strings.TrimSpace(getenv("SOAK_HOST")),
@@ -330,6 +330,14 @@ func parseLastRunEnv(data []byte) map[string]string {
 		m[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
 	return m
+}
+
+func readLocalVM(path string) string {
+	m, err := readLastRunEnvMap(path)
+	if err != nil {
+		return ""
+	}
+	return strings.Trim(m["SUBLET_VM"], `"'`)
 }
 
 func readLastRunEnvMap(path string) (map[string]string, error) {

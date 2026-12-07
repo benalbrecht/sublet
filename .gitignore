@@ -5,6 +5,7 @@
 .hegel/
 .soak/
 .DS_Store
+/local/
 /site/public/
 /site/resources/
 /site/.hugo_build.lock

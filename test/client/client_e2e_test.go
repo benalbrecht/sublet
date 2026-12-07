@@ -29,7 +29,6 @@ import (
 )
 
 const (
-	defaultVMHost = "192.0.2.60"
 	testAppName   = "tclient-e2e"
 	testAppDomain = "tclient-e2e.sublet.test"
 )
@@ -39,14 +38,31 @@ type vmTarget struct {
 	port int
 }
 
+func readLocalVMEnv() string {
+	data, err := os.ReadFile(filepath.Join("..", "..", "local", "vm.env"))
+	if err != nil {
+		return ""
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok && strings.TrimSpace(k) == "SUBLET_VM" {
+			return strings.Trim(strings.TrimSpace(v), `"'`)
+		}
+	}
+	return ""
+}
+
 func loadVMTarget(t *testing.T) vmTarget {
 	t.Helper()
-	raw := strings.TrimSpace(cmp.Or(os.Getenv("SUBLET_VM"), defaultVMHost))
+	raw := strings.TrimSpace(cmp.Or(os.Getenv("SUBLET_VM"), readLocalVMEnv()))
 	if _, after, ok := strings.Cut(raw, "@"); ok {
 		raw = after
 	}
 	if raw == "" {
-		t.Fatal("SUBLET_VM resolved to empty host")
+		t.Fatal("SUBLET_VM is not set (set SUBLET_VM env var or configure local/vm.env)")
 	}
 	var port int
 	if p := strings.TrimSpace(os.Getenv("SUBLET_VM_PORT")); p != "" {

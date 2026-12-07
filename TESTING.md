@@ -51,7 +51,7 @@ Place every new test at the **lowest tier that exercises the real seam**:
 
 ## 2. Fast Mac -> Debian 13 VM Workflow
 
-Configure `SUBLET_VM` (defaults to `debian@192.0.2.60`, override via `make vm-test SUBLET_VM=debian@<ip>`):
+Configure `SUBLET_VM` in gitignored `local/vm.env` (e.g. `SUBLET_VM=debian@<ip>`) or override per invocation via `make vm-test SUBLET_VM=debian@<ip>`:
 
 ```sh
 # Sync working tree and run build, vet, and all available test tiers on Linux

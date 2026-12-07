@@ -18,7 +18,8 @@ GOVULNCHECK ?= $(shell command -v govulncheck 2>/dev/null || echo $(HOME)/go/bin
 CCCC ?= $(shell command -v cccc 2>/dev/null || echo $(HOME)/.cargo/bin/cccc)
 HUGO ?= hugo
 
-SUBLET_VM        ?= debian@192.0.2.60
+-include local/vm.env
+SUBLET_VM        ?=
 VM_DIR           ?= ~/sublet
 VM_SOAK_DIR      ?= ~/sublet-soak
 SOAK_UNIT        ?= sublet-soak
@@ -252,7 +253,7 @@ endef
 
 ## Sync local repository to the Debian 13 test VM (safe while a background soak runs in $(VM_SOAK_DIR)).
 vm-sync:
-	rsync -az --delete --exclude '.git' --exclude '.soak/' --exclude '$(BIN_DIR)/' --exclude '$(DIST_DIR)/' ./ $(SUBLET_VM):$(VM_DIR)/
+	rsync -az --delete --exclude '.git' --exclude '.soak/' --exclude 'local/' --exclude '$(BIN_DIR)/' --exclude '$(DIST_DIR)/' ./ $(SUBLET_VM):$(VM_DIR)/
 
 ## Copy and install sublet, sublet-traefik, and sublet-host .deb packages on the Debian 13 test VM.
 vm-install-deb: debs
@@ -308,7 +309,7 @@ vm-builder:
 ## Run the Tier 2/3 Hegel + chaos soak suite synchronously on the Debian 13 VM and sync .soak/ ledger back locally.
 vm-soak:
 	$(_vm_check_no_soak)
-	rsync -az --delete --exclude '.git' --exclude '.soak/' --exclude '$(BIN_DIR)/' --exclude '$(DIST_DIR)/' ./ $(SUBLET_VM):$(VM_SOAK_DIR)/
+	rsync -az --delete --exclude '.git' --exclude '.soak/' --exclude 'local/' --exclude '$(BIN_DIR)/' --exclude '$(DIST_DIR)/' ./ $(SUBLET_VM):$(VM_SOAK_DIR)/
 	@git_sha="$$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"; \
 	rc=0; \
 	ssh $(SUBLET_VM) "export PATH=\"$(VM_PATH)\" SOAK_GIT_SHA=\"$$git_sha\" SOAK_SEED=\"$(SOAK_SEED)\" && cd $(VM_SOAK_DIR) && make test-soak SOAK_DURATION=$(SOAK_DURATION) SOAK_HEGEL_DURATION=$(SOAK_HEGEL_DURATION) SOAK_SCALE_DURATION=$(SOAK_SCALE_DURATION) SOAK_HEGEL_CASES=$(SOAK_HEGEL_CASES) SOAK_HEGEL_STEPS=$(SOAK_HEGEL_STEPS) SOAK_SCALE_APPS=$(SOAK_SCALE_APPS) SOAK_TIMEOUT=$(SOAK_TIMEOUT) SOAK_RUN='$(SOAK_RUN)'" || rc=$$?; \
@@ -339,7 +340,7 @@ vm-soak-collect:
 ## Run opt-in loopback ext4 ENOSPC fail-closed atomic write + recovery soak test on the Debian 13 VM.
 vm-soak-enospc:
 	$(_vm_check_no_soak)
-	rsync -az --delete --exclude '.git' --exclude '.soak/' --exclude '$(BIN_DIR)/' --exclude '$(DIST_DIR)/' ./ $(SUBLET_VM):$(VM_SOAK_DIR)/
+	rsync -az --delete --exclude '.git' --exclude '.soak/' --exclude 'local/' --exclude '$(BIN_DIR)/' --exclude '$(DIST_DIR)/' ./ $(SUBLET_VM):$(VM_SOAK_DIR)/
 	ssh $(SUBLET_VM) 'export PATH="$(VM_PATH)" SOAK_DISK_FULL=1 && cd $(VM_SOAK_DIR) && $(GO) test -count=1 -v -race -timeout=5m -tags=podman,soak -run "^TestSoakDiskFullENOSPC$$" ./test/soak/...'
 
 ## Run opt-in VM reboot soak test: TestSoakRebootPrep -> sudo reboot -> TestSoakRebootVerify.

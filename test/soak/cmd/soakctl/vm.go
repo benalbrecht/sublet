@@ -417,6 +417,7 @@ func rsyncRepoToVM(ctx context.Context, cfg soakConfig) error {
 	rsyncCmd := exec.CommandContext(ctx, "rsync", "-az", "--delete", // #nosec G204 -- rsync to configured soak VM
 		"--exclude", ".git",
 		"--exclude", ".soak/",
+		"--exclude", "local/",
 		"--exclude", "bin/",
 		"--exclude", "dist/",
 		"./", cfg.VM+":"+cfg.VMSoakDir+"/",

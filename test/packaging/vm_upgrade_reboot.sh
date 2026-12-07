@@ -6,7 +6,11 @@ set -euo pipefail
 # blue/green deploy on the configured Debian 13 VM (SUBLET_VM).
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-SUBLET_VM="${SUBLET_VM:-debian@192.0.2.60}"
+if [[ -z "${SUBLET_VM:-}" && -f "${ROOT_DIR}/local/vm.env" ]]; then
+  # shellcheck disable=SC1091
+  source "${ROOT_DIR}/local/vm.env"
+fi
+: "${SUBLET_VM:?set SUBLET_VM or configure local/vm.env}"
 ARCH="${ARCH:-amd64}"
 NFPM="${NFPM:-$(command -v nfpm 2>/dev/null || echo "${HOME}/go/bin/nfpm")}"
 APP_NAME="vm-reboot-e2e"
