@@ -56,11 +56,12 @@ jobs:
           fi
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
 
-      - name: Build Debian packages (sublet, sublet-traefik, sublet-stats)
+      - name: Build Debian packages (sublet, sublet-host, sublet-traefik, sublet-stats)
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           make deb VERSION="$VERSION"
+          make deb-host VERSION="$VERSION"
           make deb-traefik
           make deb-stats VERSION="$VERSION"
 

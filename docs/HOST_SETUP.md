@@ -14,23 +14,25 @@ This guide walks through provisioning a fresh Linux host for Sublet from package
 | **Firewall** | `nftables` (`table inet sublet_egress` coexists cleanly with `ufw` — allow inbound `80/tcp` and `443/tcp` and leave `nftables.service` disabled so `/etc/nftables.conf`'s `flush ruleset` does not wipe UFW rules; avoid overlapping `firewalld` / `dockerd` rules; `sublet-nftables.service` loads `inet sublet_egress` before `network-pre.target` and automatically re-applies it on `nftables.service` restart/reload) |
 
 ### Ubuntu AppArmor Note
-Ubuntu 26.04 enables `kernel.apparmor_restrict_unprivileged_userns=1` by default and ships built-in AppArmor `userns` profiles for `podman`, `crun`, and `pasta`. Keep this hardening enabled — `sublet.deb` automatically installs a narrow AppArmor drop-in (`/etc/apparmor.d/abstractions/base.d/sublet-podman-signal`) so `podman` can cleanly `SIGTERM`/`SIGKILL` `pasta` during container teardown without weakening AppArmor globally. Verify after install with `sudo sublet doctor --probe`; if a custom host ever reports an AppArmor `userns` denial (`sudo dmesg | grep -i apparmor`), add a targeted per-binary AppArmor `userns` profile rather than setting `kernel.apparmor_restrict_unprivileged_userns=0`.
+Ubuntu 26.04 enables `kernel.apparmor_restrict_unprivileged_userns=1` by default and ships built-in AppArmor `userns` profiles for `podman`, `crun`, and `pasta`. Keep this hardening enabled — `sublet-host` automatically installs a narrow AppArmor drop-in (`/etc/apparmor.d/abstractions/base.d/sublet-podman-signal`) so `podman` can cleanly `SIGTERM`/`SIGKILL` `pasta` during container teardown without weakening AppArmor globally. Verify after install with `sudo sublet doctor --probe`; if a custom host ever reports an AppArmor `userns` denial (`sudo dmesg | grep -i apparmor`), add a targeted per-binary AppArmor `userns` profile rather than setting `kernel.apparmor_restrict_unprivileged_userns=0`.
 
 ---
 
 ## 2. Package Installation
 
-Install the core `sublet` package and companion `sublet-traefik` ingress package (and optional `sublet-stats` telemetry service):
+Install the `sublet` CLI, `sublet-traefik` ingress, and `sublet-host` host-provisioning packages (and optional `sublet-stats` telemetry service):
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y ./sublet_*.deb ./sublet-traefik_*.deb
+sudo apt-get install -y ./sublet_*.deb ./sublet-traefik_*.deb ./sublet-host_*.deb
 # Optional DuckDB + Parquet telemetry dashboard:
 # sudo apt-get install -y ./sublet-stats_*.deb
 ```
 
-What `sublet.deb` configures automatically:
-- **5 isolated Linux accounts:** `sublet-builder` (native `overlayfs` builds), `sublet-runtime` (`fuse-overlayfs` + 65,536,000 subordinate IDs), `sublet-ingress` (Traefik v3), `sublet-egress` (UDS egress bridge), and `sublet-stats` (optional telemetry).
+> **Linux workstations:** installing only `./sublet_*.deb` installs `/usr/bin/sublet` with zero server users, systemd units, or host configuration (matching `brew install benalbrecht/tap/sublet`).
+
+What `sublet-host` (+ `sublet-traefik`) configures automatically:
+- **4 isolated host accounts:** `sublet-builder` (native `overlayfs` builds), `sublet-runtime` (`fuse-overlayfs` + 65,536,000 subordinate IDs), `sublet-ingress` (Traefik v3), and `sublet-egress` (UDS egress bridge); optional `sublet-stats` creates its own `sublet-stats` account when installed.
 - **Lingered `systemd --user` sessions** + per-UID cgroup v2 delegation (`/etc/systemd/system/user@<uid>.service.d/zz-sublet-delegate.conf` with `Delegate=cpu cpuset io memory pids`) + per-UID restart & stop-timeout drop-ins (`/etc/systemd/system/user@<uid>.service.d/zz-sublet-restart.conf`) strictly for `sublet-builder` and `sublet-runtime`.
 - **`sublet-nftables.service`** (`PartOf=nftables.service`, `ReloadPropagatedFrom=nftables.service`): dynamically resolves the live numeric UIDs of `sublet-runtime` and `sublet-builder` and loads `table inet sublet_egress` with rate-limited drop logging (`sublet-egress-drop:`) and unconditional `counter reject` rules (allowing loopback `127.0.0.0/8`/`::1` and UDP/TCP `:53` for host/DHCP/VPC DNS resolution while rejecting RFC1918, CGNAT, link-local, and IPv6 ULA/link-local).
 - **Daily prune timers:** `sublet-prune-builder.timer` and `sublet-prune-runtime.timer`.

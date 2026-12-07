@@ -208,6 +208,7 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             ./dist/sublet_*.deb \
             ./dist/sublet-traefik_*.deb \
+            ./dist/sublet-host_*.deb \
             ./dist/sublet-stats_*.deb
 
       - name: Verify installed services and sublet doctor --probe

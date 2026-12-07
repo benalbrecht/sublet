@@ -7,7 +7,7 @@ This document covers the automated release pipeline (`.github/workflows/release.
 Pushing a semver tag matching `v*` triggers `.github/workflows/release.yml`:
 
 1. **`verify`** — runs `.github/workflows/ci.yml` with `run_macos: true`.
-2. **`build`** — builds Debian packages (`sublet`, `sublet-traefik`, `sublet-stats`) and cross-platform static CLI tarballs (`make dist-cli`: `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`), generates `dist/SHA256SUMS`, dry-run renders and syntax-checks `Formula/sublet.rb`, and attests build provenance.
+2. **`build`** — builds Debian packages (`sublet`, `sublet-host`, `sublet-traefik`, `sublet-stats`) and cross-platform static CLI tarballs (`make dist-cli`: `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`), generates `dist/SHA256SUMS`, dry-run renders and syntax-checks `Formula/sublet.rb`, and attests build provenance.
 3. **`publish`** — creates the GitHub Release and attaches `dist/*`. Tags containing `-` (e.g. `v0.1.0-rc.1`) are marked `--prerelease`.
 4. **`homebrew-publish`** — **stable tags only** (skips prereleases containing `-`). Renders `Formula/sublet.rb` via `packaging/homebrew/render_formula.sh` against `dist/SHA256SUMS`, validates syntax with `ruby -c`, and commits/pushes to `benalbrecht/homebrew-tap`.
 5. **`homebrew-verify`** — **stable tags only**. Runs `brew install benalbrecht/tap/sublet && brew test sublet` on `macos-latest`.

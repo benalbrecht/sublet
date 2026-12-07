@@ -2,6 +2,7 @@ name: sublet-traefik
 arch: amd64
 platform: linux
 version: "${TRAEFIK_VERSION}"
+release: "${TRAEFIK_PKG_REV}"
 section: net
 priority: optional
 maintainer: "Sublet Maintainers"
@@ -10,7 +11,6 @@ homepage: "https://traefik.io"
 license: "MIT"
 
 depends:
-  - sublet
   - systemd
 
 contents:
@@ -20,6 +20,14 @@ contents:
       mode: 0755
   - src: ./bin/traefik-LICENSE.md
     dst: /usr/share/doc/sublet-traefik/copyright
+    file_info:
+      mode: 0644
+  - src: ./packaging/sysusers.d/sublet-traefik.conf
+    dst: /usr/lib/sysusers.d/sublet-traefik.conf
+    file_info:
+      mode: 0644
+  - src: ./packaging/tmpfiles.d/sublet-traefik.conf
+    dst: /usr/lib/tmpfiles.d/sublet-traefik.conf
     file_info:
       mode: 0644
   - src: ./packaging/systemd/sublet-traefik.service

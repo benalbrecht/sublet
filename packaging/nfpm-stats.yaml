@@ -10,7 +10,7 @@ homepage: "https://github.com/benalbrecht/sublet"
 license: "Apache-2.0"
 
 depends:
-  - sublet
+  - sublet-host
   - systemd
   - libc6
   - libstdc++6
@@ -22,6 +22,10 @@ contents:
       mode: 0755
   - src: ./packaging/systemd/sublet-stats.service
     dst: /usr/lib/systemd/system/sublet-stats.service
+    file_info:
+      mode: 0644
+  - src: ./packaging/sysusers.d/sublet-stats.conf
+    dst: /usr/lib/sysusers.d/sublet-stats.conf
     file_info:
       mode: 0644
   - src: ./packaging/tmpfiles.d/sublet-stats.conf

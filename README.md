@@ -81,7 +81,7 @@ sudo sublet doctor                        # Validate permissions, active daemon,
 brew install benalbrecht/tap/sublet
 ```
 
-Prebuilt static tarballs for `darwin/{arm64,amd64}` and `linux/{arm64,amd64}` are also attached to every GitHub Release. Configure default remote hosts in `~/.config/sublet/config.toml` (or pass `-H/--host` / `SUBLET_HOST`) to drive all commands (`deploy`, `status`, `logs`, `exec`, `secret`, `rollback`, `diagnose`, `mcp`, etc.) directly from your workstation. For Linux host setup (`.deb` packages), see [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md).
+Prebuilt static tarballs for `darwin/{arm64,amd64}` and `linux/{arm64,amd64}` — plus a standalone `sublet_*_amd64.deb` CLI package (zero server units/users) — are also attached to every GitHub Release. Configure default remote hosts in `~/.config/sublet/config.toml` (or pass `-H/--host` / `SUBLET_HOST`) to drive all commands (`deploy`, `status`, `logs`, `exec`, `secret`, `rollback`, `diagnose`, `mcp`, etc.) directly from your workstation. For Linux host setup (`sublet-host` `.deb` packages), see [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md).
 
 ## Quick Commands
 
@@ -94,7 +94,7 @@ make vet                # Static analysis
 make test-unit          # Tier 1 pure-Go race tests + Layer 1 packaging checks (macOS & Linux)
 make test-stats         # sublet-stats module tests (DuckDB, tailer, UI)
 make test-deb-container # Layer 2 .deb install/upgrade/purge matrix (Debian 13, Sid, Ubuntu 26.04)
-make vm-install-all-debs # Build and install sublet, sublet-traefik, and sublet-stats .debs on Debian 13 VM
+make vm-install-all-debs # Build and install sublet, sublet-traefik, sublet-host, and sublet-stats .debs on Debian 13 VM
 make vm-test            # Sync to Debian 13 test VM and run Tiers 1, stats, 2, 3, and client E2E
 make vm-soak            # Run Tier 2/3 Hegel + chaos soak suite on Debian 13 VM and sync .soak/history.jsonl
 make soak-stats         # Summarize local .soak/history.jsonl soak history

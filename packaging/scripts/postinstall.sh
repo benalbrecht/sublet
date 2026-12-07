@@ -5,11 +5,12 @@ if [ "${1:-}" != "configure" ]; then
   exit 0
 fi
 
-# 1. Create system accounts (sublet-ingress, sublet-stats) and login/lingered accounts (UID >= 1000).
+# 1. Create system accounts (sublet-egress; sublet-ingress is owned by sublet-traefik,
+#    sublet-stats is owned by sublet-stats) and login/lingered accounts (UID >= 1000).
 #    Ensure /etc/subuid and /etc/subgid exist first: shadow's useradd only writes subid ranges
 #    when those files are already present. Passing -K SUB_UID_COUNT/-K SUB_GID_COUNT allocates a
 #    single contiguous, lock-safe, non-overlapping range on fresh installs and leaves existing users untouched.
-systemd-sysusers /usr/lib/sysusers.d/sublet.conf
+systemd-sysusers /usr/lib/sysusers.d/sublet-host.conf
 touch /etc/subuid /etc/subgid
 chmod 0644 /etc/subuid /etc/subgid
 install -d -m 0755 /var/lib/sublet
@@ -40,7 +41,7 @@ fi
 usermod -aG sublet-egress sublet-runtime || true
 
 # 2. Create /var/lib/sublet layout with exact privilege boundaries.
-systemd-tmpfiles --create /usr/lib/tmpfiles.d/sublet.conf
+systemd-tmpfiles --create /usr/lib/tmpfiles.d/sublet-host.conf
 if [ -f /etc/sublet/egress.toml ]; then
   chown root:sublet-egress /etc/sublet/egress.toml
   chmod 0640 /etc/sublet/egress.toml

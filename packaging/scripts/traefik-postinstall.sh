@@ -5,6 +5,19 @@ if [ "${1:-}" != "configure" ]; then
   exit 0
 fi
 
+# Ensure sublet-ingress and initial Traefik directories exist before starting the service.
+# When sublet-host is already configured, apply sublet-host.conf first so cross-user setgid
+# ownership on apps.d is preserved.
+systemd-sysusers /usr/lib/sysusers.d/sublet-traefik.conf
+if [ -f /usr/lib/tmpfiles.d/sublet-host.conf ] \
+  && id -u sublet-builder >/dev/null 2>&1 \
+  && id -u sublet-runtime >/dev/null 2>&1 \
+  && id -u sublet-egress >/dev/null 2>&1; then
+  systemd-tmpfiles --create /usr/lib/tmpfiles.d/sublet-host.conf /usr/lib/tmpfiles.d/sublet-traefik.conf
+else
+  systemd-tmpfiles --create /usr/lib/tmpfiles.d/sublet-traefik.conf
+fi
+
 SUBLET_TRAEFIK_RESTART_ON_UPGRADE=true
 if [ -r /etc/default/sublet-traefik ]; then
   # shellcheck disable=SC1091

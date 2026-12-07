@@ -548,7 +548,7 @@ func (d *Doctor) checkDirectories() CheckResult {
 		{"apps", false},
 		{"oci-stage", true},
 		{"traefik/apps.d", true},
-		{"telemetry/apps", true},
+		{"telemetry/apps", false},
 	}
 	var problems []string
 	for _, item := range requiredDirs {

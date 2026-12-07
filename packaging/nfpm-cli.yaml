@@ -1,0 +1,20 @@
+name: sublet
+arch: amd64
+platform: linux
+version: "${VERSION}"
+section: admin
+priority: optional
+maintainer: "Sublet Maintainers"
+description: "SSH-first, rootless-first Podman PaaS CLI client"
+homepage: "https://github.com/benalbrecht/sublet"
+license: "Apache-2.0"
+
+depends:
+  - openssh-client
+  - rsync
+
+contents:
+  - src: ./bin/sublet-linux-amd64
+    dst: /usr/bin/sublet
+    file_info:
+      mode: 0755

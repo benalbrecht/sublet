@@ -60,17 +60,24 @@ echo "==> Building sublet linux/${DEB_ARCH} v0.1.0 and v0.1.1 .deb packages..."
   ln -s "${ROOT_DIR}/packaging" "${STAGE}/packaging"
 
   cp "${WORK_DIR}/sublet-v1" "${STAGE}/bin/sublet-linux-${DEB_ARCH}"
-  (cd "$STAGE" && VERSION=0.1.0 "$NFPM" package --config packaging/nfpm.yaml --packager deb --target "$DEBS_DIR")
+  (cd "$STAGE" && VERSION=0.1.0 "$NFPM" package --config packaging/nfpm-cli.yaml --packager deb --target "$DEBS_DIR")
+  (cd "$STAGE" && VERSION=0.1.0 "$NFPM" package --config packaging/nfpm-host.yaml --packager deb --target "$DEBS_DIR")
 
   cp "${WORK_DIR}/sublet-v2" "${STAGE}/bin/sublet-linux-${DEB_ARCH}"
-  (cd "$STAGE" && VERSION=0.1.1 "$NFPM" package --config packaging/nfpm.yaml --packager deb --target "$DEBS_DIR")
+  (cd "$STAGE" && VERSION=0.1.1 "$NFPM" package --config packaging/nfpm-cli.yaml --packager deb --target "$DEBS_DIR")
+  (cd "$STAGE" && VERSION=0.1.1 "$NFPM" package --config packaging/nfpm-host.yaml --packager deb --target "$DEBS_DIR")
 
-  # Include companion packages automatically when their linux binaries are present in bin/.
+  # sublet-host depends on sublet-traefik; use real binary when present in bin/, else a stub.
   if [[ -f "${ROOT_DIR}/bin/traefik-linux-${DEB_ARCH}" && -f "${ROOT_DIR}/bin/traefik-LICENSE.md" ]]; then
     cp "${ROOT_DIR}/bin/traefik-linux-${DEB_ARCH}" "${STAGE}/bin/"
     cp "${ROOT_DIR}/bin/traefik-LICENSE.md" "${STAGE}/bin/"
-    (cd "$STAGE" && TRAEFIK_VERSION="${TRAEFIK_VERSION:-3.8.0}" "$NFPM" package --config packaging/nfpm-traefik.yaml --packager deb --target "$DEBS_DIR")
+  else
+    printf '#!/bin/sh\nexit 0\n' > "${STAGE}/bin/traefik-linux-${DEB_ARCH}"
+    chmod 0755 "${STAGE}/bin/traefik-linux-${DEB_ARCH}"
+    printf 'MIT License (stub for packaging matrix)\n' > "${STAGE}/bin/traefik-LICENSE.md"
   fi
+  (cd "$STAGE" && TRAEFIK_VERSION="${TRAEFIK_VERSION:-3.8.0}" TRAEFIK_PKG_REV="${TRAEFIK_PKG_REV:-1}" "$NFPM" package --config packaging/nfpm-traefik.yaml --packager deb --target "$DEBS_DIR")
+
   if [[ -f "${ROOT_DIR}/bin/sublet-stats-linux-${DEB_ARCH}" ]]; then
     cp "${ROOT_DIR}/bin/sublet-stats-linux-${DEB_ARCH}" "${STAGE}/bin/"
     (cd "$STAGE" && VERSION=0.1.0 "$NFPM" package --config packaging/nfpm-stats.yaml --packager deb --target "$DEBS_DIR")
@@ -120,7 +127,7 @@ assert_base_install() {
   want_ver="${1:-0.1.0}"
   min_rt="${2:-65536000}"
 
-  for u in sublet-builder sublet-runtime sublet-ingress sublet-stats sublet-egress; do
+  for u in sublet-builder sublet-runtime sublet-ingress sublet-egress; do
     id -u "$u" >/dev/null
   done
   id -Gn sublet-runtime | grep -qw sublet-egress
@@ -210,20 +217,66 @@ apt_install_debs() {
 
 scenario="$1"
 case "$scenario" in
+  workstation-cli)
+    apt_install_debs /debs/sublet_0.1.0_*.deb
+    got_ver="$(/usr/bin/sublet --version)"
+    if [ "$got_ver" != "sublet 0.1.0" ]; then
+      echo "FAIL: workstation sublet --version = '${got_ver}', want 'sublet 0.1.0'" >&2
+      exit 1
+    fi
+    for u in sublet-builder sublet-runtime sublet-ingress sublet-stats sublet-egress; do
+      if id -u "$u" >/dev/null 2>&1; then
+        echo "FAIL: workstation CLI package must not create user ${u}" >&2
+        exit 1
+      fi
+    done
+    for p in /var/lib/sublet /etc/sublet /etc/nftables.d/sublet-egress.nft /usr/lib/systemd/system/sublet-egress.service /usr/lib/systemd/system/sublet-traefik.service; do
+      if [ -e "$p" ]; then
+        echo "FAIL: workstation CLI package must not create ${p}" >&2
+        exit 1
+      fi
+    done
+    ;;
+
   clean-minimal)
     umask 0077
     rm -f /etc/nftables.conf /etc/subuid /etc/subgid
-    apt_install_debs /debs/sublet_0.1.0_*.deb
+    apt_install_debs /debs/sublet-traefik_*.deb
+    apt_install_debs /debs/sublet_0.1.0_*.deb /debs/sublet-host_0.1.0_all.deb
     assert_base_install 0.1.0 65536000
-    # Also test companion .debs if built, including verifying postinstall.sh creates
-    # sublet-stats's runtime-uid.conf drop-in even if sublet-stats was unpacked before sublet.
-    if [ -f /debs/sublet-traefik_*.deb ]; then
-      apt_install_debs /debs/sublet-traefik_*.deb
+    if id -u sublet-stats >/dev/null 2>&1; then
+      echo "FAIL: sublet-host must not create sublet-stats user" >&2
+      exit 1
     fi
+
+    # Verify sublet-host postinstall configured cross-user setgid on apps.d and left
+    # telemetry/traefik owned cleanly by sublet-ingress.
+    apps_d_stat="$(stat -c '%a %U:%G' /var/lib/sublet/traefik/apps.d)"
+    if [ "$apps_d_stat" != "2750 sublet-runtime:sublet-ingress" ]; then
+      echo "FAIL: apps.d stat='${apps_d_stat}', want '2750 sublet-runtime:sublet-ingress'" >&2
+      exit 1
+    fi
+    tlog_dir_stat="$(stat -c '%a %U:%G' /var/lib/sublet/telemetry/traefik)"
+    if [ "$tlog_dir_stat" != "750 sublet-ingress:sublet-ingress" ]; then
+      echo "FAIL: telemetry/traefik stat='${tlog_dir_stat}', want '750 sublet-ingress:sublet-ingress'" >&2
+      exit 1
+    fi
+
+    # Verify upgrading/reinstalling sublet-traefik preserves sublet-host's cross-user setgid ownership.
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --no-install-recommends /debs/sublet-traefik_*.deb >/dev/null
+    apps_d_stat="$(stat -c '%a %U:%G' /var/lib/sublet/traefik/apps.d)"
+    if [ "$apps_d_stat" != "2750 sublet-runtime:sublet-ingress" ]; then
+      echo "FAIL: after sublet-traefik reinstall, apps.d stat='${apps_d_stat}', want '2750 sublet-runtime:sublet-ingress'" >&2
+      exit 1
+    fi
+
+    # Also test sublet-stats if built, verifying sublet-stats creates its own user and
+    # sublet-host postinstall creates runtime-uid.conf when sublet-stats is installed.
     if [ -f /debs/sublet-stats_*.deb ]; then
       apt_install_debs /debs/sublet-stats_*.deb
+      id -u sublet-stats >/dev/null
       rm -f /etc/systemd/system/sublet-stats.service.d/runtime-uid.conf
-      dpkg-reconfigure sublet >/dev/null 2>&1 || /var/lib/dpkg/info/sublet.postinst configure
+      dpkg-reconfigure sublet-host >/dev/null 2>&1 || /var/lib/dpkg/info/sublet-host.postinst configure
       rt_uid="$(id -u sublet-runtime)"
       grep -Fq "Environment=SUBLET_RUNTIME_UID=${rt_uid}" /etc/systemd/system/sublet-stats.service.d/runtime-uid.conf
       grep -Fq "BindReadOnlyPaths=-/sys/fs/cgroup/user.slice/user-${rt_uid}.slice" /etc/systemd/system/sublet-stats.service.d/runtime-uid.conf
@@ -234,7 +287,7 @@ case "$scenario" in
     printf 'debian:100000:65536\ndocker:5000000:65536\nlxd:2147483648:65536000\n' > /etc/subuid
     printf 'debian:100000:65536\ndocker:5000000:65536\nlxd:2147483648:65536000\n' > /etc/subgid
     printf '#!/usr/sbin/nft -f\nflush ruleset\n' > /etc/nftables.conf
-    apt_install_debs /debs/sublet_0.1.0_*.deb
+    apt_install_debs /debs/sublet_0.1.0_*.deb /debs/sublet-traefik_*.deb /debs/sublet-host_0.1.0_all.deb
     assert_base_install 0.1.0 65536000
     count="$(grep -Fc 'include "/etc/nftables.d/sublet-egress.nft"' /etc/nftables.conf)"
     if [ "$count" -ne 1 ]; then
@@ -252,7 +305,7 @@ case "$scenario" in
     mkdir -p /var/lib/sublet/apps/keepme/volumes
     printf 'important-db-data\n' > /var/lib/sublet/apps/keepme/volumes/db.sqlite
 
-    apt_install_debs /debs/sublet_0.1.0_*.deb
+    apt_install_debs /debs/sublet_0.1.0_*.deb /debs/sublet-traefik_*.deb /debs/sublet-host_0.1.0_all.deb
     assert_base_install 0.1.0 6553600
 
     # Operator edits conffiles, storage.conf, and AppArmor local/fusermount3 (without
@@ -267,7 +320,7 @@ case "$scenario" in
     touch /etc/apparmor.d/fusermount3
     printf 'umount /var/lib/sublet/old/*/merged/, # sublet-managed\numount /srv/custom/, # operator-rule' > /etc/apparmor.d/local/fusermount3
 
-    apt_install_debs /debs/sublet_0.1.1_*.deb
+    apt_install_debs /debs/sublet_0.1.1_*.deb /debs/sublet-host_0.1.1_all.deb
     assert_base_install 0.1.1 6553600
 
     grep -Fxq 'sublet-runtime:1000000:6553600' /etc/subuid
@@ -299,15 +352,15 @@ case "$scenario" in
     mkdir -p /etc/apparmor.d/local
     touch /etc/apparmor.d/fusermount3
     printf 'umount /srv/custom/, # operator-rule\n' > /etc/apparmor.d/local/fusermount3
-    apt_install_debs /debs/sublet_0.1.0_*.deb
+    apt_install_debs /debs/sublet_0.1.0_*.deb /debs/sublet-traefik_*.deb /debs/sublet-host_0.1.0_all.deb
     mkdir -p /var/lib/sublet/apps/keepme
     printf 'keep\n' > /var/lib/sublet/apps/keepme/marker
 
-    DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq sublet
+    DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq sublet-host
     test -f /var/lib/sublet/apps/keepme/marker
     grep -q '^sublet-runtime:' /etc/subuid
 
-    DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq sublet
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq sublet-host
     if [ -e /etc/nftables.d/sublet-egress.nft ]; then
       echo "FAIL: /etc/nftables.d/sublet-egress.nft should be removed on purge" >&2
       exit 1
@@ -340,17 +393,17 @@ case "$scenario" in
     grep -q '^sublet-runtime:' /etc/subuid
 
     # Reinstall after purge must restore rules cleanly.
-    apt_install_debs /debs/sublet_0.1.0_*.deb
+    apt_install_debs /debs/sublet-host_0.1.0_all.deb
     assert_base_install 0.1.0 65536000
     grep -Fq '# sublet-managed' /etc/apparmor.d/local/fusermount3
 
     # Verify purge deletes an unowned /etc/apparmor.d/local/fusermount3 when it only
     # contained sublet-managed rules (empty after stripping).
     rm -f /etc/apparmor.d/local/fusermount3
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --no-install-recommends /debs/sublet_0.1.0_*.deb >/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --no-install-recommends /debs/sublet-host_0.1.0_all.deb >/dev/null
     test -f /etc/apparmor.d/local/fusermount3
     grep -Fq '# sublet-managed' /etc/apparmor.d/local/fusermount3
-    DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq sublet
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq sublet-host
     if [ -e /etc/apparmor.d/local/fusermount3 ]; then
       echo "FAIL: empty unowned /etc/apparmor.d/local/fusermount3 should be deleted on purge" >&2
       exit 1
@@ -375,6 +428,16 @@ for distro in $DISTROS; do
   echo "Testing distro: ${distro} (${DEB_ARCH}) via ${ENGINE}"
   echo "================================================================"
 
+  # Scenario 0: standalone workstation CLI install (zero server side effects).
+  echo "--> [${distro}] scenario: workstation-cli"
+  "$ENGINE" run --rm \
+    --platform "linux/${DEB_ARCH}" \
+    -v "${DEBS_DIR}:/debs:ro" \
+    -v "${apt_cache}:/var/cache/apt/archives" \
+    "$distro" \
+    /debs/verify.sh workstation-cli
+  echo "    [PASS] ${distro} / workstation-cli"
+
   # Scenario 1 runs on the raw untouched upstream image to verify full apt dependency resolution.
   echo "--> [${distro}] scenario: clean-minimal"
   "$ENGINE" run --rm \
@@ -386,7 +449,7 @@ for distro in $DISTROS; do
     /debs/verify.sh clean-minimal
   echo "    [PASS] ${distro} / clean-minimal"
 
-  # Prepare a throwaway per-distro image with only sublet's Depends pre-installed (never sublet itself)
+  # Prepare a throwaway per-distro image with only sublet-host's Depends pre-installed (never sublet itself)
   # so scenarios 2-4 run in clean containers in ~2s each.
   deps_img="sublet-deb-deps:${safe_name}-$$"
   deps_ctr="sublet-deb-deps-build-${safe_name}-$$"
@@ -399,7 +462,7 @@ for distro in $DISTROS; do
       rm -f /etc/apt/apt.conf.d/docker-clean
       apt-get update -qq >/dev/null
       DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-        podman netavark fuse-overlayfs passt uidmap dbus-user-session nftables acl rsync systemd >/dev/null
+        openssh-client podman netavark fuse-overlayfs passt uidmap dbus-user-session nftables acl rsync systemd >/dev/null
     '
   "$ENGINE" commit "$deps_ctr" "$deps_img" >/dev/null
   "$ENGINE" rm -f "$deps_ctr" >/dev/null

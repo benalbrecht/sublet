@@ -1,15 +1,17 @@
-name: sublet
-arch: amd64
+name: sublet-host
+arch: all
 platform: linux
 version: "${VERSION}"
 section: admin
 priority: optional
 maintainer: "Sublet Maintainers"
-description: "SSH-first, rootless-first Podman PaaS engine (Traefik v3 + UID-sliced Quadlets)"
+description: "Sublet host runtime provisioning (systemd units, rootless Podman accounts, nftables egress isolation)"
 homepage: "https://github.com/benalbrecht/sublet"
 license: "Apache-2.0"
 
 depends:
+  - sublet (= ${VERSION})
+  - sublet-traefik
   - podman (>= 5.4)
   - netavark
   - fuse-overlayfs
@@ -21,20 +23,19 @@ depends:
   - rsync
   - systemd
 
-recommends:
-  - sublet-traefik
+suggests:
+  - sublet-stats
+
+replaces:
+  - sublet (<= 0.1.0)
 
 contents:
-  - src: ./bin/sublet-linux-amd64
-    dst: /usr/bin/sublet
-    file_info:
-      mode: 0755
-  - src: ./packaging/sysusers.d/sublet.conf
-    dst: /usr/lib/sysusers.d/sublet.conf
+  - src: ./packaging/sysusers.d/sublet-host.conf
+    dst: /usr/lib/sysusers.d/sublet-host.conf
     file_info:
       mode: 0644
-  - src: ./packaging/tmpfiles.d/sublet.conf
-    dst: /usr/lib/tmpfiles.d/sublet.conf
+  - src: ./packaging/tmpfiles.d/sublet-host.conf
+    dst: /usr/lib/tmpfiles.d/sublet-host.conf
     file_info:
       mode: 0644
   - src: ./packaging/systemd/sublet-prune-builder.service

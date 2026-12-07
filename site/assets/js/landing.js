@@ -4,7 +4,7 @@
   copyBtn?.addEventListener('click', async () => {
     const snippet = [
       'sudo apt-get update',
-      'sudo apt-get install -y ./sublet_*.deb ./sublet-traefik_*.deb',
+      'sudo apt-get install -y ./sublet_*.deb ./sublet-traefik_*.deb ./sublet-host_*.deb',
       'sudo sublet doctor --probe'
     ].join('\n');
     try {

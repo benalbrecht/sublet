@@ -109,7 +109,8 @@ func TestMaintainerScriptsPOSIXAndShellcheck(t *testing.T) {
 func TestNFPMConfigsContract(t *testing.T) {
 	root := repoRoot(t)
 	configs := []string{
-		filepath.Join(root, "packaging", "nfpm.yaml"),
+		filepath.Join(root, "packaging", "nfpm-cli.yaml"),
+		filepath.Join(root, "packaging", "nfpm-host.yaml"),
 		filepath.Join(root, "packaging", "nfpm-traefik.yaml"),
 		filepath.Join(root, "packaging", "nfpm-stats.yaml"),
 	}
@@ -218,15 +219,45 @@ func TestNFPMConfigsContract(t *testing.T) {
 		}
 	}
 
-	// Verify sysusers.d and tmpfiles.d declare sublet-egress layout and preserved sni/ subdir.
-	sysusers, err := os.ReadFile(filepath.Join(root, "packaging", "sysusers.d", "sublet.conf"))
+	// Verify sysusers.d and tmpfiles.d split across sublet-traefik and sublet-host.
+	traefikSysusers, err := os.ReadFile(filepath.Join(root, "packaging", "sysusers.d", "sublet-traefik.conf"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(sysusers), "u sublet-egress") {
-		t.Errorf("sysusers.d/sublet.conf missing sublet-egress user")
+	if !strings.Contains(string(traefikSysusers), "u sublet-ingress") {
+		t.Errorf("sysusers.d/sublet-traefik.conf missing sublet-ingress user")
 	}
-	tmpfiles, err := os.ReadFile(filepath.Join(root, "packaging", "tmpfiles.d", "sublet.conf"))
+	hostSysusers, err := os.ReadFile(filepath.Join(root, "packaging", "sysusers.d", "sublet-host.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(hostSysusers), "u sublet-egress") {
+		t.Errorf("sysusers.d/sublet-host.conf missing u sublet-egress")
+	}
+	if strings.Contains(string(hostSysusers), "u sublet-stats") {
+		t.Errorf("sysusers.d/sublet-host.conf must not declare u sublet-stats (owned by sublet-stats)")
+	}
+	statsSysusers, err := os.ReadFile(filepath.Join(root, "packaging", "sysusers.d", "sublet-stats.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(statsSysusers), "u sublet-stats") {
+		t.Errorf("sysusers.d/sublet-stats.conf missing u sublet-stats")
+	}
+	traefikTmpfiles, err := os.ReadFile(filepath.Join(root, "packaging", "tmpfiles.d", "sublet-traefik.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"d /var/lib/sublet/traefik/apps.d ",
+		"d /var/lib/sublet/traefik/certs ",
+		"d /var/lib/sublet/telemetry/traefik ",
+	} {
+		if !strings.Contains(string(traefikTmpfiles), want) {
+			t.Errorf("tmpfiles.d/sublet-traefik.conf missing %q", want)
+		}
+	}
+	hostTmpfiles, err := os.ReadFile(filepath.Join(root, "packaging", "tmpfiles.d", "sublet-host.conf"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,8 +268,8 @@ func TestNFPMConfigsContract(t *testing.T) {
 		"d /usr/lib/sublet/egress-rootfs ",
 		"f /usr/lib/sublet/egress-rootfs/sublet ",
 	} {
-		if !strings.Contains(string(tmpfiles), want) {
-			t.Errorf("tmpfiles.d/sublet.conf missing %q", want)
+		if !strings.Contains(string(hostTmpfiles), want) {
+			t.Errorf("tmpfiles.d/sublet-host.conf missing %q", want)
 		}
 	}
 }
@@ -363,32 +394,48 @@ func TestDebArchiveBuildAndInspect(t *testing.T) {
 	}
 
 	cases := []struct {
-		config      string
-		pkgName     string
-		version     string
-		wantScripts []string
-		wantDepends []string
+		config        string
+		pkgName       string
+		arch          string
+		version       string
+		wantScripts   []string
+		forbidScripts []string
+		wantDepends   []string
+		forbidDepends []string
 	}{
 		{
-			config:      "packaging/nfpm.yaml",
-			pkgName:     "sublet",
-			version:     "0.1.0",
-			wantScripts: []string{"postinst", "postrm"},
-			wantDepends: []string{"podman (>= 5.4)", "netavark", "fuse-overlayfs", "passt", "uidmap", "nftables"},
+			config:        "packaging/nfpm-cli.yaml",
+			pkgName:       "sublet",
+			arch:          "amd64",
+			version:       "0.1.0",
+			forbidScripts: []string{"preinst", "postinst", "prerm", "postrm"},
+			wantDepends:   []string{"openssh-client", "rsync"},
+			forbidDepends: []string{"podman", "systemd", "sublet-host", "sublet-traefik"},
 		},
 		{
-			config:      "packaging/nfpm-traefik.yaml",
-			pkgName:     "sublet-traefik",
-			version:     "3.8.0",
-			wantScripts: []string{"postinst", "prerm", "postrm"},
-			wantDepends: []string{"sublet", "systemd"},
+			config:      "packaging/nfpm-host.yaml",
+			pkgName:     "sublet-host",
+			arch:        "all",
+			version:     "0.1.0",
+			wantScripts: []string{"postinst", "postrm"},
+			wantDepends: []string{"sublet (= 0.1.0)", "sublet-traefik", "podman (>= 5.4)", "netavark", "fuse-overlayfs", "passt", "uidmap", "nftables"},
+		},
+		{
+			config:        "packaging/nfpm-traefik.yaml",
+			pkgName:       "sublet-traefik",
+			arch:          "amd64",
+			version:       "3.8.0-1",
+			wantScripts:   []string{"postinst", "prerm", "postrm"},
+			wantDepends:   []string{"systemd"},
+			forbidDepends: []string{"sublet"},
 		},
 		{
 			config:      "packaging/nfpm-stats.yaml",
 			pkgName:     "sublet-stats",
+			arch:        "amd64",
 			version:     "0.1.0",
 			wantScripts: []string{"postinst", "prerm", "postrm"},
-			wantDepends: []string{"sublet", "systemd"},
+			wantDepends: []string{"sublet-host", "systemd"},
 		},
 	}
 
@@ -405,12 +452,13 @@ func TestDebArchiveBuildAndInspect(t *testing.T) {
 			cmd.Env = append(os.Environ(),
 				"VERSION=0.1.0",
 				"TRAEFIK_VERSION=3.8.0",
+				"TRAEFIK_PKG_REV=1",
 			)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("nfpm package %s failed: %v\n%s", tc.pkgName, err, out)
 			}
 
-			debPath := filepath.Join(distDir, fmt.Sprintf("%s_%s_amd64.deb", tc.pkgName, tc.version))
+			debPath := filepath.Join(distDir, fmt.Sprintf("%s_%s_%s.deb", tc.pkgName, tc.version, tc.arch))
 			members := readDebArchive(t, debPath)
 
 			if string(members["debian-binary"]) != "2.0\n" {
@@ -430,10 +478,20 @@ func TestDebArchiveBuildAndInspect(t *testing.T) {
 			for _, want := range append([]string{
 				"Package: " + tc.pkgName,
 				"Version: " + tc.version,
-				"Architecture: amd64",
+				"Architecture: " + tc.arch,
 			}, tc.wantDepends...) {
 				if !strings.Contains(controlText, want) {
 					t.Errorf("%s control missing %q:\n%s", tc.pkgName, want, controlText)
+				}
+			}
+			for line := range strings.SplitSeq(controlText, "\n") {
+				if !strings.HasPrefix(line, "Depends:") {
+					continue
+				}
+				for _, forbid := range tc.forbidDepends {
+					if strings.Contains(line, forbid) {
+						t.Errorf("%s Depends line must not contain %q:\n%s", tc.pkgName, forbid, line)
+					}
 				}
 			}
 
@@ -448,6 +506,11 @@ func TestDebArchiveBuildAndInspect(t *testing.T) {
 				}
 				if len(ent.body) == 0 {
 					t.Errorf("%s maintainer script %q is empty", tc.pkgName, script)
+				}
+			}
+			for _, script := range tc.forbidScripts {
+				if _, ok := ctrlEntries[script]; ok {
+					t.Errorf("%s control archive must not contain maintainer script %q", tc.pkgName, script)
 				}
 			}
 
@@ -594,14 +657,14 @@ func TestPostinstallRestartTimeoutAndAppArmorFusermount3(t *testing.T) {
 		t.Error("postrm.sh must chmod 0644 temp file before mv")
 	}
 
-	nfpmRaw, err := os.ReadFile(filepath.Join(root, "packaging", "nfpm.yaml"))
+	nfpmRaw, err := os.ReadFile(filepath.Join(root, "packaging", "nfpm-host.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	nfpm := string(nfpmRaw)
 	for _, forbidden := range []string{"user-delegate.conf", "user@.service.d/sublet-delegate.conf"} {
 		if strings.Contains(nfpm, forbidden) {
-			t.Errorf("packaging/nfpm.yaml must not install global delegation drop-in %q", forbidden)
+			t.Errorf("packaging/nfpm-host.yaml must not install global delegation drop-in %q", forbidden)
 		}
 	}
 }

@@ -50,9 +50,9 @@ cleanup() {
   if [[ "$MODIFIED_EGRESS" -eq 1 ]]; then
     restore_egress >/dev/null 2>&1
   fi
-  if [[ "$UPGRADED_V011" -eq 1 && -f "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" ]]; then
-    scp -q -o ConnectTimeout=5 "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" "${SUBLET_VM}:/tmp/" >/dev/null 2>&1 && \
-      ssh -o ConnectTimeout=5 "$SUBLET_VM" 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --allow-downgrades /tmp/sublet_0.1.0_amd64.deb >/dev/null 2>&1; rm -f /tmp/sublet_0.1.0_amd64.deb /tmp/sublet_0.1.1_amd64.deb' >/dev/null 2>&1
+  if [[ "$UPGRADED_V011" -eq 1 && -f "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" && -f "${WORK_DIR}/debs/sublet-host_0.1.0_all.deb" ]]; then
+    scp -q -o ConnectTimeout=5 "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" "${WORK_DIR}/debs/sublet-host_0.1.0_all.deb" "${SUBLET_VM}:/tmp/" >/dev/null 2>&1 && \
+      ssh -o ConnectTimeout=5 "$SUBLET_VM" 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --allow-downgrades /tmp/sublet_0.1.0_amd64.deb /tmp/sublet-host_0.1.0_all.deb >/dev/null 2>&1; rm -f /tmp/sublet_0.1.0_amd64.deb /tmp/sublet_0.1.1_amd64.deb /tmp/sublet-host_0.1.0_all.deb /tmp/sublet-host_0.1.1_all.deb' >/dev/null 2>&1
   fi
   rm -rf "$WORK_DIR"
 }
@@ -68,18 +68,20 @@ echo "==> [1/8] Building v0.1.0 and v0.1.1 linux/amd64 .deb packages..."
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
     -ldflags="-s -w -X main.version=0.1.0" \
     -o "${STAGE}/bin/sublet-linux-amd64" ./cmd/sublet
-  (cd "$STAGE" && VERSION=0.1.0 "$NFPM" package --config packaging/nfpm.yaml --packager deb --target "${WORK_DIR}/debs")
+  (cd "$STAGE" && VERSION=0.1.0 "$NFPM" package --config packaging/nfpm-cli.yaml --packager deb --target "${WORK_DIR}/debs")
+  (cd "$STAGE" && VERSION=0.1.0 "$NFPM" package --config packaging/nfpm-host.yaml --packager deb --target "${WORK_DIR}/debs")
 
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
     -ldflags="-s -w -X main.version=0.1.1" \
     -o "${STAGE}/bin/sublet-linux-amd64" ./cmd/sublet
-  (cd "$STAGE" && VERSION=0.1.1 "$NFPM" package --config packaging/nfpm.yaml --packager deb --target "${WORK_DIR}/debs")
+  (cd "$STAGE" && VERSION=0.1.1 "$NFPM" package --config packaging/nfpm-cli.yaml --packager deb --target "${WORK_DIR}/debs")
+  (cd "$STAGE" && VERSION=0.1.1 "$NFPM" package --config packaging/nfpm-host.yaml --packager deb --target "${WORK_DIR}/debs")
 )
 
-echo "==> [2/8] Installing v0.1.0 .deb on ${SUBLET_VM} and verifying doctor --probe..."
-scp -q "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" "${WORK_DIR}/debs/sublet_0.1.1_amd64.deb" "${SUBLET_VM}:/tmp/"
+echo "==> [2/8] Installing v0.1.0 .debs on ${SUBLET_VM} and verifying doctor --probe..."
+scp -q "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" "${WORK_DIR}/debs/sublet-host_0.1.0_all.deb" "${WORK_DIR}/debs/sublet_0.1.1_amd64.deb" "${WORK_DIR}/debs/sublet-host_0.1.1_all.deb" "${SUBLET_VM}:/tmp/"
 ssh "$SUBLET_VM" 'set -eu
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --allow-downgrades /tmp/sublet_0.1.0_amd64.deb
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --allow-downgrades /tmp/sublet_0.1.0_amd64.deb /tmp/sublet-host_0.1.0_all.deb
   sudo sublet doctor --probe --json >/dev/null
   echo "    [OK] v0.1.0 installed and doctor --probe passed"
 '
@@ -179,10 +181,10 @@ ssh "$SUBLET_VM" 'set -eu
   echo "    [OK] inet sublet_egress survived nftables restart/reload"
 '
 
-echo "==> [5/8] Upgrading sublet .deb v0.1.0 -> v0.1.1..."
+echo "==> [5/8] Upgrading sublet + sublet-host .debs v0.1.0 -> v0.1.1..."
 UPGRADED_V011=1
 ssh "$SUBLET_VM" "set -eu
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall /tmp/sublet_0.1.1_amd64.deb
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall /tmp/sublet_0.1.1_amd64.deb /tmp/sublet-host_0.1.1_all.deb
   test \"\$(sublet --version)\" = \"sublet 0.1.1\"
   BODY=\"\$(curl -sk --resolve '${APP_DOMAIN}:443:127.0.0.1' 'https://${APP_DOMAIN}/')\"
   test \"\$BODY\" = \"v1:persisted-ok\"
@@ -245,18 +247,18 @@ EOF
 
   # Clean up temporary test app & debs.
   sudo -u sublet-runtime -- sublet rm --purge-data --yes '${APP_NAME}' >/dev/null
-  rm -f /tmp/sublet_0.1.0_amd64.deb /tmp/sublet_0.1.1_amd64.deb
+  rm -f /tmp/sublet_0.1.0_amd64.deb /tmp/sublet_0.1.1_amd64.deb /tmp/sublet-host_0.1.0_all.deb /tmp/sublet-host_0.1.1_all.deb
   echo \"    [OK] post-reboot recovery, doctor --probe, multi-container + egress diagnose, and v2 blue/green deploy PASSED\"
 "
 DEPLOYED_APP=0
 restore_egress
 
-echo "==> [8/8] Downgrading sublet .deb back to v0.1.0 on ${SUBLET_VM}..."
-scp -q "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" "${SUBLET_VM}:/tmp/"
+echo "==> [8/8] Downgrading sublet + sublet-host .debs back to v0.1.0 on ${SUBLET_VM}..."
+scp -q "${WORK_DIR}/debs/sublet_0.1.0_amd64.deb" "${WORK_DIR}/debs/sublet-host_0.1.0_all.deb" "${SUBLET_VM}:/tmp/"
 ssh "$SUBLET_VM" 'set -eu
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --allow-downgrades /tmp/sublet_0.1.0_amd64.deb
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall --allow-downgrades /tmp/sublet_0.1.0_amd64.deb /tmp/sublet-host_0.1.0_all.deb
   test "$(sublet --version)" = "sublet 0.1.0"
-  rm -f /tmp/sublet_0.1.0_amd64.deb
+  rm -f /tmp/sublet_0.1.0_amd64.deb /tmp/sublet-host_0.1.0_all.deb
   echo "    [OK] downgraded back to 0.1.0"
 '
 UPGRADED_V011=0
