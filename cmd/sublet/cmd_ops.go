@@ -557,32 +557,55 @@ type logsCmd struct {
 	Service string `name:"service" help:"Target role or log name (web, worker:<name>, cron:<name>, addon:<name>, or raw log name like web-blue). web follows both slots during a blue/green overlap."`
 	Lines   int    `name:"lines" default:"100" help:"Number of trailing log lines to print."`
 	Follow  bool   `name:"follow" short:"f" help:"Stream appended log lines until interrupted. Waits if the log file does not exist yet."`
+	JSON    bool   `name:"json" help:"Emit parsed log records as JSON Lines (NDJSON)."`
 }
 
 func (cmd *logsCmd) Execute(ctx context.Context, c *cli) error {
+	fail := func(err error) error {
+		if cmd.JSON {
+			return writeJSONError(c, err)
+		}
+		return err
+	}
 	if cmd.Lines < 0 {
-		return fmt.Errorf("--lines must be >= 0 (got %d)", cmd.Lines)
+		return fail(fmt.Errorf("--lines must be >= 0 (got %d)", cmd.Lines))
 	}
 	app, err := c.resolveApp(cmd.App)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	if cmd.Follow {
-		return cmd.followLogs(ctx, c, app)
+		if err := cmd.followLogs(ctx, c, app); err != nil {
+			return fail(err)
+		}
+		return nil
 	}
 
 	logName, err := resolveLogTarget(c, cmd.Dir, app, cmd.Service)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 
 	tel, err := telemetry.Open(filepath.Join(cmd.Dir, "telemetry"))
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	defer tel.Close()
 
 	if cmd.Lines == 0 {
+		return nil
+	}
+
+	if cmd.JSON {
+		recs, err := tel.ReadAppLogsJSON(app, logName, cmd.Lines)
+		if err != nil {
+			return fail(err)
+		}
+		for _, rec := range recs {
+			if err := telemetry.WriteLogRecordJSONL(c.stdout, rec); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 
@@ -627,11 +650,15 @@ func (cmd *logsCmd) followLogs(ctx context.Context, c *cli, app string) error {
 			App:          app,
 			InitialLines: cmd.Lines,
 			ResolveSlot:  watchActiveSlot(store, app),
+			JSON:         cmd.JSON,
 		}, c.stdout)
 	}
 	logName, err := resolveLogTarget(c, cmd.Dir, app, cmd.Service)
 	if err != nil {
 		return err
+	}
+	if cmd.JSON {
+		return tel.FollowAppLogsJSON(ctx, app, logName, cmd.Lines, 0, c.stdout)
 	}
 	return tel.FollowAppLogs(ctx, app, logName, cmd.Lines, 0, c.stdout)
 }

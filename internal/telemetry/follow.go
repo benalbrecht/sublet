@@ -28,6 +28,7 @@ type WebLogFollow struct {
 	PollInterval time.Duration
 	IdleTimeout  time.Duration
 	ResolveSlot  func() (string, error)
+	JSON         bool
 }
 
 // logTailer follows one log path by name: it keeps the current descriptor across
@@ -88,9 +89,9 @@ func (t *logTailer) seek(off int64) error {
 	return nil
 }
 
-// drain writes complete lines to out, prefixing each when prefix is non-empty.
+// drain passes complete newline-terminated lines to emit.
 // Any bytes read, including a partial line, count as activity.
-func (t *logTailer) drain(out io.Writer, prefix string) (bool, error) {
+func (t *logTailer) drain(emit func(string) error) (bool, error) {
 	if t.reader == nil {
 		return false, nil
 	}
@@ -102,10 +103,7 @@ func (t *logTailer) drain(out io.Writer, prefix string) (bool, error) {
 			t.partial += chunk
 			if strings.HasSuffix(t.partial, "\n") {
 				line := t.partial
-				if prefix != "" {
-					line = prefix + line
-				}
-				if _, werr := io.WriteString(out, line); werr != nil {
+				if werr := emit(line); werr != nil {
 					return activity, werr
 				}
 				t.partial = ""
@@ -122,9 +120,10 @@ func (t *logTailer) drain(out io.Writer, prefix string) (bool, error) {
 
 // catchUp drains newly available lines. When the path is replaced or truncated, it drains
 // the current descriptor once more before closing it so the last lines of an unlinked file
-// are not dropped, then reads the replacement from byte 0. A missing path keeps the current descriptor.
-func (t *logTailer) catchUp(out io.Writer, prefix string) (bool, error) {
-	wrote, err := t.drain(out, prefix)
+// are not dropped (calling onSwap if non-nil before swapping), then reads the replacement from byte 0.
+// A missing path keeps the current descriptor.
+func (t *logTailer) catchUp(emit func(string) error, onSwap func() error) (bool, error) {
+	wrote, err := t.drain(emit)
 	if err != nil {
 		return wrote, err
 	}
@@ -132,15 +131,20 @@ func (t *logTailer) catchUp(out io.Writer, prefix string) (bool, error) {
 	if err != nil || !pending {
 		return wrote, err
 	}
-	extra, err := t.drain(out, prefix)
+	extra, err := t.drain(emit)
 	wrote = wrote || extra
 	if err != nil {
 		return wrote, err
 	}
+	if onSwap != nil {
+		if err := onSwap(); err != nil {
+			return wrote, err
+		}
+	}
 	if err := t.swapPath(); err != nil {
 		return wrote, err
 	}
-	extra, err = t.drain(out, prefix)
+	extra, err = t.drain(emit)
 	return wrote || extra, err
 }
 
@@ -191,12 +195,29 @@ func (t *logTailer) swapPath() error {
 // If the file is missing, it polls until the file appears and then reads from byte 0.
 // An existing file prints the trailing initialLines (or seeks to the end when initialLines is 0).
 func (s *Store) FollowAppLogs(ctx context.Context, app, service string, initialLines int, pollInterval time.Duration, out io.Writer) error {
+	return s.followAppLogs(ctx, app, service, initialLines, pollInterval, out, false)
+}
+
+// FollowAppLogsJSON streams one log file as k8s-file-parsed JSONL until ctx is canceled.
+// Consecutive "P" partial records are buffered per (service, stream) and emitted only when
+// the matching "F" record arrives (or on file swap / byte cap).
+func (s *Store) FollowAppLogsJSON(ctx context.Context, app, service string, initialLines int, pollInterval time.Duration, out io.Writer) error {
+	return s.followAppLogs(ctx, app, service, initialLines, pollInterval, out, true)
+}
+
+func (s *Store) followAppLogs(ctx context.Context, app, service string, initialLines int, pollInterval time.Duration, out io.Writer, asJSON bool) error {
 	relPath, logName, err := resolveAppLogRelPath(app, service)
 	if err != nil {
 		return err
 	}
 	t := newLogTailer(s.root, relPath, logName)
 	defer t.close()
+
+	svcName := strings.TrimSuffix(logName, ".log")
+	var joiner *K8sLogJoiner
+	if asJSON {
+		joiner = NewK8sLogJoiner(0)
+	}
 
 	ticker := time.NewTicker(cmp.Or(pollInterval, defaultFollowPoll))
 	defer ticker.Stop()
@@ -210,12 +231,35 @@ func (s *Store) FollowAppLogs(ctx context.Context, app, service string, initialL
 	}
 	if waited {
 		t.resetReader()
+	} else if asJSON {
+		if err := primeExistingJSON(t, logName, svcName, initialLines, out, joiner); err != nil {
+			return err
+		}
 	} else if err := primeExisting(t, logName, initialLines, out); err != nil {
 		return err
 	}
 
+	emit := func(line string) error {
+		_, werr := io.WriteString(out, line)
+		return werr
+	}
+	var onSwap func() error
+	if asJSON {
+		emit = func(line string) error {
+			for _, rec := range joiner.Push(svcName, line) {
+				if err := WriteLogRecordJSONL(out, rec); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		onSwap = func() error {
+			return flushServiceJSON(out, joiner, svcName)
+		}
+	}
+
 	for {
-		if _, err := t.catchUp(out, ""); err != nil {
+		if _, err := t.catchUp(emit, onSwap); err != nil {
 			return err
 		}
 		select {
@@ -224,6 +268,18 @@ func (s *Store) FollowAppLogs(ctx context.Context, app, service string, initialL
 		case <-ticker.C:
 		}
 	}
+}
+
+func flushServiceJSON(out io.Writer, joiner *K8sLogJoiner, service string) error {
+	if joiner == nil {
+		return nil
+	}
+	for _, rec := range joiner.FlushService(service) {
+		if err := WriteLogRecordJSONL(out, rec); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // openOrWait reports whether the open happened after at least one miss (waited).
@@ -273,12 +329,52 @@ func primeExisting(t *logTailer, logName string, initialLines int, out io.Writer
 	return nil
 }
 
+func primeExistingJSON(t *logTailer, logName, service string, initialLines int, out io.Writer, joiner *K8sLogJoiner) error {
+	if initialLines <= 0 {
+		if _, err := t.f.Seek(0, io.SeekEnd); err != nil {
+			return fmt.Errorf("seek %s: %w", logName, err)
+		}
+		t.resetReader()
+		return nil
+	}
+	ring := newLogRecordRing(initialLines)
+	br := bufio.NewReaderSize(t.f, 16*1024)
+	var incomplete string
+	for {
+		line, err := br.ReadString('\n')
+		if len(line) > 0 {
+			if errors.Is(err, io.EOF) && !strings.HasSuffix(line, "\n") {
+				incomplete = line
+				break
+			}
+			for _, rec := range joiner.Push(service, line) {
+				ring.push(rec)
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return fmt.Errorf("scan %s: %w", logName, err)
+		}
+	}
+	for _, rec := range ring.snapshot() {
+		if err := WriteLogRecordJSONL(out, rec); err != nil {
+			return err
+		}
+	}
+	t.resetReader()
+	t.partial = incomplete
+	return nil
+}
+
 // FollowWebLogs follows both web slots. The active slot prints its trailing history.
 // The other slot is snapshotted and joined only when it grows, from that baseline
 // (or from byte 0 when it was absent, replaced, or truncated). A non-active slot
 // is dropped after IdleTimeout with no new bytes, then re-baselined. The active
 // slot is never dropped. Lines are prefixed with [blue] or [green] only while both
-// slots are emitting.
+// slots are emitting (in text mode); in JSON mode, lines are parsed as k8s-file JSONL
+// with service set to "web-blue" or "web-green" and no text prefix.
 func (s *Store) FollowWebLogs(ctx context.Context, cfg WebLogFollow, out io.Writer) error {
 	if cfg.ResolveSlot == nil {
 		return fmt.Errorf("web log follow requires a slot resolver")
@@ -289,6 +385,10 @@ func (s *Store) FollowWebLogs(ctx context.Context, cfg WebLogFollow, out io.Writ
 		idle:    cmp.Or(cfg.IdleTimeout, webSlotIdleTimeout),
 		resolve: cfg.ResolveSlot,
 		poll:    cmp.Or(cfg.PollInterval, defaultFollowPoll),
+		json:    cfg.JSON,
+	}
+	if cfg.JSON {
+		f.joiner = NewK8sLogJoiner(0)
 	}
 	var err error
 	if f.blue, err = newSlotWatch(s, cfg.App, "blue"); err != nil {
@@ -311,6 +411,8 @@ type webFollower struct {
 	active  string
 	blue    *slotWatch
 	green   *slotWatch
+	json    bool
+	joiner  *K8sLogJoiner
 }
 
 func (f *webFollower) run(ctx context.Context) error {
@@ -341,10 +443,10 @@ func (f *webFollower) run(ctx context.Context) error {
 			return err
 		}
 		now := time.Now()
-		if err := f.blue.dropIfIdle(f.active == "blue", f.idle, now); err != nil {
+		if err := f.blue.dropIfIdle(f.active == "blue", f.idle, now, f.out, f.joiner); err != nil {
 			return err
 		}
-		if err := f.green.dropIfIdle(f.active == "green", f.idle, now); err != nil {
+		if err := f.green.dropIfIdle(f.active == "green", f.idle, now, f.out, f.joiner); err != nil {
 			return err
 		}
 	}
@@ -356,7 +458,7 @@ func (f *webFollower) prime() error {
 	}
 	for _, w := range []*slotWatch{f.blue, f.green} {
 		if w.slot == f.active {
-			if err := w.primeActive(f.out, f.initial); err != nil {
+			if err := w.primeActive(f.out, f.initial, f.joiner); err != nil {
 				return err
 			}
 			continue
@@ -388,7 +490,7 @@ func (f *webFollower) refreshActive() error {
 func (f *webFollower) drainAll() error {
 	both := f.blue.emitting && f.green.emitting
 	for _, w := range []*slotWatch{f.blue, f.green} {
-		if err := w.drain(f.out, both); err != nil {
+		if err := w.drain(f.out, both, f.joiner); err != nil {
 			return err
 		}
 	}
@@ -439,7 +541,7 @@ func (w *slotWatch) snapshot() error {
 	return nil
 }
 
-func (w *slotWatch) primeActive(out io.Writer, initialLines int) error {
+func (w *slotWatch) primeActive(out io.Writer, initialLines int, joiner *K8sLogJoiner) error {
 	err := w.tail.open()
 	if errors.Is(err, os.ErrNotExist) {
 		w.clearMark()
@@ -448,7 +550,11 @@ func (w *slotWatch) primeActive(out io.Writer, initialLines int) error {
 	if err != nil {
 		return fmt.Errorf("read %s: %w", w.tail.label, err)
 	}
-	if err := primeExisting(w.tail, w.tail.label, initialLines, out); err != nil {
+	if joiner != nil {
+		if err := primeExistingJSON(w.tail, w.tail.label, "web-"+w.slot, initialLines, out, joiner); err != nil {
+			return err
+		}
+	} else if err := primeExisting(w.tail, w.tail.label, initialLines, out); err != nil {
 		return err
 	}
 	w.emitting = true
@@ -525,24 +631,54 @@ func (w *slotWatch) startAt(off int64) error {
 	return nil
 }
 
-func (w *slotWatch) drain(out io.Writer, both bool) error {
+func (w *slotWatch) drain(out io.Writer, both bool, joiner *K8sLogJoiner) error {
 	if !w.emitting {
 		return nil
 	}
-	prefix := ""
-	if both {
-		prefix = "[" + w.slot + "] "
+	var (
+		wrote bool
+		err   error
+	)
+	if joiner != nil {
+		svc := "web-" + w.slot
+		emit := func(line string) error {
+			for _, rec := range joiner.Push(svc, line) {
+				if err := WriteLogRecordJSONL(out, rec); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		onSwap := func() error {
+			return flushServiceJSON(out, joiner, svc)
+		}
+		wrote, err = w.tail.catchUp(emit, onSwap)
+	} else {
+		prefix := ""
+		if both {
+			prefix = "[" + w.slot + "] "
+		}
+		emit := func(line string) error {
+			if prefix != "" {
+				line = prefix + line
+			}
+			_, werr := io.WriteString(out, line)
+			return werr
+		}
+		wrote, err = w.tail.catchUp(emit, nil)
 	}
-	wrote, err := w.tail.catchUp(out, prefix)
 	if wrote {
 		w.lastByte = time.Now()
 	}
 	return err
 }
 
-func (w *slotWatch) dropIfIdle(isActive bool, idle time.Duration, now time.Time) error {
+func (w *slotWatch) dropIfIdle(isActive bool, idle time.Duration, now time.Time, out io.Writer, joiner *K8sLogJoiner) error {
 	if !w.emitting || isActive || now.Sub(w.lastByte) < idle {
 		return nil
+	}
+	if err := flushServiceJSON(out, joiner, "web-"+w.slot); err != nil {
+		return err
 	}
 	w.tail.close()
 	w.emitting = false

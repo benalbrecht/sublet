@@ -25,6 +25,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/diagnose"
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/telemetry"
 )
 
 const (
@@ -218,8 +219,10 @@ func main() {
 		fmt.Fprintln(w, "ok")
 	})
 	http.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Printf("req ver=%s marker=%s\n", ver, marker)
 		fmt.Fprintf(w, "%s:%s\n", ver, marker)
 	})
+	fmt.Printf("boot ver=%s marker=%s\n", ver, marker)
 	_ = http.ListenAndServe(":3000", nil)
 }
 `
@@ -572,26 +575,56 @@ echo "sync-v2-ok"
 		t.Fatalf("remote exec printed duplicate exit status line on stderr: %q", execErrOut)
 	}
 
-	// logs -f orphan-prevention test: run with closed /dev/null stdin on quiet app, verify it stays running,
-	// cancel client context, and verify remote `sublet --exit-on-stdin-eof logs` exits promptly.
+	// logs --json snapshot + logs -f --json streaming & orphan-prevention test:
+	// verify remote snapshot parses cleanly as JSONL, and `-f --json` with closed /dev/null stdin
+	// streams valid JSONL, stays running, and exits promptly with zero lingering remote process on cancel.
+	logsSnapJSON, _ := mustRemote("", "logs", "-a", testAppName, "--lines", "10", "--json")
+	snapLines := strings.Split(strings.TrimSpace(logsSnapJSON), "\n")
+	if len(snapLines) == 0 || strings.TrimSpace(logsSnapJSON) == "" {
+		t.Fatalf("expected non-empty remote logs --json output, got %q", logsSnapJSON)
+	}
+	for _, ln := range snapLines {
+		var rec telemetry.LogRecord
+		if err := json.Unmarshal([]byte(ln), &rec); err != nil {
+			t.Fatalf("remote logs --json emitted invalid JSONL line %q: %v", ln, err)
+		}
+		if rec.Timestamp == "" || rec.Stream == "" || !strings.HasPrefix(rec.Service, "web-") {
+			t.Fatalf("remote logs --json record missing fields: %+v", rec)
+		}
+	}
+
 	logCtx, logCancel := context.WithCancel(t.Context())
 	logArgs := append([]string{"-H", vm.host}, vm.portFlags()...)
-	logArgs = append(logArgs, "logs", "-f", "-a", testAppName)
+	logArgs = append(logArgs, "logs", "-f", "-a", testAppName, "--lines", "1", "--json")
 	logCmd := exec.CommandContext(logCtx, bin, logArgs...)
 	logCmd.Stdin = nil // /dev/null
+	var followBuf bytes.Buffer
+	logCmd.Stdout = &followBuf
 	if err := logCmd.Start(); err != nil {
-		t.Fatalf("start remote logs -f: %v", err)
+		t.Fatalf("start remote logs -f --json: %v", err)
 	}
 	logDone := make(chan error, 1)
 	go func() { logDone <- logCmd.Wait() }()
 	// Must stay alive for at least 1.5s despite /dev/null local stdin.
 	select {
 	case err := <-logDone:
-		t.Fatalf("remote logs -f exited prematurely with /dev/null stdin: %v", err)
+		t.Fatalf("remote logs -f --json exited prematurely with /dev/null stdin: %v", err)
 	case <-time.After(1500 * time.Millisecond):
 	}
 	logCancel()
 	<-logDone
+	for ln := range strings.SplitSeq(strings.TrimSpace(followBuf.String()), "\n") {
+		if strings.TrimSpace(ln) == "" {
+			continue
+		}
+		var rec telemetry.LogRecord
+		if err := json.Unmarshal([]byte(ln), &rec); err != nil {
+			t.Fatalf("remote logs -f --json emitted invalid JSONL line %q: %v", ln, err)
+		}
+		if rec.Timestamp == "" || rec.Stream == "" || !strings.HasPrefix(rec.Service, "web-") {
+			t.Fatalf("remote logs -f --json record missing fields: %+v", rec)
+		}
+	}
 
 	var lingering string
 	for range 20 {

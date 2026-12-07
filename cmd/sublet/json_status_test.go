@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/mcp"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/telemetry"
 )
 
 func decodeJSONStrict[T any](t *testing.T, raw string) T {
@@ -632,3 +635,103 @@ func TestSecretJSONNeverLeaksValues(t *testing.T) {
 	assertJSONErrorStdout(t, stdout.String(), "redacted")
 	assertNoLeak("secret import malformed json")
 }
+
+func TestLogsJSONSnapshotAndFollow(t *testing.T) {
+	ctx := t.Context()
+	c, baseDir, _, stdout, _ := newTestCLI(t)
+
+	mPath := filepath.Join(t.TempDir(), "sublet.toml")
+	const manifestBody = "app = \"logapp\"\ndomains = [\"logapp.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n"
+	if err := os.WriteFile(mPath, []byte(manifestBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", mPath, "--image", "localhost/sublet-logapp:v1", "--local"}); err != nil {
+		t.Fatalf("deploy logapp: %v", err)
+	}
+
+	logPath := filepath.Join(baseDir, "telemetry", "apps", "logapp", "web-blue.log")
+	const (
+		ts1 = "2026-12-07T16:00:01Z"
+		ts2 = "2026-12-07T16:00:02Z"
+		ts3 = "2026-12-07T16:00:03Z"
+		ts4 = "2026-12-07T16:00:04Z"
+	)
+	raw := strings.Join([]string{
+		ts1 + " stdout F older-line",
+		ts2 + " stdout P joined-",
+		ts3 + " stdout F message",
+		ts4 + " stderr F err-line",
+	}, "\n") + "\n"
+	if err := os.WriteFile(logPath, []byte(raw), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// Snapshot with --lines 2 must return the last 2 logical joined records as JSONL.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "-a", "logapp", "--lines", "2", "--json"}); err != nil {
+		t.Fatalf("logs --json: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 JSONL lines, got %d:\n%s", len(lines), stdout.String())
+	}
+	var rec0, rec1 telemetry.LogRecord
+	if err := json.Unmarshal([]byte(lines[0]), &rec0); err != nil {
+		t.Fatalf("unmarshal line 0: %v (%s)", err, lines[0])
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &rec1); err != nil {
+		t.Fatalf("unmarshal line 1: %v (%s)", err, lines[1])
+	}
+	if rec0 != (telemetry.LogRecord{Timestamp: ts2, Stream: "stdout", Service: "web-blue", Line: "joined-message"}) {
+		t.Fatalf("rec0 = %+v", rec0)
+	}
+	if rec1 != (telemetry.LogRecord{Timestamp: ts4, Stream: "stderr", Service: "web-blue", Line: "err-line"}) {
+		t.Fatalf("rec1 = %+v", rec1)
+	}
+
+	// Early error with --json emits JSON error envelope on stdout.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "-a", "missing", "--json"}); err == nil {
+		t.Fatal("expected error for unknown app in logs --json")
+	}
+	assertJSONErrorStdout(t, stdout.String(), "")
+
+	// Streaming `-f --json` emits JSONL records and exits cleanly on cancel.
+	var (
+		mu      sync.Mutex
+		liveOut strings.Builder
+	)
+	c.stdout = writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return liveOut.Write(p)
+	})
+	followCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- c.run(followCtx, []string{"logs", "--dir", baseDir, "-a", "logapp", "-f", "--lines", "1", "--json"})
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	var streamed string
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		streamed = liveOut.String()
+		mu.Unlock()
+		if strings.Contains(streamed, "err-line") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("logs -f --json: %v", err)
+	}
+	recLive := decodeJSONStrict[telemetry.LogRecord](t, streamed)
+	if recLive != (telemetry.LogRecord{Timestamp: ts4, Stream: "stderr", Service: "web-blue", Line: "err-line"}) {
+		t.Fatalf("logs -f --json record = %+v", recLive)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
