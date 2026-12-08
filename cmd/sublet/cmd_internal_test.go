@@ -563,7 +563,7 @@ func TestPhase4BuilderScopingStdinBoundsAndBuildFlags(t *testing.T) {
 				},
 			}
 			c.sshFactory = func(int) sshRunner { return ssh }
-			if err := c.run(t.Context(), []string{"deploy", "web", "--host", "prod.example.com", "--file", manifestFile, "--tag", "abc1234"}); err == nil {
+			if err := c.run(t.Context(), []string{"deploy", "web", "--host", "prod.example.com", "--manifest", manifestFile, "--tag", "abc1234"}); err == nil {
 				t.Fatalf("expected error for spoofed builder response %+v", tc.res)
 			}
 		})

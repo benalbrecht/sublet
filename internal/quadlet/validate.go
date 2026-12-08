@@ -262,6 +262,9 @@ func allowedContainerSchema(phase RenderPhase, role string) map[string]map[strin
 			"PublishPort", "LogDriver", "LogOpt", "NoNewPrivileges", "Tmpfs",
 			"Environment", "Secret", "Volume", "Entrypoint", "Exec", "Label",
 		)
+		if role == "web" {
+			containerKeys["StopTimeout"] = struct{}{}
+		}
 	}
 
 	serviceKeys := keySet("ExecStartPre", "ExecStartPost", "UMask", "MemoryMax", "CPUQuota")
@@ -839,8 +842,11 @@ func validateContainerServiceSection(opts RenderOptions, multi bool, filename, r
 			return err
 		}
 		if role == "web" {
-			wantStop := fmt.Sprintf("%d", max(1, int(opts.Manifest.DrainTimeoutDuration().Seconds())))
-			if err := requireExactSpecifier(filename, role, u, "Service", "TimeoutStopSec", wantStop); err != nil {
+			stopSec := max(1, int(opts.Manifest.DrainTimeoutDuration().Seconds()))
+			if err := requireExactSpecifier(filename, role, u, "Container", "StopTimeout", fmt.Sprintf("%d", stopSec)); err != nil {
+				return err
+			}
+			if err := requireExactSpecifier(filename, role, u, "Service", "TimeoutStopSec", fmt.Sprintf("%d", stopSec+5)); err != nil {
 				return err
 			}
 		}

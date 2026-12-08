@@ -27,13 +27,13 @@ import (
 )
 
 type deployCmd struct {
-	App   string `name:"app" short:"a" help:"Target app name (inferred from sublet.toml when omitted)."`
-	File  string `name:"file" short:"f" default:"sublet.toml" help:"Path to sublet.toml."`
-	Image string `name:"image" help:"Pre-built OCI image tag or digest (skips remote build when set)."`
-	Tag   string `name:"tag" help:"Explicit release image tag (fails if already used by a retained release unless --force is set; auto-generated uniquely when empty)."`
-	Force bool   `name:"force" help:"Allow overwriting an image tag already used by a retained release."`
-	Local bool   `name:"local" help:"Use a local container image without pulling from a remote registry."`
-	JSON  bool   `name:"json" help:"Emit machine-readable deploy result as JSON."`
+	App      string `name:"app" short:"a" help:"Target app name (inferred from sublet.toml when omitted)."`
+	Manifest string `name:"manifest" short:"m" default:"sublet.toml" help:"Path to sublet.toml."`
+	Image    string `name:"image" help:"Pre-built OCI image tag or digest (skips remote build when set)."`
+	Tag      string `name:"tag" help:"Explicit release image tag (fails if already used by a retained release unless --force is set; auto-generated uniquely when empty)."`
+	Force    bool   `name:"force" help:"Allow overwriting an image tag already used by a retained release."`
+	Local    bool   `name:"local" help:"Use a local container image without pulling from a remote registry."`
+	JSON     bool   `name:"json" help:"Emit machine-readable deploy result as JSON."`
 }
 
 func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
@@ -49,7 +49,7 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 		}
 	}
 
-	absManifest, err := c.resolveManifestPath(cmd.File)
+	absManifest, err := c.resolveManifestPath(cmd.Manifest)
 	if err != nil {
 		return fail(err)
 	}

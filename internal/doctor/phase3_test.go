@@ -244,6 +244,9 @@ func TestDoctorLiveProbesRootAndUnprivileged(t *testing.T) {
 	if c, _ := checkByName(repUnpriv, "probe-egress-block"); c.Status != StatusOK {
 		t.Errorf("expected runtime direct egress probe OK, got %+v", c)
 	}
+	if c, _ := checkByName(repUnpriv, "nftables-egress"); c.Status != StatusOK || !strings.Contains(c.Message, "probe-egress-block") {
+		t.Errorf("expected nftables-egress upgraded to OK when probe-egress-block succeeds, got %+v", c)
+	}
 	if c, _ := checkByName(repUnpriv, "probe-podman"); c.Status != StatusWarn {
 		t.Errorf("expected cross-user builder podman probe to warn when unprivileged, got %+v", c)
 	}

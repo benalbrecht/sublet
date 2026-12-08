@@ -79,6 +79,9 @@ func (u unitHealth) fatalReason() (string, bool) {
 	case u.ActiveState == "failed":
 		return fmt.Sprintf("candidate unit failed (Result=%s, exit=%d)", cmp.Or(u.Result, "unknown"), u.ExecMainStatus), true
 	case u.NRestarts >= crashLoopRestartCeiling:
+		if u.Result == "success" && u.ExecMainStatus == 0 {
+			return fmt.Sprintf("candidate container crash-looping (%d restarts)", u.NRestarts), true
+		}
 		return fmt.Sprintf("candidate container crash-looping (%d restarts, Result=%s, exit=%d)", u.NRestarts, cmp.Or(u.Result, "unknown"), u.ExecMainStatus), true
 	default:
 		return "", false
@@ -88,6 +91,13 @@ func (u unitHealth) fatalReason() (string, bool) {
 func (u unitHealth) formatSummary() string {
 	if u.ActiveState == "" && u.Result == "" {
 		return ""
+	}
+	if u.NRestarts > 0 && u.Result == "success" && u.ExecMainStatus == 0 {
+		return fmt.Sprintf("unit=%s/%s restarts=%d",
+			cmp.Or(u.ActiveState, "unknown"),
+			cmp.Or(u.SubState, "unknown"),
+			u.NRestarts,
+		)
 	}
 	return fmt.Sprintf("unit=%s/%s result=%s exit=%d restarts=%d",
 		cmp.Or(u.ActiveState, "unknown"),
@@ -259,7 +269,9 @@ func (e *Engine) waitCandidateReady(ctx context.Context, sd backend.SystemdTarge
 		if ok {
 			return attempts, nil
 		}
-		lastErr = probeErr
+		if ctx.Err() == nil || lastErr == nil {
+			lastErr = probeErr
+		}
 
 		if attempts%unitCheckStride == 0 {
 			if uh, hasUH := e.queryUnitHealth(ctx, sd, spec.targetSvc, spec.oomBaseline); hasUH {

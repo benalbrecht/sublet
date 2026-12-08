@@ -236,10 +236,24 @@ func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *
 		}
 		tdErr := e.teardownRuntime(cleanCtx, p.sd, p.m.App, true)
 		if extra := errors.Join(applyErr, saveErr, tdErr); extra != nil {
-			return fmt.Errorf("%w (auto_rollback=false teardown/state failed: %w)", cause, extra)
+			return appendRollbackErr(cause, "auto_rollback=false teardown/state failed", extra)
 		}
-		return fmt.Errorf("%w (auto_rollback=false: app marked failed, all units stopped, and route removed; fix and redeploy or run `sublet rollback`)", cause)
+		return appendRollbackNote(cause, "(auto_rollback=false: app marked failed, all units stopped, and route removed; fix and redeploy or run `sublet rollback`)")
 	}
+}
+
+func appendRollbackNote(cause error, note string) error {
+	if strings.Contains(cause.Error(), "\n") {
+		return fmt.Errorf("%w\n%s", cause, note)
+	}
+	return fmt.Errorf("%w %s", cause, note)
+}
+
+func appendRollbackErr(cause error, label string, rbErr error) error {
+	if strings.Contains(cause.Error(), "\n") {
+		return fmt.Errorf("%w\n(%s: %w)", cause, label, rbErr)
+	}
+	return fmt.Errorf("%w (%s: %w)", cause, label, rbErr)
 }
 
 func (e *Engine) restorePrevRoute(p *deployPlan) error {
@@ -260,7 +274,7 @@ func (e *Engine) autoRollbackRecreate(ctx context.Context, tx *state.AppTx, p *d
 		if p.prior == priorRunning {
 			err = errors.Join(err, e.restorePrevRoute(p))
 		}
-		return fmt.Errorf("%w (auto-rollback restore units failed: %w)", cause, err)
+		return appendRollbackErr(cause, "auto-rollback restore units failed", err)
 	}
 	if p.prior == priorRunning {
 		if err := e.restartPriorRecreateUnits(ctx, tx, p, cause); err != nil {
@@ -270,16 +284,16 @@ func (e *Engine) autoRollbackRecreate(ctx context.Context, tx *state.AppTx, p *d
 		_ = e.Traefik.RemoveApp(p.m.App)
 	}
 	if p.releaseHookRan {
-		return fmt.Errorf("%w (auto-rolled back to previous release; note: deploy.release already executed)", cause)
+		return appendRollbackNote(cause, "(auto-rolled back to previous release; note: deploy.release already executed)")
 	}
-	return fmt.Errorf("%w (auto-rolled back to previous release)", cause)
+	return appendRollbackNote(cause, "(auto-rolled back to previous release)")
 }
 
 func (e *Engine) restartPriorRecreateUnits(ctx context.Context, tx *state.AppTx, p *deployPlan, cause error) error {
 	svc := quadlet.WebServiceName(p.m.App, p.targetSlot)
 	oomBaseline := e.captureCgroupOOMBaseline(ctx, p.sd, svc)
 	if err := e.resetAndStart(ctx, p.sd, "restart", svc); err != nil {
-		return fmt.Errorf("%w (auto-rollback start previous slot failed: %w)", cause, errors.Join(err, e.restorePrevRoute(p)))
+		return appendRollbackErr(cause, "auto-rollback start previous slot failed", errors.Join(err, e.restorePrevRoute(p)))
 	}
 	prevHealthPath, prevTimeout, prevAllowRedirect := prevHealthcheckConfig(tx, p.m)
 	if _, err := e.waitCandidateReady(ctx, p.sd, candidateReadySpec{
@@ -290,14 +304,14 @@ func (e *Engine) restartPriorRecreateUnits(ctx context.Context, tx *state.AppTx,
 		timeout:       prevTimeout,
 		oomBaseline:   oomBaseline,
 	}); err != nil {
-		return fmt.Errorf("%w (auto-rollback previous slot healthcheck failed: %w)", cause, errors.Join(err, e.restorePrevRoute(p)))
+		return appendRollbackErr(cause, "auto-rollback previous slot healthcheck failed", errors.Join(err, e.restorePrevRoute(p)))
 	}
 	prevWorkers, prevCrons := workerAndCronNamesFromUnits(p.prevUnits)
 	if err := e.startWorkersAndCron(ctx, p.sd, p.m.App, prevWorkers, prevCrons, "restart"); err != nil {
-		return fmt.Errorf("%w (auto-rollback restore workers/cron failed: %w)", cause, errors.Join(err, e.restorePrevRoute(p)))
+		return appendRollbackErr(cause, "auto-rollback restore workers/cron failed", errors.Join(err, e.restorePrevRoute(p)))
 	}
 	if err := e.restorePrevRoute(p); err != nil {
-		return fmt.Errorf("%w (auto-rollback %w)", cause, err)
+		return appendRollbackErr(cause, "auto-rollback", err)
 	}
 	return nil
 }

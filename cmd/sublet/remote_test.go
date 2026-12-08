@@ -481,7 +481,7 @@ func TestExact13CommandStderrTargetBanner(t *testing.T) {
 		args  []string
 		stdin string
 	}{
-		{"deploy", []string{"deploy", "-H", "prod", "--file", manifestPath}, ""},
+		{"deploy", []string{"deploy", "-H", "prod", "--manifest", manifestPath}, ""},
 		{"redeploy", []string{"redeploy", "-H", "prod", "-a", "demo"}, ""},
 		{"rollback", []string{"rollback", "-H", "prod", "-a", "demo"}, ""},
 		{"stop", []string{"stop", "-H", "prod", "-a", "demo"}, ""},

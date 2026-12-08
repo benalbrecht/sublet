@@ -589,3 +589,74 @@ func TestDeployPreflightFailureAbortsEarly(t *testing.T) {
 		t.Fatalf("expected zero commands executed on preflight failure, got %v", fr.cmds)
 	}
 }
+
+func TestWaitCandidateReadyPreservesRealProbeErrorOnTimeout(t *testing.T) {
+	var calls atomic.Int32
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			return httpResp(http.StatusServiceUnavailable), nil
+		}
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})
+	eng, _, _ := newTestEngine(t, &fakeRunner{}, rt)
+	eng.PollInterval = 10 * time.Millisecond
+
+	_, err := eng.waitCandidateReady(t.Context(), backend.SystemdTarget{}, candidateReadySpec{
+		targetSvc:     "app_demo_web-blue.service",
+		port:          18002,
+		healthPath:    "/healthz",
+		allowRedirect: true,
+		timeout:       60 * time.Millisecond,
+	})
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if !strings.Contains(err.Error(), "HTTP 503") {
+		t.Fatalf("expected real probe error (HTTP 503) to be preserved, got: %v", err)
+	}
+}
+
+func TestUnitHealthCrashLoopOmitsMisleadingSuccessExitZero(t *testing.T) {
+	uh := unitHealth{
+		ActiveState:    "activating",
+		SubState:       "auto-restart",
+		Result:         "success",
+		ExecMainStatus: 0,
+		NRestarts:      3,
+	}
+	reason, fatal := uh.fatalReason()
+	if !fatal {
+		t.Fatal("expected crash-looping unit to be fatal")
+	}
+	if reason != "candidate container crash-looping (3 restarts)" {
+		t.Fatalf("unexpected fatalReason: %q", reason)
+	}
+	summary := uh.formatSummary()
+	if strings.Contains(summary, "result=success") || strings.Contains(summary, "exit=0") {
+		t.Fatalf("formatSummary should omit misleading result=success exit=0, got: %q", summary)
+	}
+	if summary != "unit=activating/auto-restart restarts=3" {
+		t.Fatalf("unexpected formatSummary: %q", summary)
+	}
+}
+
+func TestAppendRollbackNoteSeparatesMultilineCause(t *testing.T) {
+	single := errors.New("boom")
+	if got := appendRollbackNote(single, "(auto-rolled back to previous release)").Error(); got != "boom (auto-rolled back to previous release)" {
+		t.Fatalf("single-line mismatch: %q", got)
+	}
+	multi := &CandidateFailureError{
+		Summary: "healthcheck failed",
+		Detail:  "recent logs (app_demo_web-blue.service):\n  fatal: db unavailable",
+		Cause:   single,
+	}
+	wrapped := appendRollbackNote(multi, "(auto-rolled back to previous release)")
+	want := "healthcheck failed\nrecent logs (app_demo_web-blue.service):\n  fatal: db unavailable\n(auto-rolled back to previous release)"
+	if wrapped.Error() != want {
+		t.Fatalf("multi-line mismatch:\ngot:  %q\nwant: %q", wrapped.Error(), want)
+	}
+	if _, ok := errors.AsType[*CandidateFailureError](wrapped); !ok {
+		t.Fatal("expected CandidateFailureError to remain unwrappable")
+	}
+}

@@ -245,13 +245,17 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 		t.Fatalf("sublet_secret_ls leaked internal hash or missed key: %s", secText)
 	}
 
-	// sublet_logs respects lines=1.
+	// sublet_logs respects lines=1 and returns structured JSON.
 	logsRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_logs", Arguments: map[string]any{"app": "demo", "lines": 1}})
 	if err != nil || logsRes.IsError {
 		t.Fatalf("sublet_logs failed: err=%v res=%+v", err, logsRes)
 	}
-	if got := firstText(t, logsRes); got != "line2" {
-		t.Fatalf("sublet_logs = %q, want %q", got, "line2")
+	var gotLogs logsResult
+	if err := json.Unmarshal([]byte(firstText(t, logsRes)), &gotLogs); err != nil {
+		t.Fatalf("unmarshal sublet_logs JSON: %v (%s)", err, firstText(t, logsRes))
+	}
+	if gotLogs.Truncated || len(gotLogs.Lines) != 1 || gotLogs.Lines[0].Line != "line2" || gotLogs.Lines[0].Service != "web-green" {
+		t.Fatalf("unexpected sublet_logs result: %+v", gotLogs)
 	}
 
 	// Enable maintenance first, then verify omitting required "on" is rejected by go-sdk rather than defaulting to false.
@@ -415,22 +419,45 @@ func TestMCPRollbackRunReleaseHookAndPostCommitWarning(t *testing.T) {
 }
 
 func TestTruncateTailBytesAndHistoryClamp(t *testing.T) {
-	short := "line1\nline2"
-	if got := truncateTailBytes(short, maxLogBytes); got != short {
-		t.Fatalf("short string modified: got %q, want %q", got, short)
+	short := []telemetry.LogRecord{
+		{Service: "web-blue", Line: "line1"},
+		{Service: "web-blue", Line: "line2"},
+	}
+	gotShort, trunc := capLogRecordsBytes(short)
+	if trunc || len(gotShort) != 2 || gotShort[1].Line != "line2" {
+		t.Fatalf("short records modified: trunc=%v got=%+v", trunc, gotShort)
 	}
 
-	line := strings.Repeat("x", 1024) + "\n"
-	big := strings.Repeat(line, 100) + "final-line"
-	got := truncateTailBytes(big, maxLogBytes)
-	if len(got) > maxLogBytes {
-		t.Fatalf("truncated length = %d, want <= %d", len(got), maxLogBytes)
+	big := make([]telemetry.LogRecord, 0, 101)
+	chunk := strings.Repeat("x", 1024)
+	for range 100 {
+		big = append(big, telemetry.LogRecord{Service: "web-blue", Line: chunk})
 	}
-	if !strings.HasPrefix(got, "[truncated to last 64 KiB]\n") {
-		t.Fatalf("missing truncation header: %q", got[:min(len(got), 40)])
+	big = append(big, telemetry.LogRecord{Service: "web-blue", Line: "final-line"})
+	gotBig, trunc := capLogRecordsBytes(big)
+	if !trunc {
+		t.Fatal("expected truncated=true for >64 KiB log payload")
 	}
-	if !strings.HasSuffix(got, "final-line") {
-		t.Fatalf("expected trailing line to be preserved")
+	b, err := json.Marshal(logsResult{Lines: gotBig, Truncated: trunc})
+	if err != nil {
+		t.Fatalf("marshal truncated logsResult: %v", err)
+	}
+	if len(b) > maxLogBytes {
+		t.Fatalf("truncated JSON length = %d, want <= %d", len(b), maxLogBytes)
+	}
+	if len(gotBig) == 0 || gotBig[len(gotBig)-1].Line != "final-line" {
+		t.Fatalf("expected trailing line to be preserved, got %d records", len(gotBig))
+	}
+
+	// Single oversized record must still fit within maxLogBytes.
+	huge := []telemetry.LogRecord{{Service: "web-blue", Line: strings.Repeat("y", maxLogBytes*2)}}
+	gotHuge, truncHuge := capLogRecordsBytes(huge)
+	if !truncHuge || len(gotHuge) != 1 {
+		t.Fatalf("expected single oversized record truncated, trunc=%v len=%d", truncHuge, len(gotHuge))
+	}
+	bh, err := json.Marshal(logsResult{Lines: gotHuge, Truncated: truncHuge})
+	if err != nil || len(bh) > maxLogBytes {
+		t.Fatalf("single oversized record JSON length = %d (err=%v), want <= %d", len(bh), err, maxLogBytes)
 	}
 
 	baseDir := t.TempDir()

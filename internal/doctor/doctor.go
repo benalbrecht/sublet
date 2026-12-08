@@ -245,8 +245,33 @@ func (d *Doctor) Run(ctx context.Context) Report {
 	)
 	if d.Probe {
 		checks = append(checks, d.runLiveProbes(ctx)...)
+		reconcileNFTablesWithProbe(checks)
 	}
 	return Report{Checks: checks}
+}
+
+// reconcileNFTablesWithProbe upgrades the unprivileged nftables-egress warning
+// to OK when live probe-egress-block confirms inet sublet_egress actively rejects
+// egress from sublet-runtime.
+func reconcileNFTablesWithProbe(checks []CheckResult) {
+	probeOK := false
+	for _, c := range checks {
+		if c.Name == "probe-egress-block" && c.Status == StatusOK {
+			probeOK = true
+			break
+		}
+	}
+	if !probeOK {
+		return
+	}
+	for i := range checks {
+		if checks[i].Name == "nftables-egress" && checks[i].Status == StatusWarn {
+			checks[i].Status = StatusOK
+			checks[i].Message = "/etc/nftables.d/sublet-egress.nft present and valid; live egress reject verified by probe-egress-block (run as root for full kernel table audit)"
+			checks[i].Hint = ""
+			return
+		}
+	}
 }
 
 func (d *Doctor) checkBinaries() CheckResult {

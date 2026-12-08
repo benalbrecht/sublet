@@ -92,7 +92,7 @@ Sublet syncs your source over `rsync`, builds the OCI image natively on the host
 
 ## 4. Manage Secrets
 
-Secrets are stored as versioned `podman secret` objects and injected **only as environment variables** (`type=env` — there are no `/run/secrets` files). Values are never echoed in CLI output, logs, or `--json`.
+Secrets are stored as versioned `podman secret` objects and injected **only as environment variables** (`type=env` — there are no `/run/secrets` files). You can stage secrets with `sublet secret set --stdin` (or `sublet secret import`) **before the first `sublet deploy`** — required when an initial deploy uses `[addons.<name>].secret_env` or `[deploy].release` hooks that depend on secrets. Values are never echoed in CLI output, logs, `--json`, or MCP responses (note that anyone with `sublet-runtime` SSH access can still inspect a running container's environment via `sublet exec -- env`).
 
 ```sh
 # Stage a single secret from stdin (avoids shell history)
@@ -155,7 +155,7 @@ sublet rm --purge-data --yes myapp # removes app and volume data (--yes skips th
 
 `sublet rm --purge-data` permanently deletes `/var/lib/sublet/apps/<app>` (volumes, releases, and state) and per-app container logs, while shared `sublet history` audit logs (`deploys.jsonl`) are preserved.
 
-All operational commands support `--json` for scripts and AI agents. Sublet also ships a built-in stdio MCP server (`sublet mcp`, forwardable via `-H <host>`) with 9 secret-safe tools (`sublet_status`, `sublet_history`, `sublet_logs`, `sublet_releases`, `sublet_secret_ls`, `sublet_diagnose`, `sublet_doctor`, `sublet_rollback`, `sublet_maintenance`):
+All operational commands support `--json` for scripts and AI agents (emitting a single valid JSON object/array on stdout on success, or `{"error":"..."}` on failure; `sublet logs --json` emits NDJSON/JSONL records). Sublet also ships a built-in stdio MCP server (`sublet mcp`, forwardable via `-H <host>`) with 9 secret-safe tools (`sublet_status`, `sublet_history`, `sublet_logs`, `sublet_releases`, `sublet_secret_ls`, `sublet_diagnose`, `sublet_doctor`, `sublet_rollback`, `sublet_maintenance`), all returning structured JSON (including `sublet_logs`, which returns `{"lines": [...], "truncated": bool}`):
 
 ```json
 {
@@ -215,8 +215,8 @@ command = ["node", "cleanup.js"]
 
 [addons.cache]
 image = "docker.io/library/redis:7-alpine"
-# redis:7-alpine starts as root and drops to uid 999 / gid 1000 at runtime
-volumes = ["redis-data:/data:uid=999,gid=1000"]
+# redis:7-alpine starts as root and chowns /data to uid 999 / gid 0 (matching `sublet diagnose`)
+volumes = ["redis-data:/data:uid=999,gid=0"]
 ```
 
 To verify `[cron.*]` jobs, check timer registration with `sublet diagnose`, run the configured cron job on demand with `sublet run --service cron:cleanup`, or inspect its volumes interactively with `sublet run --service cron:cleanup -- ls -la /app/data`.
@@ -249,16 +249,18 @@ Sublet covers the same day-1 workflows as a single-host `docker-compose.yml` sta
 | Primary HTTP `services.<app>` | `[web]` | One public HTTP service per app behind Traefik. |
 | Companion `services.<db>` (Postgres, Redis, PgBouncer) | `[addons.<name>]` | Runs on the app's private `isolate=strict` network; reachable as `<name>:<port>`. Use `secret_env`, `files`, and `healthcheck`. |
 | `depends_on` + `healthcheck:` | `[addons.<name>].healthcheck` | Polled before `[deploy].release` and `[web]` start. For Postgres, always pass `-h 127.0.0.1` (`["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]`) so it waits past `initdb`'s Unix-socket phase. |
-| `.env` (non-secret vs secret) | `[env]` + `sublet secret set` | Commit non-secrets in `[env]`; stage passwords/tokens via `sublet secret set --stdin <KEY>` (or `sublet secret import`). |
+| `.env` (non-secret vs secret) | `[env]` + `sublet secret set` | Commit non-secrets in `[env]`; stage passwords/tokens via `sublet secret set --stdin <KEY>` (or `sublet secret import`), including before the first `sublet deploy`. |
 | Named `volumes:` | `volumes = ["<name>:<path>[:uid=U,gid=G]"]` | Persisted under `/var/lib/sublet/apps/<app>/volumes/<name>` inside the app's UID slice. |
-| Config file bind mounts (`./Caddyfile:/etc/caddy/Caddyfile:ro`) | `files = ["Caddyfile:/etc/caddy/Caddyfile"]` | Git-tracked, read-only (`0444`), uploaded on `sublet deploy`, and rewound atomically on `sublet rollback`. |
+| Config file bind mounts (`./Caddyfile:/etc/caddy/Caddyfile:ro`) | `files = ["Caddyfile:/etc/caddy/Caddyfile"]` | Read-only (`0444`) files read relative to the `sublet.toml` directory (no `git` required), uploaded on `sublet deploy`, and rewound atomically on `sublet rollback`. |
+| `deploy.resources.limits` (`cpus: "1.0"`, `memory: "512M"`) | `[resources]` (`cpu = "100%"`, `memory = "512M"`) | Cgroup v2 `CPUQuota` (`1.0` CPU = `"100%"`) and `MemoryMax`. |
+| Nginx `client_max_body_size` | `[ingress].max_body_size` | Traefik buffering limit (e.g. `"50M"` or `"50MiB"`). |
 | One-off migration container | `[deploy].release` | Runs after addons are healthy and before cutover; inherits `[web].volumes` unless [`release_volumes`](./MANIFEST.md#deploy) is set. |
 | Background worker service | `[workers.<name>]` | Shares app image, `[env]`, secrets, and private network. |
 | Cron sidecar / `while sleep` loop | `[cron.<name>]` | Native systemd user timers (`schedule = "0 3 * * *"` or `on_calendar`). |
 
 ### Config Files for Addons & Prebuilt Images
 
-Use `files = ["<rel_path>:<container_path>"]` on any role (`[web]`, `[workers.*]`, `[cron.*]`, `[addons.*]`) to mount plain, git-tracked configuration files (such as `Caddyfile`, `pgbouncer.ini`, `mosquitto.conf`, or `prometheus.yml`):
+Use `files = ["<rel_path>:<container_path>"]` on any role (`[web]`, `[workers.*]`, `[cron.*]`, `[addons.*]`) to mount plain configuration files read relative to the `sublet.toml` directory (no `git` required — e.g. `Caddyfile`, `pgbouncer.ini`, `mosquitto.conf`, or `prometheus.yml`):
 
 - Files are uploaded automatically on `sublet deploy`, stored content-addressed as read-only (`0444`), and rewound atomically on `sublet rollback`.
 - **Never put secrets in `files`** (no passwords, API keys, or TLS private keys) — use `sublet secret set` and `[addons.<name>].secret_env` for secrets.
@@ -279,13 +281,13 @@ healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
 Sublet builds one app image per `sublet.toml`:
 
 1. **Multi-stage `Dockerfile` (recommended for SPA + API):** Build the frontend assets in stage 1 and serve them alongside the API in stage 2, giving you one image, one atomic release, and one hitless blue/green `[web]` cutover.
-2. **Two independent apps (`api/sublet.toml` and `frontend/sublet.toml`):** Deploy each with `sublet deploy -f api/sublet.toml` and `sublet deploy -f frontend/sublet.toml`.
+2. **Two independent apps (`api/sublet.toml` and `frontend/sublet.toml`):** Deploy each with `sublet deploy -m api/sublet.toml` and `sublet deploy -m frontend/sublet.toml`.
    - **Browser-side SPA fetches** from `https://app.example.com` to `https://api.example.com` work directly over public domains with no egress configuration.
    - **SSR server-to-server fetches** (e.g., Next.js/Remix calling `api` over private/LAN/internal-CA hosts) are blocked by `nftables` by default; enable `[ingress] internal_egress = true` on `api` and authorize the route in root-owned `/etc/sublet/egress.toml` (see [`HOST_SETUP.md`](./HOST_SETUP.md)).
 
 ### Intentional Divergences & Non-Goals
 
-- **No arbitrary host bind mounts:** Use named `volumes` for persistent writable data and `files` for git-tracked read-only configs.
+- **No arbitrary host bind mounts:** Use named `volumes` for persistent writable data and `files` for read-only config files from the `sublet.toml` directory.
 - **Clearing `ENTRYPOINT`:** Use `entrypoint = []` or `entrypoint = ""` (not Compose's `entrypoint: [""]`).
 - **No multiline env values or commands:** Newlines (`\n`/`\r`) are rejected in `[env]` and `command` to prevent Quadlet INI injection; use `files` for structured config.
 - **Single public HTTP service per app:** Multiple public HTTP endpoints should be separate apps or routed behind one `[web]` reverse proxy.

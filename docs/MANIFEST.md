@@ -31,7 +31,7 @@ Configures the primary HTTP service served behind Traefik.
 | `entrypoint` | `string` or `[]string` | *(image default)* | Override container `ENTRYPOINT`. Pass `""` or `[]` to clear the image's entrypoint. |
 | `command` | `string` or `[]string` | *(image default)* | Override container `CMD`. |
 | `volumes` | `[]string` | `[]` | Persistent volume mounts (`"<name>:<container_path>[:uid=U,gid=G]"`). See [Volumes](#volumes). |
-| `files` | `[]string` | `[]` | Git-tracked read-only config file mounts (`"<rel_path>:<container_path>"`). See [Config Files](#config-files-files). |
+| `files` | `[]string` | `[]` | Read-only config file mounts (`"<rel_path>:<container_path>"`) relative to `sublet.toml`. See [Config Files](#config-files-files). |
 
 ---
 
@@ -68,7 +68,7 @@ Controls cutover behavior, timeouts, and release hooks.
 | `strategy` | `string` | `"blue-green"` | `"blue-green"` (hitless swap) or `"recreate"` (stops old web/workers/cron before starting new release). |
 | `auto_rollback` | `bool` | `true` | Only for `"recreate"`: automatically restore the previous release if the new one fails healthcheck. |
 | `deploy_timeout` | `duration` | `"30s"` | Maximum time to wait for healthcheck readiness (Go duration, e.g. `"60s"`, `"2m"`). |
-| `drain_timeout` | `duration` | `"30s"` | Graceful `SIGTERM` drain window before `SIGKILL` when stopping an old slot. |
+| `drain_timeout` | `duration` | `"30s"` | Graceful `SIGTERM` drain window before `SIGKILL` when stopping a web slot (sets Podman `StopTimeout` in `[Container]` and systemd `TimeoutStopSec` 5s higher as a backstop; apps should handle `SIGTERM` to drain cleanly before the deadline). |
 | `release` | `string` or `[]string` | *(none)* | One-off command run before cutover (e.g. DB migrations: `["python3", "manage.py", "migrate"]`). Volume mounts are controlled by `release_volumes` below. |
 | `release_entrypoint` | `string` or `[]string` | *(image default)* | Optional entrypoint override for the `release` hook container. |
 | `release_volumes` | `[]string` | *(inherits `[web].volumes`)* | Volume mounts attached to the `release` hook container (same syntax as `[web].volumes`). Set `release_volumes = []` to explicitly opt out of inheriting `[web].volumes`. |
@@ -101,7 +101,7 @@ Long-running background processes sharing the app image, `[env]`, secrets, and p
 | `command` | `string` or `[]string` | Yes* | Command to run (*may be omitted if a non-empty `entrypoint` is set). |
 | `entrypoint` | `string` or `[]string` | No | Optional entrypoint override (`""` or `[]` clears image entrypoint). |
 | `volumes` | `[]string` | No | Persistent volume mounts. |
-| `files` | `[]string` | No | Git-tracked read-only config file mounts. |
+| `files` | `[]string` | No | Read-only config file mounts relative to `sublet.toml`. |
 
 ```toml
 [workers.queue]
@@ -122,7 +122,7 @@ Scheduled one-shot jobs backed by systemd user timers. Specify **either** `sched
 | `command` | `string` or `[]string` | Yes* | Command to run (*may be omitted if a non-empty `entrypoint` is set). |
 | `entrypoint` | `string` or `[]string` | No | Optional entrypoint override. |
 | `volumes` | `[]string` | No | Persistent volume mounts. |
-| `files` | `[]string` | No | Git-tracked read-only config file mounts. |
+| `files` | `[]string` | No | Read-only config file mounts relative to `sublet.toml`. |
 
 ```toml
 [cron.vacuum]
@@ -146,7 +146,7 @@ Managed companion containers (e.g. Redis, Postgres) running on the app's private
 | `env` | `map[string]string` | No | Environment variables scoped to this addon (addons do not inherit app `[env]` or secrets). |
 | `secret_env` | `map[string]string` | No | Maps `TARGET_ENV_VAR = "STAGED_SECRET_KEY"` from the app's staged secrets (`sublet secret set --stdin <KEY>`) into this addon. Target keys must not collide with `env`. |
 | `volumes` | `[]string` | No | Persistent volume mounts. |
-| `files` | `[]string` | No | Git-tracked read-only config file mounts. |
+| `files` | `[]string` | No | Read-only config file mounts relative to `sublet.toml`. |
 
 > **Addon secret scope & rotation:** Addons only receive secrets explicitly listed in `secret_env`. Because `secret_env` references keys in the app's staged secrets, any secret staged for an addon is also injected into `web`, `workers`, and `cron` — do not assume addon-only secret isolation. Also note that images like Postgres only apply `POSTGRES_PASSWORD` during initial `initdb` on an empty data directory (whereas addons like Redis `--requirepass` or MinIO keys pick up rotated env values on restart).
 >
@@ -195,13 +195,14 @@ Volume specs use the format:
 - `<container_path>` is an absolute path inside the container (e.g. `/app/data`).
 - **Automatic UID ownership:** Sublet inspects the image's `USER` (resolving numeric `uid[:gid]` as well as named users/groups against `/etc/passwd` and `/etc/group` inside the image) and `chown`s the volume to match inside the app's UID slice.
 - **Images that drop privileges at runtime:** If a container starts as `root` and `chown`s its data directory in an entrypoint (such as `redis:7-alpine` or `postgres`), pass container-relative `:uid=U,gid=G` (Sublet maps it into the app's UID slice automatically). To discover the right values for an unfamiliar image, deploy once without `:uid=U,gid=G` and run `sublet diagnose` (which prints the observed container-relative `uid:gid` in its hint) or inspect inside the running container with `sublet exec addon:<name> -- ls -nd <path>`.
+- **Changing `:uid=U,gid=G` on an existing volume:** Live `blue-green` deploys refuse to `chown` a volume mounted by a running slot. To change ownership on an existing volume, deploy with `strategy = "recreate"` (which applies the `chown` after stopping live writers) or run `sublet stop` first.
 - **Sharing volumes:** Multiple roles in the same app (e.g. `web` and `cron`) can mount the same `<name>` as long as they agree on ownership. Data persists across deploys and `sublet rm --yes <app>` unless `--purge-data` is passed.
 
 ---
 
 ## Config Files (`files`)
 
-Any service role (`[web]`, `[workers.<name>]`, `[cron.<name>]`, `[addons.<name>]`) can mount git-tracked, read-only configuration files from the directory containing `sublet.toml`:
+Any service role (`[web]`, `[workers.<name>]`, `[cron.<name>]`, `[addons.<name>]`) can mount read-only configuration files read from relative paths under the directory containing `sublet.toml` (no `git` required):
 
 ```text
 <rel_source_path>:<container_path>

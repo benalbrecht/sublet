@@ -166,10 +166,10 @@ healthcheck = "/healthz"
 	}
 
 	// Deploy v1 and v2 with secret A deployed.
-	if err := c.run(ctx, []string{"deploy", "--file", manifestFile, "--image", "ghcr.io/org/demo:v1", "-a", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--manifest", manifestFile, "--image", "ghcr.io/org/demo:v1", "-a", "demo"}); err != nil {
 		t.Fatalf("deploy v1: %v", err)
 	}
-	if err := c.run(ctx, []string{"deploy", "--file", manifestFile, "--image", "ghcr.io/org/demo:v2", "-a", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--manifest", manifestFile, "--image", "ghcr.io/org/demo:v2", "-a", "demo"}); err != nil {
 		t.Fatalf("deploy v2: %v", err)
 	}
 

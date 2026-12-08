@@ -632,6 +632,8 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("web-%s.log", opts.Slot))
 	webEnv := webEnvWithPort(appEnvWithTelemetry(opts), m.Web.Port, opts.Meta.ActiveSecrets)
 	writeHardeningAndCommon(&w, webEnv, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, opts.VolumeDir, m.Web.ParsedFiles, opts.ConfigDir, opts.DeployedFiles)
+	stopSec := max(1, int(m.DrainTimeoutDuration().Seconds()))
+	w.kv("StopTimeout", fmt.Sprintf("%d", stopSec))
 	writeEntrypointAndCommand(&w, m.Web.Entrypoint, m.Web.Command)
 
 	w.section("Service")
@@ -642,7 +644,7 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 	if opts.LogDir != "" {
 		w.kv("UMask", "0027")
 	}
-	w.kv("TimeoutStopSec", fmt.Sprintf("%d", max(1, int(m.DrainTimeoutDuration().Seconds()))))
+	w.kv("TimeoutStopSec", fmt.Sprintf("%d", stopSec+5))
 	writeResources(&w, m.Resources)
 
 	if !opts.OmitWebAutostart {

@@ -64,7 +64,7 @@ image = "ghcr.io/org/demo:v1"
 	}
 
 	// Deploy using [build].image without passing --image flag.
-	if err := c.run(ctx, []string{"deploy", "-a", "demo", "--file", manifestFile}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "-a", "demo", "--manifest", manifestFile}); err != nil {
 		t.Fatalf("deploy v1: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "Deployed demo") {
@@ -76,7 +76,7 @@ image = "ghcr.io/org/demo:v1"
 
 	// Second deploy with --image to enable rollback.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"deploy", "--file", manifestFile, "--image", "ghcr.io/org/demo:v2", "-a", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--manifest", manifestFile, "--image", "ghcr.io/org/demo:v2", "-a", "demo"}); err != nil {
 		t.Fatalf("deploy v2: %v", err)
 	}
 

@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -78,7 +77,7 @@ func (s *Server) sdkServer() *sdkmcp.Server {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "sublet_logs",
-		Description: "Read trailing container k8s-file log lines for an app (defaults to active web slot).",
+		Description: "Read trailing container k8s-file log records for an app as structured JSON (defaults to active web slot).",
 		Annotations: readOnly,
 	}, s.handleLogs)
 
@@ -282,17 +281,40 @@ func (s *Server) handleHistory(_ context.Context, _ *sdkmcp.CallToolRequest, arg
 	return jsonTextResult(events)
 }
 
-func truncateTailBytes(text string, maxBytes int) string {
-	if len(text) <= maxBytes {
-		return text
+type logsResult struct {
+	Lines     []telemetry.LogRecord `json:"lines"`
+	Truncated bool                  `json:"truncated"`
+}
+
+func capLogRecordsBytes(records []telemetry.LogRecord) ([]telemetry.LogRecord, bool) {
+	if records == nil {
+		records = []telemetry.LogRecord{}
 	}
-	const prefix = "[truncated to last 64 KiB]\n"
-	keep := max(maxBytes-len(prefix), 0)
-	tail := text[len(text)-keep:]
-	if _, after, ok := strings.Cut(tail, "\n"); ok && len(after) > 0 {
-		tail = after
+	if b, err := json.Marshal(logsResult{Lines: records}); err == nil && len(b) <= maxLogBytes {
+		return records, false
 	}
-	return prefix + tail
+	// Keep as many trailing records as fit within maxLogBytes (with truncated=true).
+	lo, hi := 0, len(records)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		b, err := json.Marshal(logsResult{Lines: records[mid:], Truncated: true})
+		if err == nil && len(b) <= maxLogBytes {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	if lo < len(records) {
+		return records[lo:], true
+	}
+	// Even the single newest record exceeded maxLogBytes; trim its Line field to fit.
+	last := records[len(records)-1]
+	const overhead = 256
+	keep := max(maxLogBytes-overhead, 0)
+	if len(last.Line) > keep {
+		last.Line = validate.TruncateUTF8(last.Line, keep)
+	}
+	return []telemetry.LogRecord{last}, true
 }
 
 func (s *Server) handleLogs(_ context.Context, _ *sdkmcp.CallToolRequest, args logsInput) (*sdkmcp.CallToolResult, any, error) {
@@ -322,14 +344,15 @@ func (s *Server) handleLogs(_ context.Context, _ *sdkmcp.CallToolRequest, args l
 		defer func() { _ = opened.Close() }()
 		tel = opened
 	}
-	outLines, err := tel.ReadAppLogs(args.App, svc, lines)
+	records, err := tel.ReadAppLogsJSON(args.App, svc, lines)
 	if err != nil {
 		return nil, nil, err
 	}
-	text := truncateTailBytes(strings.Join(outLines, "\n"), maxLogBytes)
-	return &sdkmcp.CallToolResult{
-		Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: text}},
-	}, nil, nil
+	capped, truncated := capLogRecordsBytes(records)
+	return jsonTextResult(logsResult{
+		Lines:     capped,
+		Truncated: truncated,
+	})
 }
 
 func (s *Server) handleSecretLs(_ context.Context, _ *sdkmcp.CallToolRequest, args secretLsInput) (*sdkmcp.CallToolResult, any, error) {

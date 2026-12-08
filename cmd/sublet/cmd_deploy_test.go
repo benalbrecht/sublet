@@ -48,7 +48,7 @@ func TestRemoteDeployAndBadServerJSON(t *testing.T) {
 		return backend.Result{}, nil
 	}
 
-	if err := c.run(ctx, []string{"deploy", "-a", "web", "--host", "prod.example.com", "--file", manifestFile, "--tag", "abc1234"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "-a", "web", "--host", "prod.example.com", "--manifest", manifestFile, "--tag", "abc1234"}); err != nil {
 		t.Fatalf("remote deploy: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "Deployed web") {
@@ -66,7 +66,7 @@ func TestRemoteDeployAndBadServerJSON(t *testing.T) {
 		}
 		return backend.Result{Stdout: "corrupt output"}, nil
 	}
-	if err := c.run(ctx, []string{"deploy", "-a", "web", "--host", "prod.example.com", "--file", manifestFile, "--tag", "abc1234"}); err == nil {
+	if err := c.run(ctx, []string{"deploy", "-a", "web", "--host", "prod.example.com", "--manifest", manifestFile, "--tag", "abc1234"}); err == nil {
 		t.Fatal("expected error when remote _server deploy returns non-JSON")
 	}
 }
@@ -108,7 +108,7 @@ func TestRemoteDeployAutoTagUniquePerBuildAndPreservesGitSHA(t *testing.T) {
 	}
 
 	for range 2 {
-		if err := c.run(ctx, []string{"deploy", "-a", "web", "--host", "prod.example.com", "--file", manifestFile}); err != nil {
+		if err := c.run(ctx, []string{"deploy", "-a", "web", "--host", "prod.example.com", "--manifest", manifestFile}); err != nil {
 			t.Fatalf("remote deploy: %v", err)
 		}
 	}
@@ -174,25 +174,25 @@ func TestDeployAppArgValidationAndMismatchRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Omitting -a infers app name from --file.
+	// Omitting -a infers app name from --manifest.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"deploy", "--file", manifestFile}); err != nil {
-		t.Fatalf("deploy inferring app from --file: %v", err)
+	if err := c.run(ctx, []string{"deploy", "--manifest", manifestFile}); err != nil {
+		t.Fatalf("deploy inferring app from --manifest: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "Deployed demo") {
 		t.Fatalf("unexpected deploy output: %q", stdout.String())
 	}
 	// Invalid -a app name.
-	if err := c.run(ctx, []string{"deploy", "-a", "../bad", "--file", manifestFile}); err == nil {
+	if err := c.run(ctx, []string{"deploy", "-a", "../bad", "--manifest", manifestFile}); err == nil {
 		t.Fatal("expected invalid app name rejection")
 	}
 	// Mismatched -a vs manifest app.
-	if err := c.run(ctx, []string{"deploy", "-a", "other", "--file", manifestFile}); err == nil || !strings.Contains(err.Error(), `manifest app "demo" does not match requested app "other"`) {
+	if err := c.run(ctx, []string{"deploy", "-a", "other", "--manifest", manifestFile}); err == nil || !strings.Contains(err.Error(), `manifest app "demo" does not match requested app "other"`) {
 		t.Fatalf("expected app mismatch rejection, got %v", err)
 	}
 	// Explicit matching -a works cleanly.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"deploy", "--file", manifestFile, "-a", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--manifest", manifestFile, "-a", "demo"}); err != nil {
 		t.Fatalf("deploy with explicit -a: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "Deployed demo") {
@@ -230,7 +230,7 @@ image = "ghcr.io/org/warn:v1"
 		t.Fatal(err)
 	}
 	// Initial deploy v1 succeeds.
-	if err := c.run(ctx, []string{"deploy", "-a", "warnapp", "--file", manifestFile}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "-a", "warnapp", "--manifest", manifestFile}); err != nil {
 		t.Fatalf("deploy v1: %v", err)
 	}
 
@@ -248,7 +248,7 @@ image = "ghcr.io/org/warn:v1"
 	}
 	stdout.Reset()
 	stderr.Reset()
-	err := c.run(ctx, []string{"deploy", "-a", "warnapp", "--file", manifestFile, "--image", "ghcr.io/org/warn:v2"})
+	err := c.run(ctx, []string{"deploy", "-a", "warnapp", "--manifest", manifestFile, "--image", "ghcr.io/org/warn:v2"})
 	if _, ok := errors.AsType[*deploy.PostCommitWarningError](err); !ok {
 		t.Fatalf("expected *deploy.PostCommitWarningError on post-commit warning, got %v", err)
 	}
@@ -318,7 +318,7 @@ image = "ghcr.io/org/warn:v1"
 		return backend.Result{}, nil
 	}
 	c2.sshFactory = func(int) sshRunner { return ssh }
-	err = c2.run(ctx, []string{"deploy", "-a", "warnapp", "--host", "prod.example.com", "--file", manifestFile})
+	err = c2.run(ctx, []string{"deploy", "-a", "warnapp", "--host", "prod.example.com", "--manifest", manifestFile})
 	if _, ok := errors.AsType[*deploy.PostCommitWarningError](err); !ok {
 		t.Fatalf("expected *deploy.PostCommitWarningError on remote post-commit warning, got %v", err)
 	}
@@ -369,7 +369,7 @@ func TestFinishRemoteDeployCleanErrors(t *testing.T) {
 			},
 		}
 	}
-	err = c1.run(ctx, []string{"deploy", "--host", "prod.example.com", "--file", manifestFile})
+	err = c1.run(ctx, []string{"deploy", "--host", "prod.example.com", "--manifest", manifestFile})
 	if err == nil {
 		t.Fatal("expected human-mode remote deploy failure")
 	}
@@ -400,7 +400,7 @@ func TestFinishRemoteDeployCleanErrors(t *testing.T) {
 			},
 		}
 	}
-	err = c2.run(ctx, []string{"deploy", "--host", "prod.example.com", "--file", manifestFile, "--json"})
+	err = c2.run(ctx, []string{"deploy", "--host", "prod.example.com", "--manifest", manifestFile, "--json"})
 	if err == nil {
 		t.Fatal("expected JSON-mode remote deploy failure")
 	}
@@ -427,12 +427,12 @@ func TestFinishRemoteDeployCleanErrors(t *testing.T) {
 			},
 		}
 	}
-	err = c3.run(ctx, []string{"deploy", "--host", "prod.example.com", "--file", manifestFile})
+	err = c3.run(ctx, []string{"deploy", "--host", "prod.example.com", "--manifest", manifestFile})
 	if err == nil || err.Error() != "candidate healthcheck failed: timed out after 30s [unit=active/running]" {
 		t.Fatalf("expected Event.Error fallback in human mode, got %v", err)
 	}
 	out3.Reset()
-	err = c3.run(ctx, []string{"deploy", "--host", "prod.example.com", "--file", manifestFile, "--json"})
+	err = c3.run(ctx, []string{"deploy", "--host", "prod.example.com", "--manifest", manifestFile, "--json"})
 	if err == nil {
 		t.Fatal("expected JSON fallback error")
 	}
@@ -456,7 +456,7 @@ func TestFinishRemoteDeployCleanErrors(t *testing.T) {
 			},
 		}
 	}
-	err = c4.run(ctx, []string{"deploy", "--host", "prod.example.com", "--file", manifestFile})
+	err = c4.run(ctx, []string{"deploy", "--host", "prod.example.com", "--manifest", manifestFile})
 	if err == nil || err.Error() != "CLI protocol mismatch: upgrade both" {
 		t.Fatalf("expected undecoded stderr extraction, got %v", err)
 	}
@@ -468,7 +468,7 @@ func TestFinishRemoteDeployCleanErrors(t *testing.T) {
 			},
 		}
 	}
-	err = c4.run(ctx, []string{"deploy", "--host", "prod.example.com", "--file", manifestFile, "--json"})
+	err = c4.run(ctx, []string{"deploy", "--host", "prod.example.com", "--manifest", manifestFile, "--json"})
 	if err == nil || err.Error() != "exit status 127" {
 		t.Fatalf("expected raw err fallback, got %v", err)
 	}
@@ -549,11 +549,11 @@ func TestDeployShortFileFlag(t *testing.T) {
 		return backend.Result{}, nil
 	}
 
-	if err := c.run(ctx, []string{"deploy", "-f", manifestFile, "--host", "prod.example.com", "--tag", "abc1234"}); err != nil {
-		t.Fatalf("deploy -f failed: %v", err)
+	if err := c.run(ctx, []string{"deploy", "-m", manifestFile, "--host", "prod.example.com", "--tag", "abc1234"}); err != nil {
+		t.Fatalf("deploy -m failed: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "Deployed web") {
-		t.Fatalf("unexpected deploy -f output: %q", stdout.String())
+		t.Fatalf("unexpected deploy -m output: %q", stdout.String())
 	}
 }
 
@@ -576,7 +576,7 @@ func TestDeployFilesBundleTransportAndErrors(t *testing.T) {
 		if err := os.WriteFile(mf, []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 8080\nfiles = [\"missing.conf:/etc/missing.conf\"]\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		err := c.run(ctx, []string{"deploy", "-f", mf, "--host", "prod.example.com"})
+		err := c.run(ctx, []string{"deploy", "-m", mf, "--host", "prod.example.com"})
 		if err == nil {
 			t.Fatal("expected error for missing file")
 		}
@@ -615,7 +615,7 @@ func TestDeployFilesBundleTransportAndErrors(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "Caddyfile"), []byte(":8080 {\n\trespond \"hi\"\n}\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.run(ctx, []string{"deploy", "-f", mf, "--host", "prod.example.com"}); err != nil {
+		if err := c.run(ctx, []string{"deploy", "-m", mf, "--host", "prod.example.com"}); err != nil {
 			t.Fatalf("remote deploy with files failed: %v", err)
 		}
 		if !slices.Contains(capturedArgs, "--bundle-stdin") {
@@ -643,7 +643,7 @@ func TestDeployFilesBundleTransportAndErrors(t *testing.T) {
 				},
 			}
 		}
-		err := cOld.run(ctx, []string{"deploy", "-f", mf, "--host", "prod.example.com"})
+		err := cOld.run(ctx, []string{"deploy", "-m", mf, "--host", "prod.example.com"})
 		if err == nil || !strings.Contains(err.Error(), "server too old for files; upgrade sublet on host") {
 			t.Fatalf("expected old-server upgrade hint, got: %v", err)
 		}

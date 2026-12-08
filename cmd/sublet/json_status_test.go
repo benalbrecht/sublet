@@ -120,7 +120,7 @@ volumes = ["redis:/var/lib/redis"]
 	if err := os.WriteFile(manifestPath, []byte(richManifest), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.run(ctx, []string{"deploy", "--file", manifestPath, "--image", "localhost/sublet-rich:v1", "--local"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--manifest", manifestPath, "--image", "localhost/sublet-rich:v1", "--local"}); err != nil {
 		t.Fatalf("deploy rich: %v", err)
 	}
 	if err := c.run(ctx, []string{"secret", "set", "-a", "rich", "STAGED_KEY=topsecret_staged"}); err != nil {
@@ -267,7 +267,7 @@ command = "nightly-job"
 	if err := c.run(ctx, []string{"secret", "set", "-a", "detail", "API_TOKEN=canary_detail_secret"}); err != nil {
 		t.Fatalf("secret set: %v", err)
 	}
-	if err := c.run(ctx, []string{"deploy", "--file", mPath, "--image", "localhost/sublet-detail:v1", "--local"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--manifest", mPath, "--image", "localhost/sublet-detail:v1", "--local"}); err != nil {
 		t.Fatalf("deploy: %v", err)
 	}
 
@@ -334,7 +334,7 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 
 	// 1. Local `deploy --json` success + early failure.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"deploy", "--file", mPath, "--image", "localhost/sublet-demo:v1", "--local", "--json"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--manifest", mPath, "--image", "localhost/sublet-demo:v1", "--local", "--json"}); err != nil {
 		t.Fatalf("local deploy v1 --json: %v", err)
 	}
 	d1 := decodeJSONStrict[deploy.Result](t, stdout.String())
@@ -344,7 +344,7 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 
 	// Deploy v2 so rollback has a previous release.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"deploy", "--file", mPath, "--image", "localhost/sublet-demo:v2", "--local", "--json"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--manifest", mPath, "--image", "localhost/sublet-demo:v2", "--local", "--json"}); err != nil {
 		t.Fatalf("local deploy v2 --json: %v", err)
 	}
 	d2 := decodeJSONStrict[deploy.Result](t, stdout.String())
@@ -354,7 +354,7 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 
 	// Local `deploy --json` early failure (missing --image).
 	stdout.Reset()
-	if err := c.run(ctx, []string{"deploy", "--file", mPath, "--json"}); err == nil {
+	if err := c.run(ctx, []string{"deploy", "--manifest", mPath, "--json"}); err == nil {
 		t.Fatal("expected error for local deploy without --image")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "is required")
@@ -379,7 +379,7 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 	c.sshFactory = func(_ int) sshRunner { return fake }
 	stdout.Reset()
 	stderr.Reset()
-	if err := c.run(ctx, []string{"deploy", "-H", "paas.example.com", "--file", mPath, "--json"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "-H", "paas.example.com", "--manifest", mPath, "--json"}); err != nil {
 		t.Fatalf("remote deploy --json: %v", err)
 	}
 	if !strings.Contains(stderr.String(), "sublet: target paas.example.com") {
@@ -398,7 +398,7 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 		return backend.Result{}, nil
 	}
 	stdout.Reset()
-	if err := c.run(ctx, []string{"deploy", "-H", "paas.example.com", "--file", mPath, "--json"}); err == nil {
+	if err := c.run(ctx, []string{"deploy", "-H", "paas.example.com", "--manifest", mPath, "--json"}); err == nil {
 		t.Fatal("expected remote deploy _build failure")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "remote _build failed")
@@ -406,7 +406,7 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 	// Remote `deploy --json` failure during `rsync` emits `{"error":...}` on stdout.
 	fake.onSync = func(_, _, _ string) (int64, error) { return 0, errors.New("rsync broken pipe") }
 	stdout.Reset()
-	if err := c.run(ctx, []string{"deploy", "-H", "paas.example.com", "--file", mPath, "--json"}); err == nil {
+	if err := c.run(ctx, []string{"deploy", "-H", "paas.example.com", "--manifest", mPath, "--json"}); err == nil {
 		t.Fatal("expected remote deploy rsync failure")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "rsync broken pipe")
@@ -651,7 +651,7 @@ func TestLogsJSONSnapshotAndFollow(t *testing.T) {
 	if err := os.WriteFile(mPath, []byte(manifestBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.run(ctx, []string{"deploy", "--file", mPath, "--image", "localhost/sublet-logapp:v1", "--local"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--manifest", mPath, "--image", "localhost/sublet-logapp:v1", "--local"}); err != nil {
 		t.Fatalf("deploy logapp: %v", err)
 	}
 
