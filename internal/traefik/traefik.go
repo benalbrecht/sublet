@@ -22,7 +22,7 @@ const (
 	// DefaultAPIURL is the base URL for querying Traefik's loopback router status endpoint.
 	DefaultAPIURL = "http://" + DefaultAPIAddr
 	// InternalEntryPoint is the loopback-only Traefik entryPoint (127.0.0.1:17443) for
-	// apps that opt in via [ingress] internal_egress = true.
+	// apps that opt in via [[routes]] internal_egress = true.
 	InternalEntryPoint = "sublet-internal"
 	// DefaultRouterPriority assigns a uniform low priority to every app router so a
 	// multi-host `Host(...) || Host(...)` rule never outranks another app's router,

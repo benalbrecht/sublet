@@ -35,7 +35,7 @@ Apps remain 100% blocked from RFC1918 LAN, CGNAT/Tailscale, link-local, and host
 ```toml
 # /etc/sublet/egress.toml (0640 root:sublet-egress)
 
-# Local Sublet-hosted app (opt in via `[ingress] internal_egress = true` in that app's sublet.toml)
+# Local Sublet-hosted app (opt in via `[[routes]] internal_egress = true` in that app's sublet.toml)
 [services.keycloak]
 target     = "127.0.0.1:17443"
 sni        = ["auth.example.com"]
@@ -61,7 +61,7 @@ sudo sublet doctor                        # Validate permissions, active daemon,
 ```
 
 - **Defense-in-depth identity:** Only authorized apps get the preserved socket directory (`/run/sublet-egress/sni/` or `/run/sublet-egress/tcp-<svc>/`) bind-mounted into their sidecar, and `sublet-egress` verifies every connection's kernel `SO_PEERCRED` host UID against `state.Store`'s transactional `/var/lib/sublet/egress/uidmap.json` (checked by inode on every lookup).
-- **No TLS MITM & anti-domain-fronting:** TLS services peek only the wire-level `ClientHello` SNI (`16 KiB` cap, `5s` deadline, strict trailing-dot rejection) and splice raw bytes. Local Sublet targets opting into `[ingress] internal_egress = true` attach to Traefik's loopback `sublet-internal` entrypoint (`127.0.0.1:17443`) with per-app `tls.options`, so Traefik enforces SNI/Host parity with `421 Misdirected Request`.
+- **No TLS MITM & anti-domain-fronting:** TLS services peek only the wire-level `ClientHello` SNI (`16 KiB` cap, `5s` deadline, strict trailing-dot rejection) and splice raw bytes. Local Sublet targets opting into `[[routes]] internal_egress = true` attach to Traefik's loopback `sublet-internal` entrypoint (`127.0.0.1:17443`) with per-app `tls.options`, so Traefik enforces SNI/Host parity with `421 Misdirected Request`.
 - **Restart-safe & zero-drop:** Preserved per-socket directory mounts (`RuntimeDirectoryPreserve=yes`) survive `sublet-egress` restarts/upgrades without restarting running app sidecars, and blue/green deploys leave unchanged egress sidecars running across cutovers.
 
 ## Docs
