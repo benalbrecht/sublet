@@ -16,10 +16,11 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| [`REL-028`](#rel-028--systemd---user-daemon-reexec-drops-systemctl-d-bus-wait-during-deployredeploy) | `verifying` | `deploy` | `systemd --user` `daemon-reexec` drops `systemctl` D-Bus wait during deploy/redeploy | `dcfaeab` | `4180d79` |
-| [`REL-027`](#rel-027--upstream-pasta-netlink-sequence-mismatch-exit126-under-concurrent-scale-deploys) | `verifying` | `deploy` | Upstream `pasta` netlink sequence mismatch (`exit=126`) under concurrent scale deploys | `dcfaeab` | `4180d79` |
-| [`REL-026`](#rel-026--soak-nemesis-pkill--f-patterns-missed--a-flag-migration-leaving-in-flight-redeployrollbacksecret-running-concurrently) | `verifying` | `test/soak` | Soak nemesis `pkill -f` patterns missed `-a` flag migration, leaving in-flight `redeploy`/`rollback`/`secret` running concurrently | `baa7f09` | `9dd00ec` |
-| [`REL-025`](#rel-025--podman-54-rootless-netns-creator-crash-teardown-triggers-_rejoin-net-evacuation-and-http-502s-on-o11y-sidecar-kill) | `verifying` | `packaging/quadlet` | Podman 5.4 `rootless-netns` creator-crash teardown (`UIDMap=`) triggers `_rejoin-net` evacuation and HTTP 502s on `o11y` sidecar kill | `ac2107f` | `568c6b5`, `baa7f09` |
+| [`REL-029`](#rel-029--soak-addon-recovery-probes-expected-exact-addon_ok-after-fixture-format-change) | `verifying` | `test/soak` | Soak `/addon` recovery probes expected exact `ADDON_OK` after fixture switched to `ADDON_OK:<secHex>:<cfgHex>` | `f010df9` | `f813eef` |
+| [`REL-028`](#rel-028--systemd---user-daemon-reexec-drops-systemctl-d-bus-wait-during-deployredeploy) | `verified` | `deploy` | `systemd --user` `daemon-reexec` drops `systemctl` D-Bus wait during deploy/redeploy | `dcfaeab` | `4180d79` (verified on `3bd19d1`–`f010df9`) |
+| [`REL-027`](#rel-027--upstream-pasta-netlink-sequence-mismatch-exit126-under-concurrent-scale-deploys) | `verified` | `deploy` | Upstream `pasta` netlink sequence mismatch (`exit=126`) under concurrent scale deploys | `dcfaeab` | `4180d79` (verified on `3bd19d1`–`f010df9`) |
+| [`REL-026`](#rel-026--soak-nemesis-pkill--f-patterns-missed--a-flag-migration-leaving-in-flight-redeployrollbacksecret-running-concurrently) | `verified` | `test/soak` | Soak nemesis `pkill -f` patterns missed `-a` flag migration, leaving in-flight `redeploy`/`rollback`/`secret` running concurrently | `baa7f09` | `9dd00ec` (verified on `3bd19d1`–`f010df9`) |
+| [`REL-025`](#rel-025--podman-54-rootless-netns-creator-crash-teardown-triggers-_rejoin-net-evacuation-and-http-502s-on-o11y-sidecar-kill) | `verified` | `packaging/quadlet` | Podman 5.4 `rootless-netns` creator-crash teardown (`UIDMap=`) triggers `_rejoin-net` evacuation and HTTP 502s on `o11y` sidecar kill | `ac2107f` | `568c6b5`, `baa7f09` (verified on `baa7f09`–`f010df9`) |
 | [`REL-024`](#rel-024--soakctl-after-drain-deadlock-on-user-restart--hegel-drain-replay-short-circuit) | `verified` | `test/soak` | `soakctl` `After=` drain deadlock on `user@` restart & Hegel drain replay short-circuit | `ade5178` | `0501221` (verified on `ac2107f`–`baa7f09`) |
 | [`REL-023`](#rel-023--blue-green-post-commit-drain-before-worker-order-drops-rootless-netns-ref-count-to-0-splitting-web-and-worker) | `verified` | `deploy` | Blue-green post-commit drain-before-worker order drops `rootless-netns` `ref-count` to `0`, splitting web and worker | `cd6d5c8` | `a31353a` (verified on `ac2107f`) |
 | [`REL-022`](#rel-022--idempotent-sublet-start-restarts-displaced-web-only-app-causing-http-502) | `verified` | `deploy` | Idempotent `sublet start` restarts displaced web-only app, causing HTTP 502 | `dafe39a` | `28a767e` (verified on `35b99e6`/`cd6d5c8`) |
@@ -53,6 +54,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 | Bundle Category | Related Incident(s) | Notes |
 | :--- | :--- | :--- |
+| `scale_addon_dns`, `hegel_nemesis_ext_stop`, `nemesis_usermgr_addon`, `nemesis_addon_drift_recover` (`want 200 ADDON_OK`) | `REL-029` | Harness-only: `f010df9` changed the soak addon fixture body to `ADDON_OK:<secHex>:<cfgHex>`, but 4 `pollLocalEndpoint(..., "/addon", "ADDON_OK", ...)` call sites still required exact `"ADDON_OK"` equality despite HTTP `200`. |
 | `hegel_redeploy` (`D-Bus connection terminated`) | `REL-028` | `systemd --user` `daemon-reexec` (`SIGRTMIN+25` from `unattended-upgrades`) drops `systemctl`'s waiting D-Bus connection mid-job while the unit is still `activating/start`. |
 | `scale_deploy_v2` (`pasta failed` / `exit=126`) | `REL-027` | Upstream `pasta` (`0.0~git20260120.386b5f5-1`) aborts with `netlink: Unexpected sequence number (0 != 42)` (`ExecMainStatus=126`) under 25-app concurrent scale deploys. |
 | `nemesis_redeploy_recover`, `rollback_body_settle`, `http_body_mismatch` | `REL-026` | `pkill -9 -f "redeploy <app>"` failed to match `sublet redeploy -a <app>`, leaving the SIGKILLed redeploy running concurrently so recovery hit `active release changed concurrently` and skipped `reconcileAppTracker`. |
@@ -92,7 +94,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ### Rootless Podman Networking, NetNS & `aardvark-dns`
 
 #### `REL-025` — Podman 5.4 `rootless-netns` creator-crash teardown triggers `_rejoin-net` evacuation and HTTP 502s on `o11y` sidecar kill
-- **Status:** `verifying` (fixed via `sublet-netns-anchor.service`; first 9.87h `baa7f09` fleet soak logged 0 `o11y`-kill 502s / 0 creator-crash teardowns across all 6 hosts; awaiting clean `chaos` pass after `REL-026` roll) · **Subsystem:** `packaging/quadlet`
+- **Status:** `verified` (fixed via `sublet-netns-anchor.service`; 86.16h combined across `baa7f09`, `dcfaeab`, `3bd19d1`, `48507f7`, and `f010df9` with 0 `o11y`-kill 502s / 0 creator-crash teardowns across all 6 hosts) · **Subsystem:** `packaging/quadlet`
 - **Observed Symptoms:** `http_5xx`, `http_slow_status`, `availability_window_violation` (7/12 `chaos` runs on `ac2107f`: 4× `sublet-soak-2` Debian 13, 3× `sublet-soak-5` Ubuntu 26.04; 0 netns split-brains and 0 `/otlp-emit` failures).
   - `unexpected HTTP 502 on live blue-green app soak-b` (5.0–7.5s after `nemesis: podman kill o11y sidecar for soak-b`).
 - **Representative Evidence:**
@@ -263,7 +265,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ### Deploy Lifecycle, Purge, State Locking & Reconciliation
 
 #### `REL-028` — `systemd --user` `daemon-reexec` drops `systemctl` D-Bus wait during deploy/redeploy
-- **Status:** `verifying` · **Subsystem:** `deploy`
+- **Status:** `verified` (fixed in `4180d79`; 37.86h across `3bd19d1`, `48507f7`, and `f010df9` with zero recurrences) · **Subsystem:** `deploy`
 - **Observed Symptoms:** `hegel_redeploy` (1x / 1 `hegel` run on Ubuntu 26.04; 0/10 Hegel replays).
   - `redeploy soak-h (recreate) failed: exit status 1 (sublet: start app_soak-h_web-blue.service: systemctl [--user restart app_soak-h_web-blue.service] failed: exit status 1 (stderr: D-Bus connection terminated while waiting for jobs. Failed to wait for response: Connection reset by peer) [unit=activating/start result=success exit=0 restarts=0]`
 - **Representative Evidence:**
@@ -275,7 +277,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 - **Regression Guards:** `TestResetAndStart_ReexecDisconnectJoinsActivatingUnit`, `TestResetAndStart_ReexecDisconnectActivatingCompletesDuringBackoff`, `TestResetAndStart_ReexecDisconnectActiveReissuesRestart`, `TestResetAndStart_ReexecDisconnectActivatingFailsDuringBackoff`, `TestResetAndStart_StructuredActivatingJoinsWithoutDisconnectString`, `TestDaemonReload_RetriesOnReexecDisconnect`, and Tier 2 real-systemd `TestSystemdDaemonReexecDuringRedeploy` (`test/podman/systemd_reexec_test.go`).
 
 #### `REL-027` — Upstream `pasta` netlink sequence mismatch (`exit=126`) under concurrent scale deploys
-- **Status:** `verifying` · **Subsystem:** `deploy`
+- **Status:** `verified` (fixed in `4180d79`; 37.86h across `3bd19d1`, `48507f7`, and `f010df9` with zero recurrences) · **Subsystem:** `deploy`
 - **Observed Symptoms:** `scale_deploy_v2` + 2× downstream `scale_route_body` (1x / 1 `scale` run on Ubuntu 26.04; 0 `http_5xx`, app remained safely on `blue`/`v1`).
   - `Error: pasta failed with exit code 1: netlink: Unexpected sequence number (0 != 42)` (`[unit=activating/auto-restart result=exit-code exit=126 restarts=0]`)
 - **Representative Evidence:**
@@ -423,8 +425,22 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ### Diagnostics, OOM Detection & Harness Calibration
 
+#### `REL-029` — Soak `/addon` recovery probes expected exact `ADDON_OK` after fixture format change
+- **Status:** `verifying` (fixed in `f813eef`; awaiting fleet roll) · **Subsystem:** `test/soak`
+- **Observed Symptoms:** `scale_addon_dns` (670× across 2/2 `scale` runs on `f010df9`), `hegel_nemesis_ext_stop` (43× across 2/2 `hegel` runs), `nemesis_usermgr_addon` (4× on `sublet-soak-5` `chaos`), `nemesis_addon_drift_recover` (1× on `sublet-soak-2` `chaos`) — 718/718 failures across 6/6 fleet runs on `f010df9` (plus 325+ in-flight wave-2 failures). Zero Sublet product bugs; every probe received HTTP `200` with a valid `ADDON_OK:<secHex>:<cfgHex>` body.
+  - `GET http://127.0.0.1:18638/addon: context deadline exceeded; last probe: status=200 body="ADDON_OK:e3b0c44298fc1c14:none" (read error: <nil>); want 200 ADDON_OK`
+- **Representative Evidence:**
+  - `20261208-123854-sublet-soak-1-scale` (`sublet-soak-1`, `debian-13`, `f010df9`, seed `1796733533164887641`) — 330× `scale_addon_dns`.
+  - `20261208-124129-sublet-soak-4-scale` (`sublet-soak-4`, `ubuntu-26.04`, `f010df9`, seed `1796733688590994627`) — 340× `scale_addon_dns`.
+  - `20261208-124316-sublet-soak-6-hegel` (`sublet-soak-6`, `debian-13`, `f010df9`, seed `1796733795833241194`) — 30× `hegel_nemesis_ext_stop`.
+  - `20261208-124229-sublet-soak-5-chaos` (`sublet-soak-5`, `ubuntu-26.04`, `f010df9`, seed `1796733748252954037`) — 4× `nemesis_usermgr_addon`.
+  - `20261208-123936-sublet-soak-2-chaos` (`sublet-soak-2`, `debian-13`, `f010df9`, seed `1796733575325993145`) — 1× `nemesis_addon_drift_recover`.
+- **Root Cause:** Commit `f010df9` updated the soak addon fixture (`test/soak/fixture.go`) to reply `ADDON_OK:<secHex>:<cfgHex>` and updated `checkAppAddonLiveParity` (`test/soak/checkers.go`) to use `pollLocalEndpointMatch` with `strings.HasPrefix(got, "ADDON_OK:")`, but missed four other callers (`test/soak/scale_test.go`, `test/soak/hegel_test.go`, `test/soak/host_nemesis.go`, `test/soak/soak_test.go`) that still called `pollLocalEndpoint(..., "/addon", "ADDON_OK", ...)` with exact string equality.
+- **Fix (`f813eef`):** Add a shared `pollAddonEndpoint` helper in `test/soak/checkers.go` matching `strings.HasPrefix(got, "ADDON_OK:")`, wrap `ctx.Err()` with `%w` in `pollLocalEndpointMatch`, and switch all `/addon` probe call sites to `pollAddonEndpoint`.
+- **Regression Guards:** Updated `TestAddonRecoveryProbe` (`test/soak/scale_test.go`) to assert `ADDON_OK:<secHex>:<cfgHex>` matching and `context.DeadlineExceeded` wrapping.
+
 #### `REL-026` — Soak nemesis `pkill -f` patterns missed `-a` flag migration, leaving in-flight `redeploy`/`rollback`/`secret` running concurrently
-- **Status:** `verifying` (fixed in `9dd00ec`; awaiting fleet roll) · **Subsystem:** `test/soak`
+- **Status:** `verified` (fixed in `9dd00ec`; verified across `3bd19d1`, `48507f7`, and `f010df9` with 0 `nemesis_redeploy_recover` / tracker-drift failures) · **Subsystem:** `test/soak`
 - **Observed Symptoms:** `nemesis_redeploy_recover` (8× across 2/2 `chaos` runs on `baa7f09`: 3× `sublet-soak-2` Debian 13, 5× `sublet-soak-5` Ubuntu 26.04), plus 1× batch-23 tracker-drift cascade on `sublet-soak-2` (`3× http_5xx`, `2× http_slow_status`, `1× rollback_body_settle`, `5× http_body_mismatch`, `10× availability_window_violation`). Zero Sublet product bugs.
   - `recovery redeploy on soak-a after SIGKILL failed: exit status 1 (sublet: redeploy "soak-a": active release changed concurrently (000002 -> 000003); retry redeploy)`
   - `rollback soak-a immediate Traefik check failed: GET https://soak-a.sublet.test/ returned status=200 body="v259:e3b0c44298fc1c14", want status=200 body="b23-init:e3b0c44298fc1c14"`
@@ -482,7 +498,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ## 4. Fleet Verification Milestones
 
-Summary of cumulative soak history from `.soak/history.jsonl` (**504 runs · 691.01 h · 961,288 ops · 35,894,334 live HTTP probes · 8 body errors · 154 WS drops** — 5 body errors were `REL-026` harness tracker drift on `baa7f09` — as of `2026-12-08`):
+Summary of cumulative soak history from `.soak/history.jsonl` (**536 runs · 730.87 h · 1,000,304 ops · 38,093,007 live HTTP probes · 8 body errors · 154 WS drops** — 5 body errors were `REL-026` harness tracker drift on `baa7f09` — as of `2026-12-08`):
 
 | SHA | Window (UTC) | Hours | Runs (P/F) | Key Reliability Changes / Findings |
 | :--- | :--- | ---: | :--- | :--- |
@@ -511,7 +527,10 @@ Summary of cumulative soak history from `.soak/history.jsonl` (**504 runs · 691
 | `ade5178` | `2026-12-06 19:20–2026-12-07 09:40` | 85.07 h | 51 (48p / 3f) | 85h 6-host fleet soak (`39/39` non-drained steady-state runs green; `4.80M` HTTP probes, `0` 5xx, `0` body mismatches, `0` WS drops, `20,966` NetNS parity checks / `0` split-brains, `1,944` linearizability checks / `0` inconclusive); all 3 failures occurred only on `drained=true` slices during `fleet-roll` (`REL-024`: 2× `scale_usermgr_restart` `After=` stop-job deadlock, 1× Hegel `round_19` drain replay short-circuit). Also exposed `fleet-roll` missing `sublet-egress.service` restart (fixed in `724671e`). |
 | `ac2107f` | `2026-12-07 09:35–20:34` | 65.28 h | 36 (29p / 7f) | 65h 6-host fleet soak with O11y sidecar + `sublet-stats` ingestion/SSE coverage: `scale` 12/12 and `hegel` 12/12 100% green (`0` NetNS split-brains verifying `REL-023`; `0` O11y/stats ingestion failures); all 7 `chaos` failures (`sublet-soak-2` 4×, `sublet-soak-5` 3×) were `REL-025` (Podman 5.4 `rootless-netns` creator-crash teardown on `o11y` sidecar kill, mitigated by `sublet-netns-anchor.service`). |
 | `baa7f09` | `2026-12-07 21:57–23:39` | 9.87 h | 6 (4p / 2f) | First fleet soak with `sublet-netns-anchor.service` (`568c6b5`/`baa7f09`): `scale` 2/2 and `hegel` 2/2 100% green, **0** `REL-025` `o11y`-kill 502s / creator-crash teardowns, and clean `SIGUSR1` drains across all 6 hosts (verifying `REL-024`); both `chaos` failures (`sublet-soak-2`, `sublet-soak-5`) were harness-only `REL-026` (stale `pkill -f` missing `-a` flag after CLI UX migration). |
-| `dcfaeab` | `2026-12-07 23:43–2026-12-08 05:56` | 36.42 h | 18 (11p / 7f) | `1.99M` live HTTP probes with **0** `http_5xx`, **0** `body_errs`, **0** `ws_drops` across all 6 hosts (46.29h combined `REL-025` clean). All 6 `chaos` runs failed solely on pre-`9dd00ec` `REL-026` (`20×` `nemesis_redeploy_recover`). Uncovered two new Ubuntu 26.04 host transients: `REL-027` (`pasta` netlink sequence mismatch `exit=126` on `sublet-soak-4` `scale`) and `REL-028` (`systemd --user` `daemon-reexec` D-Bus disconnect during `unattended-upgrades` in slice #4 `sublet-soak-3` `hegel`). |
+| `dcfaeab` | `2026-12-07 23:43–2026-12-08 06:22` | 38.43 h | 22 (14p / 8f) | `1.99M+` live HTTP probes with **0** `http_5xx`, **0** `body_errs`, **0** `ws_drops` across all 6 hosts (48.30h combined `REL-025` clean). All 6 `chaos` runs failed solely on pre-`9dd00ec` `REL-026` (`20×` `nemesis_redeploy_recover`). Uncovered two new Ubuntu 26.04 host transients: `REL-027` (`pasta` netlink sequence mismatch `exit=126` on `sublet-soak-4` `scale`) and `REL-028` (`systemd --user` `daemon-reexec` D-Bus disconnect during `unattended-upgrades` in slice #4 `sublet-soak-3` `hegel`). |
+| `3bd19d1` | `2026-12-08 08:20–12:16` | 22.85 h | 12 (12p / 0f) | Fleet-wide 100% green across all 6 hosts (`chaos`, `hegel`, `scale`) with `4180d79` + `9dd00ec` rolled, verifying `REL-025`–`REL-028`. |
+| `48507f7` | `2026-12-08 12:15–12:42` | 2.71 h | 10 (9p / 1f) | All 6/6 fleet hosts drained green validating files, addon `secret_env`, addon readiness healthchecks, and `run --service` (the 1 fail was a pre-roll `sublet-dev` run). |
+| `f010df9` | `2026-12-08 12:38–14:51` | 12.30 h | 6 (0p / 6f) | First 2h fleet soak with extended soak generators/checkers for files, addon secrets, healthchecks, and `run --service`. Zero Sublet runtime/feature failures across 12.30h; all 718/718 failures across 6/6 hosts were harness-only `REL-029` (4 unupdated `/addon` probes expecting exact `ADDON_OK`, fixed in `f813eef`). |
 
 ---
 
