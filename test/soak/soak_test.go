@@ -938,7 +938,7 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		}
 		env.checkStatusNoDrift(ctx, batch, []string{app})
 		if targetRole == "addon:cache" && meta.ActivePort() >= state.MinAppPort {
-			if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/addon", "ADDON_OK", 5*time.Second); err != nil {
+			if _, err := pollAddonEndpoint(ctx, meta.ActivePort(), 5*time.Second); err != nil {
 				env.recordFailure(batch, "nemesis_addon_drift_recover", "GET /addon on %s did not recover after sublet start: %v", app, err)
 			}
 		}

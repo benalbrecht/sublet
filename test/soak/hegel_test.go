@@ -583,7 +583,7 @@ func (m *liveHegelSM) RuleNemesis(tc hegel.TestCase) {
 			return
 		}
 		if targetRole == "addon:cache" && meta.ActivePort() >= state.MinAppPort {
-			if err := pollLocalEndpoint(m.ctx, meta.ActivePort(), "/addon", "ADDON_OK", 5*time.Second); err != nil {
+			if _, err := pollAddonEndpoint(m.ctx, meta.ActivePort(), 5*time.Second); err != nil {
 				m.failRule(tc, "hegel_nemesis_ext_stop", "hegel nemesis ext-stop: GET /addon on %s did not recover after start: %v", app, err)
 				return
 			}

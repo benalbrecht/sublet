@@ -286,7 +286,7 @@ func verifyScaleAddons(ctx context.Context, env *soakEnv, batch int, addonApps m
 			env.recordFailure(batch, "scale_addon_meta", "cannot read active port for addon app %s: presence=%s err=%v", app, pres, err)
 			continue
 		}
-		if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/addon", "ADDON_OK", 15*time.Second); err != nil {
+		if _, err := pollAddonEndpoint(ctx, meta.ActivePort(), 15*time.Second); err != nil {
 			env.recordFailure(batch, "scale_addon_dns", "addon check failed for %s: %v", app, err)
 		} else {
 			env.metrics.AddonChecks.Add(1)
@@ -327,21 +327,31 @@ func TestAddonRecoveryProbe(t *testing.T) {
 		switch attempts.Add(1) {
 		case 1:
 			w.WriteHeader(http.StatusBadGateway)
-			fmt.Fprint(w, "ADDON_OK")
+			fmt.Fprint(w, "ADDON_OK:e3b0c44298fc1c14:none")
 		case 2:
 			fmt.Fprint(w, "not the addon")
 		default:
-			fmt.Fprint(w, "ADDON_OK")
+			fmt.Fprint(w, "ADDON_OK:e3b0c44298fc1c14:none")
 		}
 	}))
 	defer srv.Close()
 	port := srv.Listener.Addr().(*net.TCPAddr).Port
-	if err := pollLocalEndpoint(t.Context(), port, "/addon", "ADDON_OK", 3*time.Second); err != nil || attempts.Load() != 3 {
-		t.Fatalf("addon recovery: attempts=%d err=%v", attempts.Load(), err)
+	if body, err := pollAddonEndpoint(t.Context(), port, 3*time.Second); err != nil || attempts.Load() != 3 || body != "ADDON_OK:e3b0c44298fc1c14:none" {
+		t.Fatalf("addon recovery: attempts=%d body=%q err=%v", attempts.Load(), body, err)
 	}
 	start := time.Now()
 	err := pollLocalEndpoint(t.Context(), port, "/stalled", "ADDON_OK", 100*time.Millisecond)
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
 		t.Fatalf("stalled probe: elapsed=%s err=%v", time.Since(start), err)
+	}
+	start = time.Now()
+	_, err = pollAddonEndpoint(t.Context(), port, 100*time.Millisecond)
+	if err != nil {
+		// Port serves /addon immediately; verify stalled path via pollLocalEndpointMatch.
+		t.Fatalf("immediate addon probe failed: %v", err)
+	}
+	_, err = pollLocalEndpointMatch(t.Context(), port, "/stalled", 100*time.Millisecond, func(got string) bool { return strings.HasPrefix(got, "ADDON_OK:") })
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
+		t.Fatalf("stalled match probe: elapsed=%s err=%v", time.Since(start), err)
 	}
 }

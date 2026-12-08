@@ -529,9 +529,7 @@ func (e *soakEnv) readReleaseSnapshot(ctx context.Context, app, relID string) (s
 func (e *soakEnv) checkAppAddonLiveParity(ctx context.Context, batch int, app string, port int, m *manifest.Manifest, snap state.ReleaseSnapshot, hasSnap bool) {
 	e.metrics.AddonChecks.Add(1)
 	span := e.events.Begin(soakEvent{Actor: "checker", Op: "addon_recovery", App: app, Batch: batch})
-	body, err := pollLocalEndpointMatch(ctx, port, "/addon", 5*time.Second, func(got string) bool {
-		return strings.HasPrefix(got, "ADDON_OK:")
-	})
+	body, err := pollAddonEndpoint(ctx, port, 5*time.Second)
 	if err != nil {
 		span.End("error", err.Error())
 		e.recordFailure(batch, "addon_dns_err", "addon check for %s: %v", app, err)
@@ -592,6 +590,12 @@ func (e *soakEnv) checkAppConfigFilesParity(ctx context.Context, batch int, app 
 	}
 }
 
+func pollAddonEndpoint(ctx context.Context, port int, timeout time.Duration) (string, error) {
+	return pollLocalEndpointMatch(ctx, port, "/addon", timeout, func(got string) bool {
+		return strings.HasPrefix(got, "ADDON_OK:")
+	})
+}
+
 func pollLocalEndpointMatch(ctx context.Context, port int, path string, timeout time.Duration, match func(string) bool) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -619,7 +623,7 @@ func pollLocalEndpointMatch(ctx context.Context, port int, path string, timeout 
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
-	return "", fmt.Errorf("GET %s timed out: %v", url, lastErr)
+	return "", fmt.Errorf("GET %s: %w; last probe: %v", url, ctx.Err(), lastErr)
 }
 
 func pollLocalEndpointRaw(ctx context.Context, port int, path string, timeout time.Duration) ([]byte, error) {

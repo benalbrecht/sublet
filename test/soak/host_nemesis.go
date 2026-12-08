@@ -331,7 +331,7 @@ func nemesisRestartRuntimeUserManager(ctx context.Context, env *soakEnv, prober 
 			env.recordFailure(batch, "nemesis_usermgr_addon", "cannot read active port for addon app %s after %s restart: presence=%s err=%v", app, svc, pres, mErr)
 			continue
 		}
-		if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/addon", "ADDON_OK", 15*time.Second); err != nil {
+		if _, err := pollAddonEndpoint(ctx, meta.ActivePort(), 15*time.Second); err != nil {
 			spanResult, spanErr = "error", err.Error()
 			env.recordFailure(batch, "nemesis_usermgr_addon", "addon endpoint for %s did not recover after %s restart: %v", app, svc, err)
 		}
