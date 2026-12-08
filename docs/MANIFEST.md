@@ -166,7 +166,7 @@ healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `max_body_size` | `string` | *(Traefik default)* | Maximum HTTP request body size (e.g. `"10M"`, `"50MiB"`). |
+| `max_body_size` | `string` | *(Traefik default)* | Maximum HTTP request body size. `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, and `G`/`GB`/`GiB` are powers of 1024 (e.g. `"10M"`, `"50MiB"`). |
 | `internal_egress` | `bool` | `false` | Exposes this app on Traefik's loopback `sublet-internal` entrypoint (`127.0.0.1:17443`); the app's public `domains` remain routed, and callers still require a root-managed `/etc/sublet/egress.toml` rule + `systemctl reload sublet-egress` + `sublet egress apply`. |
 
 ---

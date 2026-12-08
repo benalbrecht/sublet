@@ -40,7 +40,7 @@ TRAEFIK_PKG_SRCS     := packaging/nfpm-traefik.yaml packaging/systemd/sublet-tra
 STATS_GO_SRCS        := $(shell find stats -type f -name '*.go') stats/go.mod stats/go.sum
 STATS_PKG_SRCS       := packaging/nfpm-stats.yaml packaging/systemd/sublet-stats.service packaging/sysusers.d/sublet-stats.conf packaging/tmpfiles.d/sublet-stats.conf $(wildcard packaging/scripts/stats-*.sh) $(shell find packaging/stats -type f)
 
-.PHONY: build build-linux build-cli dist-cli build-stats build-stats-linux deb deb-host deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-deb-container test-podman test-isolation test-client test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-unit vm-test-client vm-test-lifecycle vm-soak vm-soak-start vm-soak-status vm-soak-logs vm-soak-stop vm-soak-collect vm-soak-enospc vm-soak-reboot vm-soak-scale vm-soak-jepsen vm-soak-netns-neg fleet-status fleet-start fleet-stop fleet-roll fleet-collect fleet-doctor vm-doctor vm-runtime vm-builder site-build site-dev clean print-nfpm-version
+.PHONY: build build-linux build-cli dist-cli build-stats build-stats-linux deb deb-host deb-traefik deb-stats debs vet vet-linux lint vulncheck test test-unit test-stats test-fuzz test-deb-container test-podman test-isolation test-client test-soak soak-stats vm-sync vm-install-deb vm-install-all-debs vm-test vm-test-unit vm-test-client vm-test-lifecycle vm-soak vm-soak-start vm-soak-status vm-soak-logs vm-soak-stop vm-soak-collect vm-soak-enospc vm-soak-reboot vm-soak-scale vm-soak-jepsen vm-soak-netns-neg fleet-status fleet-start fleet-stop fleet-roll fleet-collect fleet-doctor vm-doctor vm-runtime vm-builder site-build site-dev clean print-nfpm-version
 
 ## Print the nfpm version pinned for Debian package builds.
 print-nfpm-version:
@@ -177,6 +177,28 @@ test-unit:
 ## Tier 1 (stats module): DuckDB, tailer, cgroup parser & Datastar UI tests.
 test-stats:
 	cd stats && $(GO) test -race -count=1 ./... && $(GO) vet ./...
+
+## Run Go fuzz targets across root and stats modules for FUZZTIME each.
+FUZZTIME ?= 5s
+test-fuzz:
+	@for spec in \
+		"./internal/quadlet:FuzzParseExecArgv" \
+		"./internal/quadlet:FuzzParseExecArgvRoundTrip" \
+		"./internal/manifest:FuzzParse" \
+		"./internal/manifest:FuzzParseVolume" \
+		"./internal/manifest:FuzzParseFile" \
+		"./internal/manifest:FuzzParseByteSize" \
+		"./internal/manifest:FuzzParseEntrypointString" \
+		"./internal/secrets:FuzzSecretJSONRoundTrip" \
+		"./internal/secrets:FuzzParseDotEnv"; do \
+		pkg="$${spec%%:*}"; fn="$${spec##*:}"; \
+		echo "==> fuzz $$pkg $$fn ($(FUZZTIME))"; \
+		$(GO) test -run='^$$' -fuzz="^$${fn}$$" -fuzztime="$(FUZZTIME)" "$$pkg" || exit 1; \
+	done
+	@cd stats && for fn in FuzzParseTraefikAccessLine FuzzParseK8sLogLine FuzzParseDeployLine; do \
+		echo "==> fuzz stats/internal/ingest $$fn ($(FUZZTIME))"; \
+		$(GO) test -run='^$$' -fuzz="^$${fn}$$" -fuzztime="$(FUZZTIME)" ./internal/ingest || exit 1; \
+	done
 
 ## Layer 2 packaging matrix: test real .deb install/upgrade/purge across Debian/Ubuntu containers.
 test-deb-container:

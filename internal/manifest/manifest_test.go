@@ -712,3 +712,51 @@ healthcheck = "pg_isready -h 127.0.0.1 -U postgres"
 		t.Fatal("expected control-char rejection in addon healthcheck")
 	}
 }
+
+func TestParseByteSize(t *testing.T) {
+	t.Parallel()
+	valid := []struct {
+		in   string
+		want int64
+	}{
+		{"1", 1},
+		{"512B", 512},
+		{"10K", 10 << 10},
+		{"10KB", 10 << 10},
+		{"10KiB", 10 << 10},
+		{"10M", 10 << 20},
+		{"10MB", 10 << 20},
+		{"10MiB", 10 << 20},
+		{"1G", 1 << 30},
+		{"1GB", 1 << 30},
+		{"1GiB", 1 << 30},
+		{" 50 MiB ", 50 << 20},
+	}
+	for _, tc := range valid {
+		got, err := ParseByteSize(tc.in)
+		if err != nil {
+			t.Fatalf("ParseByteSize(%q): %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("ParseByteSize(%q) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"0",
+		"0B",
+		"-10MB",
+		"999999999999GB",
+		"9223372036854775808", // MaxInt64 + 1
+		"10MB\n",
+		"1.5MB",
+		"abc",
+	}
+	for _, in := range invalid {
+		if got, err := ParseByteSize(in); err == nil {
+			t.Fatalf("ParseByteSize(%q) = %d, want error", in, got)
+		}
+	}
+}

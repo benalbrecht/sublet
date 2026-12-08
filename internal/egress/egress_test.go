@@ -333,6 +333,69 @@ func TestPeekClientHelloSNI(t *testing.T) {
 			t.Fatal("expected error for oversized ClientHello")
 		}
 	})
+
+	t.Run("preserves exact replay bytes", func(t *testing.T) {
+		raw := buildMinimalClientHello("Auth.Example.COM")
+		server, client := net.Pipe()
+		defer server.Close()
+		defer client.Close()
+
+		go func() {
+			_, _ = client.Write(raw)
+			_ = client.Close()
+		}()
+
+		sni, replay, err := PeekClientHelloSNI(t.Context(), server, 2*time.Second)
+		if err != nil {
+			t.Fatalf("PeekClientHelloSNI failed: %v", err)
+		}
+		if sni != "auth.example.com" {
+			t.Fatalf("sni = %q, want %q", sni, "auth.example.com")
+		}
+		if !bytes.Equal(replay, raw) {
+			t.Fatalf("replay bytes differ from wire ClientHello: got %d bytes, want %d bytes", len(replay), len(raw))
+		}
+	})
+
+	t.Run("rejects adversarial wire SNI values", func(t *testing.T) {
+		badSNIs := []struct {
+			name string
+			sni  string
+		}{
+			{"leading space", " auth.example.com"},
+			{"trailing space", "auth.example.com "},
+			{"trailing tab", "auth.example.com\t"},
+			{"embedded space", "auth example.com"},
+			{"ipv4 literal", "1.2.3.4"},
+			{"ipv6 literal", "::1"},
+			{"wildcard", "*.example.com"},
+			{"empty label", "a..example.com"},
+			{"leading hyphen", "-bad.example.com"},
+			{"nul byte", "evil\x00.example.com"},
+			{"path traversal", "../etc/passwd"},
+			{"single label", "localhost"},
+		}
+		for _, tc := range badSNIs {
+			t.Run(tc.name, func(t *testing.T) {
+				server, client := net.Pipe()
+				defer server.Close()
+				defer client.Close()
+
+				go func() {
+					_, _ = client.Write(buildMinimalClientHello(tc.sni))
+					_ = client.Close()
+				}()
+
+				sni, replay, err := PeekClientHelloSNI(t.Context(), server, 2*time.Second)
+				if err == nil {
+					t.Fatalf("PeekClientHelloSNI(%q) succeeded with sni=%q, want error", tc.sni, sni)
+				}
+				if sni != "" || replay != nil {
+					t.Fatalf("PeekClientHelloSNI(%q) returned non-empty (%q, %d bytes) on error %v", tc.sni, sni, len(replay), err)
+				}
+			})
+		}
+	})
 }
 
 type chunkedConn struct {

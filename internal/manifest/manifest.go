@@ -575,8 +575,12 @@ func parseVolumes(specs []string) ([]VolumeMount, error) {
 	return out, nil
 }
 
-// ParseByteSize parses human sizes such as "100MB", "10M", "1GB", or raw bytes.
+// ParseByteSize parses a positive byte count. K/KB/KiB, M/MB/MiB, and G/GB/GiB
+// are powers of 1024, the same bases systemd uses for K/M/G.
 func ParseByteSize(s string) (int64, error) {
+	if err := validate.NoControlChars(s); err != nil {
+		return 0, fmt.Errorf("invalid byte size %q: %w", s, err)
+	}
 	raw := strings.ToUpper(strings.TrimSpace(s))
 	if raw == "" {
 		return 0, fmt.Errorf("empty byte size")
@@ -592,16 +596,18 @@ func ParseByteSize(s string) (int64, error) {
 		{"B", 1},
 	}
 	for _, u := range units {
-		if numStr, ok := strings.CutSuffix(raw, u.suffix); ok {
-			n, err := strconv.ParseInt(strings.TrimSpace(numStr), 10, 64)
-			if err != nil || n <= 0 {
-				return 0, fmt.Errorf("invalid byte size %q", s)
-			}
-			if n > math.MaxInt64/u.mult {
-				return 0, fmt.Errorf("byte size %q overflows int64", s)
-			}
-			return n * u.mult, nil
+		numStr, ok := strings.CutSuffix(raw, u.suffix)
+		if !ok {
+			continue
 		}
+		n, err := strconv.ParseInt(strings.TrimSpace(numStr), 10, 64)
+		if err != nil || n <= 0 {
+			return 0, fmt.Errorf("invalid byte size %q", s)
+		}
+		if n > math.MaxInt64/u.mult {
+			return 0, fmt.Errorf("byte size %q overflows int64", s)
+		}
+		return n * u.mult, nil
 	}
 	n, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || n <= 0 {

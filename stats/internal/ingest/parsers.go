@@ -386,7 +386,17 @@ func splitK8sCRILine(line string) (ts time.Time, stream, tag, body string, ok bo
 	if !ok {
 		return time.Time{}, "", "", "", false
 	}
-	return parseTimestamp(tsStr, ""), stream, tag, body, true
+	if stream != "stdout" && stream != "stderr" {
+		return time.Time{}, "", "", "", false
+	}
+	if tag != "F" && tag != "P" {
+		return time.Time{}, "", "", "", false
+	}
+	ts, ok = parseLogTimestamp(tsStr)
+	if !ok {
+		return time.Time{}, "", "", "", false
+	}
+	return ts, stream, tag, body, true
 }
 
 // ParseK8sLogLine parses one complete Podman k8s-file CRI log line:
@@ -515,21 +525,31 @@ func redactJSONValue(v any) any {
 
 func parseTimestamp(primary, fallback string) time.Time {
 	for _, s := range []string{primary, fallback} {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			continue
-		}
-		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-			return t.UTC()
-		}
-		if t, err := time.Parse(time.RFC3339, s); err == nil {
-			return t.UTC()
+		if t, ok := parseLogTimestamp(s); ok {
+			return t
 		}
 	}
 	return time.Now().UTC()
 }
 
+func parseLogTimestamp(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), true
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC(), true
+	}
+	return time.Time{}, false
+}
+
 func truncateUTF8(s string, maxBytes int) string {
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
 	if len(s) <= maxBytes {
 		return s
 	}
