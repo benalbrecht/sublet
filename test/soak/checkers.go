@@ -152,7 +152,7 @@ func (e *soakEnv) checkAppAllocDisjoint(
 			"failed to read active release %s manifest for %s: %v", meta.ActiveReleaseID, app, err)
 		return
 	}
-	for _, d := range m.Domains {
+	for _, d := range m.AllDomains() {
 		norm := strings.ToLower(strings.TrimSpace(d))
 		if prev, dup := domainOwner[norm]; dup {
 			e.recordFailure(batch, "cross_app_domain_collision",

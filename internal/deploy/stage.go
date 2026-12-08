@@ -91,7 +91,7 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		}
 	}
 
-	routeCfg, err := desiredRoute(m, targetSlot, targetPort, meta.Maintenance)
+	routeCfg, err := desiredRoute(m, meta, targetSlot, meta.Maintenance)
 	if err != nil {
 		return nil, "manifest", err
 	}
@@ -102,26 +102,18 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		}
 	}
 
-	volDir := filepath.Join(e.Store.BaseDir(), "apps", m.App, "volumes")
-	configDir := filepath.Join(e.Store.BaseDir(), "apps", m.App, "configs")
-	renderOpts := quadlet.RenderOptions{
-		Manifest:        m,
-		Meta:            meta,
-		Backend:         e.Backend,
-		Image:           req.Image,
-		LocalImage:      req.LocalImage,
-		Slot:            targetSlot,
-		HostPort:        targetPort,
-		VolumeDir:       volDir,
-		ConfigDir:       configDir,
-		DeployedFiles:   deployedFiles,
-		LogDir:          logDir,
-		EgressSpec:      egressSpec,
-		EgressSocketDir: e.EgressSocketDir,
-		EgressRootfsDir: e.EgressRootfsDir,
-		EgressSubletBin: e.EgressSubletBin,
-		O11ySocketDir:   e.O11ySocketDir,
-	}
+	renderOpts := e.buildRenderOptions(renderOptionsInput{
+		Manifest:      m,
+		Meta:          meta,
+		Slot:          targetSlot,
+		Image:         req.Image,
+		LocalImage:    req.LocalImage,
+		DeployedFiles: deployedFiles,
+		LogDir:        logDir,
+		EgressSpec:    egressSpec,
+	})
+	volDir := renderOpts.VolumeDir
+	configDir := renderOpts.ConfigDir
 	candOpts := renderOpts
 	candOpts.OmitWebAutostart = true
 	candUnits, err := quadlet.RenderCandidate(candOpts)

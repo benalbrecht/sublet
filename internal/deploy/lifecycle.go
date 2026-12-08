@@ -92,7 +92,7 @@ func (e *Engine) Redeploy(ctx context.Context, app string, opts RedeployOptions)
 		return earlyFailureResult(app, ""), err
 	}
 
-	claimID, err := e.Store.ClaimDomains(app, preManifest.Domains)
+	claimID, err := e.Store.ClaimDomains(app, preManifest.AllDomains())
 	if err != nil {
 		disp, domUncertain := classifyClaimError(claimID, err)
 		return &Result{
@@ -134,7 +134,7 @@ func (e *Engine) Redeploy(ctx context.Context, app string, opts RedeployOptions)
 	if out == nil {
 		out = earlyFailureResult(app, preManifest.EffectiveStrategy())
 	}
-	return e.settleDomainClaim(ctx, app, claimID, preManifest.Domains, out, depErr, lockErr, didCommit, uncertainCommit, &claimSettled)
+	return e.settleDomainClaim(ctx, app, claimID, preManifest.AllDomains(), out, depErr, lockErr, didCommit, uncertainCommit, &claimSettled)
 }
 
 func (e *Engine) redeployLocked(ctx context.Context, tx *state.AppTx, app, preActiveID string, preManifest *manifest.Manifest, opts RedeployOptions) (*Result, error) {
@@ -160,7 +160,7 @@ func (e *Engine) redeployLocked(ctx context.Context, tx *state.AppTx, app, preAc
 	if err != nil {
 		return lockedRejectionResult(app, strat, err), err
 	}
-	if !slices.Equal(m.Domains, preManifest.Domains) {
+	if !slices.Equal(m.AllDomains(), preManifest.AllDomains()) {
 		err := fmt.Errorf("redeploy %q: active release domains changed concurrently; retry redeploy", app)
 		return lockedRejectionResult(app, strat, err), err
 	}
@@ -227,7 +227,7 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 		return earlyFailureResult(app, ""), err
 	}
 
-	claimID, err := e.Store.ClaimDomains(app, preManifest.Domains)
+	claimID, err := e.Store.ClaimDomains(app, preManifest.AllDomains())
 	if err != nil {
 		disp, domUncertain := classifyClaimError(claimID, err)
 		return &Result{
@@ -269,7 +269,7 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 	if out == nil {
 		out = earlyFailureResult(app, preManifest.EffectiveStrategy())
 	}
-	return e.settleDomainClaim(ctx, app, claimID, preManifest.Domains, out, depErr, lockErr, didCommit, uncertainCommit, &claimSettled)
+	return e.settleDomainClaim(ctx, app, claimID, preManifest.AllDomains(), out, depErr, lockErr, didCommit, uncertainCommit, &claimSettled)
 }
 
 func (e *Engine) rollbackLocked(ctx context.Context, tx *state.AppTx, app, releaseID, preActiveID string, preSnap *state.ReleaseSnapshot, preManifest *manifest.Manifest, opts RollbackOptions) (*Result, error) {
@@ -302,7 +302,7 @@ func (e *Engine) rollbackLocked(ctx context.Context, tx *state.AppTx, app, relea
 	if err != nil {
 		return lockedRejectionResult(app, strat, err), err
 	}
-	if !slices.Equal(m.Domains, preManifest.Domains) {
+	if !slices.Equal(m.AllDomains(), preManifest.AllDomains()) {
 		err := fmt.Errorf("rollback %q: target release domains changed concurrently; retry rollback", app)
 		return lockedRejectionResult(app, strat, err), err
 	}
@@ -396,7 +396,7 @@ func (e *Engine) setMaintenanceLocked(ctx context.Context, tx *state.AppTx, app 
 		return err
 	}
 
-	route, err := desiredRoute(m, meta.ActiveSlot, meta.ActivePort(), on)
+	route, err := desiredRoute(m, meta, meta.ActiveSlot, on)
 	if err != nil {
 		return err
 	}
@@ -513,18 +513,11 @@ func (e *Engine) startLocked(ctx context.Context, tx *state.AppTx, app string) e
 	if err := e.resetAndStart(ctx, sd, webAction, webSvc); err != nil {
 		return fmt.Errorf("start %s: %w", webSvc, err)
 	}
-	if _, err := e.waitCandidateReady(ctx, sd, candidateReadySpec{
-		targetSvc:     webSvc,
-		port:          meta.ActivePort(),
-		healthPath:    m.Web.Healthcheck,
-		allowRedirect: m.Web.HealthcheckAllowsRedirect(),
-		timeout:       m.DeployTimeoutDuration(),
-		oomBaseline:   oomBaseline,
-	}); err != nil {
+	if _, err := e.waitWebReady(ctx, sd, m, meta, meta.ActiveSlot, oomBaseline); err != nil {
 		return fmt.Errorf("healthcheck failed starting %s: %w", webSvc, err)
 	}
 
-	route, err := desiredRoute(m, meta.ActiveSlot, meta.ActivePort(), meta.Maintenance)
+	route, err := desiredRoute(m, meta, meta.ActiveSlot, meta.Maintenance)
 	if err != nil {
 		return err
 	}

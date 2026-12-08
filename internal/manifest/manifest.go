@@ -782,6 +782,16 @@ func (m *Manifest) validateVolumeConflicts() error {
 	return nil
 }
 
+// AllDomains returns a sorted, deduplicated slice of all domains declared in the manifest.
+func (m *Manifest) AllDomains() []string {
+	if len(m.Domains) == 0 {
+		return nil
+	}
+	out := slices.Clone(m.Domains)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // AllUniqueVolumes returns all distinct host volume mounts referenced across web, deploy.release_volumes, workers, cron, and addons.
 func (m *Manifest) AllUniqueVolumes() []VolumeMount {
 	byName := make(map[string]VolumeMount)

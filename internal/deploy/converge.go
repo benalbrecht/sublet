@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
@@ -72,9 +74,28 @@ func committedMetaWarning(op, app string, meta *state.Meta, err error) *PostComm
 	}
 }
 
-// desiredRoute constructs the canonical Traefik RouteConfig for an app slot/port.
-// Shared across Deploy, Start, and SetMaintenance.
-func desiredRoute(m *manifest.Manifest, slot state.Slot, port int, maintenance bool) (traefik.RouteConfig, error) {
+func slotPort(meta *state.Meta, slot state.Slot) int {
+	if slot == state.SlotGreen {
+		return meta.PortB
+	}
+	return meta.PortA
+}
+
+// waitWebReady polls the web container's configured healthcheck endpoint for slot.
+func (e *Engine) waitWebReady(ctx context.Context, sd backend.SystemdTarget, m *manifest.Manifest, meta *state.Meta, slot state.Slot, oomBaseline uint64) (int, error) {
+	return e.waitCandidateReady(ctx, sd, candidateReadySpec{
+		targetSvc:     quadlet.WebServiceName(m.App, slot),
+		port:          slotPort(meta, slot),
+		healthPath:    m.Web.Healthcheck,
+		allowRedirect: m.Web.HealthcheckAllowsRedirect(),
+		timeout:       m.DeployTimeoutDuration(),
+		oomBaseline:   oomBaseline,
+	})
+}
+
+// desiredRoute constructs the canonical Traefik RouteConfig for an app slot.
+// Shared across Deploy, Start, Reconcile, and SetMaintenance.
+func desiredRoute(m *manifest.Manifest, meta *state.Meta, slot state.Slot, maintenance bool) (traefik.RouteConfig, error) {
 	var maxBody int64
 	if m.Ingress.MaxBodySize != "" {
 		var err error
@@ -87,13 +108,55 @@ func desiredRoute(m *manifest.Manifest, slot state.Slot, port int, maintenance b
 		App:          m.App,
 		Slot:         slot,
 		Domains:      m.Domains,
-		UpstreamPort: port,
+		UpstreamPort: slotPort(meta, slot),
 		EntryPoints:  traefik.EntryPointsForIngress(m.Ingress.InternalEgress),
 		Retry:        m.EffectiveStrategy() == manifest.StrategyRecreate,
 		MaxBodyBytes: maxBody,
 		Maintenance:  maintenance,
 		TLS:          true,
 	}, nil
+}
+
+type renderOptionsInput struct {
+	Manifest      *manifest.Manifest
+	Meta          *state.Meta
+	Slot          state.Slot
+	Image         string
+	LocalImage    bool
+	DeployedFiles map[string]string
+	LogDir        string
+	EgressSpec    *egress.AppSidecarSpec
+}
+
+func renderMetaForRelease(meta *state.Meta, snap *state.ReleaseSnapshot) *state.Meta {
+	renderMeta := meta.Clone()
+	renderMeta.ActiveSecrets = maps.Clone(snap.DeployedSecrets)
+	if renderMeta.ActiveSecrets == nil {
+		renderMeta.ActiveSecrets = map[string]string{}
+	}
+	return renderMeta
+}
+
+func (e *Engine) buildRenderOptions(in renderOptionsInput) quadlet.RenderOptions {
+	app := in.Manifest.App
+	return quadlet.RenderOptions{
+		Manifest:        in.Manifest,
+		Meta:            in.Meta,
+		Backend:         e.Backend,
+		Image:           in.Image,
+		LocalImage:      in.LocalImage,
+		Slot:            in.Slot,
+		HostPort:        slotPort(in.Meta, in.Slot),
+		VolumeDir:       filepath.Join(e.Store.BaseDir(), "apps", app, "volumes"),
+		ConfigDir:       filepath.Join(e.Store.BaseDir(), "apps", app, "configs"),
+		DeployedFiles:   in.DeployedFiles,
+		LogDir:          in.LogDir,
+		EgressSpec:      in.EgressSpec,
+		EgressSocketDir: e.EgressSocketDir,
+		EgressRootfsDir: e.EgressRootfsDir,
+		EgressSubletBin: e.EgressSubletBin,
+		O11ySocketDir:   e.O11ySocketDir,
+	}
 }
 
 // ensureAppNetwork repairs Podman Quadlet `RemainAfterExit=yes` drift where

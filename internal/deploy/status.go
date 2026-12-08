@@ -184,8 +184,8 @@ func (e *Engine) populateReleaseStatusDetails(a *state.Meta, st *AppStatus) {
 	if err != nil {
 		return
 	}
-	if len(m.Domains) > 0 {
-		st.Domains = slices.Clone(m.Domains)
+	if doms := m.AllDomains(); len(doms) > 0 {
+		st.Domains = doms
 	}
 	if len(m.Workers) > 0 {
 		st.Workers = slices.Sorted(maps.Keys(m.Workers))

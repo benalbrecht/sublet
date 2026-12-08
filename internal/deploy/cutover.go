@@ -55,14 +55,7 @@ func (e *Engine) verifyBlueGreenCandidate(ctx context.Context, p *deployPlan, ev
 	}
 
 	hcStart := time.Now()
-	attempts, err := e.waitCandidateReady(ctx, p.sd, candidateReadySpec{
-		targetSvc:     targetSvc,
-		port:          p.targetPort,
-		healthPath:    p.m.Web.Healthcheck,
-		allowRedirect: p.m.Web.HealthcheckAllowsRedirect(),
-		timeout:       p.m.DeployTimeoutDuration(),
-		oomBaseline:   p.candidateOOMBaseline,
-	})
+	attempts, err := e.waitWebReady(ctx, p.sd, p.m, p.meta, p.targetSlot, p.candidateOOMBaseline)
 	ev.HealthcheckMS = time.Since(hcStart).Milliseconds()
 	ev.HealthcheckAttempts = attempts
 	if err != nil {
@@ -186,14 +179,7 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 		return "start", e.handleRecreateFailure(ctx, tx, p, wrapped)
 	}
 	hcStart := time.Now()
-	attempts, err := e.waitCandidateReady(ctx, p.sd, candidateReadySpec{
-		targetSvc:     svc,
-		port:          p.targetPort,
-		healthPath:    p.m.Web.Healthcheck,
-		allowRedirect: p.m.Web.HealthcheckAllowsRedirect(),
-		timeout:       p.m.DeployTimeoutDuration(),
-		oomBaseline:   p.candidateOOMBaseline,
-	})
+	attempts, err := e.waitWebReady(ctx, p.sd, p.m, p.meta, p.targetSlot, p.candidateOOMBaseline)
 	ev.HealthcheckMS = time.Since(hcStart).Milliseconds()
 	ev.HealthcheckAttempts = attempts
 	if err != nil {
@@ -204,8 +190,8 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 }
 
 func (e *Engine) handleRecreateFailure(ctx context.Context, tx *state.AppTx, p *deployPlan, cause error) error {
-	_, prevTimeout, _ := prevHealthcheckConfig(tx, p.m)
-	cleanCtx, cancel := detachRollbackCtx(ctx, prevTimeout)
+	prevM := prevManifestOrFallback(tx, p.m)
+	cleanCtx, cancel := detachRollbackCtx(ctx, prevM.DeployTimeoutDuration())
 	defer cancel()
 
 	switch {
@@ -295,15 +281,8 @@ func (e *Engine) restartPriorRecreateUnits(ctx context.Context, tx *state.AppTx,
 	if err := e.resetAndStart(ctx, p.sd, "restart", svc); err != nil {
 		return appendRollbackErr(cause, "auto-rollback start previous slot failed", errors.Join(err, e.restorePrevRoute(p)))
 	}
-	prevHealthPath, prevTimeout, prevAllowRedirect := prevHealthcheckConfig(tx, p.m)
-	if _, err := e.waitCandidateReady(ctx, p.sd, candidateReadySpec{
-		targetSvc:     svc,
-		port:          p.targetPort,
-		healthPath:    prevHealthPath,
-		allowRedirect: prevAllowRedirect,
-		timeout:       prevTimeout,
-		oomBaseline:   oomBaseline,
-	}); err != nil {
+	prevM := prevManifestOrFallback(tx, p.m)
+	if _, err := e.waitWebReady(ctx, p.sd, prevM, p.meta, p.targetSlot, oomBaseline); err != nil {
 		return appendRollbackErr(cause, "auto-rollback previous slot healthcheck failed", errors.Join(err, e.restorePrevRoute(p)))
 	}
 	prevWorkers, prevCrons := workerAndCronNamesFromUnits(p.prevUnits)
@@ -316,13 +295,13 @@ func (e *Engine) restartPriorRecreateUnits(ctx context.Context, tx *state.AppTx,
 	return nil
 }
 
-func prevHealthcheckConfig(tx *state.AppTx, fallback *manifest.Manifest) (string, time.Duration, bool) {
+func prevManifestOrFallback(tx *state.AppTx, fallback *manifest.Manifest) *manifest.Manifest {
 	if prevRaw, loadErr := tx.LoadManifest(); loadErr == nil {
 		if prevM, parseErr := manifest.Parse(prevRaw); parseErr == nil {
-			return prevM.Web.Healthcheck, prevM.DeployTimeoutDuration(), prevM.Web.HealthcheckAllowsRedirect()
+			return prevM
 		}
 	}
-	return fallback.Web.Healthcheck, fallback.DeployTimeoutDuration(), fallback.Web.HealthcheckAllowsRedirect()
+	return fallback
 }
 
 func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *deployPlan) (string, error) {

@@ -33,7 +33,7 @@ func (e *soakEnv) captureBurstSnapshot(ctx context.Context, apps []string, inclu
 		snap.MetaErr[app] = err
 		if includeActiveDomains && pres == PresencePresent && meta.ActiveReleaseID != "" && meta.Status != state.StatusPurging {
 			if m, mErr := e.readReleaseManifest(ctx, app, meta.ActiveReleaseID); mErr == nil {
-				snap.ActiveDomains[app] = m.Domains
+				snap.ActiveDomains[app] = m.AllDomains()
 			} else {
 				snap.ActiveDomainsErr[app] = mErr
 			}

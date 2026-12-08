@@ -340,31 +340,16 @@ func (e *Engine) CheckAppEgressStatus(app string, egCfg *egress.Config) (AppEgre
 			return AppEgressStatus{}, err
 		}
 	}
-	renderMeta := meta.Clone()
-	renderMeta.ActiveSecrets = maps.Clone(snap.DeployedSecrets)
-	if renderMeta.ActiveSecrets == nil {
-		renderMeta.ActiveSecrets = map[string]string{}
-	}
-	volDir := filepath.Join(e.Store.BaseDir(), "apps", app, "volumes")
-	configDir := filepath.Join(e.Store.BaseDir(), "apps", app, "configs")
-	fullUnits, err := quadlet.RenderApp(quadlet.RenderOptions{
-		Manifest:        m,
-		Meta:            renderMeta,
-		Backend:         e.Backend,
-		Image:           snap.Image,
-		LocalImage:      snap.LocalImage,
-		Slot:            meta.ActiveSlot,
-		HostPort:        meta.ActivePort(),
-		VolumeDir:       volDir,
-		ConfigDir:       configDir,
-		DeployedFiles:   maps.Clone(snap.DeployedFiles),
-		LogDir:          logDir,
-		EgressSpec:      spec,
-		EgressSocketDir: e.EgressSocketDir,
-		EgressRootfsDir: e.EgressRootfsDir,
-		EgressSubletBin: e.EgressSubletBin,
-		O11ySocketDir:   e.O11ySocketDir,
-	})
+	fullUnits, err := quadlet.RenderApp(e.buildRenderOptions(renderOptionsInput{
+		Manifest:      m,
+		Meta:          renderMetaForRelease(meta, snap),
+		Slot:          meta.ActiveSlot,
+		Image:         snap.Image,
+		LocalImage:    snap.LocalImage,
+		DeployedFiles: maps.Clone(snap.DeployedFiles),
+		LogDir:        logDir,
+		EgressSpec:    spec,
+	}))
 	if err != nil {
 		return AppEgressStatus{}, err
 	}

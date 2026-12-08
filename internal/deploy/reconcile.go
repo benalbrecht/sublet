@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -452,14 +451,7 @@ func (e *Engine) convergeRunningAppLocked(ctx context.Context, sd backend.System
 	if err := e.convergeOneUnit(ctx, sd, webFile, plan.fullUnits[webFile], webSvc, displaced[webSvc]); err != nil {
 		return false, err
 	}
-	if _, err := e.waitCandidateReady(ctx, sd, candidateReadySpec{
-		targetSvc:     webSvc,
-		port:          plan.meta.ActivePort(),
-		healthPath:    plan.manifest.Web.Healthcheck,
-		allowRedirect: plan.manifest.Web.HealthcheckAllowsRedirect(),
-		timeout:       plan.manifest.DeployTimeoutDuration(),
-		oomBaseline:   oomBaseline,
-	}); err != nil {
+	if _, err := e.waitWebReady(ctx, sd, plan.manifest, plan.meta, plan.meta.ActiveSlot, oomBaseline); err != nil {
 		return false, fmt.Errorf("healthcheck %s: %w", webSvc, err)
 	}
 	if e.Traefik != nil {
@@ -669,37 +661,21 @@ func (e *Engine) loadCommittedRenderPlanWithEgress(tx *state.AppTx, egressSpec *
 		}
 	}
 
-	routeCfg, err := desiredRoute(m, meta.ActiveSlot, meta.ActivePort(), meta.Maintenance)
+	routeCfg, err := desiredRoute(m, meta, meta.ActiveSlot, meta.Maintenance)
 	if err != nil {
 		return nil, fmt.Errorf("build route config: %w", err)
 	}
 
-	renderMeta := meta.Clone()
-	renderMeta.ActiveSecrets = maps.Clone(snap.DeployedSecrets)
-	if renderMeta.ActiveSecrets == nil {
-		renderMeta.ActiveSecrets = map[string]string{}
-	}
-
-	volDir := filepath.Join(e.Store.BaseDir(), "apps", meta.App, "volumes")
-	configDir := filepath.Join(e.Store.BaseDir(), "apps", meta.App, "configs")
-	renderOpts := quadlet.RenderOptions{
-		Manifest:        m,
-		Meta:            renderMeta,
-		Backend:         e.Backend,
-		Image:           snap.Image,
-		LocalImage:      snap.LocalImage,
-		Slot:            meta.ActiveSlot,
-		HostPort:        meta.ActivePort(),
-		VolumeDir:       volDir,
-		ConfigDir:       configDir,
-		DeployedFiles:   maps.Clone(snap.DeployedFiles),
-		LogDir:          logDir,
-		EgressSpec:      egressSpec,
-		EgressSocketDir: e.EgressSocketDir,
-		EgressRootfsDir: e.EgressRootfsDir,
-		EgressSubletBin: e.EgressSubletBin,
-		O11ySocketDir:   e.O11ySocketDir,
-	}
+	renderOpts := e.buildRenderOptions(renderOptionsInput{
+		Manifest:      m,
+		Meta:          renderMetaForRelease(meta, snap),
+		Slot:          meta.ActiveSlot,
+		Image:         snap.Image,
+		LocalImage:    snap.LocalImage,
+		DeployedFiles: maps.Clone(snap.DeployedFiles),
+		LogDir:        logDir,
+		EgressSpec:    egressSpec,
+	})
 	fullUnits, err := quadlet.RenderApp(renderOpts)
 	if err != nil {
 		return nil, fmt.Errorf("render committed units: %w", err)

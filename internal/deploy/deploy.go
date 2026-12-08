@@ -404,7 +404,7 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 		return earlyFailureResult(m.App, strat), err
 	}
 
-	claimID, err := e.Store.ClaimDomains(m.App, m.Domains)
+	claimID, err := e.Store.ClaimDomains(m.App, m.AllDomains())
 	if err != nil {
 		e.recordEarlyFailure(req, m.App, "domains", err)
 		disp, domUncertain := classifyClaimError(claimID, err)
@@ -448,7 +448,7 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 		out = earlyFailureResult(m.App, strat)
 	}
 	out.MetaAllocations = allocations
-	return e.settleDomainClaim(ctx, m.App, claimID, m.Domains, out, depErr, lockErr, didCommit, uncertainCommit, &claimSettled)
+	return e.settleDomainClaim(ctx, m.App, claimID, m.AllDomains(), out, depErr, lockErr, didCommit, uncertainCommit, &claimSettled)
 }
 
 // settleDomainClaim finalizes a pre-acquired domain claim after a locked deploy or rollback
