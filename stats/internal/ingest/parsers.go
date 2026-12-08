@@ -165,30 +165,34 @@ func ParseTraefikAccessLine(line string, hasher *DailyHasher) (store.HTTPRequest
 	}, true
 }
 
-// parseTraefikAppAndSlot uses RouterName ("app-<app>@file") as the canonical app identity
+// parseTraefikAppAndSlot uses RouterName ("app-<app>_<i>@file") as the canonical app identity
 // so apps ending in "-blue"/"-green" are never misparsed when no slot suffix is attached.
 func parseTraefikAppAndSlot(serviceName, routerName string) (app, slot string) {
 	svc, _, _ := strings.Cut(serviceName, "@")
 	rtr, _, _ := strings.Cut(routerName, "@")
 
-	if rtrApp, ok := strings.CutPrefix(rtr, "app-"); ok && rtrApp != "" {
+	if rtrBase, ok := strings.CutPrefix(rtr, "app-"); ok && rtrBase != "" {
+		appName, _, _ := strings.Cut(rtrBase, "_")
 		switch svc {
-		case "app-" + rtrApp + "-blue":
-			return rtrApp, "blue"
-		case "app-" + rtrApp + "-green":
-			return rtrApp, "green"
+		case "app-" + rtrBase + "-blue":
+			return appName, "blue"
+		case "app-" + rtrBase + "-green":
+			return appName, "green"
 		default:
-			return rtrApp, ""
+			return appName, ""
 		}
 	}
 	if rest, ok := strings.CutPrefix(svc, "app-"); ok && rest != "" {
 		if base, ok := strings.CutSuffix(rest, "-blue"); ok && base != "" {
-			return base, "blue"
+			appName, _, _ := strings.Cut(base, "_")
+			return appName, "blue"
 		}
 		if base, ok := strings.CutSuffix(rest, "-green"); ok && base != "" {
-			return base, "green"
+			appName, _, _ := strings.Cut(base, "_")
+			return appName, "green"
 		}
-		return rest, ""
+		appName, _, _ := strings.Cut(rest, "_")
+		return appName, ""
 	}
 	return "", ""
 }

@@ -14,27 +14,38 @@ func TestHegelTraefikUniformPriorityAndValidYAML(t *testing.T) {
 	hegel.Test(t, func(ht *hegel.T) {
 		app := hegel.Draw(ht, hegel.SampledFrom([]string{"a", "api", "my-app-1"}))
 		slot := hegel.Draw(ht, hegel.SampledFrom([]state.Slot{"", state.SlotBlue, state.SlotGreen}))
-		nDomains := hegel.Draw(ht, hegel.Integers(1, 5))
-		domains := make([]string, nDomains)
-		for i := range nDomains {
-			domains[i] = fmt.Sprintf("h%d.%s.example.com", i, app)
+		nRoutes := hegel.Draw(ht, hegel.Integers(1, 3))
+		routes := make([]Route, nRoutes)
+		anyInternal := false
+		for rIdx := range nRoutes {
+			nDomains := hegel.Draw(ht, hegel.Integers(1, 3))
+			domains := make([]string, nDomains)
+			for i := range nDomains {
+				domains[i] = fmt.Sprintf("r%d-h%d.%s.example.com", rIdx, i, app)
+			}
+			port := hegel.Draw(ht, hegel.Integers(18002, 28001))
+			internal := hegel.Draw(ht, hegel.Booleans())
+			if internal {
+				anyInternal = true
+			}
+			maxBody := int64(hegel.Draw(ht, hegel.SampledFrom([]int{0, 1024, 10485760})))
+			routes[rIdx] = Route{
+				Domains:      domains,
+				UpstreamPort: port,
+				EntryPoints:  EntryPointsForIngress(internal),
+				MaxBodyBytes: maxBody,
+			}
 		}
-		port := hegel.Draw(ht, hegel.Integers(18002, 20001))
-		internal := hegel.Draw(ht, hegel.Booleans())
 		maint := hegel.Draw(ht, hegel.Booleans())
 		retry := hegel.Draw(ht, hegel.Booleans())
-		maxBody := int64(hegel.Draw(ht, hegel.SampledFrom([]int{0, 1024, 10485760})))
 
 		cfg := RouteConfig{
-			App:          app,
-			Slot:         slot,
-			Domains:      domains,
-			UpstreamPort: port,
-			EntryPoints:  EntryPointsForIngress(internal),
-			Retry:        retry,
-			MaxBodyBytes: maxBody,
-			Maintenance:  maint,
-			TLS:          true,
+			App:         app,
+			Slot:        slot,
+			Routes:      routes,
+			Retry:       retry,
+			Maintenance: maint,
+			TLS:         true,
 		}
 		raw, err := RenderYAML(cfg)
 		if err != nil {
@@ -50,10 +61,10 @@ func TestHegelTraefikUniformPriorityAndValidYAML(t *testing.T) {
 		if maint && strings.Contains(s, "127.0.0.1") {
 			ht.Fatalf("maintenance route leaked upstream URL:\n%s", s)
 		}
-		if internal && !strings.Contains(s, "options: app-"+app) {
+		if anyInternal && !strings.Contains(s, "options: app-"+app) {
 			ht.Fatalf("internal_egress route missing per-app tls.options:\n%s", s)
 		}
-		if !internal && strings.Contains(s, "options: app-"+app) {
+		if !anyInternal && strings.Contains(s, "options: app-"+app) {
 			ht.Fatalf("public route unexpectedly emitted per-app tls.options:\n%s", s)
 		}
 	}, hegel.WithTestCases(40))

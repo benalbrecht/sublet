@@ -568,3 +568,25 @@ func TestTailerBlocksSymlinkEscapeAndRedactsCompoundSecretKeys(t *testing.T) {
 		t.Fatal("expected Tailer to ignore symlink escaping telemetry/")
 	}
 }
+
+func TestParseTraefikAppAndSlotMultiRoute(t *testing.T) {
+	cases := []struct {
+		svc      string
+		rtr      string
+		wantApp  string
+		wantSlot string
+	}{
+		{"app-minio_0-blue@file", "app-minio_0@file", "minio", "blue"},
+		{"app-minio_1-green@file", "app-minio_1@file", "minio", "green"},
+		{"app-my-blue_0-green@file", "app-my-blue_0@file", "my-blue", "green"},
+		{"app-minio_1-maint@file", "app-minio_1@file", "minio", ""},
+		{"app-minio_0-blue@file", "", "minio", "blue"},
+		{"app-minio_1-green@file", "", "minio", "green"},
+	}
+	for _, tc := range cases {
+		app, slot := parseTraefikAppAndSlot(tc.svc, tc.rtr)
+		if app != tc.wantApp || slot != tc.wantSlot {
+			t.Errorf("parseTraefikAppAndSlot(%q, %q) = (%q, %q), want (%q, %q)", tc.svc, tc.rtr, app, slot, tc.wantApp, tc.wantSlot)
+		}
+	}
+}

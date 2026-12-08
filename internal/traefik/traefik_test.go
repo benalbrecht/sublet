@@ -19,13 +19,15 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 	defer w.Close()
 
 	err = w.WriteApp(RouteConfig{
-		App:          "myapp",
-		Slot:         state.SlotGreen,
-		Domains:      []string{"myapp.app.example.com", "alt.app.example.com"},
-		UpstreamPort: 18005,
-		Retry:        true,
-		MaxBodyBytes: 100 * (1 << 20),
-		TLS:          true,
+		App:  "myapp",
+		Slot: state.SlotGreen,
+		Routes: []Route{{
+			Domains:      []string{"myapp.app.example.com", "alt.app.example.com"},
+			UpstreamPort: 18005,
+			MaxBodyBytes: 100 * (1 << 20),
+		}},
+		Retry: true,
+		TLS:   true,
 	})
 	if err != nil {
 		t.Fatalf("WriteApp failed: %v", err)
@@ -45,10 +47,11 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 	}
 	s := string(raw)
 	for _, needle := range []string{
+		"app-myapp_0:",
 		"Host(`myapp.app.example.com`) || Host(`alt.app.example.com`)",
 		"priority: 1",
-		"service: app-myapp-green",
-		"app-myapp-green:",
+		"service: app-myapp_0-green",
+		"app-myapp_0-green:",
 		"tls: {}",
 		"http://127.0.0.1:18005",
 		"initialInterval: 200ms",
@@ -62,14 +65,14 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 	// Flip to maintenance mode: upstream list becomes empty (Traefik 503).
 	if err := w.WriteApp(RouteConfig{
 		App:         "myapp",
-		Domains:     []string{"myapp.app.example.com"},
+		Routes:      []Route{{Domains: []string{"myapp.app.example.com"}}},
 		Maintenance: true,
 		TLS:         true,
 	}); err != nil {
 		t.Fatalf("WriteApp maintenance failed: %v", err)
 	}
 	maintRaw, _ := os.ReadFile(path)
-	if strings.Contains(string(maintRaw), "127.0.0.1") || !strings.Contains(string(maintRaw), "servers: []") || !strings.Contains(string(maintRaw), "service: app-myapp-maint") {
+	if strings.Contains(string(maintRaw), "127.0.0.1") || !strings.Contains(string(maintRaw), "servers: []") || !strings.Contains(string(maintRaw), "service: app-myapp_0-maint") {
 		t.Fatalf("unexpected maintenance yaml:\n%s", maintRaw)
 	}
 
@@ -102,12 +105,17 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 
 	// Reject invalid RouteConfigs.
 	badConfigs := []RouteConfig{
-		{App: "../bad", Domains: []string{"a.example.com"}, UpstreamPort: 8080},
-		{App: "ok", Domains: nil, UpstreamPort: 8080},
-		{App: "ok", Domains: []string{"bad"}, UpstreamPort: 8080},
-		{App: "ok", Domains: []string{"a.example.com"}, UpstreamPort: 0},
-		{App: "ok", Domains: []string{"a.example.com"}, UpstreamPort: 8080, Slot: "yellow"},
-		{App: "ok", Domains: []string{"a.example.com"}, UpstreamPort: 8080, EntryPoints: []string{"bad\nline"}},
+		{App: "../bad", Routes: []Route{{Domains: []string{"a.example.com"}, UpstreamPort: 8080}}},
+		{App: "ok", Routes: nil},
+		{App: "ok", Routes: []Route{{Domains: nil, UpstreamPort: 8080}}},
+		{App: "ok", Routes: []Route{{Domains: []string{"bad"}, UpstreamPort: 8080}}},
+		{App: "ok", Routes: []Route{{Domains: []string{"a.example.com"}, UpstreamPort: 0}}},
+		{App: "ok", Routes: []Route{{Domains: []string{"a.example.com"}, UpstreamPort: 8080}}, Slot: "yellow"},
+		{App: "ok", Routes: []Route{{Domains: []string{"a.example.com"}, UpstreamPort: 8080, EntryPoints: []string{"bad\nline"}}}},
+		{App: "ok", Routes: []Route{
+			{Domains: []string{"a.example.com"}, UpstreamPort: 8080},
+			{Domains: []string{"a.example.com"}, UpstreamPort: 8081},
+		}},
 	}
 	for _, cfg := range badConfigs {
 		if _, err := RenderYAML(cfg); err == nil {
@@ -117,12 +125,14 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 
 	// Verify internal_egress attaches sublet-internal alongside websecure and emits per-app tls.options.
 	intYAML, err := RenderYAML(RouteConfig{
-		App:          "keycloak",
-		Slot:         state.SlotBlue,
-		Domains:      []string{"auth.example.com"},
-		UpstreamPort: 18002,
-		EntryPoints:  EntryPointsForIngress(true),
-		TLS:          true,
+		App:  "keycloak",
+		Slot: state.SlotBlue,
+		Routes: []Route{{
+			Domains:      []string{"auth.example.com"},
+			UpstreamPort: 18002,
+			EntryPoints:  EntryPointsForIngress(true),
+		}},
+		TLS: true,
 	})
 	if err != nil {
 		t.Fatalf("RenderYAML internal_egress failed: %v", err)
@@ -141,12 +151,14 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 
 	// Verify standard public routes do not emit per-app tls.options (preserving HTTP/2 coalescing on :443).
 	pubYAML, err := RenderYAML(RouteConfig{
-		App:          "blog",
-		Slot:         state.SlotBlue,
-		Domains:      []string{"blog.example.com"},
-		UpstreamPort: 18004,
-		EntryPoints:  EntryPointsForIngress(false),
-		TLS:          true,
+		App:  "blog",
+		Slot: state.SlotBlue,
+		Routes: []Route{{
+			Domains:      []string{"blog.example.com"},
+			UpstreamPort: 18004,
+			EntryPoints:  EntryPointsForIngress(false),
+		}},
+		TLS: true,
 	})
 	if err != nil {
 		t.Fatalf("RenderYAML public failed: %v", err)
@@ -170,11 +182,13 @@ func TestWriterReadDomains(t *testing.T) {
 	}
 
 	if err := w.WriteApp(RouteConfig{
-		App:          "demo",
-		Slot:         state.SlotBlue,
-		Domains:      []string{"b.example.com", "a.example.com"},
-		UpstreamPort: 18002,
-		TLS:          true,
+		App:  "demo",
+		Slot: state.SlotBlue,
+		Routes: []Route{
+			{Domains: []string{"b.example.com"}, UpstreamPort: 18002},
+			{Domains: []string{"a.example.com"}, UpstreamPort: 18004},
+		},
+		TLS: true,
 	}); err != nil {
 		t.Fatal(err)
 	}

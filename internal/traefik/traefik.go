@@ -39,17 +39,22 @@ func EntryPointsForIngress(internalEgress bool) []string {
 	return []string{"websecure"}
 }
 
-// RouteConfig defines the dynamic Traefik v3 file-provider route for one app.
-type RouteConfig struct {
-	App          string
-	Slot         state.Slot // optional SlotBlue or SlotGreen (appends -<slot> to Traefik service name for access log breakdown)
+// Route defines one HTTP(S) ingress route within an app's Traefik dynamic config.
+type Route struct {
 	Domains      []string
 	UpstreamPort int
 	EntryPoints  []string // defaults to ["websecure"]
-	Retry        bool     // attach retry middleware (recommended for recreate strategy)
 	MaxBodyBytes int64    // attach buffering middleware when > 0
-	Maintenance  bool     // serve 503 Service Unavailable without stopping containers
-	TLS          bool     // enable TLS on router (defaults to true)
+}
+
+// RouteConfig defines the dynamic Traefik v3 file-provider routes for one app.
+type RouteConfig struct {
+	App         string
+	Slot        state.Slot // optional SlotBlue or SlotGreen (appends -<slot> to Traefik service name for access log breakdown)
+	Routes      []Route    // ordered routes rendered as app-<app>_0, app-<app>_1, ...
+	Retry       bool       // attach shared retry middleware (recommended for recreate strategy)
+	Maintenance bool       // serve 503 Service Unavailable across all routes without stopping containers
+	TLS         bool       // enable TLS on routers
 }
 
 // Writer manages atomic 0640 route YAML files under /var/lib/sublet/traefik/apps.d via *os.Root.
@@ -139,15 +144,31 @@ type bufferingMiddleware struct {
 	MaxRequestBodyBytes int64 `yaml:"maxRequestBodyBytes"`
 }
 
-// ServiceName returns the canonical Traefik HTTP service name for app, slot, and maintenance mode.
-func ServiceName(app string, slot state.Slot, maintenance bool) string {
+// RouterName returns the canonical Traefik HTTP router name for app and route index idx.
+func RouterName(app string, idx int) string {
+	return fmt.Sprintf("app-%s_%d", app, idx)
+}
+
+// ServiceName returns the canonical Traefik HTTP service name for app, route index idx, slot, and maintenance mode.
+func ServiceName(app string, idx int, slot state.Slot, maintenance bool) string {
+	base := RouterName(app, idx)
 	if maintenance {
-		return "app-" + app + "-maint"
+		return base + "-maint"
 	}
 	if slot == state.SlotBlue || slot == state.SlotGreen {
-		return "app-" + app + "-" + string(slot)
+		return base + "-" + string(slot)
 	}
-	return "app-" + app
+	return base
+}
+
+// RetryMiddlewareName returns the shared retry middleware name for app.
+func RetryMiddlewareName(app string) string {
+	return "app-" + app + "-retry"
+}
+
+// BodyMiddlewareName returns the buffering middleware name for app and route index idx.
+func BodyMiddlewareName(app string, idx int) string {
+	return RouterName(app, idx) + "-body"
 }
 
 // HostRule renders the canonical Traefik Host(...) router rule for domains.
@@ -161,95 +182,82 @@ func HostRule(domains []string) string {
 
 // RenderYAML renders the Traefik v3 dynamic configuration YAML for a single app.
 func RenderYAML(cfg RouteConfig) ([]byte, error) {
-	if err := validate.AppName(cfg.App); err != nil {
+	normEPs, err := validateRouteConfig(cfg)
+	if err != nil {
 		return nil, err
 	}
-	if len(cfg.Domains) == 0 {
-		return nil, fmt.Errorf("traefik route for %q requires at least one domain", cfg.App)
-	}
-	for _, d := range cfg.Domains {
-		if err := validate.Domain(d); err != nil {
-			return nil, err
-		}
-	}
-	if !cfg.Maintenance && (cfg.UpstreamPort < 1 || cfg.UpstreamPort > 65535) {
-		return nil, fmt.Errorf("invalid upstream port %d", cfg.UpstreamPort)
-	}
 
-	eps := cfg.EntryPoints
-	if len(eps) == 0 {
-		eps = []string{"websecure"}
-	}
-	for _, ep := range eps {
-		if ep == "" || validate.NoControlChars(ep) != nil {
-			return nil, fmt.Errorf("invalid entrypoint %q", ep)
-		}
-	}
-
-	switch cfg.Slot {
-	case "", state.SlotBlue, state.SlotGreen:
-	default:
-		return nil, fmt.Errorf("invalid traefik slot %q", cfg.Slot)
-	}
-	svcName := ServiceName(cfg.App, cfg.Slot, cfg.Maintenance)
-	routerName := "app-" + cfg.App
-
+	routers := make(map[string]routerConfig, len(cfg.Routes))
+	services := make(map[string]serviceConfig, len(cfg.Routes))
 	middlewares := map[string]middlewareConfig{}
-	var attached []string
-	if cfg.Retry && !cfg.Maintenance {
-		mwName := "app-" + cfg.App + "-retry"
-		middlewares[mwName] = middlewareConfig{
+	wantRetry := cfg.Retry && !cfg.Maintenance
+	retryName := RetryMiddlewareName(cfg.App)
+	if wantRetry {
+		middlewares[retryName] = middlewareConfig{
 			Retry: &retryMiddleware{Attempts: 10, InitialInterval: "200ms"},
 		}
-		attached = append(attached, mwName)
-	}
-	if cfg.MaxBodyBytes > 0 {
-		mwName := "app-" + cfg.App + "-body"
-		middlewares[mwName] = middlewareConfig{
-			Buffering: &bufferingMiddleware{MaxRequestBodyBytes: cfg.MaxBodyBytes},
-		}
-		attached = append(attached, mwName)
 	}
 
-	// An empty server list causes Traefik v3 to return 503 Service Unavailable immediately
-	// without stopping running containers.
-	servers := []serverConfig{}
-	if !cfg.Maintenance {
-		servers = append(servers, serverConfig{
-			URL: fmt.Sprintf("http://127.0.0.1:%d", cfg.UpstreamPort),
-		})
-	}
-
-	rc := routerConfig{
-		Rule:        HostRule(cfg.Domains),
-		Priority:    DefaultRouterPriority,
-		EntryPoints: eps,
-		Service:     svcName,
-		Middlewares: attached,
-	}
 	var tlsSec *tlsSection
-	if cfg.TLS {
-		if slices.Contains(eps, InternalEntryPoint) {
-			// Assign a dedicated per-app tls.options name so Traefik v3's built-in snicheck
-			// enforces SNI/Host parity across internal_egress apps with HTTP 421 Misdirected Request.
-			optName := "app-" + cfg.App
-			rc.TLS = &tlsConfig{Options: optName}
-			tlsSec = &tlsSection{
-				Options: map[string]tlsOptionConfig{
-					optName: {MinVersion: "VersionTLS12"},
-				},
-			}
-		} else {
-			rc.TLS = &tlsConfig{}
+	for i, r := range cfg.Routes {
+		rName := RouterName(cfg.App, i)
+		sName := ServiceName(cfg.App, i, cfg.Slot, cfg.Maintenance)
+		eps := normEPs[i]
+
+		var attached []string
+		if wantRetry {
+			attached = append(attached, retryName)
 		}
+		if r.MaxBodyBytes > 0 {
+			bodyName := BodyMiddlewareName(cfg.App, i)
+			middlewares[bodyName] = middlewareConfig{
+				Buffering: &bufferingMiddleware{MaxRequestBodyBytes: r.MaxBodyBytes},
+			}
+			attached = append(attached, bodyName)
+		}
+
+		// An empty server list causes Traefik v3 to return 503 Service Unavailable immediately
+		// without stopping running containers.
+		servers := []serverConfig{}
+		if !cfg.Maintenance {
+			servers = append(servers, serverConfig{
+				URL: fmt.Sprintf("http://127.0.0.1:%d", r.UpstreamPort),
+			})
+		}
+
+		rc := routerConfig{
+			Rule:        HostRule(r.Domains),
+			Priority:    DefaultRouterPriority,
+			EntryPoints: eps,
+			Service:     sName,
+			Middlewares: attached,
+		}
+		if cfg.TLS {
+			if slices.Contains(eps, InternalEntryPoint) {
+				// Assign a dedicated per-app tls.options name so Traefik v3's built-in snicheck
+				// enforces SNI/Host parity across internal_egress apps with HTTP 421 Misdirected Request.
+				optName := "app-" + cfg.App
+				rc.TLS = &tlsConfig{Options: optName}
+				if tlsSec == nil {
+					tlsSec = &tlsSection{
+						Options: map[string]tlsOptionConfig{
+							optName: {MinVersion: "VersionTLS12"},
+						},
+					}
+				}
+			} else {
+				rc.TLS = &tlsConfig{}
+			}
+		}
+
+		routers[rName] = rc
+		services[sName] = serviceConfig{LoadBalancer: loadBalancerConfig{Servers: servers}}
 	}
 
 	doc := dynamicConfig{
 		HTTP: httpConfig{
-			Routers: map[string]routerConfig{routerName: rc},
-			Services: map[string]serviceConfig{
-				svcName: {LoadBalancer: loadBalancerConfig{Servers: servers}},
-			},
+			Routers:  routers,
+			Services: services,
 		},
 		TLS: tlsSec,
 	}

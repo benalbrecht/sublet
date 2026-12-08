@@ -18,43 +18,54 @@ func TestValidateRenderedYAMLValidFixtures(t *testing.T) {
 		{
 			name: "default_entrypoints_tls_false",
 			cfg: RouteConfig{
-				App:          "demo",
-				Domains:      []string{"demo.example.com"},
-				UpstreamPort: 18002,
-				TLS:          false,
+				App:    "demo",
+				Routes: []Route{{Domains: []string{"demo.example.com"}, UpstreamPort: 18002}},
+				TLS:    false,
 			},
 		},
 		{
 			name: "default_entrypoints_tls_true",
 			cfg: RouteConfig{
-				App:          "demo",
-				Domains:      []string{"demo.example.com", "www.demo.example.com"},
-				UpstreamPort: 18002,
-				TLS:          true,
+				App:    "demo",
+				Routes: []Route{{Domains: []string{"demo.example.com", "www.demo.example.com"}, UpstreamPort: 18002}},
+				TLS:    true,
 			},
 		},
 		{
 			name: "blue_green_slot_with_retry_and_buffering",
 			cfg: RouteConfig{
-				App:          "demo",
-				Slot:         state.SlotBlue,
-				Domains:      []string{"demo.example.com"},
-				UpstreamPort: 18002,
-				EntryPoints:  []string{"websecure"},
-				Retry:        true,
-				MaxBodyBytes: 10485760,
-				TLS:          true,
+				App:  "demo",
+				Slot: state.SlotBlue,
+				Routes: []Route{{
+					Domains:      []string{"demo.example.com"},
+					UpstreamPort: 18002,
+					EntryPoints:  []string{"websecure"},
+					MaxBodyBytes: 10485760,
+				}},
+				Retry: true,
+				TLS:   true,
 			},
 		},
 		{
-			name: "internal_egress_tls",
+			name: "multi_route_mixed_internal_and_public_with_per_route_body",
 			cfg: RouteConfig{
-				App:          "demo",
-				Slot:         state.SlotGreen,
-				Domains:      []string{"demo.example.com"},
-				UpstreamPort: 18003,
-				EntryPoints:  EntryPointsForIngress(true),
-				TLS:          true,
+				App:  "minio",
+				Slot: state.SlotGreen,
+				Routes: []Route{
+					{
+						Domains:      []string{"s3.example.com"},
+						UpstreamPort: 18003,
+						EntryPoints:  EntryPointsForIngress(true),
+					},
+					{
+						Domains:      []string{"console.example.com"},
+						UpstreamPort: 18005,
+						EntryPoints:  EntryPointsForIngress(false),
+						MaxBodyBytes: 10485760,
+					},
+				},
+				Retry: true,
+				TLS:   true,
 			},
 		},
 		{
@@ -62,7 +73,7 @@ func TestValidateRenderedYAMLValidFixtures(t *testing.T) {
 			cfg: RouteConfig{
 				App:         "demo",
 				Slot:        state.SlotBlue,
-				Domains:     []string{"demo.example.com"},
+				Routes:      []Route{{Domains: []string{"demo.example.com"}}},
 				Retry:       true,
 				Maintenance: true,
 				TLS:         true,
@@ -71,13 +82,15 @@ func TestValidateRenderedYAMLValidFixtures(t *testing.T) {
 		{
 			name: "maintenance_with_buffering",
 			cfg: RouteConfig{
-				App:          "demo",
-				Slot:         state.SlotBlue,
-				Domains:      []string{"demo.example.com"},
-				Retry:        true,
-				MaxBodyBytes: 4096,
-				Maintenance:  true,
-				TLS:          true,
+				App:  "demo",
+				Slot: state.SlotBlue,
+				Routes: []Route{{
+					Domains:      []string{"demo.example.com"},
+					MaxBodyBytes: 4096,
+				}},
+				Retry:       true,
+				Maintenance: true,
+				TLS:         true,
 			},
 		},
 	}
@@ -97,14 +110,16 @@ func TestValidateRenderedYAMLValidFixtures(t *testing.T) {
 
 func TestValidateRenderedYAMLRejectsInvalidOutputs(t *testing.T) {
 	baseCfg := RouteConfig{
-		App:          "demo",
-		Slot:         state.SlotBlue,
-		Domains:      []string{"demo.example.com", "alt.example.com"},
-		UpstreamPort: 18002,
-		EntryPoints:  []string{"websecure"},
-		Retry:        true,
-		MaxBodyBytes: 2048,
-		TLS:          true,
+		App:  "demo",
+		Slot: state.SlotBlue,
+		Routes: []Route{{
+			Domains:      []string{"demo.example.com", "alt.example.com"},
+			UpstreamPort: 18002,
+			EntryPoints:  []string{"websecure"},
+			MaxBodyBytes: 2048,
+		}},
+		Retry: true,
+		TLS:   true,
 	}
 	baseRaw, err := RenderYAML(baseCfg)
 	if err != nil {
@@ -112,12 +127,14 @@ func TestValidateRenderedYAMLRejectsInvalidOutputs(t *testing.T) {
 	}
 
 	internalCfg := RouteConfig{
-		App:          "demo",
-		Slot:         state.SlotBlue,
-		Domains:      []string{"demo.example.com"},
-		UpstreamPort: 18002,
-		EntryPoints:  EntryPointsForIngress(true),
-		TLS:          true,
+		App:  "demo",
+		Slot: state.SlotBlue,
+		Routes: []Route{{
+			Domains:      []string{"demo.example.com"},
+			UpstreamPort: 18002,
+			EntryPoints:  EntryPointsForIngress(true),
+		}},
+		TLS: true,
 	}
 	internalRaw, err := RenderYAML(internalCfg)
 	if err != nil {
@@ -125,12 +142,14 @@ func TestValidateRenderedYAMLRejectsInvalidOutputs(t *testing.T) {
 	}
 
 	maintCfg := RouteConfig{
-		App:          "demo",
-		Slot:         state.SlotBlue,
-		Domains:      []string{"demo.example.com"},
-		MaxBodyBytes: 2048,
-		Maintenance:  true,
-		TLS:          true,
+		App:  "demo",
+		Slot: state.SlotBlue,
+		Routes: []Route{{
+			Domains:      []string{"demo.example.com"},
+			MaxBodyBytes: 2048,
+		}},
+		Maintenance: true,
+		TLS:         true,
 	}
 	maintRaw, err := RenderYAML(maintCfg)
 	if err != nil {
@@ -147,14 +166,14 @@ func TestValidateRenderedYAMLRejectsInvalidOutputs(t *testing.T) {
 			name:   "wrong_slot_service_name",
 			cfg:    baseCfg,
 			raw:    baseRaw,
-			mutate: func(s string) string { return strings.ReplaceAll(s, "app-demo-blue", "app-demo-green") },
+			mutate: func(s string) string { return strings.ReplaceAll(s, "app-demo_0-blue", "app-demo_0-green") },
 		},
 		{
 			name: "mismatched_router_service_ref",
 			cfg:  baseCfg,
 			raw:  baseRaw,
 			mutate: func(s string) string {
-				return strings.Replace(s, "service: app-demo-blue", "service: app-demo-other", 1)
+				return strings.Replace(s, "service: app-demo_0-blue", "service: app-demo_0-other", 1)
 			},
 		},
 		{
@@ -264,7 +283,7 @@ func TestValidateRenderedYAMLRejectsInvalidOutputs(t *testing.T) {
 			cfg:  baseCfg,
 			raw:  baseRaw,
 			mutate: func(s string) string {
-				return strings.Replace(s, "app-demo-body:", "app-demo-extra:\n            retry:\n                attempts: 1\n                initialInterval: 100ms\n        app-demo-body:", 1)
+				return strings.Replace(s, "app-demo_0-body:", "app-demo-extra:\n            retry:\n                attempts: 1\n                initialInterval: 100ms\n        app-demo_0-body:", 1)
 			},
 		},
 	}
@@ -296,7 +315,7 @@ func TestValidateRenderedYAMLRejectsInvalidOutputs(t *testing.T) {
 			t.Fatal("expected error for invalid app name")
 		}
 		badPort := baseCfg
-		badPort.UpstreamPort = 0
+		badPort.Routes = []Route{{Domains: []string{"demo.example.com"}, UpstreamPort: 0}}
 		if err := ValidateRenderedYAML(badPort, baseRaw); err == nil {
 			t.Fatal("expected error for invalid upstream port")
 		}
@@ -329,11 +348,10 @@ func TestWriterValidationPreservesLastGoodAndWriteRawBypasses(t *testing.T) {
 	defer func() { _ = w.Close() }()
 
 	goodCfg := RouteConfig{
-		App:          "demo",
-		Slot:         state.SlotBlue,
-		Domains:      []string{"demo.example.com"},
-		UpstreamPort: 18002,
-		TLS:          true,
+		App:    "demo",
+		Slot:   state.SlotBlue,
+		Routes: []Route{{Domains: []string{"demo.example.com"}, UpstreamPort: 18002}},
+		TLS:    true,
 	}
 	if err := w.WriteApp(goodCfg); err != nil {
 		t.Fatalf("WriteApp(good): %v", err)
