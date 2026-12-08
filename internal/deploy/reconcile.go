@@ -96,7 +96,7 @@ func (e *Engine) cleanupAbsentAppPrestart(ctx context.Context, sd backend.System
 	if _, err := quadlet.SyncTargetUnits(sd, app, map[string]string{}, nil); err != nil {
 		return fmt.Errorf("remove orphaned units for %q: %w", app, err)
 	}
-	if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+	if err := e.daemonReload(ctx, sd); err != nil {
 		return fmt.Errorf("daemon-reload after orphan cleanup for %q: %w", app, err)
 	}
 	e.stopUnitFilesNoBlock(ctx, sd, names)
@@ -135,7 +135,7 @@ func (e *Engine) quiescePrestartUnits(ctx context.Context, sd backend.SystemdTar
 		changed = changed || disabled
 	}
 	if changed {
-		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+		if err := e.daemonReload(ctx, sd); err != nil {
 			return fmt.Errorf("daemon-reload for %q: %w", app, err)
 		}
 	}
@@ -176,7 +176,7 @@ func (e *Engine) reconcilePrestartLocked(ctx context.Context, sd backend.Systemd
 		}
 		// Always confirm systemd has loaded the on-disk definitions before opening the gate;
 		// if a prior prestart wrote files and failed during daemon-reload, retry must reload.
-		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+		if err := e.daemonReload(ctx, sd); err != nil {
 			return fmt.Errorf("daemon-reload for %q: %w", meta.App, err)
 		}
 		e.stopUnitFilesNoBlock(ctx, sd, obsolete)
@@ -231,7 +231,7 @@ func (e *Engine) ReconcileConverge(ctx context.Context) error {
 
 	// Single shared daemon-reload before runtime convergence so systemd always loads the
 	// latest on-disk Quadlets before any container inspection or restart.
-	if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+	if err := e.daemonReload(ctx, sd); err != nil {
 		return errors.Join(append(errs, fmt.Errorf("daemon-reload: %w", err))...)
 	}
 
@@ -254,7 +254,7 @@ func (e *Engine) ReconcileConverge(ctx context.Context) error {
 		}
 	}
 	if needsCleanupReload {
-		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+		if err := e.daemonReload(ctx, sd); err != nil {
 			errs = append(errs, fmt.Errorf("post-cleanup daemon-reload: %w", err))
 		}
 	}

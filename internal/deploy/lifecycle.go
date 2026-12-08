@@ -531,7 +531,7 @@ func (e *Engine) startLocked(ctx context.Context, tx *state.AppTx, app string) e
 	if _, err := quadlet.EnableAppAutostart(sd.UnitDir, m.App, meta.ActiveSlot); err != nil {
 		return fmt.Errorf("enable app autostart: %w", err)
 	}
-	if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+	if err := e.daemonReload(ctx, sd); err != nil {
 		return fmt.Errorf("systemd daemon-reload: %w", err)
 	}
 

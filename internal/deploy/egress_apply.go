@@ -227,7 +227,7 @@ func (e *Engine) commitEgressSidecar(ctx context.Context, plan *committedRenderP
 		return cause
 	}
 
-	if err := e.runCmd(ctx, defaultCmdTimeout, plan.sd.SystemctlCmd("daemon-reload")); err != nil {
+	if err := e.daemonReload(ctx, plan.sd); err != nil {
 		return restore(fmt.Errorf("systemd daemon-reload for %q: %w", app, err))
 	}
 	if err := e.convergeOneUnit(ctx, plan.sd, egFile, plan.fullUnits[egFile], egSvc, forceRestart); err != nil {

@@ -196,7 +196,7 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 		maps.Copy(p.stagedUnits, initialUnits)
 
 		reloadStart := time.Now()
-		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
+		if err := e.daemonReload(ctx, p.sd); err != nil {
 			ev.DaemonReloadMS = time.Since(reloadStart).Milliseconds()
 			e.rollbackStagedUnits(ctx, p)
 			return "daemon_reload", fmt.Errorf("systemd daemon-reload: %w", err)
@@ -308,7 +308,7 @@ func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
 	var detachErr error
 	if len(added) > 0 && len(modified) > 0 {
 		detachWriteErr := quadlet.WriteTargetUnits(p.sd, p.m.App, modified)
-		detachReloadErr := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload"))
+		detachReloadErr := e.daemonReload(ctx, p.sd)
 		detachErr = errors.Join(detachWriteErr, detachReloadErr)
 	}
 
@@ -320,7 +320,7 @@ func (e *Engine) restoreUnitSnapshot(ctx context.Context, p *deployPlan) error {
 	e.restoreDeferredChowns(ctx, p)
 
 	_, syncErr := quadlet.SyncTargetUnits(p.sd, p.m.App, p.prevUnits, nil)
-	reloadErr := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload"))
+	reloadErr := e.daemonReload(ctx, p.sd)
 
 	var netErr error
 	netFile := quadlet.NetworkUnitFile(p.m.App)

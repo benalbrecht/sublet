@@ -205,12 +205,125 @@ func (e *Engine) runCmd(ctx context.Context, timeout time.Duration, cmd backend.
 	return err
 }
 
+// isSystemdReexecDisconnect reports whether a systemctl error indicates the
+// systemd --user D-Bus connection was dropped or momentarily refused while
+// re-executing (e.g. SIGRTMIN+25 daemon-reexec triggered by unattended-upgrades).
+func isSystemdReexecDisconnect(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "d-bus connection terminated") ||
+		strings.Contains(lower, "connection reset by peer") ||
+		(strings.Contains(lower, "user scope bus") && strings.Contains(lower, "connection refused"))
+}
+
+func isUnitActivatingStart(uh unitHealth, ok bool) bool {
+	return ok && uh.ActiveState == "activating" && uh.SubState != "auto-restart"
+}
+
+func (e *Engine) retryBackoff(ctx context.Context, base time.Duration) error {
+	if e.PollInterval > 0 && e.PollInterval < base {
+		base = e.PollInterval
+	}
+	if base <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(base)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// daemonReload runs `systemctl [--user] daemon-reload`, retrying briefly if
+// systemd --user drops the D-Bus connection during a concurrent daemon-reexec.
+func (e *Engine) daemonReload(ctx context.Context, sd backend.SystemdTarget) error {
+	err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload"))
+	for attempt := 1; err != nil && ctx.Err() == nil && attempt <= 2 && isSystemdReexecDisconnect(err); attempt++ {
+		if sleepErr := e.retryBackoff(ctx, time.Duration(attempt)*500*time.Millisecond); sleepErr != nil {
+			return err
+		}
+		err = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload"))
+	}
+	return err
+}
+
 // resetAndStart clears any prior systemd start-limit/failed state before an explicit
 // deploy or lifecycle start/restart so rapid redeploys never trip StartLimitBurst,
 // while still leaving systemd's crash-loop rate limiting intact for runtime crashes.
+//
+// It also recovers from two host-level transients without log scraping:
+//  1. systemd --user daemon-reexec dropping systemctl's D-Bus wait socket mid-job:
+//     joins an actively starting unit via `start`, or re-issues `action` otherwise
+//     so a `restart` can never silently certify a stale container.
+//  2. Transient exit=126 container/network setup failures (e.g. upstream pasta
+//     netlink sequence mismatch under concurrency): retries once.
 func (e *Engine) resetAndStart(ctx context.Context, sd backend.SystemdTarget, action, svc string) error {
 	_ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("reset-failed", svc))
-	return e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd(action, svc))
+	err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd(action, svc))
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+
+	retriedExit126 := false
+	reexecRetries := 0
+	for err != nil && ctx.Err() == nil {
+		uh, ok := e.queryUnitHealth(ctx, sd, svc, 0)
+		stillStarting := isUnitActivatingStart(uh, ok)
+
+		if (stillStarting || isSystemdReexecDisconnect(err)) && reexecRetries < 2 {
+			reexecRetries++
+			var done bool
+			done, err = e.retryAfterReexecDisconnect(ctx, sd, action, svc, stillStarting, reexecRetries, err)
+			if done {
+				return err
+			}
+			continue
+		}
+
+		if !retriedExit126 && ok && uh.Result == "exit-code" && uh.ExecMainStatus == 126 {
+			retriedExit126 = true
+			_ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("reset-failed", svc))
+			err = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd(action, svc))
+			continue
+		}
+
+		break
+	}
+	return err
+}
+
+func (e *Engine) retryAfterReexecDisconnect(
+	ctx context.Context,
+	sd backend.SystemdTarget,
+	action, svc string,
+	observedActivating bool,
+	attempt int,
+	origErr error,
+) (bool, error) {
+	if sleepErr := e.retryBackoff(ctx, time.Duration(attempt)*500*time.Millisecond); sleepErr != nil {
+		return true, origErr
+	}
+	uh, ok := e.queryUnitHealth(ctx, sd, svc, 0)
+	if observedActivating && ok {
+		if uh.ActiveState == "active" {
+			return true, nil
+		}
+		if uh.ActiveState == "failed" || uh.SubState == "auto-restart" {
+			// The in-flight start job actually failed during reexec; surface the
+			// failure rather than re-entering the reexec retry branch.
+			return true, origErr
+		}
+	}
+	retryAction := action
+	if isUnitActivatingStart(uh, ok) || (observedActivating && !ok) {
+		retryAction = "start"
+	}
+	return false, e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd(retryAction, svc))
 }
 
 func earlyFailureResult(app string, strat manifest.Strategy) *Result {

@@ -171,7 +171,7 @@ func (e *Engine) verifyRecreateCandidate(ctx context.Context, tx *state.AppTx, p
 			}
 			p.stagedUnits[webFile] = webContent
 			reloadStart := time.Now()
-			if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
+			if err := e.daemonReload(ctx, p.sd); err != nil {
 				ev.DaemonReloadMS += time.Since(reloadStart).Milliseconds()
 				return "daemon_reload", e.handleRecreateFailure(ctx, tx, p, fmt.Errorf("systemd daemon-reload (recreate): %w", err))
 			}
@@ -435,7 +435,7 @@ func (e *Engine) drainOldBlueGreenSlot(ctx context.Context, p *deployPlan, ev *t
 		p.addWarning("drain", fmt.Errorf("remove old slot unit: %w", err))
 		return
 	}
-	if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
+	if err := e.daemonReload(ctx, p.sd); err != nil {
 		p.addWarning("drain", fmt.Errorf("post-drain daemon-reload: %w", err))
 		return
 	}
@@ -470,7 +470,7 @@ func (e *Engine) syncPostCommitUnits(ctx context.Context, p *deployPlan, keepFil
 	if syncErr != nil {
 		p.addWarning("quadlet", fmt.Errorf("sync final quadlets: %w", syncErr))
 	}
-	if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
+	if err := e.daemonReload(ctx, p.sd); err != nil {
 		p.addWarning("daemon_reload", fmt.Errorf("post-cutover daemon-reload: %w", err))
 	}
 	if slices.Contains(removed, quadlet.NetworkUnitFile(p.m.App)) {
@@ -497,7 +497,7 @@ func (e *Engine) convergePostCommitWorkers(ctx context.Context, p *deployPlan) {
 			p.addWarning("workers", fmt.Errorf("write worker quadlets: %w", err))
 			return
 		}
-		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("daemon-reload")); err != nil {
+		if err := e.daemonReload(ctx, p.sd); err != nil {
 			p.addWarning("workers", fmt.Errorf("worker daemon-reload: %w", err))
 			return
 		}

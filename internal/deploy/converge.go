@@ -227,7 +227,7 @@ func (e *Engine) teardownRuntime(ctx context.Context, sd backend.SystemdTarget, 
 		if _, err := quadlet.DisableAppAutostart(sd.UnitDir, app); err != nil {
 			return fmt.Errorf("disable app autostart: %w", err)
 		}
-		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+		if err := e.daemonReload(ctx, sd); err != nil {
 			return fmt.Errorf("systemd daemon-reload: %w", err)
 		}
 	}
@@ -259,7 +259,7 @@ func (e *Engine) teardownRuntime(ctx context.Context, sd backend.SystemdTarget, 
 	if _, err := quadlet.SyncTargetUnits(sd, app, map[string]string{}, nil); err != nil {
 		return fmt.Errorf("remove quadlet units: %w", err)
 	}
-	if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload")); err != nil {
+	if err := e.daemonReload(ctx, sd); err != nil {
 		return fmt.Errorf("systemd daemon-reload: %w", err)
 	}
 	if err := e.Backend.RemoveNetwork(ctx, app); err != nil {
