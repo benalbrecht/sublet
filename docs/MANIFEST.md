@@ -1,0 +1,186 @@
+# `sublet.toml` Manifest Reference
+
+`sublet.toml` declaratively describes an application's domains, build source, runtime topology, volumes, resource limits, and deploy strategy. Sublet parses `sublet.toml` strictly and rejects unknown fields.
+
+---
+
+## Top-Level Fields
+
+| Field | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `app` | `string` | Yes | Unique app identifier (lowercase alphanumeric and hyphens, e.g. `"myapp"`). |
+| `domains` | `[]string` | Yes | One or more hostnames routed by Traefik (must be unique across all apps on the host). |
+
+```toml
+app = "myapp"
+domains = ["app.example.com", "www.example.com"]
+```
+
+---
+
+## `[web]`
+
+Configures the primary HTTP service served behind Traefik.
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `port` | `int` | *(required)* | Container port (`1`–`65535`) your HTTP server listens on. Sublet also injects `PORT=<port>`. |
+| `healthcheck` | `string` | `"/"` | HTTP path (must start with `/`) probed on loopback before cutover. `2xx`/`3xx` counts as healthy. |
+| `healthcheck_allow_redirect` | `bool` | `true` | Set to `false` to require `2xx` only (reject `3xx` redirects during readiness checks). |
+| `strategy` | `string` | `"blue-green"` | Alias for `[deploy].strategy` (`"blue-green"` or `"recreate"`). Must not conflict with `[deploy].strategy`. |
+| `entrypoint` | `string` or `[]string` | *(image default)* | Override container `ENTRYPOINT`. Pass `""` or `[]` to clear the image's entrypoint. |
+| `command` | `string` or `[]string` | *(image default)* | Override container `CMD`. |
+| `volumes` | `[]string` | `[]` | Persistent volume mounts (`"<name>:<container_path>[:uid=U,gid=G]"`). See [Volumes](#volumes). |
+
+---
+
+## `[build]`
+
+Selects how the app image is obtained. Specify **either** `dockerfile` **or** `image`, not both.
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `dockerfile` | `string` | `"Dockerfile"` | Relative path to the Dockerfile/Containerfile inside the project directory. |
+| `target` | `string` | `""` | Optional multi-stage build target (`--target`). |
+| `image` | `string` | `""` | Prebuilt OCI image reference (e.g. `"ghcr.io/org/app:v1.2.0"`). Skips source rsync and host build. |
+
+---
+
+## `[env]`
+
+Non-secret environment variables injected into `web`, `workers`, `cron`, `deploy.release`, and `sublet run` containers. Use `sublet secret set` / `sublet secret import` for sensitive values.
+
+```toml
+[env]
+NODE_ENV = "production"
+LOG_LEVEL = "info"
+```
+
+---
+
+## `[deploy]`
+
+Controls cutover behavior, timeouts, and release hooks.
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `strategy` | `string` | `"blue-green"` | `"blue-green"` (hitless swap) or `"recreate"` (stops old web/workers/cron before starting new release). |
+| `auto_rollback` | `bool` | `true` | Only for `"recreate"`: automatically restore the previous release if the new one fails healthcheck. |
+| `deploy_timeout` | `duration` | `"30s"` | Maximum time to wait for healthcheck readiness (Go duration, e.g. `"60s"`, `"2m"`). |
+| `drain_timeout` | `duration` | `"30s"` | Graceful `SIGTERM` drain window before `SIGKILL` when stopping an old slot. |
+| `release` | `string` or `[]string` | *(none)* | One-off command run before cutover (e.g. DB migrations: `["python3", "manage.py", "migrate"]`). |
+| `release_entrypoint` | `string` or `[]string` | *(image default)* | Optional entrypoint override for the `release` hook container. |
+| `release_volumes` | `[]string` | `[]` | Volume mounts attached to the `release` hook container (same syntax as `[web].volumes`). |
+
+> **Build tags & rollback:** Every source deploy automatically receives a unique build tag (`<git_sha>-<nonce>`) so uncommitted or repeated deploys on the same commit never overwrite a retained release's image. Passing an explicit `--tag` that is already used by a retained release is rejected unless `--force` is set.
+>
+> **Blue-green & companion roles:** During a `blue-green` deploy, unchanged `[addons.*]` stay up across cutovers, while `[workers.*]` restart on the new release after cutover and before the old web slot drains.
+>
+> **Rollback note:** `sublet rollback` skips `deploy.release` by default unless `--run-release-hook` is passed, and never rewinds secrets (it keeps current `active_secrets`).
+
+---
+
+## `[resources]`
+
+Optional cgroup v2 resource limits applied to app containers.
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `memory` | `string` | *(unlimited)* | Memory limit (e.g. `"256M"`, `"1G"`, `"512MiB"`, `"50%"`, or `"infinity"`). |
+| `cpu` | `string` | *(unlimited)* | CPU quota percentage (e.g. `"50%"` for 0.5 cores, `"200%"` for 2 cores). |
+
+---
+
+## `[workers.<name>]`
+
+Long-running background processes sharing the app image, `[env]`, secrets, and per-app network.
+
+| Field | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `command` | `string` or `[]string` | Yes* | Command to run (*may be omitted if a non-empty `entrypoint` is set). |
+| `entrypoint` | `string` or `[]string` | No | Optional entrypoint override (`""` or `[]` clears image entrypoint). |
+| `volumes` | `[]string` | No | Persistent volume mounts. |
+
+```toml
+[workers.queue]
+command = ["python3", "-m", "myapp.worker"]
+volumes = ["data:/app/data"]
+```
+
+---
+
+## `[cron.<name>]`
+
+Scheduled one-shot jobs backed by systemd user timers. Specify **either** `schedule` **or** `on_calendar`, not both.
+
+| Field | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `schedule` | `string` | One of two | Standard 5-field cron expression (e.g. `"*/15 * * * *"`, `"0 3 * * *"`). |
+| `on_calendar` | `string` | One of two | Native systemd `OnCalendar=` expression (e.g. `"daily"`, `"*-*-* 03:00:00"`). |
+| `command` | `string` or `[]string` | Yes* | Command to run (*may be omitted if a non-empty `entrypoint` is set). |
+| `entrypoint` | `string` or `[]string` | No | Optional entrypoint override. |
+| `volumes` | `[]string` | No | Persistent volume mounts. |
+
+```toml
+[cron.vacuum]
+schedule = "0 4 * * *"
+command = ["python3", "vacuum.py"]
+volumes = ["data:/app/data"]
+```
+
+---
+
+## `[addons.<name>]`
+
+Managed companion containers (e.g. Redis, Postgres) running on the app's private isolated network (`isolate=strict`). Other containers in the same app resolve the addon by `<name>` (e.g. `cache`, `db`). Addons are never exposed to Traefik or other apps.
+
+| Field | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `image` | `string` | Yes | OCI image reference (e.g. `"docker.io/library/redis:7-alpine"`). |
+| `command` | `string` or `[]string` | No | Optional command override. |
+| `entrypoint` | `string` or `[]string` | No | Optional entrypoint override. |
+| `env` | `map[string]string` | No | Environment variables scoped to this addon (addons do not inherit app `[env]` or secrets). |
+| `volumes` | `[]string` | No | Persistent volume mounts. |
+
+```toml
+[addons.cache]
+image = "docker.io/library/redis:7-alpine"
+volumes = ["redis:/data"]
+```
+
+---
+
+## `[ingress]`
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `max_body_size` | `string` | *(Traefik default)* | Maximum HTTP request body size (e.g. `"10M"`, `"50MiB"`). |
+| `internal_egress` | `bool` | `false` | Opt this app into Traefik's loopback `sublet-internal` entrypoint (`127.0.0.1:17443`) so other apps explicitly authorized in `/etc/sublet/egress.toml` can call it over TLS. |
+
+---
+
+## `[telemetry]`
+
+Enables the managed per-app O11y sidecar bridging OTLP/Prometheus data to `sublet-stats` over a Unix domain socket.
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `otlp` | `bool` | `false` | Enables the `otel` sidecar (`OTEL_EXPORTER_OTLP_ENDPOINT=http://otel:4318` injected into app containers). |
+| `metrics_path` | `string` | `""` | Optional Prometheus scrape path on your web app (e.g. `"/metrics"`). |
+| `metrics_interval` | `string` | `"30s"` | Scrape interval (`"10s"`–`"5m"`). |
+
+---
+
+## Volumes
+
+Volume specs use the format:
+
+```text
+<name>:<container_path>[:uid=<U>,gid=<G>]
+```
+
+- `<name>` is a named persistent directory stored under `/var/lib/sublet/apps/<app>/volumes/<name>` (`0700`, owned by the app's unprivileged UID slice).
+- `<container_path>` is an absolute path inside the container (e.g. `/app/data`).
+- **Automatic UID ownership:** Sublet inspects the image's `USER` (resolving numeric `uid[:gid]` as well as named users/groups against `/etc/passwd` and `/etc/group` inside the image) and `chown`s the volume to match inside the app's UID slice.
+- **Images that drop privileges at runtime:** If a container starts as `root` and `chown`s its data directory in an entrypoint (such as `redis:7-alpine` or `postgres`), pass container-relative `:uid=U,gid=G` (Sublet maps it into the app's UID slice automatically). To discover the right values for an unfamiliar image, deploy once without `:uid=U,gid=G` and run `sublet diagnose` (which prints the observed container-relative `uid:gid` in its hint) or inspect inside the running container with `sublet exec addon:<name> -- ls -nd <path>`.
+- **Sharing volumes:** Multiple roles in the same app (e.g. `web` and `cron`) can mount the same `<name>` as long as they agree on ownership. Data persists across deploys and `sublet rm --yes <app>` unless `--purge-data` is passed.

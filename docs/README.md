@@ -2,10 +2,12 @@
 
 | Document | Purpose |
 | :--- | :--- |
+| [`GETTING_STARTED.md`](./GETTING_STARTED.md) | 5-minute app developer quickstart: workstation CLI setup, `config.toml`, `sublet init`, deploy, secrets, and day-2 commands. |
+| [`MANIFEST.md`](./MANIFEST.md) | Complete `sublet.toml` reference: `[web]`, `[build]`, `[deploy]`, `[workers]`, `[cron]`, `[addons]`, `[telemetry]`, `[ingress]`, and volumes. |
+| [`HOST_SETUP.md`](./HOST_SETUP.md) | Day-0 host setup, dual-account SSH bootstrap, Traefik TLS, and a day-2 recovery cheat sheet. |
 | [`SPEC.md`](./SPEC.md) | Normative behavioral contract: lifecycle, state and secrets, manifest and Quadlet semantics, security and diagnostics. The source of truth. Update it together with behavior changes. |
 | [`ARCHITECTURE.md`](./ARCHITECTURE.md) | Architecture, privilege separation, threat model, manifest sketch, package layout and shipped-phase history. |
 | [`ROADMAP.md`](./ROADMAP.md) | Open work only. |
-| [`HOST_SETUP.md`](./HOST_SETUP.md) | Day-0 host setup, dual-account SSH bootstrap, Traefik TLS, and a day-2 recovery cheat sheet. |
 | [`RELEASING.md`](./RELEASING.md) | Release pipeline, dry runs, Homebrew tap automation, token rotation, and manual formula recovery. |
 | [`../TESTING.md`](../TESTING.md) | Three-tier, packaging and soak testing strategy. |
 | [`SOAK_SPEC.md`](./SOAK_SPEC.md) | Soak suite and fleet runner contract. |

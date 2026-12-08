@@ -66,8 +66,10 @@ sudo sublet doctor                        # Validate permissions, active daemon,
 
 ## Docs
 
-- [`docs/SPEC.md`](./docs/SPEC.md) — Normative behavioral contract (lifecycle, state/secrets, manifest/Quadlet semantics, security & CLI diagnostics)
+- [`docs/GETTING_STARTED.md`](./docs/GETTING_STARTED.md) — 5-minute app developer quickstart (workstation config, `sublet init`, deploy, secrets, day-2 CLI)
+- [`docs/MANIFEST.md`](./docs/MANIFEST.md) — Complete `sublet.toml` reference (`[web]`, `[deploy]`, `[workers]`, `[cron]`, `[addons]`, `[telemetry]`, volumes)
 - [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md) — Day-0 host setup, dual-account SSH bootstrap, Traefik TLS (ACME & Internal CA), and day-2 recovery cheat sheet
+- [`docs/SPEC.md`](./docs/SPEC.md) — Normative behavioral contract (lifecycle, state/secrets, manifest/Quadlet semantics, security & CLI diagnostics)
 - [`docs/README.md`](./docs/README.md) — Index of all documentation
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — Architecture, threat model, manifest spec, and shipped-phase history
 - [`docs/ROADMAP.md`](./docs/ROADMAP.md) — Open work
@@ -94,7 +96,16 @@ curl -fsSL https://sublet.dev/install.sh | sudo sh
 sudo sublet doctor --probe
 ```
 
-Prebuilt static tarballs for `darwin/{arm64,amd64}` and `linux/{arm64,amd64}` — plus standalone `sublet_*_{amd64,arm64}.deb` CLI packages — are also attached to every GitHub Release. Configure default remote hosts in `~/.config/sublet/config.toml` (or pass `-H/--host` / `SUBLET_HOST`) to drive all commands (`deploy`, `status`, `logs`, `exec`, `secret`, `rollback`, `diagnose`, `mcp`, etc.) directly from your workstation. For manual `apt` repository setup, SSH bootstrap, and TLS configuration, see [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md).
+Prebuilt static tarballs for `darwin/{arm64,amd64}` and `linux/{arm64,amd64}` — plus standalone `sublet_*_{amd64,arm64}.deb` CLI packages — are also attached to every GitHub Release. Point the CLI at your host via `-H <host>`, `SUBLET_HOST=<host>`, or `~/.config/sublet/config.toml`:
+
+```toml
+default_host = "prod"
+
+[hosts.prod]
+address = "paas.example.com"
+```
+
+Then run `sublet init`, `sublet deploy`, `sublet logs -f`, `sublet secret set --stdin`, `sublet rollback`, or `sublet diagnose` directly from your workstation. See [`docs/GETTING_STARTED.md`](./docs/GETTING_STARTED.md) for the full app workflow and [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md) for manual `apt` repository setup, SSH bootstrap, and TLS configuration.
 
 ## Quick Commands
 
