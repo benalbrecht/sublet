@@ -668,3 +668,47 @@ secret_env = { POSTGRES_PASSWORD = "DB_PASSWORD", OTHER = "SHARED" }
 		})
 	}
 }
+
+func TestParseAddonHealthcheck(t *testing.T) {
+	t.Parallel()
+
+	mArr, err := Parse([]byte(`
+app = "demo"
+domains = ["demo.example.com"]
+[web]
+port = 8080
+[addons.db]
+image = "docker.io/library/postgres:16-alpine"
+healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+`))
+	if err != nil {
+		t.Fatalf("Parse array healthcheck: %v", err)
+	}
+	want := []string{"pg_isready", "-h", "127.0.0.1", "-U", "postgres"}
+	if got := mArr.Addons["db"].Healthcheck.Args(); strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("array healthcheck = %v, want %v", got, want)
+	}
+
+	mStr, err := Parse([]byte(`
+app = "demo"
+domains = ["demo.example.com"]
+[web]
+port = 8080
+[addons.db]
+image = "docker.io/library/postgres:16-alpine"
+healthcheck = "pg_isready -h 127.0.0.1 -U postgres"
+`))
+	if err != nil {
+		t.Fatalf("Parse string healthcheck: %v", err)
+	}
+	if got := mStr.Addons["db"].Healthcheck.Args(); strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("string healthcheck = %v, want %v", got, want)
+	}
+
+	if _, err := Parse([]byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n[addons.db]\nimage = \"postgres:16\"\nhealthcheck = [\"\"]\n")); err == nil || strings.Contains(err.Error(), "entrypoint") {
+		t.Fatalf("expected non-entrypoint error for healthcheck = [\"\"], got: %v", err)
+	}
+	if _, err := Parse([]byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n[addons.db]\nimage = \"postgres:16\"\nhealthcheck = [\"pg_isready\", \"bad\\narg\"]\n")); err == nil {
+		t.Fatal("expected control-char rejection in addon healthcheck")
+	}
+}

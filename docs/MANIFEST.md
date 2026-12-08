@@ -142,18 +142,22 @@ Managed companion containers (e.g. Redis, Postgres) running on the app's private
 | `image` | `string` | Yes | OCI image reference (e.g. `"docker.io/library/redis:7-alpine"`). |
 | `command` | `string` or `[]string` | No | Optional command override. |
 | `entrypoint` | `string` or `[]string` | No | Optional entrypoint override. |
+| `healthcheck` | `string` or `[]string` | No | Optional readiness command polled via container `exec` during deploy, redeploy, rollback, and `sublet start` (shared `[deploy].deploy_timeout` budget) before `deploy.release` and `[web]` start. |
 | `env` | `map[string]string` | No | Environment variables scoped to this addon (addons do not inherit app `[env]` or secrets). |
 | `secret_env` | `map[string]string` | No | Maps `TARGET_ENV_VAR = "STAGED_SECRET_KEY"` from the app's staged secrets (`sublet secret set --stdin <KEY>`) into this addon. Target keys must not collide with `env`. |
 | `volumes` | `[]string` | No | Persistent volume mounts. |
 | `files` | `[]string` | No | Git-tracked read-only config file mounts. |
 
 > **Addon secret scope & rotation:** Addons only receive secrets explicitly listed in `secret_env`. Because `secret_env` references keys in the app's staged secrets, any secret staged for an addon is also injected into `web`, `workers`, and `cron` — do not assume addon-only secret isolation. Also note that images like Postgres only apply `POSTGRES_PASSWORD` during initial `initdb` on an empty data directory (whereas addons like Redis `--requirepass` or MinIO keys pick up rotated env values on restart).
+>
+> **Postgres `healthcheck` note:** Always pass `-h 127.0.0.1` (TCP) — e.g. `healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]` — rather than plain `pg_isready -U postgres`. During `initdb`, Postgres runs a temporary server listening only on its Unix socket; a socket-only probe can pass too early before Postgres restarts on TCP. Readiness is polled at deploy/redeploy/rollback/`sublet start` time only (never on host reboot, so WAL recovery is never killed by a systemd startup timeout).
 
 ```toml
 [addons.db]
 image = "docker.io/library/postgres:16-alpine"
 volumes = ["pgdata:/var/lib/postgresql/data:uid=70,gid=0"]
 secret_env = { POSTGRES_PASSWORD = "DB_PASSWORD" }
+healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
 ```
 
 ---

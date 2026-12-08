@@ -43,7 +43,7 @@ func (e *Engine) ExecCommand(app, svc string, interactive bool, cmdArgs []string
 		if err := validate.ServiceName(name); err != nil {
 			return backend.Cmd{}, err
 		}
-		unitBase = fmt.Sprintf("app_%s_addon-%s", app, name)
+		unitBase = quadlet.AddonUnitBase(app, name)
 	default:
 		return backend.Cmd{}, fmt.Errorf("invalid service %q: expected web, worker:<name> (or worker-<name>), or addon:<name> (or addon-<name>)", svc)
 	}

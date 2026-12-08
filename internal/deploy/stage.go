@@ -263,9 +263,14 @@ func (e *Engine) stageAndVerifyCandidate(ctx context.Context, tx *state.AppTx, p
 		p.displacedOldWeb = true
 	}
 
+	addonStartAt := time.Now()
 	if stage, err := e.startStageInfraUnits(ctx, p, displaced); err != nil {
 		e.rollbackStagedUnits(ctx, p)
 		return stage, err
+	}
+	if err := e.waitForAddonHealthchecks(ctx, p.sd, p.m, addonStartAt); err != nil {
+		e.rollbackStagedUnits(ctx, p)
+		return "addons", err
 	}
 
 	switch p.strat {

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
@@ -491,8 +492,12 @@ func (e *Engine) startLocked(ctx context.Context, tx *state.AppTx, app string) e
 	if err != nil {
 		return err
 	}
+	addonStartAt := time.Now()
 	hasInfraPeers, err := e.startAppInfraUnits(ctx, sd, m, displaced)
 	if err != nil {
+		return err
+	}
+	if err := e.waitForAddonHealthchecks(ctx, sd, m, addonStartAt); err != nil {
 		return err
 	}
 

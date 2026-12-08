@@ -214,9 +214,14 @@ func AddonUnitFile(app, name string) string {
 	return fmt.Sprintf("app_%s_addon-%s.container", app, name)
 }
 
+// AddonUnitBase returns the unit/container base name ("app_<app>_addon-<name>") for an addon.
+func AddonUnitBase(app, name string) string {
+	return fmt.Sprintf("app_%s_addon-%s", app, name)
+}
+
 // AddonServiceName returns the generated systemd service name for an addon.
 func AddonServiceName(app, name string) string {
-	return fmt.Sprintf("app_%s_addon-%s.service", app, name)
+	return AddonUnitBase(app, name) + ".service"
 }
 
 // WorkerUnitFile returns the Quadlet filename for a worker.

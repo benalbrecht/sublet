@@ -111,6 +111,7 @@ type AddonConfig struct {
 	Image         string            `toml:"image"`
 	Entrypoint    Entrypoint        `toml:"entrypoint"`
 	Command       Command           `toml:"command"`
+	Healthcheck   Command           `toml:"healthcheck"`
 	Env           map[string]string `toml:"env"`
 	SecretEnv     map[string]string `toml:"secret_env"`
 	Volumes       []string          `toml:"volumes"`

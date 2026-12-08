@@ -1630,3 +1630,144 @@ files = ["helper.conf:/etc/helper/helper.conf"]
 	runAs(t, "sublet-runtime", "", subletBin, "rollback", "-a", app)
 	waitBody("caddy-v1")
 }
+
+func TestAddonHealthcheckPostgresColdStartAndFailure(t *testing.T) {
+	subletBin := buildSubletBinary(t)
+	const app = "t2pgready"
+	const host = "t2pgready.sublet.test"
+	cleanupApp(subletBin, app, "v1")
+	t.Cleanup(func() { cleanupApp(subletBin, app, "v1") })
+
+	srcDir := buildScratchGoFixture(t, `package main
+import (
+	"encoding/binary"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"time"
+)
+func probePostgresTCP() error {
+	conn, err := net.DialTimeout("tcp", "db:5432", 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	payload := []byte("user\x00postgres\x00database\x00postgres\x00\x00")
+	pkt := make([]byte, 8+len(payload))
+	binary.BigEndian.PutUint32(pkt[0:4], uint32(len(pkt)))
+	binary.BigEndian.PutUint32(pkt[4:8], 196608)
+	copy(pkt[8:], payload)
+	if _, err := conn.Write(pkt); err != nil {
+		return err
+	}
+	var hdr [1]byte
+	if _, err := conn.Read(hdr[:]); err != nil {
+		return err
+	}
+	if hdr[0] != 'R' {
+		return fmt.Errorf("unexpected postgres response byte 0x%02x", hdr[0])
+	}
+	return nil
+}
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--probe-pg" {
+		if err := probePostgresTCP(); err != nil {
+			fmt.Fprintf(os.Stderr, "pg tcp probe failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("pg tcp ready")
+		return
+	}
+	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+	http.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "pg-ok") })
+	_ = http.ListenAndServe(":3000", nil)
+}
+`, "FROM scratch\nCOPY app /app\nENTRYPOINT [\"/app\"]\n")
+
+	img, stage := buildAndStage(t, subletBin, app, "v1", srcDir)
+	t.Cleanup(func() {
+		runAsBestEffort("sublet-builder", subletBin, "_build", "--cleanup", stage)
+	})
+
+	runAs(t, "sublet-runtime", "super-secret-pg-pass", subletBin, "secret", "set", "-a", app, "--stdin", "POSTGRES_PASSWORD")
+
+	// 1. Cold-start postgres:16-alpine with fresh volume + secret_env + TCP pg_isready healthcheck.
+	// deploy.release executes a single zero-retry TCP Postgres StartupMessage to db:5432.
+	manifestOK := fmt.Sprintf(`app = %q
+domains = [%q]
+[deploy]
+deploy_timeout = "60s"
+release = ["--probe-pg"]
+[web]
+port = 3000
+healthcheck = "/healthz"
+[addons.db]
+image = "docker.io/library/postgres:16-alpine"
+volumes = ["pgdata:/var/lib/postgresql/data:uid=70,gid=0"]
+secret_env = { POSTGRES_PASSWORD = "POSTGRES_PASSWORD" }
+healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+`, app, host)
+
+	runAs(t, "sublet-runtime", manifestOK, subletBin, "_server", "deploy", "--app", app, "--stage", stage, "--image", img, "--git-sha", "v1")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stage)
+
+	client := traefikClient(host)
+	resp, err := client.Get("https://" + host + "/")
+	if err != nil {
+		t.Fatalf("GET https://%s/ after cold-start deploy: %v", host, err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != "pg-ok" {
+		t.Fatalf("GET https://%s/ = %d %q, want 200 pg-ok", host, resp.StatusCode, string(body))
+	}
+
+	// 2. Permanently failing addon probe fails cleanly within deploy_timeout and restores prior state.
+	manifestBad := fmt.Sprintf(`app = %q
+domains = [%q]
+[deploy]
+deploy_timeout = "4s"
+[web]
+port = 3000
+healthcheck = "/healthz"
+[addons.db]
+image = "docker.io/library/postgres:16-alpine"
+volumes = ["pgdata:/var/lib/postgresql/data:uid=70,gid=0"]
+secret_env = { POSTGRES_PASSWORD = "POSTGRES_PASSWORD" }
+healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+[addons.bad]
+image = "docker.io/library/alpine:3.21"
+command = ["sh", "-c", "sleep 300"]
+healthcheck = ["sh", "-c", "echo probe-boom >&2; exit 1"]
+`, app, host)
+
+	startFail := time.Now()
+	cmd := exec.Command("sudo", "-n", "-H", "-u", "sublet-runtime", "--",
+		subletBin, "_server", "deploy", "--app", app, "--local", "--image", img, "--git-sha", "v2")
+	cmd.Dir = "/tmp"
+	cmd.Stdin = strings.NewReader(manifestBad)
+	outBytes, runErr := cmd.CombinedOutput()
+	elapsed := time.Since(startFail)
+	if runErr == nil {
+		t.Fatalf("expected deploy with permanently failing addon healthcheck to fail; output:\n%s", string(outBytes))
+	}
+	if elapsed > 30*time.Second {
+		t.Fatalf("failing addon healthcheck took %s, expected prompt failure within deploy_timeout", elapsed)
+	}
+	if !strings.Contains(string(outBytes), "probe-boom") {
+		t.Fatalf("expected failing deploy diagnostics to include probe-boom, got:\n%s", string(outBytes))
+	}
+
+	// Prior live web slot must still be serving cleanly.
+	resp2, err := client.Get("https://" + host + "/")
+	if err != nil {
+		t.Fatalf("GET https://%s/ after failed addon deploy: %v", host, err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || strings.TrimSpace(string(body2)) != "pg-ok" {
+		t.Fatalf("prior live slot broken after failed addon deploy: %d %q", resp2.StatusCode, string(body2))
+	}
+}

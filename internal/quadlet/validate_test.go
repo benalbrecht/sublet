@@ -889,3 +889,27 @@ func TestConfigFilesRenderingValidationAndReferencedConfigs(t *testing.T) {
 		t.Fatalf("expected 0 refs for other configDir, got %v", otherRefs)
 	}
 }
+
+func TestAddonHealthcheckAndDeployTimeoutLeaveAddonQuadletByteIdentical(t *testing.T) {
+	optsBase := fullTestRenderOptions(t, false)
+	unitsBase, err := RenderApp(optsBase)
+	if err != nil {
+		t.Fatalf("RenderApp base: %v", err)
+	}
+
+	optsWithHC := fullTestRenderOptions(t, false)
+	pg := optsWithHC.Manifest.Addons["pg"]
+	pg.Healthcheck = manifest.Command{Argv: []string{"pg_isready", "-h", "127.0.0.1", "-U", "postgres"}}
+	optsWithHC.Manifest.Addons["pg"] = pg
+	optsWithHC.Manifest.Deploy.DeployTimeout = "120s"
+
+	unitsWithHC, err := RenderApp(optsWithHC)
+	if err != nil {
+		t.Fatalf("RenderApp with healthcheck: %v", err)
+	}
+
+	pgFile := AddonUnitFile("demo", "pg")
+	if unitsBase[pgFile] != unitsWithHC[pgFile] {
+		t.Fatalf("addon Quadlet changed when healthcheck/deploy_timeout changed:\n--- base ---\n%s\n--- with healthcheck ---\n%s", unitsBase[pgFile], unitsWithHC[pgFile])
+	}
+}
