@@ -1450,3 +1450,54 @@ strategy = "blue-green"
 	runAsBestEffort("sublet-runtime", "pkill", "-f", "logs -f --service worker:bg -a "+app)
 	<-workerDone
 }
+
+func TestAddonSecretEnv(t *testing.T) {
+	subletBin := buildSubletBinary(t)
+	const app = "t2adsec"
+	const host = "t2adsec.sublet.test"
+	cleanupApp(subletBin, app, "v1")
+	t.Cleanup(func() { cleanupApp(subletBin, app, "v1") })
+
+	srcDir := buildScratchGoFixture(t, `package main
+import (
+	"fmt"
+	"net/http"
+)
+func main() {
+	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+	http.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "ok") })
+	_ = http.ListenAndServe(":3000", nil)
+}
+`, "FROM scratch\nCOPY app /app\nENTRYPOINT [\"/app\"]\n")
+
+	img, stage := buildAndStage(t, subletBin, app, "v1", srcDir)
+	t.Cleanup(func() {
+		runAsBestEffort("sublet-builder", subletBin, "_build", "--cleanup", stage)
+	})
+
+	// Stage two secrets: one forwarded to the addon (remapped), one NOT forwarded.
+	runAs(t, "sublet-runtime", "addon-db-secret-value", subletBin, "secret", "set", "-a", app, "--stdin", "DB_PASSWORD")
+	runAs(t, "sublet-runtime", "web-only-secret-value", subletBin, "secret", "set", "-a", app, "--stdin", "WEB_ONLY_TOKEN")
+
+	manifest := fmt.Sprintf(`app = %q
+domains = [%q]
+[web]
+port = 3000
+healthcheck = "/healthz"
+[addons.helper]
+image = "docker.io/library/alpine:3.21"
+command = ["sh", "-c", "sleep 300"]
+secret_env = { MAPPED_PASS = "DB_PASSWORD" }
+`, app, host)
+
+	runAs(t, "sublet-runtime", manifest, subletBin, "_server", "deploy", "--app", app, "--stage", stage, "--image", img, "--git-sha", "v1")
+	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stage)
+
+	// Verify the addon container sees MAPPED_PASS and does NOT see WEB_ONLY_TOKEN or raw DB_PASSWORD.
+	out := strings.TrimSpace(runAs(t, "sublet-runtime", "",
+		subletBin, "exec", "-a", app, "addon:helper", "--",
+		"sh", "-c", `printf "%s|%s|%s" "${MAPPED_PASS:-unset}" "${DB_PASSWORD:-unset}" "${WEB_ONLY_TOKEN:-unset}"`))
+	if out != "addon-db-secret-value|unset|unset" {
+		t.Fatalf("addon env = %q, want %q", out, "addon-db-secret-value|unset|unset")
+	}
+}

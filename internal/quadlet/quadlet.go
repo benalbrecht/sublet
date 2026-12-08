@@ -273,7 +273,7 @@ func RenderCandidate(opts RenderOptions) (map[string]string, error) {
 
 	for _, name := range addonNames {
 		addon := m.Addons[name]
-		u, err := renderAddon(m, name, addon, uidMap, netLines, opts.VolumeDir, opts.LogDir, opts.LogMaxSize)
+		u, err := renderAddon(opts, name, addon, uidMap, netLines)
 		if err != nil {
 			return nil, err
 		}
@@ -645,7 +645,31 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 	return w.result()
 }
 
-func renderAddon(m *manifest.Manifest, name string, addon manifest.AddonConfig, uidMap string, netLines []string, volumeDir, logDir, logMaxSize string) (string, error) {
+// ResolveAddonSecrets resolves an addon's secret_env mapping (targetEnv -> secretKey)
+// against activeSecrets (secretKey -> versionedPodmanSecretName).
+// It fails closed if any referenced secret key is missing from activeSecrets.
+func ResolveAddonSecrets(addonName string, secretEnv, activeSecrets map[string]string) (map[string]string, error) {
+	if len(secretEnv) == 0 {
+		return nil, nil
+	}
+	resolved := make(map[string]string, len(secretEnv))
+	for _, target := range slices.Sorted(maps.Keys(secretEnv)) {
+		srcKey := secretEnv[target]
+		ver, ok := activeSecrets[srcKey]
+		if !ok || ver == "" {
+			return nil, fmt.Errorf("addons.%s.secret_env.%s references missing secret %q; stage it first with: sublet secret set --stdin %s", addonName, target, srcKey, srcKey)
+		}
+		resolved[target] = ver
+	}
+	return resolved, nil
+}
+
+func renderAddon(opts RenderOptions, name string, addon manifest.AddonConfig, uidMap string, netLines []string) (string, error) {
+	m := opts.Manifest
+	addonSecrets, err := ResolveAddonSecrets(name, addon.SecretEnv, opts.Meta.ActiveSecrets)
+	if err != nil {
+		return "", err
+	}
 	var w systemdWriter
 	w.section("Unit")
 	w.kv("Description", fmt.Sprintf("Sublet addon (%s/%s)", m.App, name))
@@ -660,8 +684,8 @@ func renderAddon(m *manifest.Manifest, name string, addon manifest.AddonConfig, 
 		w.raw(nl)
 	}
 	w.kv("NetworkAlias", name)
-	writeLogOpts(&w, logDir, logMaxSize, fmt.Sprintf("addon-%s.log", name))
-	writeHardeningAndCommon(&w, addon.Env, nil, addon.ParsedVolumes, volumeDir)
+	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("addon-%s.log", name))
+	writeHardeningAndCommon(&w, addon.Env, addonSecrets, addon.ParsedVolumes, opts.VolumeDir)
 	writeEntrypointAndCommand(&w, addon.Entrypoint, addon.Command)
 
 	w.section("Service")
@@ -669,7 +693,7 @@ func renderAddon(m *manifest.Manifest, name string, addon manifest.AddonConfig, 
 	w.kv("Restart", "always")
 	w.kv("RestartSec", "1s")
 	w.kv("SuccessExitStatus", "143")
-	if logDir != "" {
+	if opts.LogDir != "" {
 		w.kv("UMask", "0027")
 	}
 	writeResources(&w, m.Resources)

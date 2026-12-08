@@ -140,12 +140,16 @@ Managed companion containers (e.g. Redis, Postgres) running on the app's private
 | `command` | `string` or `[]string` | No | Optional command override. |
 | `entrypoint` | `string` or `[]string` | No | Optional entrypoint override. |
 | `env` | `map[string]string` | No | Environment variables scoped to this addon (addons do not inherit app `[env]` or secrets). |
+| `secret_env` | `map[string]string` | No | Maps `TARGET_ENV_VAR = "STAGED_SECRET_KEY"` from the app's staged secrets (`sublet secret set --stdin <KEY>`) into this addon. Target keys must not collide with `env`. |
 | `volumes` | `[]string` | No | Persistent volume mounts. |
 
+> **Addon secret scope & rotation:** Addons only receive secrets explicitly listed in `secret_env`. Because `secret_env` references keys in the app's staged secrets, any secret staged for an addon is also injected into `web`, `workers`, and `cron` — do not assume addon-only secret isolation. Also note that images like Postgres only apply `POSTGRES_PASSWORD` during initial `initdb` on an empty data directory (whereas addons like Redis `--requirepass` or MinIO keys pick up rotated env values on restart).
+
 ```toml
-[addons.cache]
-image = "docker.io/library/redis:7-alpine"
-volumes = ["redis:/data"]
+[addons.db]
+image = "docker.io/library/postgres:16-alpine"
+volumes = ["pgdata:/var/lib/postgresql/data:uid=70,gid=0"]
+secret_env = { POSTGRES_PASSWORD = "DB_PASSWORD" }
 ```
 
 ---

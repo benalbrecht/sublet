@@ -499,7 +499,10 @@ func validateAppContainer(opts RenderOptions, phase RenderPhase, multi bool, fil
 		return fmt.Errorf("%s (%s): [Container] AddCapability= is forbidden on app role", filename, exp.role)
 	}
 
-	wantImage, wantPull, wantSecrets, vols, ep, cmd := appRoleSpec(opts, exp)
+	wantImage, wantPull, wantSecrets, vols, ep, cmd, err := appRoleSpec(opts, exp)
+	if err != nil {
+		return fmt.Errorf("%s (%s): %w", filename, exp.role, err)
+	}
 	if err := requireExactSpecifier(filename, exp.role, u, "Container", "Image", wantImage); err != nil {
 		return err
 	}
@@ -532,23 +535,27 @@ func validateAppContainer(opts RenderOptions, phase RenderPhase, multi bool, fil
 
 func appRoleSpec(opts RenderOptions, exp expectedUnit) (
 	image string, pullNever bool, secrets map[string]string,
-	vols []manifest.VolumeMount, ep manifest.Entrypoint, cmd manifest.Command,
+	vols []manifest.VolumeMount, ep manifest.Entrypoint, cmd manifest.Command, err error,
 ) {
 	m := opts.Manifest
 	switch exp.role {
 	case "web":
-		return opts.Image, opts.LocalImage, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, m.Web.Entrypoint, m.Web.Command
+		return opts.Image, opts.LocalImage, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, m.Web.Entrypoint, m.Web.Command, nil
 	case "worker":
 		wk := m.Workers[exp.name]
-		return opts.Image, opts.LocalImage, opts.Meta.ActiveSecrets, wk.ParsedVolumes, wk.Entrypoint, wk.Command
+		return opts.Image, opts.LocalImage, opts.Meta.ActiveSecrets, wk.ParsedVolumes, wk.Entrypoint, wk.Command, nil
 	case "cron":
 		c := m.Cron[exp.name]
-		return opts.Image, opts.LocalImage, opts.Meta.ActiveSecrets, c.ParsedVolumes, c.Entrypoint, c.Command
+		return opts.Image, opts.LocalImage, opts.Meta.ActiveSecrets, c.ParsedVolumes, c.Entrypoint, c.Command, nil
 	case "addon":
 		a := m.Addons[exp.name]
-		return a.Image, false, nil, a.ParsedVolumes, a.Entrypoint, a.Command
+		addonSecrets, resolveErr := ResolveAddonSecrets(exp.name, a.SecretEnv, opts.Meta.ActiveSecrets)
+		if resolveErr != nil {
+			return "", false, nil, nil, manifest.Entrypoint{}, manifest.Command{}, resolveErr
+		}
+		return a.Image, false, addonSecrets, a.ParsedVolumes, a.Entrypoint, a.Command, nil
 	default:
-		return "", false, nil, nil, manifest.Entrypoint{}, manifest.Command{}
+		return "", false, nil, nil, manifest.Entrypoint{}, manifest.Command{}, nil
 	}
 }
 

@@ -40,6 +40,12 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 	}
 	prior := classifyPriorState(firstDeploy, m.App, oldSlot, meta, prevUnits)
 
+	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
+		if _, err := quadlet.ResolveAddonSecrets(name, m.Addons[name].SecretEnv, meta.ActiveSecrets); err != nil {
+			return nil, "secrets", err
+		}
+	}
+
 	volOwners, pendingChowns, err := e.ensureVolumes(ctx, tx, m, meta, req, strat, prior)
 	if err != nil {
 		return nil, "volumes", err

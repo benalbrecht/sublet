@@ -106,6 +106,7 @@ type AddonConfig struct {
 	Entrypoint    Entrypoint        `toml:"entrypoint"`
 	Command       Command           `toml:"command"`
 	Env           map[string]string `toml:"env"`
+	SecretEnv     map[string]string `toml:"secret_env"`
 	Volumes       []string          `toml:"volumes"`
 	ParsedVolumes []VolumeMount     `toml:"-"`
 }
@@ -407,6 +408,9 @@ func (m *Manifest) validateAddons() error {
 		if err := validateEnvMap("addons."+name+".env", a.Env); err != nil {
 			return err
 		}
+		if err := validateAddonSecretEnv("addons."+name, a.Env, a.SecretEnv); err != nil {
+			return err
+		}
 		vols, err := parseVolumes(a.Volumes)
 		if err != nil {
 			return fmt.Errorf("addons.%s.volumes: %w", name, err)
@@ -458,6 +462,22 @@ func validateEnvMap(prefix string, env map[string]string) error {
 		}
 		if err := validate.NoControlChars(env[k]); err != nil {
 			return fmt.Errorf("%s.%s value: %w", prefix, k, err)
+		}
+	}
+	return nil
+}
+
+func validateAddonSecretEnv(prefix string, env, secretEnv map[string]string) error {
+	for _, target := range slices.Sorted(maps.Keys(secretEnv)) {
+		if err := validate.EnvKey(target); err != nil {
+			return fmt.Errorf("%s.secret_env.%s: %w", prefix, target, err)
+		}
+		srcKey := secretEnv[target]
+		if err := validate.EnvKey(srcKey); err != nil {
+			return fmt.Errorf("%s.secret_env.%s secret key %q: %w", prefix, target, srcKey, err)
+		}
+		if _, dup := env[target]; dup {
+			return fmt.Errorf("%s.secret_env.%s conflicts with %s.env.%s", prefix, target, prefix, target)
 		}
 	}
 	return nil

@@ -2286,3 +2286,40 @@ volumes = ["data:/data"]
 		t.Fatalf("expected only mig:/mig mounted on release hook, got: %v", hookArgs)
 	}
 }
+
+func TestDeployFailsOnMissingAddonSecretEnvBeforeWritingUnits(t *testing.T) {
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, _, _ := newTestEngine(t, fr, rt)
+	raw := []byte(`
+app = "addonsec"
+domains = ["addonsec.example.com"]
+[web]
+port = 8080
+[addons.db]
+image = "docker.io/library/postgres:16-alpine"
+secret_env = { POSTGRES_PASSWORD = "DB_PASSWORD" }
+`)
+	_, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: raw,
+		Image:       "localhost/sublet-addonsec:v1",
+		LocalImage:  true,
+	})
+	if err == nil {
+		t.Fatal("expected deploy to fail when addon secret_env references unstaged secret")
+	}
+	for _, want := range []string{"addons.db.secret_env.POSTGRES_PASSWORD", "DB_PASSWORD", "sublet secret set --stdin DB_PASSWORD"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, want substring %q", err.Error(), want)
+		}
+	}
+	units, readErr := quadlet.ReadAllTargetUnits(eng.Backend.Systemd(), "addonsec")
+	if readErr != nil {
+		t.Fatalf("ReadAllTargetUnits: %v", readErr)
+	}
+	if len(units) != 0 {
+		t.Fatalf("expected zero units written on missing addon secret_env, got %v", units)
+	}
+}

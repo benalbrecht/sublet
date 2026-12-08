@@ -743,3 +743,53 @@ func TestValidateRenderedUnitsRejectsPhaseTopologyTimerNetworkHashAndParserError
 		}
 	})
 }
+
+func TestAddonSecretEnvRenderingAndValidation(t *testing.T) {
+	opts := fullTestRenderOptions(t, false)
+	pg := opts.Manifest.Addons["pg"]
+	pg.SecretEnv = map[string]string{"POSTGRES_PASSWORD": "DB_PASS"}
+	opts.Manifest.Addons["pg"] = pg
+
+	units, err := RenderApp(opts)
+	if err != nil {
+		t.Fatalf("RenderApp with addon secret_env: %v", err)
+	}
+	pgFile := AddonUnitFile("demo", "pg")
+	pgUnit := units[pgFile]
+	wantSecretLine := "Secret=sublet_demo_DB_PASS_v3_deadbeef,type=env,target=POSTGRES_PASSWORD"
+	if !strings.Contains(pgUnit, wantSecretLine) {
+		t.Fatalf("addon unit missing %q:\n%s", wantSecretLine, pgUnit)
+	}
+	if strings.Contains(pgUnit, "API_KEY") {
+		t.Fatalf("addon unit unexpectedly received unreferenced app secret API_KEY:\n%s", pgUnit)
+	}
+	if err := ValidateRenderedUnits(opts, PhaseFinal, units); err != nil {
+		t.Fatalf("ValidateRenderedUnits failed for valid addon secret_env: %v", err)
+	}
+
+	// Injecting an unreferenced app secret into the addon unit must fail validation.
+	withExtra := maps.Clone(units)
+	withExtra[pgFile] = restampContainer(appendToSection(pgUnit, "Container", "Secret=sublet_demo_API_KEY_v1_cafebabe,type=env,target=API_KEY"))
+	if err := ValidateRenderedUnits(opts, PhaseFinal, withExtra); err == nil {
+		t.Fatal("expected validation failure when addon unit contains unreferenced app secret")
+	}
+
+	// Removing the declared secret_env from the addon unit must fail validation.
+	withMissing := maps.Clone(units)
+	withMissing[pgFile] = restampContainer(removeLinesWithPrefix(pgUnit, "Secret="))
+	if err := ValidateRenderedUnits(opts, PhaseFinal, withMissing); err == nil {
+		t.Fatal("expected validation failure when addon unit omits declared secret_env")
+	}
+
+	// Fail closed in both RenderApp and ValidateRenderedUnits when a referenced secret is missing from ActiveSecrets.
+	missingOpts := opts
+	missingMeta := *opts.Meta
+	missingMeta.ActiveSecrets = map[string]string{"API_KEY": "sublet_demo_API_KEY_v1_cafebabe"}
+	missingOpts.Meta = &missingMeta
+	if _, err := RenderApp(missingOpts); err == nil || !strings.Contains(err.Error(), "sublet secret set --stdin DB_PASS") {
+		t.Fatalf("RenderApp with missing addon secret = %v, want actionable error", err)
+	}
+	if err := ValidateRenderedUnits(missingOpts, PhaseFinal, units); err == nil || !strings.Contains(err.Error(), "DB_PASS") {
+		t.Fatalf("ValidateRenderedUnits with missing addon secret = %v, want fail-closed error", err)
+	}
+}

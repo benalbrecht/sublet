@@ -613,3 +613,58 @@ func TestActionableValidationErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestParseAddonSecretEnv(t *testing.T) {
+	// Valid: same-name, remapped, and sharing a secret key with app [env] are allowed.
+	m, err := Parse([]byte(`
+app = "demo"
+domains = ["demo.example.com"]
+[env]
+SHARED = "app-val"
+[web]
+port = 8080
+[addons.db]
+image = "docker.io/library/postgres:16-alpine"
+env = { POSTGRES_USER = "app" }
+secret_env = { POSTGRES_PASSWORD = "DB_PASSWORD", OTHER = "SHARED" }
+`))
+	if err != nil {
+		t.Fatalf("Parse valid addon secret_env: %v", err)
+	}
+	if got := m.Addons["db"].SecretEnv["POSTGRES_PASSWORD"]; got != "DB_PASSWORD" {
+		t.Fatalf("SecretEnv[POSTGRES_PASSWORD] = %q, want DB_PASSWORD", got)
+	}
+
+	cases := []struct {
+		name    string
+		toml    string
+		wantSub string
+	}{
+		{
+			name:    "invalid target key",
+			toml:    "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n[addons.db]\nimage = \"postgres:16\"\nsecret_env = { \"bad-key\" = \"DB_PASSWORD\" }\n",
+			wantSub: "addons.db.secret_env.bad-key",
+		},
+		{
+			name:    "invalid source secret key",
+			toml:    "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n[addons.db]\nimage = \"postgres:16\"\nsecret_env = { POSTGRES_PASSWORD = \"bad-secret\" }\n",
+			wantSub: "addons.db.secret_env.POSTGRES_PASSWORD",
+		},
+		{
+			name:    "collision with addon.env",
+			toml:    "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n[addons.db]\nimage = \"postgres:16\"\nenv = { POSTGRES_PASSWORD = \"plain\" }\nsecret_env = { POSTGRES_PASSWORD = \"DB_PASSWORD\" }\n",
+			wantSub: "conflicts with addons.db.env.POSTGRES_PASSWORD",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.toml))
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+		})
+	}
+}
