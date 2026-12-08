@@ -94,7 +94,7 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rawManifest := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	rawManifest := []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), deploy.Request{ManifestRaw: rawManifest, Image: "localhost/sublet-demo:v1", LocalImage: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +354,7 @@ func TestMCPRollbackRunReleaseHookAndPostCommitWarning(t *testing.T) {
 		PollInterval: 2 * time.Millisecond,
 		CutoverDelay: -1,
 	}
-	raw := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[deploy]\nrelease = \"migrate\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	raw := []byte("app = \"demo\"\n[deploy]\nrelease = \"migrate\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), deploy.Request{ManifestRaw: raw, Image: "localhost/sublet-demo:v1", LocalImage: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -607,7 +607,7 @@ func TestMCPUnreadableActiveReleaseFailsClosed(t *testing.T) {
 		CutoverDelay: -1,
 	}
 
-	raw := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	raw := []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), deploy.Request{ManifestRaw: raw, Image: "localhost/sublet-demo:v1", LocalImage: true}); err != nil {
 		t.Fatal(err)
 	}

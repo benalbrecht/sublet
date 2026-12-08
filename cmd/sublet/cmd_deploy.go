@@ -127,13 +127,13 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
 			r := wErr.Result
 			c.printWarnings(r.Warnings)
-			fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, %dms)\n", r.App, r.Strategy, r.ActiveSlot, r.ActivePort, r.Event.DurationMS)
+			fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s ports=%s, %dms)\n", r.App, r.Strategy, r.ActiveSlot, deploy.FormatPortMap(r.ActivePorts), r.Event.DurationMS)
 			return wErr
 		}
 		return err
 	}
 	c.printWarnings(res.Warnings)
-	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, %dms)\n", res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.DurationMS)
+	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s ports=%s, %dms)\n", res.App, res.Strategy, res.ActiveSlot, deploy.FormatPortMap(res.ActivePorts), res.Event.DurationMS)
 	return nil
 }
 
@@ -478,8 +478,8 @@ func (c *cli) printRemoteDeploySummary(dres *deploy.Result) {
 	if dres.Event.DrainMS > 0 {
 		fmt.Fprintf(&extra, " drain=%dms", dres.Event.DrainMS)
 	}
-	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, total=%dms rsync=%dms build=%dms transfer=%dms%s)\n",
-		dres.App, dres.Strategy, dres.ActiveSlot, dres.ActivePort,
+	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s ports=%s, total=%dms rsync=%dms build=%dms transfer=%dms%s)\n",
+		dres.App, dres.Strategy, dres.ActiveSlot, deploy.FormatPortMap(dres.ActivePorts),
 		dres.Event.DurationMS, dres.Event.RsyncMS, dres.Event.BuildMS, dres.Event.StageTransferMS, extra.String())
 }
 
@@ -702,15 +702,15 @@ func (cmd *rollbackCmd) Execute(ctx context.Context, c *cli) error {
 		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
 			r := wErr.Result
 			c.printWarnings(r.Warnings)
-			fmt.Fprintf(c.stdout, "Rolled back %s (%s -> slot=%s port=%d image=%s, %dms)\n",
-				r.App, r.Strategy, r.ActiveSlot, r.ActivePort, r.Event.Image, r.Event.DurationMS)
+			fmt.Fprintf(c.stdout, "Rolled back %s (%s -> slot=%s ports=%s image=%s, %dms)\n",
+				r.App, r.Strategy, r.ActiveSlot, deploy.FormatPortMap(r.ActivePorts), r.Event.Image, r.Event.DurationMS)
 			return wErr
 		}
 		return err
 	}
 	c.printWarnings(res.Warnings)
-	fmt.Fprintf(c.stdout, "Rolled back %s (%s -> slot=%s port=%d image=%s, %dms)\n",
-		res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.Image, res.Event.DurationMS)
+	fmt.Fprintf(c.stdout, "Rolled back %s (%s -> slot=%s ports=%s image=%s, %dms)\n",
+		res.App, res.Strategy, res.ActiveSlot, deploy.FormatPortMap(res.ActivePorts), res.Event.Image, res.Event.DurationMS)
 	return nil
 }
 
@@ -747,14 +747,14 @@ func (cmd *redeployCmd) Execute(ctx context.Context, c *cli) error {
 		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
 			r := wErr.Result
 			c.printWarnings(r.Warnings)
-			fmt.Fprintf(c.stdout, "Redeployed %s (%s -> slot=%s port=%d image=%s, %dms)\n",
-				r.App, r.Strategy, r.ActiveSlot, r.ActivePort, r.Event.Image, r.Event.DurationMS)
+			fmt.Fprintf(c.stdout, "Redeployed %s (%s -> slot=%s ports=%s image=%s, %dms)\n",
+				r.App, r.Strategy, r.ActiveSlot, deploy.FormatPortMap(r.ActivePorts), r.Event.Image, r.Event.DurationMS)
 			return wErr
 		}
 		return err
 	}
 	c.printWarnings(res.Warnings)
-	fmt.Fprintf(c.stdout, "Redeployed %s (%s -> slot=%s port=%d image=%s, %dms)\n",
-		res.App, res.Strategy, res.ActiveSlot, res.ActivePort, res.Event.Image, res.Event.DurationMS)
+	fmt.Fprintf(c.stdout, "Redeployed %s (%s -> slot=%s ports=%s image=%s, %dms)\n",
+		res.App, res.Strategy, res.ActiveSlot, deploy.FormatPortMap(res.ActivePorts), res.Event.Image, res.Event.DurationMS)
 	return nil
 }

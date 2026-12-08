@@ -19,7 +19,7 @@ func reviewEngine(t *testing.T, apps ...string) (*Engine, *fakeRunner, string) {
 	e, dir, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) { return httpResp(200), nil })
 	e.Store.RouteDomains = e.Traefik.ReadDomains
 	for _, app := range apps {
-		raw := fmt.Appendf(nil, "app = %q\ndomains = [%q]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v2\"\n", app, app+".example.com")
+		raw := fmt.Appendf(nil, "app = %q\n[[routes]]\nport = 3000\ndomains = [%q]\n[web]\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v2\"\n", app, app+".example.com")
 		if _, err := e.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "localhost/sublet-" + app + ":v2", LocalImage: true}); err != nil {
 			t.Fatal(err)
 		}
@@ -133,7 +133,7 @@ func TestReviewPostcommitWorkerRetry(t *testing.T) {
 		}
 		return err
 	}
-	m := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v3\"\n")
+	m := []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v3\"\n")
 	res, err := e.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-demo:v3", LocalImage: true})
 	if res == nil || err == nil || !strings.Contains(err.Error(), "restart not dispatched") {
 		t.Fatalf("not the expected postcommit warning: %v, %v", res, err)
@@ -176,7 +176,7 @@ func TestReviewPostcommitReloadFailWorkerRetry(t *testing.T) {
 		}
 		return nil
 	}
-	m := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v3\"\n")
+	m := []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v3\"\n")
 	res, err := e.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-demo:v3", LocalImage: true})
 	if res == nil || err == nil || !strings.Contains(err.Error(), "post-cutover daemon-reload failed") {
 		t.Fatalf("expected post-cutover reload warning, got res=%v err=%v", res, err)
@@ -198,7 +198,7 @@ func TestReviewDeployPreservesPendingAddon(t *testing.T) {
 	fr := &fakeRunner{}
 	e, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) { return httpResp(200), nil })
 	e.Store.RouteDomains = e.Traefik.ReadDomains
-	m := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[addons.redis]\nimage = \"docker.io/library/redis:7-alpine\"\n")
+	m := []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[addons.redis]\nimage = \"docker.io/library/redis:7-alpine\"\n")
 	deploy := func(image string) {
 		t.Helper()
 		if _, err := e.Deploy(t.Context(), Request{ManifestRaw: m, Image: image, LocalImage: true}); err != nil {
@@ -308,7 +308,7 @@ func TestHashReviewOverlappingDeploy(t *testing.T) {
 	e, fr, _ := reviewEngine(t, "demo")
 	file := quadlet.WorkerUnitFile("demo", "jobs")
 	base := strings.TrimSuffix(file, ".container")
-	const m = "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v3\"\n"
+	const m = "app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v3\"\n"
 	r := &hashReviewRunner{Runner: fr}
 	e.Runner = r
 	r.afterReload = func() {
@@ -348,7 +348,7 @@ func TestHashReviewInspectErrorPropagated(t *testing.T) {
 	fr := &fakeRunner{}
 	e, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) { return httpResp(200), nil })
 	e.Store.RouteDomains = e.Traefik.ReadDomains
-	m := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[addons.redis]\nimage = \"docker.io/library/redis:7-alpine\"\n")
+	m := []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[addons.redis]\nimage = \"docker.io/library/redis:7-alpine\"\n")
 	deploy := func(img string) error {
 		_, err := e.Deploy(t.Context(), Request{ManifestRaw: m, Image: img, LocalImage: true})
 		return err

@@ -235,15 +235,15 @@ func runCrashScenario(ctx context.Context, eng *Engine, scenario string) error {
 			return nil
 		})
 	case "blue_green_move":
-		mV2 := []byte("app = \"bg\"\ndomains = [\"new.example.com\"]\n[deploy]\nstrategy = \"blue-green\"\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+		mV2 := []byte("app = \"bg\"\n[deploy]\nstrategy = \"blue-green\"\n[[routes]]\nport = 8080\ndomains = [\"new.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 		_, err := eng.Deploy(ctx, Request{ManifestRaw: mV2, Image: "localhost/sublet-bg:v2", LocalImage: true})
 		return err
 	case "recreate":
-		mV2 := []byte("app = \"rec\"\ndomains = [\"rec.example.com\"]\n[deploy]\nstrategy = \"recreate\"\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+		mV2 := []byte("app = \"rec\"\n[deploy]\nstrategy = \"recreate\"\n[[routes]]\nport = 8080\ndomains = [\"rec.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 		_, err := eng.Deploy(ctx, Request{ManifestRaw: mV2, Image: "localhost/sublet-rec:v2", LocalImage: true})
 		return err
 	case "stopped_deploy":
-		mV2 := []byte("app = \"st\"\ndomains = [\"st.example.com\"]\n[deploy]\nstrategy = \"blue-green\"\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+		mV2 := []byte("app = \"st\"\n[deploy]\nstrategy = \"blue-green\"\n[[routes]]\nport = 8080\ndomains = [\"st.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 		_, err := eng.Deploy(ctx, Request{ManifestRaw: mV2, Image: "localhost/sublet-st:v2", LocalImage: true})
 		return err
 	case "purge":
@@ -621,9 +621,10 @@ func TestStutteringSIGKILLFirstAllocation(t *testing.T) {
 					t.Fatalf("expected uidmap repaired after recovery: mappedAfter=%t uidmap=%v", mappedAfter, after.UIDMapApps)
 				}
 				// Second app allocation must not collide on ID or ports even if .alloc.state was unbumped.
-				if err := eng.Store.WithEnsuredApp("allocapp2", eng.Backend.UIDOffsetForApp, func(tx *state.AppTx) error {
+				if err := eng.Store.WithEnsuredAppPorts("allocapp2", eng.Backend.UIDOffsetForApp, []int{8080}, func(tx *state.AppTx) error {
 					m2 := tx.Meta()
-					if m2.ID == 1 || m2.PortA == after.PortA || m2.PortB == after.PortB {
+					p2 := firstPortPair(m2)
+					if m2.ID == 1 || p2.PortA == after.PortA || p2.PortB == after.PortB {
 						return fmt.Errorf("second app collided with recovered first app: m2=%+v first=%+v", m2, after)
 					}
 					return nil
@@ -645,7 +646,7 @@ func TestStutteringSIGKILLBlueGreenDomainMove(t *testing.T) {
 	setupDir := t.TempDir()
 	setupDirs := fixtureDirs(setupDir)
 	setupEng, setupInner := openCrashEngine(t, setupDirs, false)
-	mV1 := []byte("app = \"bg\"\ndomains = [\"old.example.com\"]\n[deploy]\nstrategy = \"blue-green\"\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+	mV1 := []byte("app = \"bg\"\n[deploy]\nstrategy = \"blue-green\"\n[[routes]]\nport = 8080\ndomains = [\"old.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 	if _, err := setupEng.Deploy(t.Context(), Request{ManifestRaw: mV1, Image: "localhost/sublet-bg:v1", LocalImage: true}); err != nil {
 		t.Fatalf("setup deploy v1: %v", err)
 	}
@@ -700,7 +701,7 @@ func TestStutteringSIGKILLRecreate(t *testing.T) {
 	setupDir := t.TempDir()
 	setupDirs := fixtureDirs(setupDir)
 	setupEng, setupInner := openCrashEngine(t, setupDirs, false)
-	mV1 := []byte("app = \"rec\"\ndomains = [\"rec.example.com\"]\n[deploy]\nstrategy = \"recreate\"\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+	mV1 := []byte("app = \"rec\"\n[deploy]\nstrategy = \"recreate\"\n[[routes]]\nport = 8080\ndomains = [\"rec.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 	if _, err := setupEng.Deploy(t.Context(), Request{ManifestRaw: mV1, Image: "localhost/sublet-rec:v1", LocalImage: true}); err != nil {
 		t.Fatalf("setup deploy v1: %v", err)
 	}
@@ -743,7 +744,7 @@ func TestStutteringSIGKILLStoppedDeploy(t *testing.T) {
 	setupDir := t.TempDir()
 	setupDirs := fixtureDirs(setupDir)
 	setupEng, _ := openCrashEngine(t, setupDirs, false)
-	mV1 := []byte("app = \"st\"\ndomains = [\"st.example.com\"]\n[deploy]\nstrategy = \"blue-green\"\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+	mV1 := []byte("app = \"st\"\n[deploy]\nstrategy = \"blue-green\"\n[[routes]]\nport = 8080\ndomains = [\"st.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 	if _, err := setupEng.Deploy(t.Context(), Request{ManifestRaw: mV1, Image: "localhost/sublet-st:v1", LocalImage: true}); err != nil {
 		t.Fatalf("setup deploy v1: %v", err)
 	}
@@ -796,7 +797,7 @@ func TestStutteringSIGKILLPurge(t *testing.T) {
 	setupDir := t.TempDir()
 	setupDirs := fixtureDirs(setupDir)
 	setupEng, _ := openCrashEngine(t, setupDirs, false)
-	mV1 := []byte("app = \"pg\"\ndomains = [\"pg.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+	mV1 := []byte("app = \"pg\"\n[[routes]]\nport = 8080\ndomains = [\"pg.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 	if _, err := setupEng.Deploy(t.Context(), Request{ManifestRaw: mV1, Image: "localhost/sublet-pg:v1", LocalImage: true}); err != nil {
 		t.Fatalf("setup deploy v1: %v", err)
 	}

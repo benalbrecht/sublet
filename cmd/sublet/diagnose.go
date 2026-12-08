@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/diagnose"
 )
 
@@ -75,8 +76,8 @@ func (c *cli) printDiagnoseReport(rep *diagnose.Report) {
 		}
 		return "[OK]  "
 	}
-	fmt.Fprintf(c.stdout, "App: %s (id=%d status=%s slot=%s port=%d uid_offset=%d)\n",
-		rep.App, rep.State.ID, rep.State.DesiredStatus, rep.State.ActiveSlot, rep.State.ActivePort, rep.State.UIDOffset)
+	fmt.Fprintf(c.stdout, "App: %s (id=%d status=%s slot=%s ports=%s uid_offset=%d)\n",
+		rep.App, rep.State.ID, rep.State.DesiredStatus, rep.State.ActiveSlot, deploy.FormatPortMap(rep.State.ActivePorts), rep.State.UIDOffset)
 	fmt.Fprintf(c.stdout, "%s %-14s %s\n", tag(rep.State.SubIDOK), "subuid", rep.State.SubIDMessage)
 	if !rep.ManifestCheck.OK {
 		fmt.Fprintf(c.stdout, "%s %-14s %s\n", tag(rep.ManifestCheck.OK), "manifest", rep.ManifestCheck.Message)
@@ -93,7 +94,13 @@ func (c *cli) printDiagnoseReport(rep *diagnose.Report) {
 			fmt.Fprintf(c.stdout, "       hint: %s\n", v.Hint)
 		}
 	}
-	fmt.Fprintf(c.stdout, "%s %-14s %s (%s)\n", tag(rep.Loopback.OK), "loopback", rep.Loopback.Message, rep.Loopback.URL)
+	for _, lb := range rep.Loopback {
+		label := "loopback"
+		if lb.ContainerPort > 0 {
+			label = fmt.Sprintf("loopback:%d", lb.ContainerPort)
+		}
+		fmt.Fprintf(c.stdout, "%s %-14s %s (%s)\n", tag(lb.OK), label, lb.Message, lb.URL)
+	}
 	fmt.Fprintf(c.stdout, "%s %-14s %s\n", tag(rep.Traefik.OK), "traefik", rep.Traefik.Message)
 	if rep.Egress != nil {
 		fmt.Fprintf(c.stdout, "%s %-14s %s (nft: %s)\n", tag(rep.Egress.OK), "egress", rep.Egress.Message, rep.Egress.NFTRejectStatus)

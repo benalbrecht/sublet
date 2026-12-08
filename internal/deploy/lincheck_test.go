@@ -251,7 +251,7 @@ func TestDeployLinearizability_SameAppContention(t *testing.T) {
 	sd := eng.Backend.Systemd()
 
 	// Seed v1 so maintenance + concurrent deploys have an existing app.
-	rawV1 := []byte("app = \"linapp\"\ndomains = [\"linapp.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/health\"\n")
+	rawV1 := []byte("app = \"linapp\"\n[[routes]]\nport = 3000\ndomains = [\"linapp.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: rawV1, Image: "img:v1", LocalImage: true}); err != nil {
 		t.Fatalf("seed v1: %v", err)
 	}
@@ -360,7 +360,7 @@ func TestDeployLinearizability_CrossAppDomainRace(t *testing.T) {
 	for idx, app := range apps {
 		clientID := idx
 		doms := []string{"shared.example.com", app + ".example.com"}
-		raw := []byte(fmt.Sprintf("app = %q\ndomains = [%q, %q]\n[web]\nport = 3000\nhealthcheck = \"/health\"\n", app, doms[0], doms[1]))
+		raw := []byte(fmt.Sprintf("app = %q\n[[routes]]\nport = 3000\ndomains = [%q, %q]\n[web]\nhealthcheck = \"/health\"\n", app, doms[0], doms[1]))
 		wg.Go(func() {
 			call := seq.Next()
 			res, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "img:v1", LocalImage: true})
@@ -418,7 +418,7 @@ func TestDeployLinearizability_DeployVsPurgeRace(t *testing.T) {
 	})
 	sd := eng.Backend.Systemd()
 
-	raw := []byte("app = \"purgerace\"\ndomains = [\"purgerace.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/health\"\n")
+	raw := []byte("app = \"purgerace\"\n[[routes]]\nport = 3000\ndomains = [\"purgerace.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "img:v1", LocalImage: true}); err != nil {
 		t.Fatalf("seed v1: %v", err)
 	}

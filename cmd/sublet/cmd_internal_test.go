@@ -54,7 +54,7 @@ func TestInternalBuildPruneServerDoctorAndMCP(t *testing.T) {
 
 	// _server deploy reads manifest from stdin and outputs JSON.
 	stdout.Reset()
-	c.stdin = strings.NewReader("app = \"srvapp\"\ndomains = [\"srv.example.com\"]\n[web]\nport = 8080\n")
+	c.stdin = strings.NewReader("app = \"srvapp\"\n[[routes]]\nport = 8080\ndomains = [\"srv.example.com\"]\n[web]\n")
 	if err := c.run(ctx, []string{"_server", "deploy", "--app", "srvapp", "--image", "ghcr.io/org/srv:v1"}); err != nil {
 		t.Fatalf("_server deploy: %v", err)
 	}
@@ -127,7 +127,7 @@ func TestInternalRejoinNetNoOpCompatStub(t *testing.T) {
 func TestPhase4BuilderScopingStdinBoundsAndBuildFlags(t *testing.T) {
 	manifestDir := t.TempDir()
 	manifestFile := filepath.Join(manifestDir, "sublet.toml")
-	manifestRaw := "app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 8080\n"
+	manifestRaw := "app = \"web\"\n[[routes]]\nport = 8080\ndomains = [\"web.example.com\"]\n[web]\n"
 	if err := os.WriteFile(manifestFile, []byte(manifestRaw), 0o644); err != nil {
 		t.Fatal(err)
 	}

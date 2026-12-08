@@ -35,9 +35,10 @@ func TestPhase2EnsureAppNetworkRepairsDrift(t *testing.T) {
 
 	manifestRaw := []byte(`
 app = "netapp"
+[[routes]]
+port = 3000
 domains = ["netapp.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 [workers.jobs]
 command = "work"
@@ -133,9 +134,10 @@ func TestDeployAndStartRestartDisplacedUnitsOnSplitBrain(t *testing.T) {
 
 	manifestRaw := []byte(`
 app = "splitapp"
+[[routes]]
+port = 3000
 domains = ["splitapp.example.com"]
 [web]
-port = 3000
 [addons.cache]
 image = "redis:7-alpine"
 `)
@@ -205,9 +207,10 @@ func TestBlueGreenRollbackHealsDisplacedWebAfterInfraRestart(t *testing.T) {
 
 	manifestRaw := []byte(`
 app = "bgheal"
+[[routes]]
+port = 3000
 domains = ["bgheal.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 [deploy]
 strategy = "blue-green"
@@ -355,9 +358,10 @@ func TestBlueGreenRetainedAddonSplitFailsBeforeCutover(t *testing.T) {
 
 	manifestRaw := []byte(`
 app = "retaddon"
+[[routes]]
+port = 3000
 domains = ["retaddon.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 [deploy]
 strategy = "blue-green"
@@ -407,8 +411,8 @@ image = "redis:7-alpine"
 	if string(routeAfter) != string(routeBefore) {
 		t.Fatalf("expected Traefik route to remain on v1 (%s), got:\n%s", string(routeBefore), string(routeAfter))
 	}
-	if !strings.Contains(string(routeAfter), fmt.Sprintf("127.0.0.1:%d", res1.ActivePort)) {
-		t.Fatalf("expected Traefik route to still serve v1 port %d, got:\n%s", res1.ActivePort, string(routeAfter))
+	if !strings.Contains(string(routeAfter), fmt.Sprintf("127.0.0.1:%d", firstActivePort(res1.ActivePorts))) {
+		t.Fatalf("expected Traefik route to still serve v1 port %d, got:\n%s", firstActivePort(res1.ActivePorts), string(routeAfter))
 	}
 	// Candidate web-green unit must have been rolled back and removed.
 	if _, statErr := os.Stat(filepath.Join(unitDir, quadlet.WebUnitFile("retaddon", state.SlotGreen))); !os.IsNotExist(statErr) {
@@ -443,9 +447,10 @@ func TestBlueGreenRollbackInspectsSurvivingUnitsAndReportsOnlyOnSuccessfulRestar
 
 	withAddon := []byte(`
 app = "rbcheck"
+[[routes]]
+port = 3000
 domains = ["rbcheck.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 [deploy]
 strategy = "blue-green"
@@ -455,9 +460,10 @@ image = "redis:7-alpine"
 `)
 	withoutAddon := []byte(`
 app = "rbcheck"
+[[routes]]
+port = 3000
 domains = ["rbcheck.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 [deploy]
 strategy = "blue-green"
@@ -570,9 +576,10 @@ func TestStartIdempotentWebOnlyVsMultiUnitDisplaced(t *testing.T) {
 	// idempotent `sublet start` while already running must NOT restart displaced web-blue.
 	webOnlyManifest := []byte(`
 app = "webonly"
+[[routes]]
+port = 3000
 domains = ["webonly.example.com"]
 [web]
-port = 3000
 [cron.tick]
 schedule = "* * * * *"
 command = ["echo", "tick"]
@@ -604,9 +611,10 @@ command = ["echo", "tick"]
 	// (may be in different old namespaces), so `sublet start` MUST still restart both.
 	multiManifest := []byte(`
 app = "multiapp"
+[[routes]]
+port = 3000
 domains = ["multiapp.example.com"]
 [web]
-port = 3000
 [addons.cache]
 image = "redis:7-alpine"
 `)
@@ -659,11 +667,12 @@ func TestBlueGreenPostCommitWorkersBeforeDrainAndObsoleteAfterDrain(t *testing.T
 
 	v1Manifest := []byte(`
 app = "worder"
-domains = ["worder.example.com"]
 [deploy]
 strategy = "blue-green"
-[web]
+[[routes]]
 port = 3000
+domains = ["worder.example.com"]
+[web]
 healthcheck = "/healthz"
 [workers.bg]
 command = ["worker", "--v1"]
@@ -672,11 +681,12 @@ command = ["old-worker"]
 `)
 	v2Manifest := []byte(`
 app = "worder"
-domains = ["worder.example.com"]
 [deploy]
 strategy = "blue-green"
-[web]
+[[routes]]
 port = 3000
+domains = ["worder.example.com"]
+[web]
 healthcheck = "/healthz"
 [workers.bg]
 command = ["worker", "--v2"]
@@ -804,11 +814,12 @@ func TestPostCommitNetNSSplitWarningOnly(t *testing.T) {
 
 	manifestRaw := []byte(`
 app = "splitwarn"
-domains = ["splitwarn.example.com"]
 [deploy]
 strategy = "blue-green"
-[web]
+[[routes]]
 port = 3000
+domains = ["splitwarn.example.com"]
+[web]
 healthcheck = "/healthz"
 [workers.bg]
 command = ["worker"]

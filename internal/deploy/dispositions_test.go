@@ -43,7 +43,7 @@ func TestDeployDispositions(t *testing.T) {
 		eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
 			return httpResp(http.StatusOK), nil
 		})
-		raw := []byte("app = \"disp\"\ndomains = [\"disp.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/health\"\n")
+		raw := []byte("app = \"disp\"\n[[routes]]\nport = 3000\ndomains = [\"disp.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 		res, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "img:v1", LocalImage: true})
 		if err != nil {
 			t.Fatalf("Deploy: %v", err)
@@ -65,7 +65,7 @@ func TestDeployDispositions(t *testing.T) {
 		}
 
 		// Second deploy of a sibling app requesting the same domain hits DomainDispositionConflict.
-		rawSibling := []byte("app = \"sib\"\ndomains = [\"disp.example.com\"]\n[web]\nport = 3000\n")
+		rawSibling := []byte("app = \"sib\"\n[[routes]]\nport = 3000\ndomains = [\"disp.example.com\"]\n[web]\n")
 		cRes, cErr := eng.Deploy(t.Context(), Request{ManifestRaw: rawSibling, Image: "img:v1", LocalImage: true})
 		if cErr == nil || !errors.Is(cErr, state.ErrDomainConflict) {
 			t.Fatalf("expected ErrDomainConflict, got %v", cErr)
@@ -90,7 +90,7 @@ func TestDeployDispositions(t *testing.T) {
 			t.Fatalf("seed purging app: %v", err)
 		}
 
-		raw := []byte("app = \"purg\"\ndomains = [\"purg.example.com\"]\n[web]\nport = 3000\n")
+		raw := []byte("app = \"purg\"\n[[routes]]\nport = 3000\ndomains = [\"purg.example.com\"]\n[web]\n")
 		res, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "img:v1", LocalImage: true})
 		if !errors.Is(err, state.ErrAppPurging) {
 			t.Fatalf("expected ErrAppPurging, got %v", err)
@@ -109,7 +109,7 @@ func TestDeployDispositions(t *testing.T) {
 			}
 			return httpResp(http.StatusInternalServerError), nil
 		})
-		rawV1 := []byte("app = \"rec\"\ndomains = [\"rec.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/health\"\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\ndeploy_timeout = \"50ms\"\n")
+		rawV1 := []byte("app = \"rec\"\n[[routes]]\nport = 3000\ndomains = [\"rec.example.com\"]\n[web]\nhealthcheck = \"/health\"\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\ndeploy_timeout = \"50ms\"\n")
 		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: rawV1, Image: "img:v1", LocalImage: true}); err != nil {
 			t.Fatalf("v1 deploy: %v", err)
 		}
@@ -129,7 +129,7 @@ func TestDeployDispositions(t *testing.T) {
 		eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
 			return httpResp(http.StatusOK), nil
 		})
-		rawV1 := []byte("app = \"syncerr\"\ndomains = [\"syncerr.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/health\"\n")
+		rawV1 := []byte("app = \"syncerr\"\n[[routes]]\nport = 3000\ndomains = [\"syncerr.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: rawV1, Image: "img:v1", LocalImage: true}); err != nil {
 			t.Fatalf("v1 deploy: %v", err)
 		}
@@ -163,7 +163,7 @@ func TestStopAndStartPostCommitWarnings(t *testing.T) {
 		}
 		return httpResp(http.StatusInternalServerError), nil
 	})
-	raw := []byte("app = \"life\"\ndomains = [\"life.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/health\"\n[deploy]\ndeploy_timeout = \"50ms\"\n[workers.bg]\ncommand = [\"sleep\", \"10\"]\n")
+	raw := []byte("app = \"life\"\n[[routes]]\nport = 3000\ndomains = [\"life.example.com\"]\n[web]\nhealthcheck = \"/health\"\n[deploy]\ndeploy_timeout = \"50ms\"\n[workers.bg]\ncommand = [\"sleep\", \"10\"]\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "img:v1", LocalImage: true}); err != nil {
 		t.Fatalf("deploy: %v", err)
 	}
@@ -212,7 +212,7 @@ func TestRemoveWithResultPurgeDispositions(t *testing.T) {
 	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
 		return httpResp(http.StatusOK), nil
 	})
-	raw := []byte("app = \"rmdisp\"\ndomains = [\"rmdisp.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/health\"\n")
+	raw := []byte("app = \"rmdisp\"\n[[routes]]\nport = 3000\ndomains = [\"rmdisp.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "img:v1", LocalImage: true}); err != nil {
 		t.Fatalf("deploy: %v", err)
 	}
@@ -237,7 +237,7 @@ func TestRemoveWithResultPurgeDispositions(t *testing.T) {
 
 func TestLifecycleSaveMetaErrDirSync(t *testing.T) {
 	web := func(app string) []byte {
-		return []byte("app = \"" + app + "\"\ndomains = [\"" + app + ".example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/health\"\n")
+		return []byte("app = \"" + app + "\"\n[[routes]]\nport = 3000\ndomains = [\"" + app + ".example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 	}
 	deployed := func(t *testing.T, app string) *Engine {
 		t.Helper()
@@ -328,7 +328,7 @@ func TestLifecycleSaveMetaErrDirSync(t *testing.T) {
 		if readErr != nil {
 			t.Fatal(readErr)
 		}
-		if !strings.Contains(string(raw), traefik.ServiceName("mdir", state.SlotBlue, true)) {
+		if !strings.Contains(string(raw), traefik.ServiceName("mdir", 0, state.SlotBlue, true)) {
 			t.Fatalf("route does not match visible maintenance meta: %s", raw)
 		}
 	})
@@ -362,7 +362,7 @@ func TestLifecycleSaveMetaErrDirSync(t *testing.T) {
 			t.Fatal(readErr)
 		}
 		body := string(raw)
-		if strings.Contains(body, traefik.ServiceName("rdir", state.SlotBlue, true)) || !strings.Contains(body, traefik.ServiceName("rdir", state.SlotBlue, false)) {
+		if strings.Contains(body, traefik.ServiceName("rdir", 0, state.SlotBlue, true)) || !strings.Contains(body, traefik.ServiceName("rdir", 0, state.SlotBlue, false)) {
 			t.Fatalf("route = %s", body)
 		}
 	})

@@ -666,7 +666,7 @@ func (e *Engine) loadCommittedRenderPlanWithEgress(tx *state.AppTx, egressSpec *
 		return nil, fmt.Errorf("build route config: %w", err)
 	}
 
-	renderOpts := e.buildRenderOptions(renderOptionsInput{
+	renderOpts, err := e.buildRenderOptions(renderOptionsInput{
 		Manifest:      m,
 		Meta:          renderMetaForRelease(meta, snap),
 		Slot:          meta.ActiveSlot,
@@ -676,6 +676,9 @@ func (e *Engine) loadCommittedRenderPlanWithEgress(tx *state.AppTx, egressSpec *
 		LogDir:        logDir,
 		EgressSpec:    egressSpec,
 	})
+	if err != nil {
+		return nil, fmt.Errorf("build render options: %w", err)
+	}
 	fullUnits, err := quadlet.RenderApp(renderOpts)
 	if err != nil {
 		return nil, fmt.Errorf("render committed units: %w", err)

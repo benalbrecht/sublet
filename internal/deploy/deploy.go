@@ -69,7 +69,7 @@ const (
 type Result struct {
 	App                       string                `json:"app,omitempty"`
 	ActiveSlot                state.Slot            `json:"active_slot,omitempty"`
-	ActivePort                int                   `json:"active_port,omitzero"`
+	ActivePorts               map[int]int           `json:"active_ports,omitempty"`
 	ReleaseID                 string                `json:"release_id,omitempty"`
 	Strategy                  manifest.Strategy     `json:"strategy,omitempty"`
 	Event                     telemetry.DeployEvent `json:"event"`
@@ -149,7 +149,7 @@ type deployPlan struct {
 	prior                   priorState
 	oldSlot                 state.Slot
 	targetSlot              state.Slot
-	targetPort              int
+	targetPorts             map[int]int
 	volDir                  string
 	configDir               string
 	deployedFiles           map[string]string // normalized rel_path -> 64-hex sha256 to persist in ReleaseSnapshot
@@ -430,7 +430,7 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 		depErr    error
 		didCommit bool
 	)
-	allocations, lockErr := e.Store.WithEnsuredAppTracked(m.App, e.Backend.UIDOffsetForApp, func(tx *state.AppTx) error {
+	allocations, lockErr := e.Store.WithEnsuredAppPortsTracked(m.App, e.Backend.UIDOffsetForApp, m.ContainerPorts(), func(tx *state.AppTx) error {
 		out, depErr = e.deployLocked(ctx, tx, m, req)
 		if depErr == nil {
 			didCommit = true
@@ -640,13 +640,13 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 	warnStage, warnErr := e.convergePostCommit(ctx, tx, plan, &ev)
 
 	out := &Result{
-		App:        m.App,
-		ActiveSlot: plan.targetSlot,
-		ActivePort: plan.targetPort,
-		ReleaseID:  plan.meta.ActiveReleaseID,
-		Strategy:   plan.strat,
-		Warnings:   plan.warnings,
-		MetaEffect: MetaEffectNewReleasePublished,
+		App:         m.App,
+		ActiveSlot:  plan.targetSlot,
+		ActivePorts: plan.targetPorts,
+		ReleaseID:   plan.meta.ActiveReleaseID,
+		Strategy:    plan.strat,
+		Warnings:    plan.warnings,
+		MetaEffect:  MetaEffectNewReleasePublished,
 	}
 	if warnErr != nil {
 		ev.Result = "warn"

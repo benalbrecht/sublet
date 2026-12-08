@@ -21,9 +21,10 @@ func TestPrePublicationValidationFailurePreservesLastGoodFilesOnDeployAndReconci
 
 	manifestV1 := []byte(`
 app = "valhook"
+[[routes]]
+port = 3000
 domains = ["valhook.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 [workers.jobs]
 command = ["./worker"]

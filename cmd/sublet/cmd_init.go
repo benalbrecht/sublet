@@ -112,7 +112,7 @@ func (cmd *initCmd) Execute(_ context.Context, c *cli) error {
 		return fmt.Errorf("close sublet.toml: %w", closeErr)
 	}
 
-	fmt.Fprintf(c.stdout, "Created sublet.toml for %s (edit domains and [web].port, then run 'sublet deploy').\n", app)
+	fmt.Fprintf(c.stdout, "Created sublet.toml for %s (edit [[routes]] port/domains, then run 'sublet deploy').\n", app)
 	return nil
 }
 
@@ -149,10 +149,12 @@ func renderStarterManifest(app string) string {
 		}
 	}
 	return fmt.Sprintf(`app = %q
+
+[[routes]]
+port = 8080
 domains = [%q]
 
 [web]
-port = 8080
 healthcheck = "/healthz"
 
 # [build]

@@ -27,18 +27,20 @@ func TestReconcileBootInterruptedBlueGreenAndWorkerRestore(t *testing.T) {
 
 	v1Manifest := []byte(`
 app = "demo"
+[[routes]]
+port = 3000
 domains = ["demo.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 [workers.jobs]
 command = "work --v1"
 `)
 	v2Manifest := []byte(`
 app = "demo"
+[[routes]]
+port = 3000
 domains = ["demo.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 [workers.jobs]
 command = "work --v2"
@@ -151,7 +153,7 @@ func TestReconcilePrestartRestoresPreSaveMetaRouteDrift(t *testing.T) {
 	})
 	eng.Store.RouteDomains = eng.Traefik.ReadDomains
 
-	v1Manifest := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	v1Manifest := []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	res1, err := eng.Deploy(t.Context(), Request{
 		ManifestRaw: v1Manifest,
 		Image:       "localhost/sublet-demo:v1",
@@ -163,11 +165,10 @@ func TestReconcilePrestartRestoresPreSaveMetaRouteDrift(t *testing.T) {
 
 	// Simulate crash after publishRoute (green) and before SaveMeta (meta still points to blue).
 	if err := eng.Traefik.WriteApp(traefik.RouteConfig{
-		App:          "demo",
-		Slot:         state.SlotGreen,
-		Domains:      []string{"demo.example.com"},
-		UpstreamPort: res1.ActivePort + 1,
-		TLS:          true,
+		App:    "demo",
+		Slot:   state.SlotGreen,
+		Routes: []traefik.Route{{Domains: []string{"demo.example.com"}, UpstreamPort: firstActivePort(res1.ActivePorts) + 1}},
+		TLS:    true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +180,7 @@ func TestReconcilePrestartRestoresPreSaveMetaRouteDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), "app-demo-blue") {
+	if !strings.Contains(string(raw), "app-demo_0-blue") {
 		t.Fatalf("expected Traefik route restored to committed blue slot:\n%s", raw)
 	}
 }
@@ -193,12 +194,13 @@ func TestReconcileRestoresInterruptedRecreateWithoutRunningReleaseHook(t *testin
 
 	v1Manifest := []byte(`
 app = "demo"
-domains = ["demo.example.com"]
 [deploy]
 strategy = "recreate"
 release = "echo should-never-run-during-reconcile"
-[web]
+[[routes]]
 port = 3000
+domains = ["demo.example.com"]
+[web]
 healthcheck = "/healthz"
 `)
 	if _, err := eng.Deploy(t.Context(), Request{
@@ -260,7 +262,7 @@ func TestReconcilePreservesDeployedSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	manifestRaw := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work\"\n")
+	manifestRaw := []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work\"\n")
 	res, err := eng.Deploy(t.Context(), Request{
 		ManifestRaw: manifestRaw,
 		Image:       "localhost/sublet-demo:v1",
@@ -302,7 +304,7 @@ func TestReconcileConvergeIdempotentAfterStartFailure(t *testing.T) {
 	})
 	eng.Store.RouteDomains = eng.Traefik.ReadDomains
 
-	manifestRaw := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	manifestRaw := []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{
 		ManifestRaw: manifestRaw,
 		Image:       "localhost/sublet-demo:v1",
@@ -361,7 +363,7 @@ func TestReconcileSiblingIsolationAndBrandNewAppPrestart(t *testing.T) {
 
 	deployOne := func(app string) *Result {
 		t.Helper()
-		m := []byte("app = \"" + app + "\"\ndomains = [\"" + app + ".example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+		m := []byte("app = \"" + app + "\"\n[[routes]]\nport = 3000\ndomains = [\"" + app + ".example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 		res, err := eng.Deploy(t.Context(), Request{
 			ManifestRaw: m,
 			Image:       "localhost/sublet-" + app + ":v1",
@@ -432,9 +434,10 @@ func TestReconcileConvergeWritesMissingTimerToTimerDir(t *testing.T) {
 
 	manifestRaw := []byte(`
 app = "cronapp"
+[[routes]]
+port = 3000
 domains = ["cronapp.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 [cron.nightly]
 schedule = "@daily"
@@ -475,8 +478,8 @@ func TestReconcileConvergeRetryReplacesActiveStaleWorker(t *testing.T) {
 	})
 	eng.Store.RouteDomains = eng.Traefik.ReadDomains
 
-	v1Manifest := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[deploy]\ndeploy_timeout = \"1s\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v1\"\n")
-	v2Manifest := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[deploy]\ndeploy_timeout = \"1s\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v2\"\n")
+	v1Manifest := []byte("app = \"demo\"\n[deploy]\ndeploy_timeout = \"1s\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v1\"\n")
+	v2Manifest := []byte("app = \"demo\"\n[deploy]\ndeploy_timeout = \"1s\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work --v2\"\n")
 
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v1Manifest, Image: "localhost/sublet-demo:v1", LocalImage: true}); err != nil {
 		t.Fatalf("v1 deploy: %v", err)
@@ -542,7 +545,7 @@ func TestStopThenDeployRecoversCorruptRelease(t *testing.T) {
 	})
 	eng.Store.RouteDomains = eng.Traefik.ReadDomains
 
-	manifestRaw := []byte("app = \"broken\"\ndomains = [\"broken.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	manifestRaw := []byte("app = \"broken\"\n[[routes]]\nport = 3000\ndomains = [\"broken.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	res, err := eng.Deploy(t.Context(), Request{
 		ManifestRaw: manifestRaw,
 		Image:       "localhost/sublet-broken:v1",
@@ -594,7 +597,7 @@ func TestConvergeOneUnitFallsThroughToRestartOnExitedContainer(t *testing.T) {
 	})
 	eng.Store.RouteDomains = eng.Traefik.ReadDomains
 
-	manifestRaw := []byte("app = \"flaky\"\ndomains = [\"flaky.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	manifestRaw := []byte("app = \"flaky\"\n[[routes]]\nport = 3000\ndomains = [\"flaky.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{
 		ManifestRaw: manifestRaw,
 		Image:       "localhost/sublet-flaky:v1",
@@ -662,7 +665,7 @@ func TestConvergeOneUnitFallsThroughToRestartOnStartError(t *testing.T) {
 	})
 	eng.Store.RouteDomains = eng.Traefik.ReadDomains
 
-	manifestRaw := []byte("app = \"flaky\"\ndomains = [\"flaky.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	manifestRaw := []byte("app = \"flaky\"\n[[routes]]\nport = 3000\ndomains = [\"flaky.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{
 		ManifestRaw: manifestRaw,
 		Image:       "localhost/sublet-flaky:v1",
@@ -767,7 +770,7 @@ func TestReconcilePrunesUncommittedWebSlotForStoppedApp(t *testing.T) {
 	})
 	eng.Store.RouteDomains = eng.Traefik.ReadDomains
 
-	manifestRaw := []byte("app = \"stoppedapp\"\ndomains = [\"stoppedapp.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	manifestRaw := []byte("app = \"stoppedapp\"\n[[routes]]\nport = 3000\ndomains = [\"stoppedapp.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{
 		ManifestRaw: manifestRaw,
 		Image:       "localhost/sublet-stoppedapp:v1",

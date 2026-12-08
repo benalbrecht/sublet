@@ -58,7 +58,7 @@ func TestStutteringPostRenameDirSyncDurabilityMatrix(t *testing.T) {
 			dirs := fixtureDirs(rootDir)
 			eng, _ := openCrashEngine(t, dirs, false)
 
-			mV1 := []byte("app = \"" + tc.app + "\"\ndomains = [\"" + tc.v1Domain + "\"]\n[deploy]\nstrategy = \"" + tc.strategy + "\"\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+			mV1 := []byte("app = \"" + tc.app + "\"\n[deploy]\nstrategy = \"" + tc.strategy + "\"\n[[routes]]\nport = 8080\ndomains = [\"" + tc.v1Domain + "\"]\n[web]\nhealthcheck = \"/health\"\n")
 			res1, err := eng.Deploy(t.Context(), Request{ManifestRaw: mV1, Image: "localhost/sublet-" + tc.app + ":v1", LocalImage: true})
 			if err != nil {
 				t.Fatalf("deploy v1: %v", err)
@@ -73,7 +73,7 @@ func TestStutteringPostRenameDirSyncDurabilityMatrix(t *testing.T) {
 				return nil
 			})
 
-			mV2 := []byte("app = \"" + tc.app + "\"\ndomains = [\"" + tc.v2Domain + "\"]\n[deploy]\nstrategy = \"" + tc.strategy + "\"\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+			mV2 := []byte("app = \"" + tc.app + "\"\n[deploy]\nstrategy = \"" + tc.strategy + "\"\n[[routes]]\nport = 8080\ndomains = [\"" + tc.v2Domain + "\"]\n[web]\nhealthcheck = \"/health\"\n")
 			_, depErr := eng.Deploy(t.Context(), Request{ManifestRaw: mV2, Image: "localhost/sublet-" + tc.app + ":v2", LocalImage: true})
 			if !errors.Is(depErr, atomicfile.ErrDirSync) {
 				t.Fatalf("expected atomicfile.ErrDirSync from Deploy, got %v", depErr)

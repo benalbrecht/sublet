@@ -340,7 +340,7 @@ func (e *Engine) CheckAppEgressStatus(app string, egCfg *egress.Config) (AppEgre
 			return AppEgressStatus{}, err
 		}
 	}
-	fullUnits, err := quadlet.RenderApp(e.buildRenderOptions(renderOptionsInput{
+	renderOpts, err := e.buildRenderOptions(renderOptionsInput{
 		Manifest:      m,
 		Meta:          renderMetaForRelease(meta, snap),
 		Slot:          meta.ActiveSlot,
@@ -349,7 +349,11 @@ func (e *Engine) CheckAppEgressStatus(app string, egCfg *egress.Config) (AppEgre
 		DeployedFiles: maps.Clone(snap.DeployedFiles),
 		LogDir:        logDir,
 		EgressSpec:    spec,
-	}))
+	})
+	if err != nil {
+		return AppEgressStatus{}, err
+	}
+	fullUnits, err := quadlet.RenderApp(renderOpts)
 	if err != nil {
 		return AppEgressStatus{}, err
 	}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -44,6 +45,7 @@ type Diagnoser struct {
 	TraefikAPIURL    string
 	EgressConfigPath string
 	HealthURLFunc    func(port int, healthPath string) string
+	TCPProbeFunc     func(ctx context.Context, port int) (int64, error)
 	StatOwner        func(path string) (uid, gid uint32, ok bool)
 	StatMode         func(path string) (fs.FileMode, error)
 	ReadUIDMap       func() ([]byte, error)
@@ -59,7 +61,7 @@ type Report struct {
 	Units         []UnitHop               `json:"units"`
 	QuadletCheck  HopStatus               `json:"quadlet_check"`
 	Volumes       []VolumeHop             `json:"volumes,omitempty"`
-	Loopback      LoopbackHop             `json:"loopback"`
+	Loopback      []LoopbackHop           `json:"loopback"`
 	Traefik       TraefikHop              `json:"traefik"`
 	Egress        *EgressHop              `json:"egress,omitempty"`
 	RecentLogs    []string                `json:"recent_logs,omitempty"`
@@ -71,7 +73,7 @@ type StateHop struct {
 	ID            int             `json:"id"`
 	DesiredStatus state.AppStatus `json:"desired_status"`
 	ActiveSlot    state.Slot      `json:"active_slot"`
-	ActivePort    int             `json:"active_port"`
+	ActivePorts   map[int]int     `json:"active_ports,omitempty"`
 	UIDOffset     int             `json:"uid_offset"`
 	ActiveImage   string          `json:"active_image,omitempty"`
 	Maintenance   bool            `json:"maintenance,omitzero"`
@@ -108,24 +110,35 @@ type VolumeHop struct {
 	Hint          string `json:"hint,omitempty"`
 }
 
-// LoopbackHop reports the direct 127.0.0.1:<port><healthcheck> probe result.
+// LoopbackHop reports the direct 127.0.0.1:<host_port> probe result for one container port.
 type LoopbackHop struct {
-	URL        string `json:"url,omitempty"`
-	StatusCode int    `json:"status_code,omitzero"`
-	LatencyMS  int64  `json:"latency_ms,omitzero"`
-	OK         bool   `json:"ok"`
-	Message    string `json:"message"`
+	ContainerPort int    `json:"container_port,omitzero"`
+	HostPort      int    `json:"host_port,omitzero"`
+	Kind          string `json:"kind,omitempty"` // "http" or "tcp"
+	URL           string `json:"url,omitempty"`
+	StatusCode    int    `json:"status_code,omitzero"`
+	LatencyMS     int64  `json:"latency_ms,omitzero"`
+	OK            bool   `json:"ok"`
+	Message       string `json:"message"`
+}
+
+// TraefikRouterHop reports the live Traefik API status of one app router (app-<app>_<i>@file).
+type TraefikRouterHop struct {
+	Router  string   `json:"router"`
+	Status  string   `json:"status,omitempty"`
+	Service string   `json:"service,omitempty"`
+	Errors  []string `json:"errors,omitempty"`
+	OK      bool     `json:"ok"`
+	Message string   `json:"message"`
 }
 
 // TraefikHop reports apps.d/<app>.yml permissions and live loopback router API state.
 type TraefikHop struct {
-	RoutePresent  bool     `json:"route_present"`
-	RouteMode     string   `json:"route_mode,omitempty"`
-	RouterStatus  string   `json:"router_status,omitempty"`
-	RouterService string   `json:"router_service,omitempty"`
-	RouterErrors  []string `json:"router_errors,omitempty"`
-	OK            bool     `json:"ok"`
-	Message       string   `json:"message"`
+	RoutePresent bool               `json:"route_present"`
+	RouteMode    string             `json:"route_mode,omitempty"`
+	Routers      []TraefikRouterHop `json:"routers,omitempty"`
+	OK           bool               `json:"ok"`
+	Message      string             `json:"message"`
 }
 
 // KernelDrop is a single kernel `sublet-egress-drop:` log line with verified scope attribution
@@ -193,7 +206,7 @@ func (d *Diagnoser) Run(ctx context.Context, app string) (*Report, error) {
 	rep.Units = d.checkUnits(ctx, sd, meta, m, onDiskUnits)
 	rep.Volumes = d.checkVolumes(ctx, meta, m)
 	rep.Loopback = d.checkLoopback(ctx, meta, m)
-	rep.Traefik = d.checkTraefik(ctx, meta)
+	rep.Traefik = d.checkTraefik(ctx, meta, m)
 	rep.Egress = d.checkEgress(ctx, sd, meta)
 
 	if d.Telemetry != nil {
@@ -212,8 +225,13 @@ func (d *Diagnoser) Run(ctx context.Context, app string) (*Report, error) {
 }
 
 func computeOverallOK(rep *Report) bool {
-	if !rep.State.SubIDOK || !rep.ManifestCheck.OK || !rep.QuadletCheck.OK || !rep.Loopback.OK || !rep.Traefik.OK {
+	if !rep.State.SubIDOK || !rep.ManifestCheck.OK || !rep.QuadletCheck.OK || !rep.Traefik.OK {
 		return false
+	}
+	for _, lb := range rep.Loopback {
+		if !lb.OK {
+			return false
+		}
 	}
 	for _, u := range rep.Units {
 		if !u.OK {
@@ -236,7 +254,7 @@ func (d *Diagnoser) checkState(meta *state.Meta) StateHop {
 		ID:            meta.ID,
 		DesiredStatus: meta.Status,
 		ActiveSlot:    meta.ActiveSlot,
-		ActivePort:    meta.ActivePort(),
+		ActivePorts:   meta.ActivePorts(),
 		UIDOffset:     meta.UIDOffset,
 		ActiveImage:   meta.ActiveImage,
 		Maintenance:   meta.Maintenance,
@@ -568,37 +586,73 @@ func (d *Diagnoser) latestReleaseImageUser(app string) (uid, gid int) {
 	return rels[0].ImageUID, rels[0].ImageGID
 }
 
-func (d *Diagnoser) checkLoopback(ctx context.Context, meta *state.Meta, m *manifest.Manifest) LoopbackHop {
+func (d *Diagnoser) checkLoopback(ctx context.Context, meta *state.Meta, m *manifest.Manifest) []LoopbackHop {
 	switch meta.Status {
 	case state.StatusStopped, state.StatusUndeployed, state.StatusFailed, state.StatusPurging:
-		return LoopbackHop{OK: true, Message: fmt.Sprintf("app status is %s (loopback probe skipped)", meta.Status)}
+		return []LoopbackHop{{OK: true, Message: fmt.Sprintf("app status is %s (loopback probe skipped)", meta.Status)}}
 	case state.StatusRunning, state.StatusMaintenance:
 	}
 	healthPath := "/"
 	allowRedirect := true
+	hcPort := 0
+	var containerPorts []int
 	if m != nil {
 		if m.Web.Healthcheck != "" {
 			healthPath = m.Web.Healthcheck
 		}
 		allowRedirect = m.Web.HealthcheckAllowsRedirect()
+		hcPort = m.EffectiveHealthcheckPort()
+		containerPorts = m.ContainerPorts()
+	} else {
+		containerPorts = slices.Sorted(maps.Keys(meta.ActivePorts()))
+		if len(containerPorts) > 0 {
+			hcPort = containerPorts[0]
+		}
 	}
+	if len(containerPorts) == 0 {
+		return []LoopbackHop{{OK: false, Message: "no allocated loopback ports in meta.toml"}}
+	}
+
+	hops := make([]LoopbackHop, 0, len(containerPorts))
+	for _, cp := range containerPorts {
+		hp, ok := meta.PortFor(meta.ActiveSlot, cp)
+		if !ok {
+			hops = append(hops, LoopbackHop{
+				ContainerPort: cp,
+				OK:            false,
+				Message:       fmt.Sprintf("missing allocated loopback port for container port %d", cp),
+			})
+			continue
+		}
+		if cp == hcPort {
+			hops = append(hops, d.probeLoopbackHTTP(ctx, cp, hp, healthPath, allowRedirect))
+		} else {
+			hops = append(hops, d.probeLoopbackTCP(ctx, cp, hp))
+		}
+	}
+	return hops
+}
+
+func (d *Diagnoser) probeLoopbackHTTP(ctx context.Context, containerPort, hostPort int, healthPath string, allowRedirect bool) LoopbackHop {
 	urlFn := d.HealthURLFunc
 	if urlFn == nil {
 		urlFn = probe.LoopbackURL
 	}
-	port := meta.ActivePort()
-	target := urlFn(port, healthPath)
-	client := probe.NewLoopbackClient(port, d.HTTPClient, d.HealthURLFunc == nil)
+	target := urlFn(hostPort, healthPath)
+	client := probe.NewLoopbackClient(hostPort, d.HTTPClient, d.HealthURLFunc == nil)
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
 	code, lat, ok, err := probe.HTTPOnce(reqCtx, client, target, allowRedirect)
 	if err != nil && code == 0 {
 		return LoopbackHop{
-			URL:       target,
-			LatencyMS: lat,
-			OK:        false,
-			Message:   fmt.Sprintf("loopback probe failed: %v", err),
+			ContainerPort: containerPort,
+			HostPort:      hostPort,
+			Kind:          "http",
+			URL:           target,
+			LatencyMS:     lat,
+			OK:            false,
+			Message:       fmt.Sprintf("loopback probe failed: %v", err),
 		}
 	}
 	msg := fmt.Sprintf("HTTP %d in %dms", code, lat)
@@ -606,15 +660,58 @@ func (d *Diagnoser) checkLoopback(ctx context.Context, meta *state.Meta, m *mani
 		msg = fmt.Sprintf("%v (%dms)", err, lat)
 	}
 	return LoopbackHop{
-		URL:        target,
-		StatusCode: code,
-		LatencyMS:  lat,
-		OK:         ok,
-		Message:    msg,
+		ContainerPort: containerPort,
+		HostPort:      hostPort,
+		Kind:          "http",
+		URL:           target,
+		StatusCode:    code,
+		LatencyMS:     lat,
+		OK:            ok,
+		Message:       msg,
 	}
 }
 
-func (d *Diagnoser) checkTraefik(ctx context.Context, meta *state.Meta) TraefikHop {
+func (d *Diagnoser) probeLoopbackTCP(ctx context.Context, containerPort, hostPort int) LoopbackHop {
+	addr := fmt.Sprintf("127.0.0.1:%d", hostPort)
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var lat int64
+	var err error
+	if d.TCPProbeFunc != nil {
+		lat, err = d.TCPProbeFunc(reqCtx, hostPort)
+	} else {
+		start := time.Now()
+		var dialer net.Dialer
+		var conn net.Conn
+		conn, err = dialer.DialContext(reqCtx, "tcp", addr)
+		lat = time.Since(start).Milliseconds()
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}
+	if err != nil {
+		return LoopbackHop{
+			ContainerPort: containerPort,
+			HostPort:      hostPort,
+			Kind:          "tcp",
+			URL:           "tcp://" + addr,
+			LatencyMS:     lat,
+			OK:            false,
+			Message:       fmt.Sprintf("TCP connect failed: %v", err),
+		}
+	}
+	return LoopbackHop{
+		ContainerPort: containerPort,
+		HostPort:      hostPort,
+		Kind:          "tcp",
+		URL:           "tcp://" + addr,
+		LatencyMS:     lat,
+		OK:            true,
+		Message:       fmt.Sprintf("TCP ok in %dms", lat),
+	}
+}
+
+func (d *Diagnoser) checkTraefik(ctx context.Context, meta *state.Meta, m *manifest.Manifest) TraefikHop {
 	switch meta.Status {
 	case state.StatusStopped, state.StatusUndeployed, state.StatusFailed, state.StatusPurging:
 		if d.Traefik != nil {
@@ -660,36 +757,56 @@ func (d *Diagnoser) checkTraefik(ctx context.Context, meta *state.Meta) TraefikH
 		th.Message = "route file present (Traefik loopback API check disabled)"
 		return th
 	}
-	return d.queryTraefikRouter(ctx, apiURL, meta, th)
+	routeCount := 1
+	if m != nil && len(m.Routes) > 0 {
+		routeCount = len(m.Routes)
+	}
+	return d.queryTraefikRouters(ctx, apiURL, meta, routeCount, th)
 }
 
-func (d *Diagnoser) queryTraefikRouter(ctx context.Context, apiURL string, meta *state.Meta, th TraefikHop) TraefikHop {
-	endpoint := fmt.Sprintf("%s/api/http/routers/app-%s@file", strings.TrimRight(apiURL, "/"), meta.App)
+func (d *Diagnoser) queryTraefikRouters(ctx context.Context, apiURL string, meta *state.Meta, routeCount int, th TraefikHop) TraefikHop {
 	client := d.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 2 * time.Second}
 	}
+	th.Routers = make([]TraefikRouterHop, 0, routeCount)
+	allOK := true
+	var summary []string
+	for i := range routeCount {
+		rh := d.queryOneTraefikRouter(ctx, client, apiURL, meta, i)
+		th.Routers = append(th.Routers, rh)
+		if !rh.OK {
+			allOK = false
+		}
+		summary = append(summary, fmt.Sprintf("%s: %s", rh.Router, rh.Message))
+	}
+	th.OK = allOK
+	th.Message = strings.Join(summary, "; ")
+	return th
+}
+
+func (d *Diagnoser) queryOneTraefikRouter(ctx context.Context, client *http.Client, apiURL string, meta *state.Meta, idx int) TraefikRouterHop {
+	rName := traefik.RouterName(meta.App, idx)
+	rh := TraefikRouterHop{Router: rName + "@file"}
+	endpoint := fmt.Sprintf("%s/api/http/routers/%s@file", strings.TrimRight(apiURL, "/"), rName)
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		th.OK = false
-		th.Message = fmt.Sprintf("invalid Traefik API URL %q: %v", apiURL, err)
-		return th
+		rh.Message = fmt.Sprintf("invalid Traefik API URL %q: %v", apiURL, err)
+		return rh
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		th.OK = false
-		th.Message = fmt.Sprintf("Traefik loopback API unreachable: %v", err)
-		return th
+		rh.Message = fmt.Sprintf("Traefik loopback API unreachable: %v", err)
+		return rh
 	}
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
 	_ = resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK || readErr != nil {
-		th.OK = false
-		th.Message = fmt.Sprintf("Traefik router app-%s@file returned HTTP %d", meta.App, resp.StatusCode)
-		return th
+		rh.Message = fmt.Sprintf("Traefik router %s@file returned HTTP %d", rName, resp.StatusCode)
+		return rh
 	}
 	var rr struct {
 		Service string   `json:"service"`
@@ -697,26 +814,25 @@ func (d *Diagnoser) queryTraefikRouter(ctx context.Context, apiURL string, meta 
 		Error   []string `json:"error"`
 	}
 	if err := json.Unmarshal(body, &rr); err != nil {
-		th.OK = false
-		th.Message = fmt.Sprintf("invalid Traefik API JSON: %v", err)
-		return th
+		rh.Message = fmt.Sprintf("invalid Traefik API JSON: %v", err)
+		return rh
 	}
-	th.RouterStatus = rr.Status
-	th.RouterService = rr.Service
-	th.RouterErrors = rr.Error
+	rh.Status = rr.Status
+	rh.Service = rr.Service
+	rh.Errors = rr.Error
 
-	wantService := traefik.ServiceName(meta.App, meta.ActiveSlot, meta.Maintenance)
+	wantService := traefik.ServiceName(meta.App, idx, meta.ActiveSlot, meta.Maintenance)
 	if rr.Status != "enabled" || len(rr.Error) > 0 || rr.Service != wantService {
-		th.OK = false
-		th.Message = fmt.Sprintf("router mismatch: status=%s service=%s (want %s) errors=%v", rr.Status, rr.Service, wantService, rr.Error)
-		return th
+		rh.Message = fmt.Sprintf("router mismatch: status=%s service=%s (want %s) errors=%v", rr.Status, rr.Service, wantService, rr.Error)
+		return rh
 	}
+	rh.OK = true
 	if meta.Maintenance {
-		th.Message = fmt.Sprintf("maintenance route active (status=%s service=%s)", rr.Status, rr.Service)
-		return th
+		rh.Message = fmt.Sprintf("maintenance route active (status=%s service=%s)", rr.Status, rr.Service)
+		return rh
 	}
-	th.Message = fmt.Sprintf("router enabled -> %s", rr.Service)
-	return th
+	rh.Message = fmt.Sprintf("router enabled -> %s", rr.Service)
+	return rh
 }
 
 func (d *Diagnoser) checkEgress(ctx context.Context, sd backend.SystemdTarget, meta *state.Meta) *EgressHop {

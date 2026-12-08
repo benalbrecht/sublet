@@ -3,7 +3,9 @@ package deploy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -170,12 +172,13 @@ func TestBlueGreenCutoverAndRebootSafeCleanup(t *testing.T) {
 
 	rawManifest := []byte(`
 app = "myapp"
-domains = ["myapp.app.example.com"]
 [deploy]
 strategy = "blue-green"
 deploy_timeout = "2s"
-[web]
+[[routes]]
 port = 3000
+domains = ["myapp.app.example.com"]
+[web]
 healthcheck = "/healthz"
 volumes = ["uploads:/app/uploads"]
 `)
@@ -191,8 +194,8 @@ volumes = ["uploads:/app/uploads"]
 	if err != nil {
 		t.Fatalf("first deploy failed: %v", err)
 	}
-	if res1.ActiveSlot != state.SlotBlue || res1.ActivePort != 18002 {
-		t.Fatalf("first deploy = %+v, want slot=blue port=18002", res1)
+	if res1.ActiveSlot != state.SlotBlue || res1.ActivePorts[3000] != 18002 {
+		t.Fatalf("first deploy = %+v, want slot=blue port[3000]=18002", res1)
 	}
 
 	// Simulate rotating secret to v2 before second deploy.
@@ -215,7 +218,7 @@ volumes = ["uploads:/app/uploads"]
 	if err != nil {
 		t.Fatalf("second deploy failed: %v", err)
 	}
-	if res2.ActiveSlot != state.SlotGreen || res2.ActivePort != 18003 || domainHookCalls != 2 {
+	if res2.ActiveSlot != state.SlotGreen || res2.ActivePorts[3000] != 18003 || domainHookCalls != 2 {
 		t.Fatalf("second deploy = %+v (domainHookCalls=%d)", res2, domainHookCalls)
 	}
 
@@ -229,8 +232,8 @@ volumes = ["uploads:/app/uploads"]
 
 	// Traefik points at green port and slot-scoped service name.
 	routeRaw, err := os.ReadFile(filepath.Join(traefikDir, "myapp.yml"))
-	if err != nil || !strings.Contains(string(routeRaw), "18003") || !strings.Contains(string(routeRaw), "app-myapp-green") {
-		t.Fatalf("expected traefik route to point at green port 18003 / app-myapp-green, got:\n%s", routeRaw)
+	if err != nil || !strings.Contains(string(routeRaw), "18003") || !strings.Contains(string(routeRaw), "app-myapp_0-green") {
+		t.Fatalf("expected traefik route to point at green port 18003 / app-myapp_0-green, got:\n%s", routeRaw)
 	}
 
 	// Telemetry wide events recorded both deploys and pre-created 0640 k8s-file logs.
@@ -270,12 +273,13 @@ func TestBlueGreenHealthcheckFailureLeavesActiveSlotAndWorkersUntouched(t *testi
 
 	rawManifest := []byte(`
 app = "safe"
-domains = ["safe.example.com"]
 [deploy]
 strategy = "blue-green"
 deploy_timeout = "50ms"
-[web]
+[[routes]]
 port = 3000
+domains = ["safe.example.com"]
+[web]
 healthcheck = "/health"
 [workers.default]
 command = "npm run worker"
@@ -326,9 +330,10 @@ func TestPostCutoverWorkerFailureKeepsMetaConsistentAndRemovedUnitsStopped(t *te
 
 	mWithWorker := []byte(`
 app = "wk"
+[[routes]]
+port = 3000
 domains = ["wk.example.com"]
 [web]
-port = 3000
 [workers.default]
 command = "npm run worker"
 [cron.nightly]
@@ -357,7 +362,7 @@ command = "npm run cleanup"
 	// Now redeploy without worker or cron: removed units must be stopped/disabled and deleted!
 	fr.failWhen = nil
 	fr.cmds = nil
-	mMinimal := []byte("app = \"wk\"\ndomains = [\"wk.example.com\"]\n[web]\nport = 3000\n")
+	mMinimal := []byte("app = \"wk\"\n[[routes]]\nport = 3000\ndomains = [\"wk.example.com\"]\n[web]\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mMinimal, Image: "localhost/sublet-wk:v3", LocalImage: true}); err != nil {
 		t.Fatalf("deploy v3 removing worker/cron failed: %v", err)
 	}
@@ -390,12 +395,13 @@ func TestRecreateAutoRollbackTrueAndFalse(t *testing.T) {
 	// 1. Default auto_rollback = true restores v1 unit on v2 healthcheck failure.
 	mAutoTrue := []byte(`
 app = "sqliteapp"
-domains = ["sqlite.example.com"]
 [deploy]
 strategy = "recreate"
 deploy_timeout = "40ms"
-[web]
+[[routes]]
 port = 8080
+domains = ["sqlite.example.com"]
+[web]
 healthcheck = "/health"
 `)
 	res, err := eng.Deploy(t.Context(), Request{ManifestRaw: mAutoTrue, Image: "localhost/sublet-sqliteapp:v1", LocalImage: true})
@@ -423,13 +429,14 @@ healthcheck = "/health"
 	// 2. auto_rollback = false stops app, removes candidate unit (reboot safety), and removes Traefik route.
 	mAutoFalse := []byte(`
 app = "sqliteapp"
-domains = ["sqlite.example.com"]
 [deploy]
 strategy = "recreate"
 auto_rollback = false
 deploy_timeout = "40ms"
-[web]
+[[routes]]
 port = 8080
+domains = ["sqlite.example.com"]
+[web]
 healthcheck = "/health"
 `)
 	_, err = eng.Deploy(t.Context(), Request{ManifestRaw: mAutoFalse, Image: "localhost/sublet-sqliteapp:v3", LocalImage: true})
@@ -473,8 +480,8 @@ func TestPrefixOverlappingAppsNeverInterfere(t *testing.T) {
 	fr := &fakeRunner{secrets: map[string]struct{}{}}
 	eng, unitDir, _ := newTestEngine(t, fr, rt)
 
-	m1 := []byte("app = \"api\"\ndomains = [\"api.example.com\"]\n[web]\nport = 3000\n")
-	m2 := []byte("app = \"api-v2\"\ndomains = [\"api-v2.example.com\"]\n[web]\nport = 3000\n")
+	m1 := []byte("app = \"api\"\n[[routes]]\nport = 3000\ndomains = [\"api.example.com\"]\n[web]\n")
+	m2 := []byte("app = \"api-v2\"\n[[routes]]\nport = 3000\ndomains = [\"api-v2.example.com\"]\n[web]\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: m1, Image: "localhost/sublet-api:v1", LocalImage: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -515,9 +522,10 @@ func TestRemoveAndPurgeData(t *testing.T) {
 
 	rawManifest := []byte(`
 app = "rmapp"
+[[routes]]
+port = 3000
 domains = ["rmapp.example.com"]
 [web]
-port = 3000
 volumes = ["data:/data"]
 [cron.nightly]
 on_calendar = "daily"
@@ -562,8 +570,8 @@ func TestRollbackMaintenanceAndStopStart(t *testing.T) {
 	var lastHookDomains []string
 	eng.OnDomainsChanged = func(_ context.Context, _ string, domains []string) { lastHookDomains = domains }
 
-	mV1 := []byte("app = \"life\"\ndomains = [\"life-v1.example.com\"]\n[env]\nV = \"1\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[addons.redis]\nimage = \"docker.io/library/redis:7-alpine\"\n[workers.bg]\ncommand = \"echo bg\"\n[cron.tick]\non_calendar = \"hourly\"\ncommand = \"echo tick\"\n")
-	mV2 := []byte("app = \"life\"\ndomains = [\"life-v2.example.com\"]\n[env]\nV = \"2\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[addons.redis]\nimage = \"docker.io/library/redis:7-alpine\"\n[workers.bg]\ncommand = \"echo bg\"\n[cron.tick]\non_calendar = \"hourly\"\ncommand = \"echo tick\"\n")
+	mV1 := []byte("app = \"life\"\n[env]\nV = \"1\"\n[[routes]]\nport = 3000\ndomains = [\"life-v1.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[addons.redis]\nimage = \"docker.io/library/redis:7-alpine\"\n[workers.bg]\ncommand = \"echo bg\"\n[cron.tick]\non_calendar = \"hourly\"\ncommand = \"echo tick\"\n")
+	mV2 := []byte("app = \"life\"\n[env]\nV = \"2\"\n[[routes]]\nport = 3000\ndomains = [\"life-v2.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[addons.redis]\nimage = \"docker.io/library/redis:7-alpine\"\n[workers.bg]\ncommand = \"echo bg\"\n[cron.tick]\non_calendar = \"hourly\"\ncommand = \"echo tick\"\n")
 
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mV1, Image: "localhost/sublet-life:v1", LocalImage: true}); err != nil {
 		t.Fatalf("deploy v1: %v", err)
@@ -670,9 +678,10 @@ func TestEnsureVolumesAddonUserAndExplicitRechown(t *testing.T) {
 
 	m1 := []byte(`
 app = "volapp"
+[[routes]]
+port = 3000
 domains = ["volapp.example.com"]
 [web]
-port = 3000
 volumes = ["uploads:/app/uploads"]
 [addons.redis]
 image = "docker.io/library/redis:7-alpine"
@@ -700,11 +709,12 @@ volumes = ["redis-data:/data"]
 	fr.cmds = nil
 	m2 := []byte(`
 app = "volapp"
-domains = ["volapp.example.com"]
 [deploy]
 strategy = "recreate"
-[web]
+[[routes]]
 port = 3000
+domains = ["volapp.example.com"]
+[web]
 volumes = ["uploads:/app/uploads:uid=2000,gid=2000"]
 [addons.redis]
 image = "docker.io/library/redis:7-alpine"
@@ -742,7 +752,7 @@ func TestRecreateStoppedAppHealthcheckFailureLeavesNoDanglingRoute(t *testing.T)
 	fr := &fakeRunner{secrets: map[string]struct{}{}}
 	eng, _, traefikDir := newTestEngine(t, fr, rt)
 
-	mBG := []byte("app = \"stoprec\"\ndomains = [\"stoprec.example.com\"]\n[deploy]\nstrategy = \"blue-green\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	mBG := []byte("app = \"stoprec\"\n[deploy]\nstrategy = \"blue-green\"\n[[routes]]\nport = 3000\ndomains = [\"stoprec.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mBG, Image: "localhost/sublet-stoprec:v1", LocalImage: true}); err != nil {
 		t.Fatalf("initial deploy: %v", err)
 	}
@@ -751,7 +761,7 @@ func TestRecreateStoppedAppHealthcheckFailureLeavesNoDanglingRoute(t *testing.T)
 	}
 
 	healthy = false
-	mRec := []byte("app = \"stoprec\"\ndomains = [\"stoprec.example.com\"]\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = true\ndeploy_timeout = \"20ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	mRec := []byte("app = \"stoprec\"\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = true\ndeploy_timeout = \"20ms\"\n[[routes]]\nport = 3000\ndomains = [\"stoprec.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mRec, Image: "localhost/sublet-stoprec:v2", LocalImage: true}); err == nil {
 		t.Fatal("expected unhealthy recreate deploy to fail")
 	}
@@ -789,21 +799,21 @@ func TestRecreateReleaseFailAfterAutoRollbackFalseCleansUpUnit(t *testing.T) {
 		return fr.Run(ctx, cmd)
 	})
 
-	mBG := []byte("app = \"relrec\"\ndomains = [\"relrec.example.com\"]\n[deploy]\nstrategy = \"blue-green\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	mBG := []byte("app = \"relrec\"\n[deploy]\nstrategy = \"blue-green\"\n[[routes]]\nport = 3000\ndomains = [\"relrec.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mBG, Image: "localhost/sublet-relrec:v1", LocalImage: true}); err != nil {
 		t.Fatalf("initial deploy: %v", err)
 	}
 
 	// Step 2: recreate with auto_rollback=false fails healthcheck -> web unit deleted.
 	healthy = false
-	mRecNoRB := []byte("app = \"relrec\"\ndomains = [\"relrec.example.com\"]\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\ndeploy_timeout = \"20ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	mRecNoRB := []byte("app = \"relrec\"\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\ndeploy_timeout = \"20ms\"\n[[routes]]\nport = 3000\ndomains = [\"relrec.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mRecNoRB, Image: "localhost/sublet-relrec:v2", LocalImage: true}); err == nil {
 		t.Fatal("expected unhealthy recreate deploy to fail")
 	}
 
 	// Step 3: recreate with release hook fails during release_hook -> must clean up newly staged web unit.
 	failRelease = true
-	mRecRel := []byte("app = \"relrec\"\ndomains = [\"relrec.example.com\"]\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\nrelease = \"/app migrate\"\ndeploy_timeout = \"20ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	mRecRel := []byte("app = \"relrec\"\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\nrelease = \"/app migrate\"\ndeploy_timeout = \"20ms\"\n[[routes]]\nport = 3000\ndomains = [\"relrec.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mRecRel, Image: "localhost/sublet-relrec:v3", LocalImage: true}); err == nil {
 		t.Fatal("expected release-hook failure")
 	}
@@ -843,7 +853,7 @@ func TestReleaseHookEntrypointOverrideAndTimeoutCleanup(t *testing.T) {
 		return fr.Run(ctx, cmd)
 	})
 
-	m := []byte("app = \"hookto\"\ndomains = [\"hookto.example.com\"]\n[deploy]\nrelease = \"sleep 999\"\nrelease_entrypoint = \"\"\ndeploy_timeout = \"30ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	m := []byte("app = \"hookto\"\n[deploy]\nrelease = \"sleep 999\"\nrelease_entrypoint = \"\"\ndeploy_timeout = \"30ms\"\n[[routes]]\nport = 3000\ndomains = [\"hookto.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	_, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-hookto:v1", LocalImage: true})
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected deploy.release timeout error, got: %v", err)
@@ -948,11 +958,11 @@ func TestTraefikAPICutoverConfirmationAndFallback(t *testing.T) {
 	var oldSlotStoppedAtPoll atomic.Int32
 
 	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if strings.Contains(req.URL.Path, "/api/http/routers/app-demo@file") {
+		if strings.Contains(req.URL.Path, "/api/http/routers/app-demo_0@file") {
 			n := apiPolls.Add(1)
-			body := `{"service":"app-demo-blue","status":"enabled"}`
+			body := `{"service":"app-demo_0-blue","status":"enabled"}`
 			if n >= 3 {
-				body = `{"service":"app-demo-green","status":"enabled"}`
+				body = `{"service":"app-demo_0-green","status":"enabled"}`
 			}
 			return &http.Response{
 				StatusCode: http.StatusOK,
@@ -975,7 +985,7 @@ func TestTraefikAPICutoverConfirmationAndFallback(t *testing.T) {
 		return fr.Run(ctx, cmd)
 	})
 
-	raw := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	raw := []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "localhost/sublet-demo:v1", LocalImage: true}); err != nil {
 		t.Fatalf("v1 deploy: %v", err)
 	}
@@ -1028,8 +1038,8 @@ allow_apps = ["client", "firstfail"]
 `)
 	eng.EgressConfigPath = egCfg
 
-	// 1. Deploy keycloak with [ingress] internal_egress = true (verifies sublet-internal + per-app tls.options).
-	kcRaw := []byte("app = \"keycloak\"\ndomains = [\"auth.example.com\"]\n[web]\nport = 8080\n[ingress]\ninternal_egress = true\n")
+	// 1. Deploy keycloak with [[routes]] internal_egress = true (verifies sublet-internal + per-app tls.options).
+	kcRaw := []byte("app = \"keycloak\"\n[[routes]]\nport = 8080\ndomains = [\"auth.example.com\"]\ninternal_egress = true\n[web]\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: kcRaw, Image: "localhost/sublet-keycloak:v1", LocalImage: true}); err != nil {
 		t.Fatalf("deploy keycloak: %v", err)
 	}
@@ -1042,7 +1052,7 @@ allow_apps = ["client", "firstfail"]
 	}
 
 	// 2. Deploy client app authorized in egress.toml -> renders sidecar + network + uidmap.json.
-	clRaw := []byte("app = \"client\"\ndomains = [\"client.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[deploy]\ndeploy_timeout = \"50ms\"\n")
+	clRaw := []byte("app = \"client\"\n[[routes]]\nport = 3000\ndomains = [\"client.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[deploy]\ndeploy_timeout = \"50ms\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: clRaw, Image: "localhost/sublet-client:v1", LocalImage: true}); err != nil {
 		t.Fatalf("deploy client v1: %v", err)
 	}
@@ -1101,7 +1111,7 @@ allow_apps = ["client"]
 	}
 
 	// 5. Failed FIRST deploy with egress must NOT leak egress unit or network unit on disk.
-	ffRaw := []byte("app = \"firstfail\"\ndomains = [\"ff.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[deploy]\ndeploy_timeout = \"50ms\"\n")
+	ffRaw := []byte("app = \"firstfail\"\n[[routes]]\nport = 3000\ndomains = [\"ff.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[deploy]\ndeploy_timeout = \"50ms\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: ffRaw, Image: "localhost/sublet-firstfail:v1", LocalImage: true}); err == nil {
 		t.Fatal("expected firstfail deploy to fail healthcheck")
 	}
@@ -1138,7 +1148,7 @@ allow_apps = ["client", "keycloak"]
 	}
 
 	// 7. Recreate with auto_rollback=false (StatusFailed) removes egress unit so it never auto-boots.
-	recManifest := []byte("app = \"client\"\ndomains = [\"client.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\ndeploy_timeout = \"50ms\"\n")
+	recManifest := []byte("app = \"client\"\n[[routes]]\nport = 3000\ndomains = [\"client.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\ndeploy_timeout = \"50ms\"\n")
 	healthy.Store(false)
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: recManifest, Image: "localhost/sublet-client:v4-broken", LocalImage: true}); err == nil {
 		t.Fatal("expected recreate auto_rollback=false deploy to fail")
@@ -1181,7 +1191,7 @@ allow_apps = ["raceapp"]
 	}
 	eng.EgressConfigPath = egCfg
 
-	raw := []byte("app = \"raceapp\"\ndomains = [\"race.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	raw := []byte("app = \"raceapp\"\n[[routes]]\nport = 3000\ndomains = [\"race.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	// Initial deploy writes uidmap.json atomically on allocation.
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "localhost/sublet-raceapp:v0", LocalImage: true}); err != nil {
 		t.Fatalf("initial deploy: %v", err)
@@ -1230,9 +1240,10 @@ func TestRecreateReleaseHookFailureNeverMutatesLiveWebUnit(t *testing.T) {
 	// 1. Deploy single-container v1 on blue (no app_demo_net.network, Network=pasta:--no-map-gw).
 	v1Manifest := []byte(`
 app = "demo"
+[[routes]]
+port = 3000
 domains = ["demo.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 `)
 	if _, err := eng.Deploy(t.Context(), Request{
@@ -1271,12 +1282,13 @@ healthcheck = "/healthz"
 
 	v2Manifest := []byte(`
 app = "demo"
-domains = ["demo.example.com"]
 [deploy]
 strategy = "recreate"
 release = "false"
-[web]
+[[routes]]
 port = 3000
+domains = ["demo.example.com"]
+[web]
 healthcheck = "/healthz"
 [workers.jobs]
 command = "work"
@@ -1325,7 +1337,7 @@ func TestConcurrentRollbackPreventsInversion(t *testing.T) {
 	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
 		return httpResp(http.StatusOK), nil
 	})
-	rawManifest := []byte("app = \"rb\"\ndomains = [\"rb.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	rawManifest := []byte("app = \"rb\"\n[[routes]]\nport = 3000\ndomains = [\"rb.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: rawManifest, Image: "localhost/sublet-rb:v1", LocalImage: true}); err != nil {
 		t.Fatalf("deploy v1: %v", err)
 	}
@@ -1386,7 +1398,7 @@ func TestReconcilePrestartAbsentAppSerializedWithDeploy(t *testing.T) {
 	eng, unitDir, traefikDir := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
 		return httpResp(http.StatusOK), nil
 	})
-	rawManifest := []byte("app = \"raceapp\"\ndomains = [\"race.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	rawManifest := []byte("app = \"raceapp\"\n[[routes]]\nport = 3000\ndomains = [\"race.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 
 	var (
 		wg        sync.WaitGroup
@@ -1431,7 +1443,7 @@ func TestUnsortedDomainsAndSupersededDeployOnDomainsChanged(t *testing.T) {
 	}
 
 	// Unsorted domains in TOML: both initial deploy and unchanged redeploy must invoke OnDomainsChanged.
-	unsorted := []byte("app = \"domord\"\ndomains = [\"z.example.com\", \"a.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	unsorted := []byte("app = \"domord\"\n[[routes]]\nport = 3000\ndomains = [\"z.example.com\", \"a.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: unsorted, Image: "localhost/sublet-domord:v1", LocalImage: true}); err != nil {
 		t.Fatalf("deploy v1: %v", err)
 	}
@@ -1447,7 +1459,7 @@ func TestUnsortedDomainsAndSupersededDeployOnDomainsChanged(t *testing.T) {
 
 	// Superseded deploy: simulate Deploy A having committed d1, then Deploy B superseding with d2,
 	// before Deploy A's SyncAppDomains runs. Deploy A must see changed=false and authDomains=[d2] != [d1].
-	mD2 := []byte("app = \"domord\"\ndomains = [\"d2.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	mD2 := []byte("app = \"domord\"\n[[routes]]\nport = 3000\ndomains = [\"d2.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	staleClaim, err := eng.Store.ClaimDomains("domord", []string{"stale.example.com"})
 	if err != nil {
 		t.Fatalf("ClaimDomains(stale): %v", err)
@@ -1469,7 +1481,7 @@ func TestConcurrentRollbackAndDeploySameDomainsFenced(t *testing.T) {
 	eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
 		return httpResp(http.StatusOK), nil
 	})
-	rawManifest := []byte("app = \"rbdep\"\ndomains = [\"rbdep.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	rawManifest := []byte("app = \"rbdep\"\n[[routes]]\nport = 3000\ndomains = [\"rbdep.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: rawManifest, Image: "localhost/sublet-rbdep:v1", LocalImage: true}); err != nil {
 		t.Fatalf("deploy v1: %v", err)
 	}
@@ -1546,12 +1558,13 @@ func TestRecreateDrainFailureRestoresPriorWebAndRouteOrMarksFailed(t *testing.T)
 
 	mV1 := []byte(`
 app = "recdrain"
-domains = ["old.example.com"]
 [deploy]
 strategy = "recreate"
 deploy_timeout = "50ms"
-[web]
+[[routes]]
 port = 8080
+domains = ["old.example.com"]
+[web]
 healthcheck = "/health"
 [workers.bg]
 command = ["/app/worker"]
@@ -1584,12 +1597,13 @@ command = ["/app/tick"]
 
 	mV2 := []byte(`
 app = "recdrain"
-domains = ["new.example.com"]
 [deploy]
 strategy = "recreate"
 deploy_timeout = "50ms"
-[web]
+[[routes]]
 port = 8080
+domains = ["new.example.com"]
+[web]
 healthcheck = "/health"
 [workers.bg]
 command = ["/app/worker"]
@@ -1635,13 +1649,14 @@ command = ["/app/tick"]
 	}
 	mV2NoRollback := []byte(`
 app = "recdrain"
-domains = ["new.example.com"]
 [deploy]
 strategy = "recreate"
 auto_rollback = false
 deploy_timeout = "50ms"
-[web]
+[[routes]]
 port = 8080
+domains = ["new.example.com"]
+[web]
 healthcheck = "/health"
 [workers.bg]
 command = ["/app/worker"]
@@ -1686,12 +1701,13 @@ func TestRecreateAutoRollbackRestoresRouteOnCancelAndPriorHealthFailure(t *testi
 
 	mV1 := []byte(`
 app = "reccancel"
-domains = ["old.example.com"]
 [deploy]
 strategy = "recreate"
 deploy_timeout = "40ms"
-[web]
+[[routes]]
 port = 8080
+domains = ["old.example.com"]
+[web]
 healthcheck = "/health"
 `)
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mV1, Image: "localhost/sublet-reccancel:v1", LocalImage: true}); err != nil {
@@ -1707,12 +1723,13 @@ healthcheck = "/health"
 
 	mV2 := []byte(`
 app = "reccancel"
-domains = ["new.example.com"]
 [deploy]
 strategy = "recreate"
 deploy_timeout = "40ms"
-[web]
+[[routes]]
 port = 8080
+domains = ["new.example.com"]
+[web]
 healthcheck = "/health"
 `)
 	_, err := eng.Deploy(deployCtx, Request{ManifestRaw: mV2, Image: "localhost/sublet-reccancel:v2", LocalImage: true})
@@ -1746,11 +1763,12 @@ func TestBlueGreenCanceledHealthcheckStopsCandidateUnderWithoutCancel(t *testing
 
 	m := []byte(`
 app = "bgcancel"
-domains = ["bg.example.com"]
 [deploy]
 deploy_timeout = "100ms"
-[web]
+[[routes]]
 port = 8080
+domains = ["bg.example.com"]
+[web]
 healthcheck = "/health"
 `)
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-bgcancel:v1", LocalImage: true}); err != nil {
@@ -1786,10 +1804,9 @@ healthcheck = "/health"
 
 func TestTraefikRouterConfirmationExplicitCases(t *testing.T) {
 	cfg := traefik.RouteConfig{
-		App:          "demo",
-		Slot:         state.SlotBlue,
-		Domains:      []string{"demo.example.com"},
-		UpstreamPort: 18002,
+		App:    "demo",
+		Slot:   state.SlotBlue,
+		Routes: []traefik.Route{{Domains: []string{"demo.example.com"}, UpstreamPort: 18002}},
 	}
 
 	t.Run("401_403_500_fail_closed", func(t *testing.T) {
@@ -1843,7 +1860,7 @@ func TestTraefikRouterConfirmationExplicitCases(t *testing.T) {
 				}
 				return &http.Response{
 					StatusCode: http.StatusOK,
-					Body:       io.NopCloser(strings.NewReader(`{"service":"app-demo-blue","rule":"Host(` + "`demo.example.com`" + `)","status":"enabled"}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"service":"app-demo_0-blue","rule":"Host(` + "`demo.example.com`" + `)","status":"enabled"}`)),
 					Header:     make(http.Header),
 				}, nil
 			})},
@@ -1899,10 +1916,10 @@ func TestTraefikCutoverKeepsOldSlotOnRedirectOrBodyTimeout(t *testing.T) {
 				}
 				// Following the redirect or retrying the timed-out read would wrongly authorize drain.
 				resp := httpResp(http.StatusOK)
-				resp.Body = io.NopCloser(strings.NewReader("{\"status\":\"enabled\",\"service\":\"app-demo-green\",\"rule\":\"Host(`demo.example.com`)\"}"))
+				resp.Body = io.NopCloser(strings.NewReader("{\"status\":\"enabled\",\"service\":\"app-demo_0-green\",\"rule\":\"Host(`demo.example.com`)\"}"))
 				return resp, nil
 			})
-			req := Request{ManifestRaw: []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n"), Image: "localhost/sublet-demo:v1", LocalImage: true}
+			req := Request{ManifestRaw: []byte("app = \"demo\"\n[[routes]]\nport = 8080\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/health\"\n"), Image: "localhost/sublet-demo:v1", LocalImage: true}
 			prev, err := eng.Deploy(t.Context(), req)
 			if err != nil {
 				t.Fatal(err)
@@ -1924,7 +1941,7 @@ func TestTraefikCutoverKeepsOldSlotOnRedirectOrBodyTimeout(t *testing.T) {
 			if st := fr.UnitState(quadlet.WebServiceName("demo", prev.ActiveSlot)); st.Active != "active" {
 				t.Fatalf("previous slot drained: %+v", st)
 			}
-			if route, err := eng.Traefik.ReadRaw("demo"); err != nil || !strings.Contains(string(route), "app-demo-blue") {
+			if route, err := eng.Traefik.ReadRaw("demo"); err != nil || !strings.Contains(string(route), "app-demo_0-blue") {
 				t.Fatalf("previous route not restored: %s err=%v", route, err)
 			}
 		})
@@ -2011,9 +2028,9 @@ func TestDeployStartAndReconcileHealthcheckRedirectPolicy(t *testing.T) {
 			strictLine = "healthcheck_allow_redirect = false\n"
 		}
 		return []byte("app = \"" + app + "\"\n" +
-			"domains = [\"" + app + ".example.com\"]\n" +
+			"[[routes]]\nport = 3000\ndomains = [\"" + app + ".example.com\"]\n" +
 			"[deploy]\nstrategy = \"" + strategy + "\"\ndeploy_timeout = \"150ms\"\n" +
-			"[web]\nport = 3000\n" + strictLine)
+			"[web]\n" + strictLine)
 	}
 
 	// 1. Blue-green & recreate Deploy: 302 succeeds by default, fails with Location hint when strict.
@@ -2116,9 +2133,10 @@ func TestRollbackSecretWarnings(t *testing.T) {
 	})
 	manifestRaw := []byte(`
 app = "rbwarn"
+[[routes]]
+port = 3000
 domains = ["rbwarn.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 `)
 
@@ -2201,12 +2219,13 @@ func TestReleaseHookBlueGreenVolumeWarningAndVolumeOverride(t *testing.T) {
 	res, err := eng.Deploy(t.Context(), Request{
 		ManifestRaw: []byte(`
 app = "bgrel"
-domains = ["bgrel.example.com"]
 [deploy]
 strategy = "blue-green"
 release = "migrate"
-[web]
+[[routes]]
 port = 3000
+domains = ["bgrel.example.com"]
+[web]
 healthcheck = "/healthz"
 volumes = ["data:/data"]
 `),
@@ -2234,13 +2253,14 @@ volumes = ["data:/data"]
 	resNoVol, err := eng.Deploy(t.Context(), Request{
 		ManifestRaw: []byte(`
 app = "bgrel"
-domains = ["bgrel.example.com"]
 [deploy]
 strategy = "blue-green"
 release = "migrate"
 release_volumes = []
-[web]
+[[routes]]
 port = 3000
+domains = ["bgrel.example.com"]
+[web]
 healthcheck = "/healthz"
 volumes = ["data:/data"]
 `),
@@ -2262,13 +2282,14 @@ volumes = ["data:/data"]
 	resOverride, err := eng.Deploy(t.Context(), Request{
 		ManifestRaw: []byte(`
 app = "bgrel"
-domains = ["bgrel.example.com"]
 [deploy]
 strategy = "blue-green"
 release = "migrate"
 release_volumes = ["mig:/mig"]
-[web]
+[[routes]]
 port = 3000
+domains = ["bgrel.example.com"]
+[web]
 healthcheck = "/healthz"
 volumes = ["data:/data"]
 `),
@@ -2295,9 +2316,10 @@ func TestDeployFailsOnMissingAddonSecretEnvBeforeWritingUnits(t *testing.T) {
 	eng, _, _ := newTestEngine(t, fr, rt)
 	raw := []byte(`
 app = "addonsec"
+[[routes]]
+port = 8080
 domains = ["addonsec.example.com"]
 [web]
-port = 8080
 [addons.db]
 image = "docker.io/library/postgres:16-alpine"
 secret_env = { POSTGRES_PASSWORD = "DB_PASSWORD" }
@@ -2334,11 +2356,12 @@ func TestDeployFilesRollbackPreflightEgressAndGC(t *testing.T) {
 
 	rawManifest := []byte(`
 app = "cfgapp"
-domains = ["cfgapp.example.com"]
 [deploy]
 strategy = "recreate"
-[web]
+[[routes]]
 port = 8080
+domains = ["cfgapp.example.com"]
+[web]
 files = ["./Caddyfile:/etc/caddy/Caddyfile"]
 [addons.pgb]
 image = "docker.io/edoburu/pgbouncer:latest"
@@ -2452,4 +2475,175 @@ files = ["pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini"]
 	if slices.ContainsFunc(cmdsAfterFail, func(s string) bool { return strings.Contains(s, " stop ") }) {
 		t.Fatalf("rollback preflight stopped live units despite missing config file: cmds=%v", cmdsAfterFail)
 	}
+}
+
+func TestMultiPortDeployCutoverMaintenancePruneAndRollback(t *testing.T) {
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	var healthPorts []string
+	var mu sync.Mutex
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		mu.Lock()
+		healthPorts = append(healthPorts, req.URL.Host+req.URL.Path)
+		mu.Unlock()
+		return httpResp(http.StatusOK), nil
+	})
+	eng, unitDir, traefikDir := newTestEngine(t, fr, rt)
+
+	// v1: two public routes (8080, 9001 with max_body_size + internal_egress) plus separate healthcheck_port 9000.
+	manifestV1 := []byte(`
+app = "multi"
+
+[[routes]]
+port = 8080
+domains = ["app.example.com"]
+
+[[routes]]
+port = 9001
+domains = ["admin.example.com"]
+max_body_size = "10mb"
+internal_egress = true
+
+[web]
+healthcheck = "/healthz"
+healthcheck_port = 9000
+
+[telemetry]
+metrics_path = "/metrics"
+metrics_port = 9000
+`)
+	res1, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestV1,
+		Image:       "localhost/sublet-multi:v1",
+		LocalImage:  true,
+	})
+	if err != nil {
+		t.Fatalf("v1 deploy: %v", err)
+	}
+	if res1.ActiveSlot != state.SlotBlue || len(res1.ActivePorts) != 3 {
+		t.Fatalf("v1 res = %+v, want blue with 3 container ports (8080, 9000, 9001)", res1)
+	}
+	for _, cp := range []int{8080, 9000, 9001} {
+		if res1.ActivePorts[cp] == 0 {
+			t.Fatalf("v1 missing active host port for container port %d: %+v", cp, res1.ActivePorts)
+		}
+	}
+
+	// Verify healthcheck probed the 9000 host port, not 8080.
+	wantHealth := fmt.Sprintf("127.0.0.1:%d/healthz", res1.ActivePorts[9000])
+	mu.Lock()
+	gotHealth := slices.Clone(healthPorts)
+	mu.Unlock()
+	if !slices.Contains(gotHealth, wantHealth) {
+		t.Fatalf("expected healthcheck on %q, got %v", wantHealth, gotHealth)
+	}
+
+	// Verify Quadlet publishes all 3 ports and does NOT auto-inject PORT= for multi-port apps.
+	unitRaw, err := os.ReadFile(filepath.Join(unitDir, quadlet.WebUnitFile("multi", state.SlotBlue)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cp := range []int{8080, 9000, 9001} {
+		wantPub := fmt.Sprintf("PublishPort=127.0.0.1:%d:%d", res1.ActivePorts[cp], cp)
+		if !strings.Contains(string(unitRaw), wantPub) {
+			t.Fatalf("unit missing %q:\n%s", wantPub, unitRaw)
+		}
+	}
+	if strings.Contains(string(unitRaw), "Environment=PORT=") {
+		t.Fatalf("multi-port app must not auto-inject PORT=:\n%s", unitRaw)
+	}
+
+	// Verify Traefik renders both indexed routers with per-route middleware and internal_egress.
+	routeRaw, err := os.ReadFile(filepath.Join(traefikDir, "multi.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"app-multi_0:", "app-multi_1:", "app-multi_0-blue", "app-multi_1-blue", "app-multi_1-body", "- sublet-internal", "options: app-multi"} {
+		if !strings.Contains(string(routeRaw), want) {
+			t.Fatalf("traefik route missing %q:\n%s", want, routeRaw)
+		}
+	}
+
+	// SetMaintenance(true) -> both routers switch to -maint; SetMaintenance(false) -> back to -blue.
+	if err := eng.SetMaintenance(t.Context(), "multi", true); err != nil {
+		t.Fatalf("SetMaintenance(true): %v", err)
+	}
+	maintRaw, err := os.ReadFile(filepath.Join(traefikDir, "multi.yml"))
+	if err != nil || !strings.Contains(string(maintRaw), "app-multi_0-maint") || !strings.Contains(string(maintRaw), "app-multi_1-maint") {
+		t.Fatalf("expected both routers in maintenance, err=%v:\n%s", err, maintRaw)
+	}
+	if err := eng.SetMaintenance(t.Context(), "multi", false); err != nil {
+		t.Fatalf("SetMaintenance(false): %v", err)
+	}
+
+	// Stop + Start preserves all 3 ports and re-publishes both routes.
+	if err := eng.Stop(t.Context(), "multi"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := eng.Start(t.Context(), "multi"); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// v2: remove route on 9001 -> blue/green cutover to green prunes 9001 from Meta.Ports after old slot stops.
+	manifestV2 := []byte(`
+app = "multi"
+
+[[routes]]
+port = 8080
+domains = ["app.example.com"]
+
+[web]
+healthcheck = "/healthz"
+healthcheck_port = 9000
+`)
+	res2, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: manifestV2,
+		Image:       "localhost/sublet-multi:v2",
+		LocalImage:  true,
+	})
+	if err != nil {
+		t.Fatalf("v2 deploy: %v", err)
+	}
+	if res2.ActiveSlot != state.SlotGreen || len(res2.ActivePorts) != 2 {
+		t.Fatalf("v2 res = %+v, want green with 2 ports (8080, 9000)", res2)
+	}
+	metaV2, err := eng.Store.LoadMeta("multi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, stillHas9001 := metaV2.Ports["9001"]; stillHas9001 {
+		t.Fatalf("expected port 9001 pruned from meta.Ports after old slot stopped, got %+v", metaV2.Ports)
+	}
+	if len(metaV2.Ports) != 2 {
+		t.Fatalf("expected 2 port pairs in meta.Ports after pruning, got %+v", metaV2.Ports)
+	}
+
+	// Rollback to v1 re-allocates port 9001 cleanly and restores both Traefik routers.
+	rbRes, err := eng.Rollback(t.Context(), "multi", res1.ReleaseID, RollbackOptions{})
+	if err != nil {
+		t.Fatalf("rollback to v1: %v", err)
+	}
+	if rbRes.ActiveSlot != state.SlotBlue || len(rbRes.ActivePorts) != 3 || rbRes.ActivePorts[9001] == 0 {
+		t.Fatalf("rollback res = %+v, want blue with re-allocated 9001", rbRes)
+	}
+	routeAfterRB, err := os.ReadFile(filepath.Join(traefikDir, "multi.yml"))
+	if err != nil || !strings.Contains(string(routeAfterRB), "app-multi_1-blue") {
+		t.Fatalf("expected second router restored on rollback, err=%v:\n%s", err, routeAfterRB)
+	}
+}
+
+func firstActivePort(ports map[int]int) int {
+	for _, cp := range slices.Sorted(maps.Keys(ports)) {
+		return ports[cp]
+	}
+	return 0
+}
+
+func firstPortPair(meta *state.Meta) state.PortPair {
+	if meta == nil {
+		return state.PortPair{}
+	}
+	for _, k := range slices.Sorted(maps.Keys(meta.Ports)) {
+		return meta.Ports[k]
+	}
+	return state.PortPair{}
 }

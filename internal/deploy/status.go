@@ -43,7 +43,7 @@ type AppStatus struct {
 	LiveWebDrifted        bool                   `json:"-"`
 	Drifted               bool                   `json:"drifted"`
 	ActiveSlot            state.Slot             `json:"active_slot"`
-	ActivePort            int                    `json:"active_port"`
+	ActivePorts           map[int]int            `json:"active_ports,omitempty"`
 	ActiveImage           string                 `json:"active_image,omitempty"`
 	ActiveReleaseID       string                 `json:"active_release_id,omitempty"`
 	Maintenance           bool                   `json:"maintenance"`
@@ -136,7 +136,7 @@ func (e *Engine) buildAppStatus(a *state.Meta, live map[string]LiveStatus, egCfg
 		LiveWebDrifted:  ls.WebDrifted,
 		Drifted:         ls.Drifted,
 		ActiveSlot:      a.ActiveSlot,
-		ActivePort:      a.ActivePort(),
+		ActivePorts:     a.ActivePorts(),
 		ActiveImage:     a.ActiveImage,
 		ActiveReleaseID: a.ActiveReleaseID,
 		Maintenance:     a.Maintenance,

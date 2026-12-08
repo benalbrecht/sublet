@@ -8,6 +8,7 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,8 +46,8 @@ func (e *PostCommitWarningError) Error() string {
 		return fmt.Sprintf("%s committed state, but post-commit %s failed: %v", e.Op, stage, e.Err)
 	}
 	if e.Result != nil && e.Result.App != "" {
-		return fmt.Sprintf("deploy committed live traffic for %s (slot=%s port=%d), but post-commit %s failed: %v",
-			e.Result.App, e.Result.ActiveSlot, e.Result.ActivePort, stage, e.Err)
+		return fmt.Sprintf("deploy committed live traffic for %s (slot=%s ports=%s), but post-commit %s failed: %v",
+			e.Result.App, e.Result.ActiveSlot, FormatPortMap(e.Result.ActivePorts), stage, e.Err)
 	}
 	return fmt.Sprintf("deploy committed live traffic, but post-commit %s failed: %v", stage, e.Err)
 }
@@ -67,25 +68,51 @@ func committedMetaWarning(op, app string, meta *state.Meta, err error) *PostComm
 		Result: &Result{
 			App:                     app,
 			ActiveSlot:              meta.ActiveSlot,
-			ActivePort:              meta.ActivePort(),
+			ActivePorts:             meta.ActivePorts(),
 			MetaDurabilityUncertain: true,
 		},
 		Err: fmt.Errorf("commit meta.toml durability uncertain: %w", err),
 	}
 }
 
-func slotPort(meta *state.Meta, slot state.Slot) int {
-	if slot == state.SlotGreen {
-		return meta.PortB
+// FormatPortMap renders containerPort -> hostPort mappings deterministically (e.g. "9000->18002, 9001->18004").
+func FormatPortMap(ports map[int]int) string {
+	if len(ports) == 0 {
+		return "-"
 	}
-	return meta.PortA
+	parts := make([]string, 0, len(ports))
+	for _, cp := range slices.Sorted(maps.Keys(ports)) {
+		parts = append(parts, fmt.Sprintf("%d->%d", cp, ports[cp]))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func hostPortsForSlot(m *manifest.Manifest, meta *state.Meta, slot state.Slot) (map[int]int, error) {
+	want := m.ContainerPorts()
+	if len(want) == 0 {
+		return nil, fmt.Errorf("app %q manifest has no container ports", m.App)
+	}
+	out := make(map[int]int, len(want))
+	for _, cp := range want {
+		hp, ok := meta.PortFor(slot, cp)
+		if !ok {
+			return nil, fmt.Errorf("app %q missing allocated loopback port pair for container port %d", m.App, cp)
+		}
+		out[cp] = hp
+	}
+	return out, nil
 }
 
 // waitWebReady polls the web container's configured healthcheck endpoint for slot.
 func (e *Engine) waitWebReady(ctx context.Context, sd backend.SystemdTarget, m *manifest.Manifest, meta *state.Meta, slot state.Slot, oomBaseline uint64) (int, error) {
+	hcPort := m.EffectiveHealthcheckPort()
+	hostPort, ok := meta.PortFor(slot, hcPort)
+	if !ok {
+		return 0, fmt.Errorf("app %q missing allocated loopback port for healthcheck port %d", m.App, hcPort)
+	}
 	return e.waitCandidateReady(ctx, sd, candidateReadySpec{
 		targetSvc:     quadlet.WebServiceName(m.App, slot),
-		port:          slotPort(meta, slot),
+		port:          hostPort,
 		healthPath:    m.Web.Healthcheck,
 		allowRedirect: m.Web.HealthcheckAllowsRedirect(),
 		timeout:       m.DeployTimeoutDuration(),
@@ -96,24 +123,34 @@ func (e *Engine) waitWebReady(ctx context.Context, sd backend.SystemdTarget, m *
 // desiredRoute constructs the canonical Traefik RouteConfig for an app slot.
 // Shared across Deploy, Start, Reconcile, and SetMaintenance.
 func desiredRoute(m *manifest.Manifest, meta *state.Meta, slot state.Slot, maintenance bool) (traefik.RouteConfig, error) {
-	var maxBody int64
-	if m.Ingress.MaxBodySize != "" {
-		var err error
-		maxBody, err = manifest.ParseByteSize(m.Ingress.MaxBodySize)
-		if err != nil {
-			return traefik.RouteConfig{}, err
+	routes := make([]traefik.Route, len(m.Routes))
+	for i, r := range m.Routes {
+		hostPort, ok := meta.PortFor(slot, r.Port)
+		if !ok {
+			return traefik.RouteConfig{}, fmt.Errorf("app %q missing allocated loopback port pair for route %d container port %d", m.App, i, r.Port)
+		}
+		var maxBody int64
+		if r.MaxBodySize != "" {
+			var err error
+			maxBody, err = manifest.ParseByteSize(r.MaxBodySize)
+			if err != nil {
+				return traefik.RouteConfig{}, err
+			}
+		}
+		routes[i] = traefik.Route{
+			Domains:      r.Domains,
+			UpstreamPort: hostPort,
+			EntryPoints:  traefik.EntryPointsForIngress(r.InternalEgress),
+			MaxBodyBytes: maxBody,
 		}
 	}
 	return traefik.RouteConfig{
-		App:          m.App,
-		Slot:         slot,
-		Domains:      m.Domains,
-		UpstreamPort: slotPort(meta, slot),
-		EntryPoints:  traefik.EntryPointsForIngress(m.Ingress.InternalEgress),
-		Retry:        m.EffectiveStrategy() == manifest.StrategyRecreate,
-		MaxBodyBytes: maxBody,
-		Maintenance:  maintenance,
-		TLS:          true,
+		App:         m.App,
+		Slot:        slot,
+		Routes:      routes,
+		Retry:       m.EffectiveStrategy() == manifest.StrategyRecreate,
+		Maintenance: maintenance,
+		TLS:         true,
 	}, nil
 }
 
@@ -137,7 +174,11 @@ func renderMetaForRelease(meta *state.Meta, snap *state.ReleaseSnapshot) *state.
 	return renderMeta
 }
 
-func (e *Engine) buildRenderOptions(in renderOptionsInput) quadlet.RenderOptions {
+func (e *Engine) buildRenderOptions(in renderOptionsInput) (quadlet.RenderOptions, error) {
+	hostPorts, err := hostPortsForSlot(in.Manifest, in.Meta, in.Slot)
+	if err != nil {
+		return quadlet.RenderOptions{}, err
+	}
 	app := in.Manifest.App
 	return quadlet.RenderOptions{
 		Manifest:        in.Manifest,
@@ -146,7 +187,7 @@ func (e *Engine) buildRenderOptions(in renderOptionsInput) quadlet.RenderOptions
 		Image:           in.Image,
 		LocalImage:      in.LocalImage,
 		Slot:            in.Slot,
-		HostPort:        slotPort(in.Meta, in.Slot),
+		HostPorts:       hostPorts,
 		VolumeDir:       filepath.Join(e.Store.BaseDir(), "apps", app, "volumes"),
 		ConfigDir:       filepath.Join(e.Store.BaseDir(), "apps", app, "configs"),
 		DeployedFiles:   in.DeployedFiles,
@@ -156,7 +197,25 @@ func (e *Engine) buildRenderOptions(in renderOptionsInput) quadlet.RenderOptions
 		EgressRootfsDir: e.EgressRootfsDir,
 		EgressSubletBin: e.EgressSubletBin,
 		O11ySocketDir:   e.O11ySocketDir,
+	}, nil
+}
+
+func pruneRemovedMetaPorts(meta *state.Meta, keepPorts []int) bool {
+	if meta == nil || len(meta.Ports) == 0 {
+		return false
 	}
+	keep := make(map[string]struct{}, len(keepPorts))
+	for _, p := range keepPorts {
+		keep[strconv.Itoa(p)] = struct{}{}
+	}
+	changed := false
+	for k := range meta.Ports {
+		if _, ok := keep[k]; !ok {
+			delete(meta.Ports, k)
+			changed = true
+		}
+	}
+	return changed
 }
 
 // ensureAppNetwork repairs Podman Quadlet `RemainAfterExit=yes` drift where

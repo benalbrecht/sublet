@@ -138,9 +138,10 @@ allow_apps = ["demo"]
 
 	manifestRaw := []byte(`
 app = "demo"
+[[routes]]
+port = 3000
 domains = ["demo.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 `)
 	if _, err := eng.Deploy(t.Context(), Request{
@@ -258,7 +259,7 @@ allow_apps = ["demo"]
 `
 	writeEgressFixture(t, cfgPath, sockDir, egV1, true)
 	if _, err := eng.Deploy(t.Context(), Request{
-		ManifestRaw: []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n"),
+		ManifestRaw: []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n"),
 		Image:       "localhost/sublet-demo:v1",
 		LocalImage:  true,
 	}); err != nil {
@@ -321,7 +322,7 @@ port       = 5432
 allow_apps = ["demo"]
 `, true)
 	if _, err := eng.Deploy(t.Context(), Request{
-		ManifestRaw: []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n"),
+		ManifestRaw: []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n"),
 		Image:       "localhost/sublet-demo:v1",
 		LocalImage:  true,
 	}); err != nil {
@@ -415,11 +416,12 @@ func TestRedeployActiveReleaseHooksAndEgressTopology(t *testing.T) {
 
 	manifestRaw := []byte(`
 app = "demo"
-domains = ["demo.example.com"]
 [deploy]
 release = "migrate"
-[web]
+[[routes]]
 port = 3000
+domains = ["demo.example.com"]
+[web]
 healthcheck = "/healthz"
 `)
 	if _, err := eng.Deploy(t.Context(), Request{
@@ -509,7 +511,7 @@ func TestRedeployAndRollbackRejectUndeployedAndPurging(t *testing.T) {
 		t.Fatalf("Rollback(missing) = (%+v, %v), want non-nil MetaEffectNotAttempted + err", res, err)
 	}
 
-	manifestRaw := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	manifestRaw := []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	res1, err := eng.Deploy(t.Context(), Request{
 		ManifestRaw: manifestRaw,
 		Image:       "localhost/sublet-demo:v1",
@@ -621,7 +623,7 @@ allow_apps = ["demo"]
 `
 	writeEgressFixture(t, cfgPath, sockDir, egV1, true)
 	if _, err := eng.Deploy(t.Context(), Request{
-		ManifestRaw: []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n"),
+		ManifestRaw: []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n"),
 		Image:       "localhost/sublet-demo:v1",
 		LocalImage:  true,
 	}); err != nil {

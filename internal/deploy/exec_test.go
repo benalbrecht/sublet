@@ -28,11 +28,12 @@ func TestExecAndRunCommands(t *testing.T) {
 
 	raw := []byte(`
 app = "opsapp"
-domains = ["opsapp.example.com"]
 [env]
 NODE_ENV = "production"
-[web]
+[[routes]]
 port = 3000
+domains = ["opsapp.example.com"]
+[web]
 volumes = ["uploads:/app/uploads"]
 [workers.bg]
 command = "npm run worker"
@@ -140,9 +141,10 @@ func TestRunCommandServiceSelectorAndPrecedence(t *testing.T) {
 
 	rawManifest := []byte(`
 app = "runsvc"
+[[routes]]
+port = 8080
 domains = ["runsvc.example.com"]
 [web]
-port = 8080
 volumes = ["webvol:/web"]
 files = ["web.conf:/etc/web.conf"]
 [workers.queue]

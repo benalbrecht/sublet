@@ -27,7 +27,7 @@ func TestRemoteDeployAndBadServerJSON(t *testing.T) {
 
 	manifestDir := t.TempDir()
 	manifestFile := filepath.Join(manifestDir, "sublet.toml")
-	if err := os.WriteFile(manifestFile, []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 8080\n"), 0o644); err != nil {
+	if err := os.WriteFile(manifestFile, []byte("app = \"web\"\n[[routes]]\nport = 8080\ndomains = [\"web.example.com\"]\n[web]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -38,10 +38,10 @@ func TestRemoteDeployAndBadServerJSON(t *testing.T) {
 		}
 		if slices.Contains(remoteArgs, "_server") && slices.Contains(remoteArgs, "deploy") {
 			b, _ := json.Marshal(deploy.Result{
-				App:        "web",
-				ActiveSlot: state.SlotBlue,
-				ActivePort: 10000,
-				Strategy:   "blue-green",
+				App:         "web",
+				ActiveSlot:  state.SlotBlue,
+				ActivePorts: map[int]int{8080: 18002},
+				Strategy:    "blue-green",
 			})
 			return backend.Result{Stdout: string(b) + "\n"}, nil
 		}
@@ -80,7 +80,7 @@ func TestRemoteDeployAutoTagUniquePerBuildAndPreservesGitSHA(t *testing.T) {
 
 	manifestDir := t.TempDir()
 	manifestFile := filepath.Join(manifestDir, "sublet.toml")
-	if err := os.WriteFile(manifestFile, []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 8080\n"), 0o644); err != nil {
+	if err := os.WriteFile(manifestFile, []byte("app = \"web\"\n[[routes]]\nport = 8080\ndomains = [\"web.example.com\"]\n[web]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -101,7 +101,7 @@ func TestRemoteDeployAutoTagUniquePerBuildAndPreservesGitSHA(t *testing.T) {
 			if idx := slices.Index(remoteArgs, "--git-sha"); idx >= 0 && idx+1 < len(remoteArgs) {
 				serverGitSHAs = append(serverGitSHAs, remoteArgs[idx+1])
 			}
-			b, _ := json.Marshal(deploy.Result{App: "web", ActiveSlot: state.SlotBlue, ActivePort: 18002, Strategy: "blue-green"})
+			b, _ := json.Marshal(deploy.Result{App: "web", ActiveSlot: state.SlotBlue, ActivePorts: map[int]int{8080: 18002}, Strategy: "blue-green"})
 			return backend.Result{Stdout: string(b) + "\n"}, nil
 		}
 		return backend.Result{}, nil
@@ -144,7 +144,7 @@ func TestServerDeployRejectsRetainedTagOverwriteWithoutForce(t *testing.T) {
 		return backend.Result{}, false, nil
 	}
 
-	manifestBody := "app = \"tagapp\"\ndomains = [\"tagapp.example.com\"]\n[web]\nport = 8080\n"
+	manifestBody := "app = \"tagapp\"\n[[routes]]\nport = 8080\ndomains = [\"tagapp.example.com\"]\n[web]\n"
 	c.stdin = strings.NewReader(manifestBody)
 	if err := c.run(ctx, []string{"_server", "deploy", "--stage-root", stageRoot, "--app", "tagapp", "--image", "localhost/sublet-tagapp:v1", "--stage", stage1, "--local"}); err != nil {
 		t.Fatalf("initial staged deploy failed: %v", err)
@@ -170,7 +170,7 @@ func TestDeployAppArgValidationAndMismatchRejection(t *testing.T) {
 
 	manifestDir := t.TempDir()
 	manifestFile := filepath.Join(manifestDir, "sublet.toml")
-	if err := os.WriteFile(manifestFile, []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n[build]\nimage = \"ghcr.io/org/demo:v1\"\n"), 0o644); err != nil {
+	if err := os.WriteFile(manifestFile, []byte("app = \"demo\"\n[[routes]]\nport = 8080\ndomains = [\"demo.example.com\"]\n[web]\n[build]\nimage = \"ghcr.io/org/demo:v1\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -200,11 +200,11 @@ func TestDeployAppArgValidationAndMismatchRejection(t *testing.T) {
 	}
 
 	// _server deploy rejects missing --app and mismatched --app.
-	c.stdin = strings.NewReader("app = \"srvapp\"\ndomains = [\"srv.example.com\"]\n[web]\nport = 8080\n")
+	c.stdin = strings.NewReader("app = \"srvapp\"\n[[routes]]\nport = 8080\ndomains = [\"srv.example.com\"]\n[web]\n")
 	if err := c.run(ctx, []string{"_server", "deploy", "--image", "ghcr.io/org/srv:v1"}); err == nil || !strings.Contains(err.Error(), "_server deploy requires valid --app") {
 		t.Fatalf("expected _server deploy missing --app error, got %v", err)
 	}
-	c.stdin = strings.NewReader("app = \"srvapp\"\ndomains = [\"srv.example.com\"]\n[web]\nport = 8080\n")
+	c.stdin = strings.NewReader("app = \"srvapp\"\n[[routes]]\nport = 8080\ndomains = [\"srv.example.com\"]\n[web]\n")
 	if err := c.run(ctx, []string{"_server", "deploy", "--app", "wrong", "--image", "ghcr.io/org/srv:v1"}); err == nil || !strings.Contains(err.Error(), `manifest app "srvapp" does not match --app "wrong"`) {
 		t.Fatalf("expected _server deploy mismatch error, got %v", err)
 	}
@@ -218,11 +218,12 @@ func TestPostCommitWarningAcrossLocalRemoteAndRollback(t *testing.T) {
 	manifestFile := filepath.Join(manifestDir, "sublet.toml")
 	manifestContent := `
 app = "warnapp"
-domains = ["warn.example.com"]
 [deploy]
 release = "migrate"
-[web]
+[[routes]]
 port = 8080
+domains = ["warn.example.com"]
+[web]
 [build]
 image = "ghcr.io/org/warn:v1"
 `
@@ -308,7 +309,7 @@ image = "ghcr.io/org/warn:v1"
 			b, _ := json.Marshal(deploy.Result{
 				App:          "warnapp",
 				ActiveSlot:   "green",
-				ActivePort:   18003,
+				ActivePorts:  map[int]int{8080: 18003},
 				Strategy:     "blue-green",
 				Warning:      "drain failed",
 				WarningStage: "drain",
@@ -322,7 +323,7 @@ image = "ghcr.io/org/warn:v1"
 	if _, ok := errors.AsType[*deploy.PostCommitWarningError](err); !ok {
 		t.Fatalf("expected *deploy.PostCommitWarningError on remote post-commit warning, got %v", err)
 	}
-	if !strings.Contains(rOut.String(), "Deployed warnapp (blue-green -> slot=green port=18003") {
+	if !strings.Contains(rOut.String(), "Deployed warnapp (blue-green -> slot=green ports=8080->18003") {
 		t.Fatalf("expected remote deploy to decode and print committed cutover, got stdout=%q stderr=%q", rOut.String(), rErr.String())
 	}
 }
@@ -331,7 +332,7 @@ func TestFinishRemoteDeployCleanErrors(t *testing.T) {
 	ctx := t.Context()
 	manifestDir := t.TempDir()
 	manifestFile := filepath.Join(manifestDir, "sublet.toml")
-	if err := os.WriteFile(manifestFile, []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 8080\n[build]\nimage = \"ghcr.io/org/web:v1\"\n"), 0o644); err != nil {
+	if err := os.WriteFile(manifestFile, []byte("app = \"web\"\n[[routes]]\nport = 8080\ndomains = [\"web.example.com\"]\n[web]\n[build]\nimage = \"ghcr.io/org/web:v1\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -480,10 +481,10 @@ func TestPrintRemoteDeploySummaryTimingBreakdown(t *testing.T) {
 
 	// Zero optional timings are omitted.
 	c.printRemoteDeploySummary(&deploy.Result{
-		App:        "web",
-		Strategy:   "blue-green",
-		ActiveSlot: state.SlotBlue,
-		ActivePort: 18002,
+		App:         "web",
+		Strategy:    "blue-green",
+		ActiveSlot:  state.SlotBlue,
+		ActivePorts: map[int]int{8080: 18002},
 		Event: telemetry.DeployEvent{
 			DurationMS:      1200,
 			RsyncMS:         50,
@@ -491,7 +492,7 @@ func TestPrintRemoteDeploySummaryTimingBreakdown(t *testing.T) {
 			StageTransferMS: 100,
 		},
 	})
-	wantBase := "Deployed web (blue-green -> slot=blue port=18002, total=1200ms rsync=50ms build=900ms transfer=100ms)\n"
+	wantBase := "Deployed web (blue-green -> slot=blue ports=8080->18002, total=1200ms rsync=50ms build=900ms transfer=100ms)\n"
 	if got := stdout.String(); got != wantBase {
 		t.Fatalf("base summary = %q, want %q", got, wantBase)
 	}
@@ -499,10 +500,10 @@ func TestPrintRemoteDeploySummaryTimingBreakdown(t *testing.T) {
 	// Non-zero release, healthcheck, and drain timings are appended.
 	stdout.Reset()
 	c.printRemoteDeploySummary(&deploy.Result{
-		App:        "web",
-		Strategy:   "blue-green",
-		ActiveSlot: state.SlotGreen,
-		ActivePort: 18003,
+		App:         "web",
+		Strategy:    "blue-green",
+		ActiveSlot:  state.SlotGreen,
+		ActivePorts: map[int]int{8080: 18003},
 		Event: telemetry.DeployEvent{
 			DurationMS:      2500,
 			RsyncMS:         40,
@@ -513,7 +514,7 @@ func TestPrintRemoteDeploySummaryTimingBreakdown(t *testing.T) {
 			DrainMS:         180,
 		},
 	})
-	wantFull := "Deployed web (blue-green -> slot=green port=18003, total=2500ms rsync=40ms build=1000ms transfer=110ms release=320ms healthcheck=640ms drain=180ms)\n"
+	wantFull := "Deployed web (blue-green -> slot=green ports=8080->18003, total=2500ms rsync=40ms build=1000ms transfer=110ms release=320ms healthcheck=640ms drain=180ms)\n"
 	if got := stdout.String(); got != wantFull {
 		t.Fatalf("full summary = %q, want %q", got, wantFull)
 	}
@@ -528,7 +529,7 @@ func TestDeployShortFileFlag(t *testing.T) {
 
 	manifestDir := t.TempDir()
 	manifestFile := filepath.Join(manifestDir, "custom.toml")
-	if err := os.WriteFile(manifestFile, []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 8080\n"), 0o644); err != nil {
+	if err := os.WriteFile(manifestFile, []byte("app = \"web\"\n[[routes]]\nport = 8080\ndomains = [\"web.example.com\"]\n[web]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -539,10 +540,10 @@ func TestDeployShortFileFlag(t *testing.T) {
 		}
 		if slices.Contains(remoteArgs, "_server") && slices.Contains(remoteArgs, "deploy") {
 			b, _ := json.Marshal(deploy.Result{
-				App:        "web",
-				ActiveSlot: state.SlotBlue,
-				ActivePort: 18002,
-				Strategy:   "blue-green",
+				App:         "web",
+				ActiveSlot:  state.SlotBlue,
+				ActivePorts: map[int]int{8080: 18002},
+				Strategy:    "blue-green",
 			})
 			return backend.Result{Stdout: string(b) + "\n"}, nil
 		}
@@ -573,7 +574,7 @@ func TestDeployFilesBundleTransportAndErrors(t *testing.T) {
 
 		dir := t.TempDir()
 		mf := filepath.Join(dir, "sublet.toml")
-		if err := os.WriteFile(mf, []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 8080\nfiles = [\"missing.conf:/etc/missing.conf\"]\n"), 0o644); err != nil {
+		if err := os.WriteFile(mf, []byte("app = \"web\"\n[[routes]]\nport = 8080\ndomains = [\"web.example.com\"]\n[web]\nfiles = [\"missing.conf:/etc/missing.conf\"]\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		err := c.run(ctx, []string{"deploy", "-m", mf, "--host", "prod.example.com"})
@@ -595,10 +596,10 @@ func TestDeployFilesBundleTransportAndErrors(t *testing.T) {
 					capturedArgs = slices.Clone(remoteArgs)
 					capturedStdin = stdin
 					b, _ := json.Marshal(deploy.Result{
-						App:        "web",
-						ActiveSlot: state.SlotBlue,
-						ActivePort: 18002,
-						Strategy:   "blue-green",
+						App:         "web",
+						ActiveSlot:  state.SlotBlue,
+						ActivePorts: map[int]int{8080: 18002},
+						Strategy:    "blue-green",
 					})
 					return backend.Result{Stdout: string(b) + "\n"}, nil
 				}
@@ -609,7 +610,7 @@ func TestDeployFilesBundleTransportAndErrors(t *testing.T) {
 
 		dir := t.TempDir()
 		mf := filepath.Join(dir, "sublet.toml")
-		if err := os.WriteFile(mf, []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[build]\nimage = \"docker.io/library/caddy:2\"\n[web]\nport = 8080\nfiles = [\"./Caddyfile:/etc/caddy/Caddyfile\"]\n"), 0o644); err != nil {
+		if err := os.WriteFile(mf, []byte("app = \"web\"\n[build]\nimage = \"docker.io/library/caddy:2\"\n[[routes]]\nport = 8080\ndomains = [\"web.example.com\"]\n[web]\nfiles = [\"./Caddyfile:/etc/caddy/Caddyfile\"]\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(dir, "Caddyfile"), []byte(":8080 {\n\trespond \"hi\"\n}\n"), 0o644); err != nil {
@@ -650,7 +651,7 @@ func TestDeployFilesBundleTransportAndErrors(t *testing.T) {
 	})
 
 	t.Run("readServerDeployStdin validates wire cap, bundle contents, and raw-stdin rejection", func(t *testing.T) {
-		raw := []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 8080\nfiles = [\"a.conf:/etc/a.conf\"]\n")
+		raw := []byte("app = \"web\"\n[[routes]]\nport = 8080\ndomains = [\"web.example.com\"]\n[web]\nfiles = [\"a.conf:/etc/a.conf\"]\n")
 
 		// Raw stdin without --bundle-stdin fails closed when manifest declares files.
 		if _, _, _, err := readServerDeployStdin(bytes.NewReader(raw), false); err == nil || !strings.Contains(err.Error(), "--bundle-stdin") {

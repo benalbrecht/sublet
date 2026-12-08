@@ -360,7 +360,7 @@ func TestRemoteStdinEOFPipeAndLocalExitOnEOF(t *testing.T) {
 	c2.stdin = pr
 	// Run `logs --exit-on-stdin-eof -f -a missing`? Even better: seed app + run `logs -f`, close pw!
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "sublet.toml"), []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n[build]\nimage = \"ghcr.io/org/demo:v1\"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "sublet.toml"), []byte("app = \"demo\"\n[[routes]]\nport = 8080\ndomains = [\"demo.example.com\"]\n[web]\n[build]\nimage = \"ghcr.io/org/demo:v1\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	c2.getwd = func() (string, error) { return dir, nil }
@@ -453,7 +453,7 @@ func TestExact13CommandStderrTargetBanner(t *testing.T) {
 
 	projDir := t.TempDir()
 	manifestPath := filepath.Join(projDir, "sublet.toml")
-	if err := os.WriteFile(manifestPath, []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n[build]\nimage = \"ghcr.io/org/demo:v1\"\n"), 0o644); err != nil {
+	if err := os.WriteFile(manifestPath, []byte("app = \"demo\"\n[[routes]]\nport = 8080\ndomains = [\"demo.example.com\"]\n[web]\n[build]\nimage = \"ghcr.io/org/demo:v1\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	c.getwd = func() (string, error) { return projDir, nil }

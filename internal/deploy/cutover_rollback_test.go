@@ -44,9 +44,10 @@ func TestPhase2FailedBlueGreenDrainPreservesUnitStripsInstallProtectsSecretsAndW
 
 	manifestV1 := []byte(`
 app = "demo"
+[[routes]]
+port = 3000
 domains = ["demo.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 [workers.jobs]
 command = "work"
@@ -202,11 +203,12 @@ func TestPhase2AddonDiffRestartAndSymmetricRollback(t *testing.T) {
 
 	manifestV1 := []byte(`
 app = "shop"
-domains = ["shop.example.com"]
 [deploy]
 deploy_timeout = "30ms"
-[web]
+[[routes]]
 port = 3000
+domains = ["shop.example.com"]
+[web]
 healthcheck = "/healthz"
 [addons.redis]
 image = "docker.io/library/redis:7-alpine"
@@ -230,11 +232,12 @@ image = "docker.io/library/redis:7-alpine"
 	healthy = false
 	manifestV2 := []byte(`
 app = "shop"
-domains = ["shop.example.com"]
 [deploy]
 deploy_timeout = "30ms"
-[web]
+[[routes]]
 port = 3000
+domains = ["shop.example.com"]
+[web]
 healthcheck = "/healthz"
 [addons.redis]
 image = "docker.io/library/redis:7.4-alpine"
@@ -276,13 +279,14 @@ func TestPhase2StoppedAppFailedDeployStopsRestartedAddon(t *testing.T) {
 
 	manifestV1 := []byte(`
 app = "stoppedshop"
-domains = ["stoppedshop.example.com"]
 [deploy]
 strategy = "recreate"
 auto_rollback = true
 deploy_timeout = "30ms"
-[web]
+[[routes]]
 port = 3000
+domains = ["stoppedshop.example.com"]
+[web]
 healthcheck = "/healthz"
 [addons.redis]
 image = "docker.io/library/redis:7-alpine"
@@ -334,12 +338,13 @@ func TestPhase2RecreateExclusiveWindowAndAutoRollbackRestoresAll(t *testing.T) {
 
 	v1 := []byte(`
 app = "rec"
-domains = ["v1.example.com"]
 [deploy]
 strategy = "recreate"
 deploy_timeout = "30ms"
-[web]
+[[routes]]
 port = 3000
+domains = ["v1.example.com"]
+[web]
 healthcheck = "/healthz"
 [workers.jobs]
 command = "work-v1"
@@ -363,14 +368,15 @@ command = "clean-v1"
 	fr.cmds = nil
 	v2 := []byte(`
 app = "rec"
-domains = ["v2.example.com"]
 [deploy]
 strategy = "recreate"
 auto_rollback = true
 deploy_timeout = "30ms"
 release = "migrate-up"
-[web]
+[[routes]]
 port = 3000
+domains = ["v2.example.com"]
+[web]
 healthcheck = "/healthz"
 [workers.jobs]
 command = "work-v2"
@@ -438,20 +444,22 @@ func TestPhase2RollbackSkipsReleaseHookByDefaultAndClaimsDomains(t *testing.T) {
 
 	v1 := []byte(`
 app = "rbapp"
-domains = ["v1.example.com"]
 [deploy]
 release = "migrate"
-[web]
+[[routes]]
 port = 3000
+domains = ["v1.example.com"]
+[web]
 healthcheck = "/healthz"
 `)
 	v2 := []byte(`
 app = "rbapp"
-domains = ["v2.example.com"]
 [deploy]
 release = "migrate"
-[web]
+[[routes]]
 port = 3000
+domains = ["v2.example.com"]
+[web]
 healthcheck = "/healthz"
 `)
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v1, Image: "localhost/sublet-rbapp:v1", LocalImage: true}); err != nil {
@@ -483,9 +491,10 @@ healthcheck = "/healthz"
 	// Claim v1.example.com from another app ("squatter") and verify Rollback rejects!
 	squatter := []byte(`
 app = "squatter"
+[[routes]]
+port = 3000
 domains = ["v1.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 `)
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: squatter, Image: "localhost/sublet-squatter:v1", LocalImage: true}); err != nil {
@@ -510,11 +519,12 @@ func TestPhase2SaveMetaFailureRollsBackBlueGreenAndRecreate(t *testing.T) {
 
 			v1 := []byte(fmt.Sprintf(`
 app = "meta"
-domains = ["v1.example.com"]
 [deploy]
 strategy = %q
-[web]
+[[routes]]
 port = 3000
+domains = ["v1.example.com"]
+[web]
 healthcheck = "/healthz"
 `, strat))
 			if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v1, Image: "localhost/sublet-meta:v1", LocalImage: true}); err != nil {
@@ -543,11 +553,12 @@ healthcheck = "/healthz"
 
 			v2 := []byte(fmt.Sprintf(`
 app = "meta"
-domains = ["v2.example.com"]
 [deploy]
 strategy = %q
-[web]
+[[routes]]
 port = 3000
+domains = ["v2.example.com"]
+[web]
 healthcheck = "/healthz"
 `, strat))
 			_, err = eng.Deploy(t.Context(), Request{ManifestRaw: v2, Image: "localhost/sublet-meta:v2", LocalImage: true})
@@ -611,11 +622,12 @@ func TestPhase2SaveMetaFailureAfterFailedDrainStopsCandidate(t *testing.T) {
 
 	manifestRaw := []byte(`
 app = "drainmeta"
-domains = ["drainmeta.example.com"]
 [deploy]
 strategy = "blue-green"
-[web]
+[[routes]]
 port = 3000
+domains = ["drainmeta.example.com"]
+[web]
 healthcheck = "/healthz"
 `)
 

@@ -36,7 +36,7 @@ func TestRemovePurgeRecoveryHandlesMissingMetaAndErrors(t *testing.T) {
 	}
 
 	// 2. Deploy an app, then simulate SIGKILL mid-RemoveAll (meta.toml deleted, residual file + committed domain left).
-	manifestRaw := []byte("app = \"ghost\"\ndomains = [\"ghost.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	manifestRaw := []byte("app = \"ghost\"\n[[routes]]\nport = 3000\ndomains = [\"ghost.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{
 		ManifestRaw: manifestRaw,
 		Image:       "localhost/sublet-ghost:v1",
@@ -96,8 +96,8 @@ func TestRemovePurgeDisagreementCorruptMetaOrphanContainersAndWedgedRM(t *testin
 		})
 		eng.Store.RouteDomains = eng.Traefik.ReadDomains
 
-		mA := []byte("app = \"healthy\"\ndomains = [\"healthy.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
-		mB := []byte("app = \"corrupt\"\ndomains = [\"corrupt.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+		mA := []byte("app = \"healthy\"\n[[routes]]\nport = 3000\ndomains = [\"healthy.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
+		mB := []byte("app = \"corrupt\"\n[[routes]]\nport = 3000\ndomains = [\"corrupt.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mA, Image: "localhost/sublet-healthy:v1", LocalImage: true}); err != nil {
 			t.Fatal(err)
 		}
@@ -153,7 +153,7 @@ func TestRemovePurgeDisagreementCorruptMetaOrphanContainersAndWedgedRM(t *testin
 		eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
 			return httpResp(http.StatusOK), nil
 		})
-		m := []byte("app = \"orp\"\ndomains = [\"orp.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+		m := []byte("app = \"orp\"\n[[routes]]\nport = 3000\ndomains = [\"orp.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-orp:v1", LocalImage: true}); err != nil {
 			t.Fatal(err)
 		}
@@ -200,7 +200,7 @@ func TestRemovePurgeDisagreementCorruptMetaOrphanContainersAndWedgedRM(t *testin
 		eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
 			return httpResp(http.StatusOK), nil
 		})
-		m := []byte("app = \"midf\"\ndomains = [\"midf.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data\"]\n")
+		m := []byte("app = \"midf\"\n[[routes]]\nport = 3000\ndomains = [\"midf.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data\"]\n")
 		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-midf:v1", LocalImage: true}); err != nil {
 			t.Fatal(err)
 		}
@@ -256,7 +256,7 @@ func TestPlainRemoveAndStopCommitMetaBeforeSideEffects(t *testing.T) {
 		eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
 			return httpResp(http.StatusOK), nil
 		})
-		m := []byte("app = \"rmord\"\ndomains = [\"rmord.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+		m := []byte("app = \"rmord\"\n[[routes]]\nport = 3000\ndomains = [\"rmord.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-rmord:v1", LocalImage: true}); err != nil {
 			t.Fatal(err)
 		}
@@ -294,7 +294,7 @@ func TestPlainRemoveAndStopCommitMetaBeforeSideEffects(t *testing.T) {
 		eng, _, _ := newTestEngine(t, fr, func(*http.Request) (*http.Response, error) {
 			return httpResp(http.StatusOK), nil
 		})
-		m := []byte("app = \"stopord\"\ndomains = [\"stopord.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+		m := []byte("app = \"stopord\"\n[[routes]]\nport = 3000\ndomains = [\"stopord.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-stopord:v1", LocalImage: true}); err != nil {
 			t.Fatal(err)
 		}

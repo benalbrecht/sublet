@@ -56,14 +56,12 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 	}
 
 	targetSlot := state.SlotBlue
-	targetPort := meta.PortA
 	if !firstDeploy {
 		ev.SlotFrom = string(oldSlot)
 		if strat == manifest.StrategyBlueGreen {
-			targetSlot, targetPort = meta.InactiveSlot()
+			targetSlot = oldSlot.Other()
 		} else {
 			targetSlot = oldSlot
-			targetPort = meta.ActivePort()
 		}
 	}
 	ev.SlotTo = string(targetSlot)
@@ -102,7 +100,7 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		}
 	}
 
-	renderOpts := e.buildRenderOptions(renderOptionsInput{
+	renderOpts, err := e.buildRenderOptions(renderOptionsInput{
 		Manifest:      m,
 		Meta:          meta,
 		Slot:          targetSlot,
@@ -112,6 +110,9 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		LogDir:        logDir,
 		EgressSpec:    egressSpec,
 	})
+	if err != nil {
+		return nil, "ports", err
+	}
 	volDir := renderOpts.VolumeDir
 	configDir := renderOpts.ConfigDir
 	candOpts := renderOpts
@@ -148,7 +149,7 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		prior:          prior,
 		oldSlot:        oldSlot,
 		targetSlot:     targetSlot,
-		targetPort:     targetPort,
+		targetPorts:    renderOpts.HostPorts,
 		volDir:         volDir,
 		configDir:      configDir,
 		deployedFiles:  deployedFiles,

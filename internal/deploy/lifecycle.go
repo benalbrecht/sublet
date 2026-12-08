@@ -117,6 +117,9 @@ func (e *Engine) Redeploy(ctx context.Context, app string, opts RedeployOptions)
 		depErr    error
 		didCommit bool
 	)
+	if err := e.Store.EnsurePorts(app, preManifest.ContainerPorts()); err != nil {
+		return earlyFailureResult(app, preManifest.EffectiveStrategy()), err
+	}
 	lockErr := e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
 		out, depErr = e.redeployLocked(ctx, tx, app, preActiveID, preManifest, opts)
 		if depErr == nil {
@@ -162,6 +165,10 @@ func (e *Engine) redeployLocked(ctx context.Context, tx *state.AppTx, app, preAc
 	}
 	if !slices.Equal(m.AllDomains(), preManifest.AllDomains()) {
 		err := fmt.Errorf("redeploy %q: active release domains changed concurrently; retry redeploy", app)
+		return lockedRejectionResult(app, strat, err), err
+	}
+	if !slices.Equal(m.ContainerPorts(), preManifest.ContainerPorts()) {
+		err := fmt.Errorf("redeploy %q: active release ports changed concurrently; retry redeploy", app)
 		return lockedRejectionResult(app, strat, err), err
 	}
 	return e.deployLocked(ctx, tx, m, Request{
@@ -252,6 +259,9 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 		depErr    error
 		didCommit bool
 	)
+	if err := e.Store.EnsurePorts(app, preManifest.ContainerPorts()); err != nil {
+		return earlyFailureResult(app, preManifest.EffectiveStrategy()), err
+	}
 	lockErr := e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
 		out, depErr = e.rollbackLocked(ctx, tx, app, releaseID, preActiveID, preSnap, preManifest, opts)
 		if depErr == nil {
@@ -304,6 +314,10 @@ func (e *Engine) rollbackLocked(ctx context.Context, tx *state.AppTx, app, relea
 	}
 	if !slices.Equal(m.AllDomains(), preManifest.AllDomains()) {
 		err := fmt.Errorf("rollback %q: target release domains changed concurrently; retry rollback", app)
+		return lockedRejectionResult(app, strat, err), err
+	}
+	if !slices.Equal(m.ContainerPorts(), preManifest.ContainerPorts()) {
+		err := fmt.Errorf("rollback %q: target release ports changed concurrently; retry rollback", app)
 		return lockedRejectionResult(app, strat, err), err
 	}
 	secretWarn := rollbackSecretWarning(tx, snap)
@@ -449,7 +463,7 @@ func (e *Engine) Stop(ctx context.Context, app string) error {
 		if err := e.teardownRuntime(ctx, e.Backend.Systemd(), app, false); err != nil {
 			return &PostCommitWarningError{
 				Op:     "stop",
-				Result: &Result{App: app, ActiveSlot: meta.ActiveSlot, ActivePort: meta.ActivePort()},
+				Result: &Result{App: app, ActiveSlot: meta.ActiveSlot, ActivePorts: meta.ActivePorts()},
 				Stage:  "teardown",
 				Err:    err,
 			}
@@ -548,7 +562,7 @@ func (e *Engine) startLocked(ctx context.Context, tx *state.AppTx, app string) e
 	if err := e.startWorkersAndCron(ctx, sd, m.App, slices.Sorted(maps.Keys(m.Workers)), slices.Sorted(maps.Keys(m.Cron)), "restart"); err != nil {
 		return &PostCommitWarningError{
 			Op:     "start",
-			Result: &Result{App: app, ActiveSlot: meta.ActiveSlot, ActivePort: meta.ActivePort()},
+			Result: &Result{App: app, ActiveSlot: meta.ActiveSlot, ActivePorts: meta.ActivePorts()},
 			Stage:  "workers",
 			Err:    err,
 		}

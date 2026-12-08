@@ -24,9 +24,10 @@ func TestPhase2RemoveStopFailureAbortsAndClearsDomains(t *testing.T) {
 
 	manifestRaw := []byte(`
 app = "rmapp"
+[[routes]]
+port = 3000
 domains = ["gone.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 `)
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-rmapp:v1", LocalImage: true}); err != nil {
@@ -39,9 +40,10 @@ healthcheck = "/healthz"
 	}
 	other := []byte(`
 app = "other"
+[[routes]]
+port = 3000
 domains = ["gone.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 `)
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: other, Image: "localhost/sublet-other:v1", LocalImage: true}); err != nil {
@@ -103,8 +105,8 @@ func TestPhase2OnDomainsChangedReentryNoDeadlock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 
-	m1 := []byte("app = \"hook\"\ndomains = [\"h1.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
-	m2 := []byte("app = \"hook\"\ndomains = [\"h2.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	m1 := []byte("app = \"hook\"\n[[routes]]\nport = 3000\ndomains = [\"h1.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
+	m2 := []byte("app = \"hook\"\n[[routes]]\nport = 3000\ndomains = [\"h2.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(ctx, Request{ManifestRaw: m1, Image: "localhost/sublet-hook:v1", LocalImage: true}); err != nil {
 		t.Fatalf("deploy v1: %v", err)
 	}
@@ -134,11 +136,12 @@ func TestPhase2EnvValuesRedactedInFailedReleaseHookAndAuditLog(t *testing.T) {
 
 	manifestRaw := []byte(fmt.Sprintf(`
 app = "envapp"
-domains = ["envapp.example.com"]
 [deploy]
 release = "migrate"
-[web]
+[[routes]]
 port = 3000
+domains = ["envapp.example.com"]
+[web]
 healthcheck = "/healthz"
 [env]
 API_TOKEN = %q

@@ -99,10 +99,11 @@ allow_apps = ["rich"]
 	manifestPath := filepath.Join(t.TempDir(), "sublet.toml")
 	const richManifest = `
 app = "rich"
-domains = ["rich.example.com", "www.rich.example.com"]
 
-[web]
+[[routes]]
 port = 3000
+domains = ["rich.example.com", "www.rich.example.com"]
+[web]
 healthcheck = "/healthz"
 volumes = ["data:/data"]
 
@@ -250,9 +251,10 @@ allow_apps = ["detail"]
 	mPath := filepath.Join(t.TempDir(), "sublet.toml")
 	const mBody = `
 app = "detail"
+[[routes]]
+port = 8080
 domains = ["detail.example.com"]
 [web]
-port = 8080
 healthcheck = "/healthz"
 volumes = ["uploads:/srv/uploads"]
 [workers.bg]
@@ -282,7 +284,7 @@ command = "nightly-job"
 		"Status:      running",
 		"Maintenance: off",
 		"Release:     000001",
-		"Slot:        blue (port 18002)",
+		"Slot:        blue (ports 8080->18002)",
 		"Image:       localhost/sublet-detail:v1",
 		"Domains:     detail.example.com",
 		"Workers:     bg",
@@ -327,7 +329,7 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 
 	mDir := t.TempDir()
 	mPath := filepath.Join(mDir, "sublet.toml")
-	const manifestBody = "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n"
+	const manifestBody = "app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n"
 	if err := os.WriteFile(mPath, []byte(manifestBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -647,7 +649,7 @@ func TestLogsJSONSnapshotAndFollow(t *testing.T) {
 	c, baseDir, _, stdout, _ := newTestCLI(t)
 
 	mPath := filepath.Join(t.TempDir(), "sublet.toml")
-	const manifestBody = "app = \"logapp\"\ndomains = [\"logapp.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n"
+	const manifestBody = "app = \"logapp\"\n[[routes]]\nport = 3000\ndomains = [\"logapp.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n"
 	if err := os.WriteFile(mPath, []byte(manifestBody), 0o644); err != nil {
 		t.Fatal(err)
 	}

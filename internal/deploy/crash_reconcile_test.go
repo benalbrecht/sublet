@@ -190,10 +190,7 @@ func assertReconciledParity(t *testing.T, eng *Engine, cr *crashMatrixRunner, ap
 		if rErr != nil {
 			t.Fatalf("ReadRaw(%q): %v", app, rErr)
 		}
-		activePort := meta.PortA
-		if meta.ActiveSlot == state.SlotGreen {
-			activePort = meta.PortB
-		}
+		activePort := firstPortPair(meta).PortFor(meta.ActiveSlot)
 		wantAddr := fmt.Sprintf("127.0.0.1:%d", activePort)
 		if !strings.Contains(string(rawRoute), wantAddr) {
 			t.Fatalf("route missing active loopback target %s:\n%s", wantAddr, rawRoute)
@@ -203,8 +200,8 @@ func assertReconciledParity(t *testing.T, eng *Engine, cr *crashMatrixRunner, ap
 		} else if relManifest, mErr := manifest.Parse(relRaw); mErr != nil {
 			t.Fatalf("manifest.Parse(%q): %v", meta.ActiveReleaseID, mErr)
 		} else {
-			if !sameDomainSet(routeDoms, relManifest.Domains) {
-				t.Fatalf("route domains %v != committed release %q domains %v", routeDoms, meta.ActiveReleaseID, relManifest.Domains)
+			if !sameDomainSet(routeDoms, relManifest.AllDomains()) {
+				t.Fatalf("route domains %v != committed release %q domains %v", routeDoms, meta.ActiveReleaseID, relManifest.AllDomains())
 			}
 			// Read-only parity check: ReconcileConverge itself must have aligned .alloc.state
 			// with the committed release without the test helper calling SyncAppDomains.
@@ -218,12 +215,12 @@ func assertReconciledParity(t *testing.T, eng *Engine, cr *crashMatrixRunner, ap
 					owned = append(owned, d)
 				}
 			}
-			if !sameDomainSet(owned, relManifest.Domains) {
-				t.Fatalf("committed domains for %q = %v, want %v (full map=%v)", app, owned, relManifest.Domains, committed)
+			if !sameDomainSet(owned, relManifest.AllDomains()) {
+				t.Fatalf("committed domains for %q = %v, want %v (full map=%v)", app, owned, relManifest.AllDomains(), committed)
 			}
 		}
 		activeWeb := quadlet.WebUnitFile(app, meta.ActiveSlot)
-		inactiveSlot, _ := meta.InactiveSlot()
+		inactiveSlot := meta.ActiveSlot.Other()
 		inactiveWeb := quadlet.WebUnitFile(app, inactiveSlot)
 		if _, ok := onDisk[activeWeb]; !ok {
 			t.Fatalf("active web unit %s missing on disk: %v", activeWeb, slices.Sorted(maps.Keys(onDisk)))
@@ -260,9 +257,10 @@ func assertReconciledParity(t *testing.T, eng *Engine, cr *crashMatrixRunner, ap
 func TestCrashMatrixBootReconcile(t *testing.T) {
 	v1Multi := []byte(`
 app = "mx"
+[[routes]]
+port = 3000
 domains = ["mx-v1.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 [workers.bg]
 command = "work --v1"
@@ -274,20 +272,22 @@ metrics_path = "/metrics"
 `)
 	v2Single := []byte(`
 app = "mx"
+[[routes]]
+port = 3000
 domains = ["mx-v2.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 `)
 	recreateFailManifest := []byte(`
 app = "mx"
-domains = ["mx-v2.example.com"]
 [deploy]
 strategy = "recreate"
 auto_rollback = false
 deploy_timeout = "100ms"
-[web]
+[[routes]]
 port = 3000
+domains = ["mx-v2.example.com"]
+[web]
 healthcheck = "/healthz"
 [telemetry]
 metrics_path = "/metrics"
@@ -383,13 +383,14 @@ metrics_path = "/metrics"
 	t.Run("recreate_auto_rollback_true_crash_at_every_step", func(t *testing.T) {
 		recreateAutoRBManifest := []byte(`
 app = "mx"
-domains = ["mx-v2.example.com"]
 [deploy]
 strategy = "recreate"
 auto_rollback = true
 deploy_timeout = "100ms"
-[web]
+[[routes]]
 port = 3000
+domains = ["mx-v2.example.com"]
+[web]
 healthcheck = "/healthz"
 [telemetry]
 metrics_path = "/metrics"
@@ -521,14 +522,14 @@ func TestChownVolumeBlueGreenRejectedAndRecreateDeferredWithRollback(t *testing.
 	cr.base.ensureInner().BindSystemd(b.Systemd())
 	eng.Backend = b
 
-	v1 := []byte("app = \"vol\"\ndomains = [\"vol.example.com\"]\n[deploy]\ndeploy_timeout = \"100ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=100,gid=100\"]\n")
+	v1 := []byte("app = \"vol\"\n[deploy]\ndeploy_timeout = \"100ms\"\n[[routes]]\nport = 3000\ndomains = [\"vol.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=100,gid=100\"]\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v1, Image: "localhost/sublet-vol:v1", LocalImage: true}); err != nil {
 		t.Fatalf("v1 deploy: %v", err)
 	}
 	cr.chownCalls = nil
 
 	// 1. Blue-green re-chown on existing live volume must be rejected BEFORE mutating ownership.
-	v2BG := []byte("app = \"vol\"\ndomains = [\"vol.example.com\"]\n[deploy]\nstrategy = \"blue-green\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=200,gid=200\"]\n")
+	v2BG := []byte("app = \"vol\"\n[deploy]\nstrategy = \"blue-green\"\n[[routes]]\nport = 3000\ndomains = [\"vol.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=200,gid=200\"]\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v2BG, Image: "localhost/sublet-vol:v2", LocalImage: true}); err == nil || !strings.Contains(err.Error(), "recreate") {
 		t.Fatalf("expected blue-green re-chown rejection mentioning recreate, got: %v", err)
 	}
@@ -537,7 +538,7 @@ func TestChownVolumeBlueGreenRejectedAndRecreateDeferredWithRollback(t *testing.
 	}
 
 	// 2. Recreate re-chown runs after stopping v1, and auto-rollback restores old ownership on failure.
-	v2Rec := []byte("app = \"vol\"\ndomains = [\"vol.example.com\"]\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = true\ndeploy_timeout = \"100ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=200,gid=200\"]\n")
+	v2Rec := []byte("app = \"vol\"\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = true\ndeploy_timeout = \"100ms\"\n[[routes]]\nport = 3000\ndomains = [\"vol.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=200,gid=200\"]\n")
 	healthy = false
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v2Rec, Image: "localhost/sublet-vol:v2", LocalImage: true}); err == nil {
 		t.Fatal("expected recreate deploy with failing healthcheck to fail")
@@ -548,7 +549,7 @@ func TestChownVolumeBlueGreenRejectedAndRecreateDeferredWithRollback(t *testing.
 	// 3. Unchanged explicit uid/gid on blue-green must NOT call ChownVolume underneath live slot.
 	healthy = true
 	cr.chownCalls = nil
-	v1ExplicitSame := []byte("app = \"vol\"\ndomains = [\"vol.example.com\"]\n[deploy]\nstrategy = \"blue-green\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=100,gid=100\"]\n")
+	v1ExplicitSame := []byte("app = \"vol\"\n[deploy]\nstrategy = \"blue-green\"\n[[routes]]\nport = 3000\ndomains = [\"vol.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=100,gid=100\"]\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v1ExplicitSame, Image: "localhost/sublet-vol:v1b", LocalImage: true}); err != nil {
 		t.Fatalf("blue-green with unchanged explicit uid/gid: %v", err)
 	}
@@ -559,7 +560,7 @@ func TestChownVolumeBlueGreenRejectedAndRecreateDeferredWithRollback(t *testing.
 	// 4. Recreate auto_rollback=false failure after deferred chown must restore old ownership so rollback works.
 	cr.chownCalls = nil
 	healthy = false
-	v2RecNoRB := []byte("app = \"vol\"\ndomains = [\"vol.example.com\"]\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\ndeploy_timeout = \"100ms\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=200,gid=200\"]\n")
+	v2RecNoRB := []byte("app = \"vol\"\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\ndeploy_timeout = \"100ms\"\n[[routes]]\nport = 3000\ndomains = [\"vol.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=200,gid=200\"]\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v2RecNoRB, Image: "localhost/sublet-vol:v2", LocalImage: true}); err == nil {
 		t.Fatal("expected recreate auto_rollback=false failure")
 	}
@@ -581,7 +582,7 @@ func TestCrashAtEveryCommitWindowBoundary(t *testing.T) {
 	eng.Backend = b
 	eng.Store.RouteDomains = eng.Traefik.ReadDomains
 
-	m := []byte("app = \"cw\"\ndomains = [\"cw.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[cron.nightly]\nschedule = \"@daily\"\ncommand = \"echo ok\"\n[telemetry]\nmetrics_path = \"/metrics\"\n")
+	m := []byte("app = \"cw\"\n[[routes]]\nport = 3000\ndomains = [\"cw.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[cron.nightly]\nschedule = \"@daily\"\ncommand = \"echo ok\"\n[telemetry]\nmetrics_path = \"/metrics\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-cw:v1", LocalImage: true}); err != nil {
 		t.Fatalf("setup deploy: %v", err)
 	}
@@ -670,7 +671,7 @@ func TestReconcilePrestartDoesNotStopHealthyRunningUnits(t *testing.T) {
 	cr.base.ensureInner().BindSystemd(b.Systemd())
 	eng.Backend = b
 
-	m := []byte("app = \"liveapp\"\ndomains = [\"live.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+	m := []byte("app = \"liveapp\"\n[[routes]]\nport = 8080\ndomains = [\"live.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: m, Image: "localhost/sublet-liveapp:v1", LocalImage: true}); err != nil {
 		t.Fatalf("deploy v1: %v", err)
 	}
@@ -747,7 +748,7 @@ func TestReconcileConvergePostSaveMetaDomainRecoveryAndRepeatedInterruption(t *t
 		}
 
 		// 1. Deploy app-a on old.example.com.
-		mOld := []byte("app = \"app-a\"\ndomains = [\"old.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+		mOld := []byte("app = \"app-a\"\n[[routes]]\nport = 8080\ndomains = [\"old.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mOld, Image: "localhost/sublet-app-a:v1", LocalImage: true}); err != nil {
 			t.Fatalf("deploy old: %v", err)
 		}
@@ -788,7 +789,7 @@ func TestReconcileConvergePostSaveMetaDomainRecoveryAndRepeatedInterruption(t *t
 			t.Fatal(err)
 		}
 
-		mNew := []byte("app = \"app-a\"\ndomains = [\"new.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+		mNew := []byte("app = \"app-a\"\n[[routes]]\nport = 8080\ndomains = [\"new.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 		if err := eng.Store.WithExistingApp("app-a", func(tx *state.AppTx) error {
 			meta := tx.Meta()
 			snap, sErr := tx.StageRelease(state.ReleaseSnapshot{
@@ -803,10 +804,9 @@ func TestReconcileConvergePostSaveMetaDomainRecoveryAndRepeatedInterruption(t *t
 				return err
 			}
 			routeCfg := traefik.RouteConfig{
-				App:          "app-a",
-				Slot:         meta.ActiveSlot,
-				Domains:      []string{"new.example.com"},
-				UpstreamPort: meta.ActivePort(),
+				App:    "app-a",
+				Slot:   meta.ActiveSlot,
+				Routes: []traefik.Route{{Domains: []string{"new.example.com"}, UpstreamPort: firstPortPair(meta).PortFor(meta.ActiveSlot)}},
 			}
 			return eng.Traefik.WriteApp(routeCfg)
 		}); err != nil {

@@ -40,11 +40,12 @@ func TestCandidateCrashLoopFailsFastWithRedactedTelemetryAndVolumeHint(t *testin
 
 	manifestRaw := []byte(`
 app = "crashapp"
-domains = ["crashapp.example.com"]
 [deploy]
 deploy_timeout = "10s"
-[web]
+[[routes]]
 port = 3000
+domains = ["crashapp.example.com"]
+[web]
 healthcheck = "/healthz"
 volumes = ["uploads:/app/uploads"]
 `)
@@ -114,7 +115,7 @@ func TestVolumeOwnerHintNoFalsePositiveWhenMatching(t *testing.T) {
 	eng.StatOwner = func(string) (uint32, uint32, bool) { return 1001000, 1001000, true }
 
 	_, err := eng.Deploy(t.Context(), Request{
-		ManifestRaw: []byte("app = \"oomapp\"\ndomains = [\"oom.example.com\"]\n[deploy]\ndeploy_timeout = \"5s\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data\"]\n"),
+		ManifestRaw: []byte("app = \"oomapp\"\n[deploy]\ndeploy_timeout = \"5s\"\n[[routes]]\nport = 3000\ndomains = [\"oom.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data\"]\n"),
 		Image:       "localhost/sublet-oomapp:v1",
 		ImageUID:    1000,
 		ImageGID:    1000,
@@ -208,7 +209,7 @@ func TestCandidateOOMFailsFastViaCgroupMemoryEvents(t *testing.T) {
 	}
 
 	_, err := eng.Deploy(t.Context(), Request{
-		ManifestRaw: []byte("app = \"cgapp\"\ndomains = [\"cgapp.example.com\"]\n[deploy]\ndeploy_timeout = \"10s\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n"),
+		ManifestRaw: []byte("app = \"cgapp\"\n[deploy]\ndeploy_timeout = \"10s\"\n[[routes]]\nport = 3000\ndomains = [\"cgapp.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n"),
 		Image:       "localhost/sublet-cgapp:v1",
 	})
 	if err == nil {
@@ -255,7 +256,7 @@ func TestCandidateStaleContainerLogsFilteredAndJournalOOMDetected(t *testing.T) 
 	}
 
 	_, err = eng.Deploy(t.Context(), Request{
-		ManifestRaw: []byte("app = \"staleapp\"\ndomains = [\"staleapp.example.com\"]\n[deploy]\ndeploy_timeout = \"5s\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n"),
+		ManifestRaw: []byte("app = \"staleapp\"\n[deploy]\ndeploy_timeout = \"5s\"\n[[routes]]\nport = 3000\ndomains = [\"staleapp.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n"),
 		Image:       "localhost/sublet-staleapp:v1",
 	})
 	if err == nil {
@@ -304,7 +305,7 @@ func TestCandidateFreshContainerLogsPreservedAlongsideJournalOOM(t *testing.T) {
 	}
 
 	_, err = eng.Deploy(t.Context(), Request{
-		ManifestRaw: []byte("app = \"freshapp\"\ndomains = [\"freshapp.example.com\"]\n[deploy]\ndeploy_timeout = \"5s\"\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n"),
+		ManifestRaw: []byte("app = \"freshapp\"\n[deploy]\ndeploy_timeout = \"5s\"\n[[routes]]\nport = 3000\ndomains = [\"freshapp.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n"),
 		Image:       "localhost/sublet-freshapp:v1",
 	})
 	if err == nil {
@@ -327,13 +328,13 @@ func TestTraefikCutoverRejectionRollsBackBeforeSaveMeta(t *testing.T) {
 			if rejectRouter.Load() {
 				return &http.Response{
 					StatusCode: http.StatusOK,
-					Body:       io.NopCloser(strings.NewReader(`{"service":"app-swapapp-green","status":"disabled","error":["invalid rule syntax"]}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"service":"app-swapapp_0-green","status":"disabled","error":["invalid rule syntax"]}`)),
 					Header:     make(http.Header),
 				}, nil
 			}
 			return &http.Response{
 				StatusCode: http.StatusOK,
-				Body:       io.NopCloser(strings.NewReader(`{"service":"app-swapapp-blue","status":"enabled"}`)),
+				Body:       io.NopCloser(strings.NewReader(`{"service":"app-swapapp_0-blue","status":"enabled"}`)),
 				Header:     make(http.Header),
 			}, nil
 		}
@@ -346,7 +347,7 @@ func TestTraefikCutoverRejectionRollsBackBeforeSaveMeta(t *testing.T) {
 	eng.CutoverSettleDelay = -1
 	eng.CutoverConfirmTimeout = 80 * time.Millisecond
 
-	manifestRaw := []byte("app = \"swapapp\"\ndomains = [\"swap.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	manifestRaw := []byte("app = \"swapapp\"\n[[routes]]\nport = 3000\ndomains = [\"swap.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 
 	// Deploy v1 (blue) cleanly.
 	res1, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-swapapp:v1"})
@@ -374,7 +375,7 @@ func TestTraefikCutoverRejectionRollsBackBeforeSaveMeta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(routeRaw), "app-swapapp-blue") {
+	if !strings.Contains(string(routeRaw), "app-swapapp_0-blue") {
 		t.Fatalf("expected Traefik route restored to blue, got:\n%s", string(routeRaw))
 	}
 	if _, err := os.Stat(filepath.Join(unitDir, quadlet.WebUnitFile("swapapp", state.SlotGreen))); !errors.Is(err, os.ErrNotExist) {
@@ -389,7 +390,7 @@ func TestTraefikCutoverTimeoutRollsBackBeforeSaveMeta(t *testing.T) {
 			// Traefik API is reachable but stays stuck on the old blue slot forever.
 			return &http.Response{
 				StatusCode: http.StatusOK,
-				Body:       io.NopCloser(strings.NewReader(`{"service":"app-stuckapp-blue","status":"enabled"}`)),
+				Body:       io.NopCloser(strings.NewReader(`{"service":"app-stuckapp_0-blue","status":"enabled"}`)),
 				Header:     make(http.Header),
 			}, nil
 		}
@@ -402,13 +403,13 @@ func TestTraefikCutoverTimeoutRollsBackBeforeSaveMeta(t *testing.T) {
 	eng.CutoverSettleDelay = -1
 	eng.CutoverConfirmTimeout = 60 * time.Millisecond
 
-	manifestRaw := []byte("app = \"stuckapp\"\ndomains = [\"stuck.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	manifestRaw := []byte("app = \"stuckapp\"\n[[routes]]\nport = 3000\ndomains = [\"stuck.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-stuckapp:v1"}); err != nil {
 		t.Fatalf("v1 deploy: %v", err)
 	}
 
 	_, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-stuckapp:v2"})
-	if err == nil || !strings.Contains(err.Error(), "did not activate router") {
+	if err == nil || !strings.Contains(err.Error(), "did not activate") {
 		t.Fatalf("expected cutover timeout error, got %v", err)
 	}
 	meta, err := eng.Store.LoadMeta("stuckapp")
@@ -430,7 +431,7 @@ func TestPublishRouteConfirmsInitialDeployAndStartAndRollsBackOnRejection(t *tes
 			if reject.Load() {
 				return &http.Response{
 					StatusCode: http.StatusOK,
-					Body:       io.NopCloser(strings.NewReader(`{"service":"app-initapp-blue","status":"disabled","error":["bad tls"]}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"service":"app-initapp_0-blue","status":"disabled","error":["bad tls"]}`)),
 					Header:     make(http.Header),
 				}, nil
 			}
@@ -440,7 +441,7 @@ func TestPublishRouteConfirmsInitialDeployAndStartAndRollsBackOnRejection(t *tes
 			}
 			return &http.Response{
 				StatusCode: http.StatusOK,
-				Body:       io.NopCloser(strings.NewReader(`{"service":"app-initapp-blue","rule":"Host(\u0060init.example.com\u0060)","status":"enabled"}`)),
+				Body:       io.NopCloser(strings.NewReader(`{"service":"app-initapp_0-blue","rule":"Host(\u0060init.example.com\u0060)","status":"enabled"}`)),
 				Header:     make(http.Header),
 			}, nil
 		}
@@ -454,7 +455,7 @@ func TestPublishRouteConfirmsInitialDeployAndStartAndRollsBackOnRejection(t *tes
 	eng.CutoverConfirmTimeout = 200 * time.Millisecond
 	eng.PollInterval = 5 * time.Millisecond
 
-	manifestRaw := []byte("app = \"initapp\"\ndomains = [\"init.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	manifestRaw := []byte("app = \"initapp\"\n[[routes]]\nport = 3000\ndomains = [\"init.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 
 	// Initial deploy must wait past 404 until Traefik confirms enabled.
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-initapp:v1"}); err != nil {
@@ -498,15 +499,15 @@ func TestSetMaintenanceConfirmsServiceSwapAndRollsBackOnRejection(t *testing.T) 
 			if reject.Load() {
 				return &http.Response{
 					StatusCode: http.StatusOK,
-					Body:       io.NopCloser(strings.NewReader(`{"service":"app-mapp-maint","status":"disabled","error":["bad route"]}`)),
+					Body:       io.NopCloser(strings.NewReader(`{"service":"app-mapp_0-maint","status":"disabled","error":["bad route"]}`)),
 					Header:     make(http.Header),
 				}, nil
 			}
-			svc := "app-mapp-blue"
+			svc := "app-mapp_0-blue"
 			if serveMaint.Load() && n >= 2 {
-				svc = "app-mapp-maint"
+				svc = "app-mapp_0-maint"
 			} else if !serveMaint.Load() && n == 1 {
-				svc = "app-mapp-maint"
+				svc = "app-mapp_0-maint"
 			}
 			return &http.Response{
 				StatusCode: http.StatusOK,
@@ -524,7 +525,7 @@ func TestSetMaintenanceConfirmsServiceSwapAndRollsBackOnRejection(t *testing.T) 
 	eng.CutoverConfirmTimeout = 200 * time.Millisecond
 	eng.PollInterval = 5 * time.Millisecond
 
-	manifestRaw := []byte("app = \"mapp\"\ndomains = [\"mapp.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	manifestRaw := []byte("app = \"mapp\"\n[[routes]]\nport = 3000\ndomains = [\"mapp.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "localhost/sublet-mapp:v1"}); err != nil {
 		t.Fatalf("deploy failed: %v", err)
 	}
@@ -535,7 +536,7 @@ func TestSetMaintenanceConfirmsServiceSwapAndRollsBackOnRejection(t *testing.T) 
 		t.Fatalf("expected SetMaintenance(true) rejection, got %v", err)
 	}
 	raw, err := os.ReadFile(filepath.Join(traefikDir, "mapp.yml"))
-	if err != nil || !strings.Contains(string(raw), "service: app-mapp-blue") {
+	if err != nil || !strings.Contains(string(raw), "service: app-mapp_0-blue") {
 		t.Fatalf("expected blue route restored after rejected maintenance on, err=%v raw:\n%s", err, raw)
 	}
 	meta, err := eng.Store.LoadMeta("mapp")
@@ -579,7 +580,7 @@ func TestDeployPreflightFailureAbortsEarly(t *testing.T) {
 	})
 
 	_, err := eng.Deploy(t.Context(), Request{
-		ManifestRaw: []byte("app = \"busapp\"\ndomains = [\"bus.example.com\"]\n[web]\nport = 3000\n"),
+		ManifestRaw: []byte("app = \"busapp\"\n[[routes]]\nport = 3000\ndomains = [\"bus.example.com\"]\n[web]\n"),
 		Image:       "localhost/sublet-busapp:v1",
 	})
 	if err == nil || !strings.Contains(err.Error(), "user@1001.service") {

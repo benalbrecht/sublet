@@ -125,9 +125,10 @@ func TestPhase2SecretsVisibilityAndCodeOnlyRollbackBoundary(t *testing.T) {
 	manifestFile := filepath.Join(manifestDir, "sublet.toml")
 	if err := os.WriteFile(manifestFile, []byte(`
 app = "demo"
+[[routes]]
+port = 3000
 domains = ["demo.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 `), 0o600); err != nil {
 		t.Fatal(err)

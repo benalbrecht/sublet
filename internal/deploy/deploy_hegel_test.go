@@ -229,7 +229,7 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	img := fmt.Sprintf("localhost/sublet-%s:v%d", app, m.deploySeq)
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "app = %q\ndomains = [%q]\n", app, app+".example.com")
+	fmt.Fprintf(&b, "app = %q\n[[routes]]\nport = 3000\ndomains = [%q]\n", app, app+".example.com")
 	fmt.Fprintf(&b, "[deploy]\nstrategy = %q\ndeploy_timeout = \"25ms\"\n", strat)
 	if strat == manifest.StrategyRecreate && !autoRollback {
 		b.WriteString("auto_rollback = false\n")
@@ -237,7 +237,7 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	if withRelease {
 		b.WriteString("release = \"npm run migrate\"\n")
 	}
-	b.WriteString("[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	b.WriteString("[web]\nhealthcheck = \"/healthz\"\n")
 	if withVolume {
 		b.WriteString("volumes = [\"uploads:/app/uploads\"]\n")
 	}
@@ -322,7 +322,7 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 		st.webUnitAbsent = false
 		st.successCount++
 		st.expectedSlot = meta.ActiveSlot
-		st.expectedPort = meta.ActivePort()
+		st.expectedPort = firstPortPair(meta).PortFor(meta.ActiveSlot)
 		st.expectedImage = img
 		st.hasWorker = withWorker
 		st.hasCron = withCron
@@ -394,7 +394,7 @@ func (m *deployStateMachine) RuleDeploy(tc hegel.TestCase) {
 	st.webUnitAbsent = false
 	st.successCount++
 	st.expectedSlot = res.ActiveSlot
-	st.expectedPort = res.ActivePort
+	st.expectedPort = firstActivePort(res.ActivePorts)
 	st.expectedImage = img
 	st.hasWorker = withWorker
 	st.hasCron = withCron
@@ -465,7 +465,7 @@ func (m *deployStateMachine) RuleRollback(tc hegel.TestCase) {
 	st.webUnitAbsent = false
 	st.successCount++
 	st.expectedSlot = res.ActiveSlot
-	st.expectedPort = res.ActivePort
+	st.expectedPort = firstActivePort(res.ActivePorts)
 	st.expectedImage = prevSnap.Image
 	st.hasWorker = len(prevManifest.Workers) > 0
 	st.hasCron = len(prevManifest.Cron) > 0
@@ -476,17 +476,19 @@ func (m *deployStateMachine) RuleRollback(tc hegel.TestCase) {
 }
 
 func (m *deployStateMachine) recordImmutableAlloc(tc hegel.TestCase, st *appExpected, meta *state.Meta) {
+	pair := firstPortPair(meta)
 	if st.expectedID == 0 {
 		st.expectedID = meta.ID
 		st.expectedUID = meta.UIDOffset
-		st.expectedPortA = meta.PortA
-		st.expectedPortB = meta.PortB
-		return
+	}
+	if st.expectedPortA == 0 && pair.PortA != 0 {
+		st.expectedPortA = pair.PortA
+		st.expectedPortB = pair.PortB
 	}
 	if meta.ID != st.expectedID || meta.UIDOffset != st.expectedUID ||
-		meta.PortA != st.expectedPortA || meta.PortB != st.expectedPortB {
+		(st.expectedPortA != 0 && (pair.PortA != st.expectedPortA || pair.PortB != st.expectedPortB)) {
 		tc.Errorf("immutable allocation changed for %q: got (%d,%d,%d,%d), want (%d,%d,%d,%d)",
-			meta.App, meta.ID, meta.UIDOffset, meta.PortA, meta.PortB,
+			meta.App, meta.ID, meta.UIDOffset, pair.PortA, pair.PortB,
 			st.expectedID, st.expectedUID, st.expectedPortA, st.expectedPortB)
 	}
 }
@@ -504,9 +506,10 @@ func (m *deployStateMachine) InvariantDeploySafety(tc hegel.TestCase) {
 
 		// 1. Metadata matches expected state.
 		if st.hasDeployed {
-			if meta.ActiveSlot != st.expectedSlot || meta.ActivePort() != st.expectedPort || meta.ActiveImage != st.expectedImage {
+			gotPort := firstPortPair(meta).PortFor(meta.ActiveSlot)
+			if meta.ActiveSlot != st.expectedSlot || gotPort != st.expectedPort || meta.ActiveImage != st.expectedImage {
 				tc.Errorf("%q metadata drifted: got slot=%s port=%d img=%s, want slot=%s port=%d img=%s",
-					app, meta.ActiveSlot, meta.ActivePort(), meta.ActiveImage,
+					app, meta.ActiveSlot, gotPort, meta.ActiveImage,
 					st.expectedSlot, st.expectedPort, st.expectedImage)
 			}
 		} else if meta.ActiveImage != "" {

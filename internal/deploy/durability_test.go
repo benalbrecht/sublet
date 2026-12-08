@@ -27,7 +27,7 @@ func TestStageReleaseParentDirSyncFailureLeavesPreviousAuthoritative(t *testing.
 	cr.base.ensureInner().BindSystemd(b.Systemd())
 	eng.Backend = b
 
-	mV1 := []byte("app = \"reldur\"\ndomains = [\"v1.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+	mV1 := []byte("app = \"reldur\"\n[[routes]]\nport = 8080\ndomains = [\"v1.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 	res1, err := eng.Deploy(t.Context(), Request{ManifestRaw: mV1, Image: "localhost/sublet-reldur:v1", LocalImage: true})
 	if err != nil {
 		t.Fatalf("deploy v1: %v", err)
@@ -40,7 +40,7 @@ func TestStageReleaseParentDirSyncFailureLeavesPreviousAuthoritative(t *testing.
 		return nil
 	})
 
-	mV2 := []byte("app = \"reldur\"\ndomains = [\"v2.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+	mV2 := []byte("app = \"reldur\"\n[[routes]]\nport = 8080\ndomains = [\"v2.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mV2, Image: "localhost/sublet-reldur:v2", LocalImage: true}); err == nil {
 		t.Fatal("expected deploy v2 to fail when syncing apps/reldur/releases fails")
 	}
@@ -101,7 +101,7 @@ func TestUncertainCommitHostnameFencingThroughDeployAndRollback(t *testing.T) {
 					return 500, nil
 				}
 
-				mA := []byte("app = \"unc\"\ndomains = [\"old.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+				mA := []byte("app = \"unc\"\n[[routes]]\nport = 8080\ndomains = [\"old.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 				resA, err := eng.Deploy(t.Context(), Request{ManifestRaw: mA, Image: "localhost/sublet-unc:v1", LocalImage: true})
 				if err != nil {
 					t.Fatalf("deploy A: %v", err)
@@ -122,7 +122,7 @@ func TestUncertainCommitHostnameFencingThroughDeployAndRollback(t *testing.T) {
 					return nil
 				})
 
-				mB := []byte("app = \"unc\"\ndomains = [\"new.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+				mB := []byte("app = \"unc\"\n[[routes]]\nport = 8080\ndomains = [\"new.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 				_, depErr := eng.Deploy(t.Context(), Request{ManifestRaw: mB, Image: "localhost/sublet-unc:v2", LocalImage: true})
 				if !errors.Is(depErr, atomicfile.ErrDirSync) {
 					t.Fatalf("expected atomicfile.ErrDirSync, got %v", depErr)
@@ -227,8 +227,8 @@ func TestUncertainCommitHostnameFencingThroughDeployAndRollback(t *testing.T) {
 			return 500, nil
 		}
 
-		mA := []byte("app = \"rbu\"\ndomains = [\"old.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
-		mB := []byte("app = \"rbu\"\ndomains = [\"new.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+		mA := []byte("app = \"rbu\"\n[[routes]]\nport = 8080\ndomains = [\"old.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
+		mB := []byte("app = \"rbu\"\n[[routes]]\nport = 8080\ndomains = [\"new.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 		if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mA, Image: "localhost/sublet-rbu:v1", LocalImage: true}); err != nil {
 			t.Fatalf("deploy v1: %v", err)
 		}

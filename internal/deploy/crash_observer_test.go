@@ -147,9 +147,10 @@ func observeMeta(obs *CrashObservation, store *state.Store, app string) {
 	obs.Releases = slices.Clone(meta.Releases)
 	obs.ActiveSecrets = maps.Clone(meta.ActiveSecrets)
 	obs.ActiveSlot = meta.ActiveSlot
-	obs.ActivePort = meta.ActivePort()
-	obs.PortA = meta.PortA
-	obs.PortB = meta.PortB
+	pair := firstPortPair(meta)
+	obs.ActivePort = pair.PortFor(meta.ActiveSlot)
+	obs.PortA = pair.PortA
+	obs.PortB = pair.PortB
 	obs.Maintenance = meta.Maintenance
 }
 
@@ -393,7 +394,7 @@ func TestCrashObserverReadOnlyAndPredicates(t *testing.T) {
 		return httpResp(http.StatusOK), nil
 	})
 	baseDir := eng.Store.BaseDir()
-	mV1 := []byte("app = \"obs\"\ndomains = [\"v1.example.com\"]\n[web]\nport = 8080\nhealthcheck = \"/health\"\n")
+	mV1 := []byte("app = \"obs\"\n[[routes]]\nport = 8080\ndomains = [\"v1.example.com\"]\n[web]\nhealthcheck = \"/health\"\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: mV1, Image: "localhost/sublet-obs:v1", LocalImage: true}); err != nil {
 		t.Fatalf("deploy v1: %v", err)
 	}

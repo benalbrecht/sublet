@@ -60,16 +60,17 @@ func TestDiagnoseHealthyAndDegradedHops(t *testing.T) {
 
 	manifestRaw := []byte(`
 app = "shop"
+[[routes]]
+port = 3000
 domains = ["shop.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 volumes = ["uploads:/app/uploads"]
 [addons.redis]
 image = "docker.io/library/redis:7-alpine"
 volumes = ["redis-data:/data"]
 `)
-	if err := store.WithEnsuredApp("shop", b.UIDOffsetForApp, func(tx *state.AppTx) error {
+	if err := store.WithEnsuredAppPorts("shop", b.UIDOffsetForApp, []int{3000}, func(tx *state.AppTx) error {
 		meta := tx.Meta()
 		meta.ActiveSlot = state.SlotBlue
 		meta.ActiveImage = "localhost/sublet-shop:v1"
@@ -88,11 +89,10 @@ volumes = ["redis-data:/data"]
 	}
 
 	if err := tw.WriteApp(traefik.RouteConfig{
-		App:          "shop",
-		Slot:         state.SlotBlue,
-		Domains:      []string{"shop.example.com"},
-		UpstreamPort: 18002,
-		TLS:          true,
+		App:    "shop",
+		Slot:   state.SlotBlue,
+		Routes: []traefik.Route{{Domains: []string{"shop.example.com"}, UpstreamPort: 18002}},
+		TLS:    true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ allow_apps = ["shop"]
 				if r.URL.Host == "127.0.0.1:18000" {
 					return &http.Response{
 						StatusCode: http.StatusOK,
-						Body:       io.NopCloser(strings.NewReader(`{"service":"app-shop-blue","status":"enabled"}`)),
+						Body:       io.NopCloser(strings.NewReader(`{"service":"app-shop_0-blue","status":"enabled"}`)),
 					}, nil
 				}
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))}, nil
@@ -263,7 +263,7 @@ func TestDiagnoseNetworkDriftAndFailedPurgingStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := tw.WriteApp(traefik.RouteConfig{
-		App: "netdrift", Slot: state.SlotBlue, Domains: []string{"n.example.com"}, UpstreamPort: 18002, TLS: true,
+		App: "netdrift", Slot: state.SlotBlue, Routes: []traefik.Route{{Domains: []string{"n.example.com"}, UpstreamPort: 18002}}, TLS: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -315,12 +315,12 @@ func TestDiagnoseNetworkDriftAndFailedPurgingStates(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !repClean.Loopback.OK || !repClean.Traefik.OK {
+			if len(repClean.Loopback) == 0 || !repClean.Loopback[0].OK || !repClean.Traefik.OK {
 				t.Fatalf("expected clean %s loopback & traefik OK, got loopback=%+v traefik=%+v", tc.name, repClean.Loopback, repClean.Traefik)
 			}
 			// Dangling Traefik route -> Traefik hop fails!
 			if err := tw.WriteApp(traefik.RouteConfig{
-				App: tc.name, Slot: state.SlotBlue, Domains: []string{tc.name + ".example.com"}, UpstreamPort: 18004, TLS: true,
+				App: tc.name, Slot: state.SlotBlue, Routes: []traefik.Route{{Domains: []string{tc.name + ".example.com"}, UpstreamPort: 18004}}, TLS: true,
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -384,21 +384,21 @@ func TestDiagnoseLoopbackRedirectPolicy(t *testing.T) {
 		{
 			name:     "default allows 302",
 			app:      "redir-ok",
-			manifest: "app = \"redir-ok\"\ndomains = [\"redir-ok.example.com\"]\n[web]\nport = 8080\n",
+			manifest: "app = \"redir-ok\"\n[[routes]]\nport = 8080\ndomains = [\"redir-ok.example.com\"]\n",
 			wantOK:   true,
 			wantMsg:  "HTTP 302",
 		},
 		{
 			name:     "strict rejects 302 with Location hint",
 			app:      "redir-strict",
-			manifest: "app = \"redir-strict\"\ndomains = [\"redir-strict.example.com\"]\n[web]\nport = 8080\nhealthcheck_allow_redirect = false\n",
+			manifest: "app = \"redir-strict\"\n[[routes]]\nport = 8080\ndomains = [\"redir-strict.example.com\"]\n[web]\nhealthcheck_allow_redirect = false\n",
 			wantOK:   false,
 			wantMsg:  "GET / returned 302 -> /login; set [web] healthcheck or remove healthcheck_allow_redirect = false",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
-			if err := store.WithEnsuredApp(tc.app, b.UIDOffsetForApp, func(tx *state.AppTx) error {
+			if err := store.WithEnsuredAppPorts(tc.app, b.UIDOffsetForApp, []int{8080}, func(tx *state.AppTx) error {
 				meta := tx.Meta()
 				meta.Status = state.StatusRunning
 				meta.ActiveSlot = state.SlotBlue
@@ -430,14 +430,14 @@ func TestDiagnoseLoopbackRedirectPolicy(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Diagnoser.Run failed: %v", err)
 			}
-			if rep.Loopback.OK != tc.wantOK {
-				t.Fatalf("Loopback.OK = %v, want %v (msg=%q)", rep.Loopback.OK, tc.wantOK, rep.Loopback.Message)
+			if len(rep.Loopback) != 1 || rep.Loopback[0].OK != tc.wantOK {
+				t.Fatalf("Loopback = %+v, want OK=%v", rep.Loopback, tc.wantOK)
 			}
-			if rep.Loopback.StatusCode != http.StatusFound {
-				t.Fatalf("Loopback.StatusCode = %d, want 302", rep.Loopback.StatusCode)
+			if rep.Loopback[0].StatusCode != http.StatusFound {
+				t.Fatalf("Loopback[0].StatusCode = %d, want 302", rep.Loopback[0].StatusCode)
 			}
-			if !strings.Contains(rep.Loopback.Message, tc.wantMsg) {
-				t.Fatalf("Loopback.Message = %q, want substring %q", rep.Loopback.Message, tc.wantMsg)
+			if !strings.Contains(rep.Loopback[0].Message, tc.wantMsg) {
+				t.Fatalf("Loopback[0].Message = %q, want substring %q", rep.Loopback[0].Message, tc.wantMsg)
 			}
 		})
 	}

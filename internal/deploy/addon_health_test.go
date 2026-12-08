@@ -51,12 +51,13 @@ func TestAddonHealthcheckRetriesOrderAndStart(t *testing.T) {
 
 	raw := []byte(`
 app = "hcapp"
-domains = ["hcapp.example.com"]
 [deploy]
 deploy_timeout = "2s"
 release = ["migrate"]
-[web]
+[[routes]]
 port = 8080
+domains = ["hcapp.example.com"]
+[web]
 [addons.db]
 image = "docker.io/library/postgres:16-alpine"
 healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
@@ -101,11 +102,12 @@ func TestAddonHealthcheckFastFailDiagnosticsAndTelemetryParity(t *testing.T) {
 
 	raw := []byte(`
 app = "hcfail"
-domains = ["hcfail.example.com"]
 [deploy]
 deploy_timeout = "2s"
-[web]
+[[routes]]
 port = 8080
+domains = ["hcfail.example.com"]
+[web]
 [addons.db]
 image = "docker.io/library/postgres:16-alpine"
 healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
@@ -172,11 +174,12 @@ healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
 
 		rawTimeout := []byte(`
 app = "hctime"
-domains = ["hctime.example.com"]
 [deploy]
 deploy_timeout = "120ms"
-[web]
+[[routes]]
 port = 8080
+domains = ["hctime.example.com"]
+[web]
 [addons.db]
 image = "docker.io/library/postgres:16-alpine"
 healthcheck = "pg_isready -h 127.0.0.1 -U postgres"
@@ -236,11 +239,12 @@ func TestAddonHealthcheckSharedBudgetAcrossMultipleAddons(t *testing.T) {
 	})
 	m, err := manifest.Parse([]byte(`
 app = "hcshared"
-domains = ["hcshared.example.com"]
 [deploy]
 deploy_timeout = "150ms"
-[web]
+[[routes]]
 port = 8080
+domains = ["hcshared.example.com"]
+[web]
 [addons.a]
 image = "docker.io/library/alpine:3.21"
 healthcheck = ["false"]

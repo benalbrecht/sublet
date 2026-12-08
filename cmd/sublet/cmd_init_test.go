@@ -99,7 +99,7 @@ func TestAppInferenceMatrixAndHalfEditedManifest(t *testing.T) {
 	seedDeployedApp := func(app string) string {
 		t.Helper()
 		dir := t.TempDir()
-		manifestRaw := "app = \"" + app + "\"\ndomains = [\"" + app + ".example.com\"]\n[web]\nport = 8080\n[build]\nimage = \"ghcr.io/org/" + app + ":v1\"\n"
+		manifestRaw := "app = \"" + app + "\"\n[[routes]]\nport = 8080\ndomains = [\"" + app + ".example.com\"]\n[web]\n[build]\nimage = \"ghcr.io/org/" + app + ":v1\"\n"
 		if err := os.WriteFile(filepath.Join(dir, "sublet.toml"), []byte(manifestRaw), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -311,7 +311,7 @@ func TestExecAndRunStrictDoubleDashGrammar(t *testing.T) {
 	c, _, _, _, _ := newTestCLI(t)
 
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "sublet.toml"), []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n[build]\nimage = \"ghcr.io/org/demo:v1\"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "sublet.toml"), []byte("app = \"demo\"\n[[routes]]\nport = 8080\ndomains = [\"demo.example.com\"]\n[web]\n[build]\nimage = \"ghcr.io/org/demo:v1\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	c.getwd = func() (string, error) { return dir, nil }

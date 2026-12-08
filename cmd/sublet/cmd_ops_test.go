@@ -51,10 +51,11 @@ func TestLocalDeployLifecycleStatusLogsHistory(t *testing.T) {
 	manifestFile := filepath.Join(manifestDir, "sublet.toml")
 	manifestContent := `
 app = "demo"
-domains = ["demo.example.com"]
 
-[web]
+[[routes]]
 port = 8080
+domains = ["demo.example.com"]
+[web]
 
 [build]
 image = "ghcr.io/org/demo:v1"
@@ -472,7 +473,7 @@ func TestReleasesTableAndJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifestRaw := []byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n")
+	manifestRaw := []byte("app = \"demo\"\n[[routes]]\nport = 8080\ndomains = [\"demo.example.com\"]\n[web]\n")
 	if err := store.WithEnsuredApp("demo", func(id int) int { return id*65536 + 1 }, func(tx *state.AppTx) error {
 		meta := tx.Meta()
 		meta.Status = state.StatusRunning
@@ -562,7 +563,7 @@ func TestLifecycleJSONDispositions(t *testing.T) {
 	c, baseDir, _, stdout, _ := newTestCLI(t)
 	ctx := t.Context()
 
-	manifestRaw := "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n"
+	manifestRaw := "app = \"demo\"\n[[routes]]\nport = 8080\ndomains = [\"demo.example.com\"]\n[web]\n"
 	c.stdin = strings.NewReader(manifestRaw)
 	if err := c.run(ctx, []string{"_server", "deploy", "--app", "demo", "--local", "--image", "localhost/demo:v1"}); err != nil {
 		t.Fatalf("initial deploy: %v", err)
@@ -693,7 +694,7 @@ allow_apps = ["demo"]
 `
 	writeCfg(egV1)
 
-	manifestRaw := "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n"
+	manifestRaw := "app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n"
 	c.stdin = strings.NewReader(manifestRaw)
 	if err := c.run(ctx, []string{"_server", "deploy", "--app", "demo", "--image", "localhost/sublet-demo:v1", "--local"}); err != nil {
 		t.Fatalf("deploy: %v", err)

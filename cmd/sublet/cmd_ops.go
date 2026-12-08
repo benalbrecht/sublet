@@ -185,7 +185,7 @@ func printStatusTable(c *cli, statuses []deploy.AppStatus) {
 			live:    formatAppLiveStatus(st),
 			roles:   formatAppRoleStatus(st),
 			slot:    string(st.ActiveSlot),
-			port:    fmt.Sprintf("%d", st.ActivePort),
+			port:    deploy.FormatPortMap(st.ActivePorts),
 			egress:  formatAppEgressColumn(st),
 			secrets: secretsStr,
 			image:   cmp.Or(st.ActiveImage, "-"),
@@ -208,7 +208,7 @@ func printAppStatusDetail(w io.Writer, st deploy.AppStatus) {
 	}
 	fmt.Fprintf(w, "Release:     %s\n", cmp.Or(st.ActiveReleaseID, "-"))
 	if st.ActiveSlot != "" {
-		fmt.Fprintf(w, "Slot:        %s (port %d)\n", st.ActiveSlot, st.ActivePort)
+		fmt.Fprintf(w, "Slot:        %s (ports %s)\n", st.ActiveSlot, deploy.FormatPortMap(st.ActivePorts))
 	} else {
 		fmt.Fprintf(w, "Slot:        -\n")
 	}

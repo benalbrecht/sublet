@@ -18,9 +18,10 @@ func TestPhase2VolumeOwnersDriftGateAndRuntimeChown(t *testing.T) {
 
 	manifestRaw := []byte(`
 app = "volapp"
+[[routes]]
+port = 3000
 domains = ["volapp.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 volumes = ["uploads:/app/uploads"]
 `)
@@ -90,9 +91,10 @@ func TestEnsureVolumesRechownsUncommittedVolumeDirOnRetry(t *testing.T) {
 
 	manifestRaw := []byte(`
 app = "volretry"
+[[routes]]
+port = 3000
 domains = ["volretry.example.com"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 volumes = ["data:/data"]
 `)

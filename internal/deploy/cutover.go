@@ -593,6 +593,15 @@ func (e *Engine) convergePostCommit(ctx context.Context, tx *state.AppTx, p *dep
 	// stripped of [Install]) so reboot stays safe and secret/visibility tracking remain intact.
 	e.drainOldBlueGreenSlot(ctx, p, ev, keepFiles)
 
+	// 2b. Prune removed container ports from meta.toml strictly after the old slot has stopped.
+	oldWebFile := quadlet.WebUnitFile(p.m.App, p.oldSlot)
+	oldSlotStopped := p.strat != manifest.StrategyBlueGreen || p.prior == priorNone || p.oldSlot == p.targetSlot || !keepFiles[oldWebFile]
+	if oldSlotStopped && pruneRemovedMetaPorts(p.meta, p.m.ContainerPorts()) {
+		if err := tx.SaveMeta(p.meta); err != nil {
+			p.addWarning("ports", fmt.Errorf("prune unused ports from meta.toml: %w", err))
+		}
+	}
+
 	// 3. Stop obsolete units and sync full desired units while keeping any failed-stop files.
 	e.syncPostCommitUnits(ctx, p, keepFiles)
 
