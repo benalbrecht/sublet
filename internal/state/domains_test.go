@@ -243,7 +243,7 @@ func commitSyntheticRelease(t *testing.T, store *Store, app string, domains []st
 	for i, d := range domains {
 		quoted[i] = fmt.Sprintf("%q", d)
 	}
-	manifestRaw := []byte(fmt.Sprintf("app = %q\ndomains = [%s]\n[web]\nport = 3000\n", app, strings.Join(quoted, ", ")))
+	manifestRaw := []byte(fmt.Sprintf("app = %q\n[[routes]]\nport = 3000\ndomains = [%s]\n", app, strings.Join(quoted, ", ")))
 	if err := store.WithEnsuredApp(app, uidFn, func(tx *AppTx) error {
 		snap, err := tx.StageRelease(ReleaseSnapshot{Image: "localhost/sublet-" + app + ":v1"}, manifestRaw)
 		if err != nil {

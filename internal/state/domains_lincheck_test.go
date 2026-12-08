@@ -29,7 +29,7 @@ func commitBackedRelease(t *testing.T, store *state.Store, app string, domains [
 	for i, d := range domains {
 		quoted[i] = fmt.Sprintf("%q", d)
 	}
-	manifestRaw := []byte(fmt.Sprintf("app = %q\ndomains = [%s]\n[web]\nport = 3000\n", app, strings.Join(quoted, ", ")))
+	manifestRaw := []byte(fmt.Sprintf("app = %q\n[[routes]]\nport = 3000\ndomains = [%s]\n", app, strings.Join(quoted, ", ")))
 	if err := store.WithEnsuredApp(app, uidFn, func(tx *state.AppTx) error {
 		snap, err := tx.StageRelease(state.ReleaseSnapshot{Image: "localhost/sublet-" + app + ":v1"}, manifestRaw)
 		if err != nil {

@@ -283,10 +283,6 @@ func normalizeUniqueStrings(items []string, lower bool, kind string, check func(
 	return out, nil
 }
 
-func isDeniedReservedPort(port uint16) bool {
-	return port == traefikAdminAPIPort || (int(port) >= state.MinAppPort && int(port) <= state.MaxAppPort)
-}
-
 func checkCommonDeniedAddr(ap netip.AddrPort) error {
 	addr := ap.Addr().Unmap()
 	port := ap.Port()
@@ -299,11 +295,13 @@ func checkCommonDeniedAddr(ap netip.AddrPort) error {
 	if addr == metadataIPv6 {
 		return fmt.Errorf("cloud metadata address %s is disallowed", addr)
 	}
-	if port == traefikAdminAPIPort {
-		return fmt.Errorf("traefik admin API port %d is disallowed", traefikAdminAPIPort)
-	}
-	if int(port) >= state.MinAppPort && int(port) <= state.MaxAppPort {
-		return fmt.Errorf("app loopback port %d in [%d..%d] is disallowed", port, state.MinAppPort, state.MaxAppPort)
+	if addr.IsLoopback() {
+		if port == traefikAdminAPIPort {
+			return fmt.Errorf("traefik admin API port %d is disallowed", traefikAdminAPIPort)
+		}
+		if state.IsReservedAppPort(int(port)) {
+			return fmt.Errorf("app loopback port %d in [%d..%d] is disallowed", port, state.MinAppPort, state.MaxAppPort)
+		}
 	}
 	return nil
 }
@@ -376,12 +374,6 @@ func ParseTargetSpec(target string, allowPrivateDNS bool) (TargetSpec, error) {
 		}, nil
 	}
 	lowerHost := strings.ToLower(host)
-	if isDeniedReservedPort(uport) {
-		if uport == traefikAdminAPIPort {
-			return TargetSpec{}, fmt.Errorf("invalid target %q: traefik admin API port %d is disallowed", target, traefikAdminAPIPort)
-		}
-		return TargetSpec{}, fmt.Errorf("invalid target %q: app loopback port %d in [%d..%d] is disallowed", target, uport, state.MinAppPort, state.MaxAppPort)
-	}
 	if err := validateAlias(lowerHost); err != nil {
 		return TargetSpec{}, fmt.Errorf("invalid target %q: %w", target, err)
 	}

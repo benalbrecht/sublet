@@ -276,7 +276,7 @@ func TestControlPlanePortsDisjointFromAppRange(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s (%q): invalid port: %v", label, addr, err)
 		}
-		if port >= state.MinAppPort && port <= state.MaxAppPort {
+		if state.IsReservedAppPort(port) {
 			t.Errorf("%s port %d collides with app loopback allocation range [%d..%d]",
 				label, port, state.MinAppPort, state.MaxAppPort)
 		}

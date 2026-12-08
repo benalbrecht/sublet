@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -24,14 +25,33 @@ import (
 const (
 	BasePort = 18000
 	// MaxAppID is the upper bound for monotonic app ID allocation (1..1000),
-	// matching sublet-runtime's 65,536,000 subordinate UID pool (1,000 x 65,536 slices)
-	// and keeping app loopback ports strictly within [MinAppPort, MaxAppPort] (18002..20001).
+	// matching sublet-runtime's 65,536,000 subordinate UID pool (1,000 x 65,536 slices).
 	MaxAppID = 1000
 	// MinAppPort is the lowest loopback port allocated to app web slots.
 	MinAppPort = BasePort + 2
-	// MaxAppPort is the highest loopback port allocated to app web slots.
-	MaxAppPort = BasePort + 2*MaxAppID + 1
+	// MaxAppPort is the highest loopback port allocated to app web slots (5,000 pairs = 10,000 ports,
+	// decoupled from MaxAppID and strictly below Linux's default ephemeral range 32768..60999).
+	MaxAppPort = 28001
 )
+
+// IsReservedAppPort reports whether port falls inside Sublet's loopback app port pool [MinAppPort..MaxAppPort].
+func IsReservedAppPort(port int) bool {
+	return port >= MinAppPort && port <= MaxAppPort
+}
+
+// PortPair holds the blue (PortA) and green (PortB) loopback host ports for one container port.
+type PortPair struct {
+	PortA int `toml:"port_a"`
+	PortB int `toml:"port_b"`
+}
+
+// PortFor returns the loopback host port for slot.
+func (p PortPair) PortFor(slot Slot) int {
+	if slot == SlotGreen {
+		return p.PortB
+	}
+	return p.PortA
+}
 
 // Slot identifies one of an app's two blue/green loopback ports and web Quadlet slots.
 type Slot string
@@ -86,41 +106,68 @@ func wrapAppNotFound(app string, err error) error {
 	return err
 }
 
-// Meta stores immutable per-app allocations plus active slot, status, release ring,
+// Meta stores per-app allocations plus active slot, status, release ring,
 // volume owners, and secret versions.
 type Meta struct {
-	App             string            `toml:"app"`
-	ID              int               `toml:"id"`
-	UIDOffset       int               `toml:"uid_offset"`
-	PortA           int               `toml:"port_a"`
-	PortB           int               `toml:"port_b"`
-	ActiveSlot      Slot              `toml:"active_slot"`
-	ActiveImage     string            `toml:"active_image,omitempty"`
-	ActiveReleaseID string            `toml:"active_release_id,omitempty"`
-	Releases        []string          `toml:"releases,omitempty"`
-	VolumeOwners    map[string]string `toml:"volume_owners,omitempty"`
-	Status          AppStatus         `toml:"status"`
-	ActiveSecrets   map[string]string `toml:"active_secrets,omitempty"`
-	SecretUpdated   map[string]string `toml:"secret_updated,omitempty"`
-	Maintenance     bool              `toml:"maintenance,omitempty"`
-	CreatedAt       time.Time         `toml:"created_at"`
-	UpdatedAt       time.Time         `toml:"updated_at"`
+	App             string              `toml:"app"`
+	ID              int                 `toml:"id"`
+	UIDOffset       int                 `toml:"uid_offset"`
+	Ports           map[string]PortPair `toml:"ports,omitempty"`
+	ActiveSlot      Slot                `toml:"active_slot"`
+	ActiveImage     string              `toml:"active_image,omitempty"`
+	ActiveReleaseID string              `toml:"active_release_id,omitempty"`
+	Releases        []string            `toml:"releases,omitempty"`
+	VolumeOwners    map[string]string   `toml:"volume_owners,omitempty"`
+	Status          AppStatus           `toml:"status"`
+	ActiveSecrets   map[string]string   `toml:"active_secrets,omitempty"`
+	SecretUpdated   map[string]string   `toml:"secret_updated,omitempty"`
+	Maintenance     bool                `toml:"maintenance,omitempty"`
+	CreatedAt       time.Time           `toml:"created_at"`
+	UpdatedAt       time.Time           `toml:"updated_at"`
 }
 
-// ActivePort returns the loopback port assigned to the currently active web slot.
-func (m *Meta) ActivePort() int {
-	if m.ActiveSlot == SlotGreen {
-		return m.PortB
+// PortFor returns the loopback host port assigned to containerPort on slot.
+func (m *Meta) PortFor(slot Slot, containerPort int) (int, bool) {
+	if m == nil {
+		return 0, false
 	}
-	return m.PortA
+	pair, ok := m.Ports[strconv.Itoa(containerPort)]
+	if !ok {
+		return 0, false
+	}
+	return pair.PortFor(slot), true
 }
 
-// InactiveSlot returns the alternate blue/green slot name and its port.
-func (m *Meta) InactiveSlot() (Slot, int) {
-	if m.ActiveSlot == SlotGreen {
-		return SlotBlue, m.PortA
+// ActivePorts returns a containerPort -> hostPort map for the currently active web slot.
+func (m *Meta) ActivePorts() map[int]int {
+	if m == nil || len(m.Ports) == 0 {
+		return nil
 	}
-	return SlotGreen, m.PortB
+	out := make(map[int]int, len(m.Ports))
+	for k, pair := range m.Ports {
+		if cp, err := strconv.Atoi(k); err == nil && cp > 0 {
+			out[cp] = pair.PortFor(m.ActiveSlot)
+		}
+	}
+	return out
+}
+
+// AllAllocatedPorts returns a sorted slice of all loopback host ports (blue and green) allocated to m.
+func (m *Meta) AllAllocatedPorts() []int {
+	if m == nil || len(m.Ports) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(m.Ports)*2)
+	for _, pair := range m.Ports {
+		if pair.PortA > 0 {
+			out = append(out, pair.PortA)
+		}
+		if pair.PortB > 0 {
+			out = append(out, pair.PortB)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // Clone returns a deep copy of Meta so callers can mutate candidate states safely.
@@ -129,6 +176,7 @@ func (m *Meta) Clone() *Meta {
 		return nil
 	}
 	cp := *m
+	cp.Ports = maps.Clone(m.Ports)
 	cp.ActiveSecrets = maps.Clone(m.ActiveSecrets)
 	cp.SecretUpdated = maps.Clone(m.SecretUpdated)
 	cp.Releases = slices.Clone(m.Releases)
@@ -370,21 +418,38 @@ func (s *Store) WithAppForPurge(app string, fn func(tx *AppTx) error) error {
 // per-app exclusive flock, reloads the latest Meta, rejects apps in StatusPurging with
 // ErrAppPurging, and runs fn with *AppTx.
 func (s *Store) WithEnsuredApp(app string, uidOffsetFn func(id int) int, fn func(tx *AppTx) error) error {
-	_, err := s.WithEnsuredAppTracked(app, uidOffsetFn, fn)
+	_, err := s.WithEnsuredAppPortsTracked(app, uidOffsetFn, nil, fn)
 	return err
 }
 
 // WithEnsuredAppTracked behaves like WithEnsuredApp and reports how many times
+// ensureApp published an initial meta.toml during this call.
+func (s *Store) WithEnsuredAppTracked(app string, uidOffsetFn func(id int) int, fn func(tx *AppTx) error) (allocations int, err error) {
+	return s.WithEnsuredAppPortsTracked(app, uidOffsetFn, nil, fn)
+}
+
+// WithEnsuredAppPorts behaves like WithEnsuredApp while ensuring loopback port pairs
+// exist in Meta.Ports for every container port in containerPorts.
+func (s *Store) WithEnsuredAppPorts(app string, uidOffsetFn func(id int) int, containerPorts []int, fn func(tx *AppTx) error) error {
+	_, err := s.WithEnsuredAppPortsTracked(app, uidOffsetFn, containerPorts, fn)
+	return err
+}
+
+// WithEnsuredAppPortsTracked behaves like WithEnsuredAppPorts and reports how many times
 // ensureApp published an initial meta.toml during this call. The count stays
 // accurate when a later write fails, when the app is StatusPurging, and when a
 // concurrent purge deletes the app before the per-app lock is acquired: the
 // retry publishes another file and increments the count again.
-func (s *Store) WithEnsuredAppTracked(app string, uidOffsetFn func(id int) int, fn func(tx *AppTx) error) (allocations int, err error) {
+func (s *Store) WithEnsuredAppPortsTracked(app string, uidOffsetFn func(id int) int, containerPorts []int, fn func(tx *AppTx) error) (allocations int, err error) {
 	if err := validate.AppName(app); err != nil {
 		return 0, err
 	}
+	normPorts, err := normalizeContainerPorts(containerPorts)
+	if err != nil {
+		return 0, err
+	}
 	for {
-		_, created, err := s.ensureApp(app, uidOffsetFn)
+		_, created, err := s.ensureApp(app, uidOffsetFn, normPorts)
 		if created {
 			allocations++
 		}
@@ -417,9 +482,91 @@ func (s *Store) WithEnsuredAppTracked(app string, uidOffsetFn func(id int) int, 
 	}
 }
 
-func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool, error) {
+// EnsurePorts ensures loopback port pairs exist in Meta.Ports for every container port
+// in containerPorts for an existing app, acquiring .alloc.lock then app.lock in strict order.
+func (s *Store) EnsurePorts(app string, containerPorts []int) error {
+	if err := validate.AppName(app); err != nil {
+		return err
+	}
+	normPorts, err := normalizeContainerPorts(containerPorts)
+	if err != nil {
+		return err
+	}
+	if len(normPorts) == 0 {
+		return nil
+	}
 	if meta, err := s.LoadMeta(app); err == nil {
-		if s.uidMapHasApp(app, meta.UIDOffset) {
+		if meta.Status == StatusPurging {
+			return fmt.Errorf("app %q: %w", app, ErrAppPurging)
+		}
+		if metaHasAllPorts(meta, normPorts) {
+			return nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	} else {
+		return wrapAppNotFound(app, err)
+	}
+
+	allocLock, err := s.acquireLock(filepath.Join("apps", ".alloc.lock"))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = allocLock.unlock() }()
+
+	appLock, err := s.acquireLock(appLockRelPath(app))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = appLock.unlock() }()
+
+	meta, err := s.LoadMeta(app)
+	if err != nil {
+		return wrapAppNotFound(app, err)
+	}
+	if meta.Status == StatusPurging {
+		return fmt.Errorf("app %q: %w", app, ErrAppPurging)
+	}
+	if metaHasAllPorts(meta, normPorts) {
+		return nil
+	}
+	allocSt, err := s.loadAllocStateLocked()
+	if err != nil {
+		return err
+	}
+	return s.allocateMissingPortsLocked(allocSt, meta, normPorts)
+}
+
+func normalizeContainerPorts(ports []int) ([]int, error) {
+	if len(ports) == 0 {
+		return nil, nil
+	}
+	out := make([]int, 0, len(ports))
+	for _, p := range ports {
+		if p < 1 || p > 65535 {
+			return nil, fmt.Errorf("invalid container port %d: must be 1..65535", p)
+		}
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+
+func metaHasAllPorts(meta *Meta, containerPorts []int) bool {
+	if meta == nil {
+		return false
+	}
+	for _, cp := range containerPorts {
+		if _, ok := meta.Ports[strconv.Itoa(cp)]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int, containerPorts []int) (*Meta, bool, error) {
+	if meta, err := s.LoadMeta(app); err == nil {
+		if s.uidMapHasApp(app, meta.UIDOffset) && metaHasAllPorts(meta, containerPorts) {
 			return meta, false, s.VerifySubIDStarts()
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -442,17 +589,18 @@ func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool
 	// Re-check under the global lock in case a concurrent deploy allocated it first,
 	// or a prior allocation wrote meta.toml before failing to write uidmap.json.
 	if meta, err := s.LoadMeta(app); err == nil {
-		if !s.uidMapHasApp(app, meta.UIDOffset) {
-			if err := s.bumpAndWriteUIDMapLocked(); err != nil {
-				return nil, false, err
-			}
+		existing, purged, err := s.ensureExistingAppLocked(app, allocSt, meta, containerPorts)
+		if err != nil {
+			return nil, false, err
 		}
-		return meta, false, nil
+		if !purged {
+			return existing, false, nil
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, false, err
 	}
 
-	nextID, portA, portB, nextAllocSt, err := s.allocateIDAndPortsLocked(allocSt)
+	nextID, portMap, nextAllocSt, err := s.allocateIDAndPortsLocked(allocSt, containerPorts)
 	if err != nil {
 		return nil, false, err
 	}
@@ -461,8 +609,7 @@ func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool
 		App:           app,
 		ID:            nextID,
 		UIDOffset:     uidOffsetFn(nextID),
-		PortA:         portA,
-		PortB:         portB,
+		Ports:         portMap,
 		ActiveSlot:    SlotBlue,
 		Status:        StatusUndeployed,
 		VolumeOwners:  map[string]string{},
@@ -490,6 +637,39 @@ func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int) (*Meta, bool
 	return meta, true, nil
 }
 
+func (s *Store) ensureExistingAppLocked(app string, allocSt allocState, meta *Meta, containerPorts []int) (res *Meta, purged bool, err error) {
+	if !s.uidMapHasApp(app, meta.UIDOffset) {
+		if err := s.bumpAndWriteUIDMapLocked(); err != nil {
+			return nil, false, err
+		}
+	}
+	if metaHasAllPorts(meta, containerPorts) {
+		return meta, false, nil
+	}
+	appLock, err := s.acquireLock(appLockRelPath(app))
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = appLock.unlock() }()
+
+	reloaded, err := s.LoadMeta(app)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+	if reloaded.Status == StatusPurging {
+		return nil, false, fmt.Errorf("app %q: %w", app, ErrAppPurging)
+	}
+	if !metaHasAllPorts(reloaded, containerPorts) {
+		if err := s.allocateMissingPortsLocked(allocSt, reloaded, containerPorts); err != nil {
+			return nil, false, err
+		}
+	}
+	return reloaded, false, nil
+}
+
 func defaultPortAvailable(port int) bool {
 	var lc net.ListenConfig
 	ln, err := lc.Listen(context.Background(), "tcp", fmt.Sprintf("127.0.0.1:%d", port))
@@ -500,34 +680,79 @@ func defaultPortAvailable(port int) bool {
 	return true
 }
 
-func (s *Store) allocateIDAndPortsLocked(st allocState) (id, portA, portB int, updated allocState, err error) {
+func (s *Store) allocateIDAndPortsLocked(st allocState, containerPorts []int) (id int, ports map[string]PortPair, updated allocState, err error) {
 	usedIDs, usedPorts, err := s.collectUsedIDsAndPortsLocked()
 	if err != nil {
-		return 0, 0, 0, allocState{}, err
+		return 0, nil, allocState{}, err
 	}
 
 	chosenID, err := pickNextAppID(st.NextID, usedIDs)
 	if err != nil {
-		return 0, 0, 0, allocState{}, err
-	}
-
-	portAvail := s.PortAvailable
-	if portAvail == nil {
-		portAvail = defaultPortAvailable
-	}
-	chosenPortA, err := pickNextPortPair(st.NextPort, usedPorts, portAvail)
-	if err != nil {
-		return 0, 0, 0, allocState{}, err
+		return 0, nil, allocState{}, err
 	}
 
 	updated = st
 	updated.NextID = (chosenID % MaxAppID) + 1
-	nextPort := chosenPortA + 2
-	if nextPort > MaxAppPort-1 {
-		nextPort = MinAppPort
+	ports = make(map[string]PortPair, len(containerPorts))
+	if len(containerPorts) > 0 {
+		nextPort, err := s.allocatePortSetLocked(st.NextPort, usedPorts, ports, containerPorts)
+		if err != nil {
+			return 0, nil, allocState{}, err
+		}
+		updated.NextPort = nextPort
 	}
-	updated.NextPort = nextPort
-	return chosenID, chosenPortA, chosenPortA + 1, updated, nil
+	return chosenID, ports, updated, nil
+}
+
+func (s *Store) allocateMissingPortsLocked(st allocState, meta *Meta, containerPorts []int) error {
+	_, usedPorts, err := s.collectUsedIDsAndPortsLocked()
+	if err != nil {
+		return err
+	}
+	if meta.Ports == nil {
+		meta.Ports = map[string]PortPair{}
+	}
+	var missing []int
+	for _, cp := range containerPorts {
+		if _, ok := meta.Ports[strconv.Itoa(cp)]; !ok {
+			missing = append(missing, cp)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	nextPort, err := s.allocatePortSetLocked(st.NextPort, usedPorts, meta.Ports, missing)
+	if err != nil {
+		return err
+	}
+	if err := s.saveMetaUnlocked(meta); err != nil {
+		return err
+	}
+	st.NextPort = nextPort
+	return s.saveAllocStateLocked(st)
+}
+
+func (s *Store) allocatePortSetLocked(startPort int, usedPorts map[int]struct{}, dst map[string]PortPair, containerPorts []int) (int, error) {
+	portAvail := s.PortAvailable
+	if portAvail == nil {
+		portAvail = defaultPortAvailable
+	}
+	cursor := startPort
+	for _, cp := range containerPorts {
+		chosenPortA, err := pickNextPortPair(cursor, usedPorts, portAvail)
+		if err != nil {
+			return 0, err
+		}
+		pair := PortPair{PortA: chosenPortA, PortB: chosenPortA + 1}
+		dst[strconv.Itoa(cp)] = pair
+		usedPorts[pair.PortA] = struct{}{}
+		usedPorts[pair.PortB] = struct{}{}
+		cursor = chosenPortA + 2
+		if cursor > MaxAppPort-1 {
+			cursor = MinAppPort
+		}
+	}
+	return cursor, nil
 }
 
 func (s *Store) collectUsedIDsAndPortsLocked() (usedIDs, usedPorts map[int]struct{}, err error) {
@@ -555,11 +780,13 @@ func (s *Store) collectUsedIDsAndPortsLocked() (usedIDs, usedPorts map[int]struc
 			return nil, nil, fmt.Errorf("read meta for %q: %w", e.Name(), err)
 		}
 		usedIDs[meta.ID] = struct{}{}
-		if meta.PortA > 0 {
-			usedPorts[meta.PortA] = struct{}{}
-		}
-		if meta.PortB > 0 {
-			usedPorts[meta.PortB] = struct{}{}
+		for _, pair := range meta.Ports {
+			if pair.PortA > 0 {
+				usedPorts[pair.PortA] = struct{}{}
+			}
+			if pair.PortB > 0 {
+				usedPorts[pair.PortB] = struct{}{}
+			}
 		}
 	}
 	return usedIDs, usedPorts, nil
@@ -639,6 +866,18 @@ func (s *Store) LoadMeta(app string) (*Meta, error) {
 	}
 	if !slices.Contains(AllStatuses(), m.Status) {
 		return nil, fmt.Errorf("corrupt meta.toml for %q: invalid status %q", app, m.Status)
+	}
+	if m.Ports == nil {
+		m.Ports = map[string]PortPair{}
+	}
+	for k, pair := range m.Ports {
+		cp, err := strconv.Atoi(k)
+		if err != nil || cp < 1 || cp > 65535 || strconv.Itoa(cp) != k {
+			return nil, fmt.Errorf("corrupt meta.toml for %q: invalid container port key %q", app, k)
+		}
+		if !IsReservedAppPort(pair.PortA) || !IsReservedAppPort(pair.PortB) || pair.PortA == pair.PortB {
+			return nil, fmt.Errorf("corrupt meta.toml for %q: invalid port pair for container port %s (%d/%d)", app, k, pair.PortA, pair.PortB)
+		}
 	}
 	if m.VolumeOwners == nil {
 		m.VolumeOwners = map[string]string{}

@@ -121,9 +121,9 @@ func TestParseConfigRejectsInvalidAndConflicts(t *testing.T) {
 			want: "traefik admin API",
 		},
 		{
-			name: "localhost traefik admin API target",
-			toml: "[services.tapi]\ntarget='localhost:18000'\nalias='tapi'\nport=18000\nallow_apps=['app']\n",
-			want: "traefik admin API",
+			name: "app loopback port target",
+			toml: "[services.appport]\ntarget='127.0.0.1:27017'\nalias='appport'\nport=27017\nallow_apps=['app']\n",
+			want: "app loopback port",
 		},
 		{
 			name: "duplicate SNI for same app",
@@ -828,7 +828,7 @@ allow_apps = ["app-b"]
 }
 
 func TestTargetSpecStaticAndHostnameDialControl(t *testing.T) {
-	// Static literal control: blocks unspecified, link-local, AWS IPv6 IMDS, Traefik API 18000, app loopback [18002..20001].
+	// Static literal control: blocks unspecified, link-local, AWS IPv6 IMDS, loopback Traefik API 18000, loopback app ports [18002..28001].
 	staticCtrl := makeDialControl(TargetSpec{IsStatic: true})
 	staticBlocked := []string{
 		"0.0.0.0:443",
@@ -843,7 +843,9 @@ func TestTargetSpecStaticAndHostnameDialControl(t *testing.T) {
 		"[::ffff:127.0.0.1]:18000",
 		"[::1]:18000",
 		"127.0.0.1:18002",
-		"127.0.0.1:20001",
+		"127.0.0.1:28001",
+		"127.0.0.1:27017",
+		"[::1]:27017",
 		"0.0.0.0:18000",
 		"[::]:18000",
 	}
@@ -860,6 +862,8 @@ func TestTargetSpecStaticAndHostnameDialControl(t *testing.T) {
 		"127.0.0.1:5432",
 		"192.168.10.50:443",
 		"192.168.10.20:5432",
+		"192.168.10.20:27017", // non-loopback remote MongoDB in [18002..28001] is allowed
+		"10.0.0.5:26257",      // non-loopback remote CockroachDB in [18002..28001] is allowed
 		"[fd12:3456::1]:443",
 	}
 	for _, addr := range staticAllowed {
@@ -891,28 +895,26 @@ func TestTargetSpecStaticAndHostnameDialControl(t *testing.T) {
 		"100.64.0.10:443",
 		"[fc00::1]:443",
 		"[fd12:3456::1]:443",
-		"93.184.216.34:18000",
-		"93.184.216.34:18002",
 	}
 	for _, addr := range hostBlockedDefault {
 		if err := hostCtrlDefault("tcp", addr, nil); err == nil {
 			t.Errorf("hostname default dial control(%q) = nil, want error", addr)
 		}
 	}
-	for _, addr := range []string{"93.184.216.34:443", "[2606:2800:220:1:248:1893:25c8:1946]:443"} {
+	for _, addr := range []string{"93.184.216.34:443", "93.184.216.34:27017", "[2606:2800:220:1:248:1893:25c8:1946]:443"} {
 		if err := hostCtrlDefault("tcp", addr, nil); err != nil {
 			t.Errorf("hostname default dial control(%q) = %v, want nil", addr, err)
 		}
 	}
 
-	// Hostname control (allow_private_dns = true): allows RFC1918/CGNAT/ULA, STILL blocks loopback, unspecified, link-local, fd00:ec2::254, reserved ports.
+	// Hostname control (allow_private_dns = true): allows RFC1918/CGNAT/ULA (including non-loopback 27017), STILL blocks loopback, unspecified, link-local, fd00:ec2::254.
 	hostCtrlPriv := makeDialControl(TargetSpec{IsStatic: false, Host: "db.internal", Port: 5432, AllowPrivateDNS: true})
-	for _, addr := range []string{"10.0.0.5:5432", "172.16.5.4:5432", "192.168.1.50:5432", "100.64.0.10:5432", "[fd12:3456::1]:5432"} {
+	for _, addr := range []string{"10.0.0.5:5432", "10.0.0.5:27017", "172.16.5.4:5432", "192.168.1.50:5432", "100.64.0.10:5432", "[fd12:3456::1]:5432"} {
 		if err := hostCtrlPriv("tcp", addr, nil); err != nil {
 			t.Errorf("hostname allow_private_dns dial control(%q) = %v, want nil", addr, err)
 		}
 	}
-	for _, addr := range []string{"127.0.0.1:5432", "[::ffff:127.0.0.1]:5432", "[::1]:5432", "169.254.169.254:5432", "[fd00:ec2::254]:5432", "0.0.0.0:5432", "10.0.0.5:18000", "10.0.0.5:18002"} {
+	for _, addr := range []string{"127.0.0.1:5432", "127.0.0.1:18000", "127.0.0.1:18002", "127.0.0.1:27017", "[::ffff:127.0.0.1]:5432", "[::1]:5432", "169.254.169.254:5432", "[fd00:ec2::254]:5432", "0.0.0.0:5432"} {
 		if err := hostCtrlPriv("tcp", addr, nil); err == nil {
 			t.Errorf("hostname allow_private_dns dial control(%q) = nil, want error", addr)
 		}

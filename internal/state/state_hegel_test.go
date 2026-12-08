@@ -19,8 +19,7 @@ import (
 type appModel struct {
 	id         int
 	uidOffset  int
-	portA      int
-	portB      int
+	ports      map[string]PortPair
 	slot       Slot
 	image      string
 	purging    bool
@@ -77,7 +76,7 @@ func (m *storeStateMachine) RuleEnsureApp(tc hegel.TestCase) {
 	existing, ok := m.apps[name]
 	var meta *Meta
 	var created bool
-	err := m.store.WithEnsuredApp(name, m.uidOffsetForApp, func(tx *AppTx) error {
+	err := m.store.WithEnsuredAppPorts(name, m.uidOffsetForApp, []int{8080}, func(tx *AppTx) error {
 		meta = tx.Meta()
 		created = tx.Created()
 		return nil
@@ -98,9 +97,9 @@ func (m *storeStateMachine) RuleEnsureApp(tc hegel.TestCase) {
 			tc.Errorf("WithEnsuredApp(%q) reported created=true for already allocated app", name)
 		}
 		if meta.ID != existing.id || meta.UIDOffset != existing.uidOffset ||
-			meta.PortA != existing.portA || meta.PortB != existing.portB {
-			tc.Errorf("WithEnsuredApp(%q) mutated immutable allocation: got %+v, want id=%d uid=%d ports=%d/%d",
-				name, meta, existing.id, existing.uidOffset, existing.portA, existing.portB)
+			!maps.Equal(meta.Ports, existing.ports) {
+			tc.Errorf("WithEnsuredApp(%q) mutated immutable allocation: got %+v, want id=%d uid=%d ports=%v",
+				name, meta, existing.id, existing.uidOffset, existing.ports)
 		}
 		return
 	}
@@ -111,8 +110,7 @@ func (m *storeStateMachine) RuleEnsureApp(tc hegel.TestCase) {
 	m.apps[name] = &appModel{
 		id:        meta.ID,
 		uidOffset: meta.UIDOffset,
-		portA:     meta.PortA,
-		portB:     meta.PortB,
+		ports:     maps.Clone(meta.Ports),
 		slot:      meta.ActiveSlot,
 		image:     meta.ActiveImage,
 		secrets:   maps.Clone(meta.ActiveSecrets),
@@ -230,7 +228,7 @@ func (m *storeStateMachine) RuleCommitRelease(tc hegel.TestCase) {
 	}
 	appName := hegel.Draw(tc, hegel.SampledFrom(slices.Sorted(maps.Keys(m.apps))))
 	port := hegel.Draw(tc, hegel.Integers(3000, 9000))
-	raw := fmt.Sprintf("app = %q\ndomains = %s\n[web]\nport = %d\n", appName, formatManifestDomains(m.appDomainsForManifest(appName)), port)
+	raw := fmt.Sprintf("app = %q\n[[routes]]\nport = %d\ndomains = %s\n", appName, port, formatManifestDomains(m.appDomainsForManifest(appName)))
 	model := m.apps[appName]
 
 	var stagedID string
@@ -279,7 +277,7 @@ func (m *storeStateMachine) RuleStageUncommittedRelease(tc hegel.TestCase) {
 		tc.Assume(false)
 	}
 	port := hegel.Draw(tc, hegel.Integers(3000, 9000))
-	orphanRaw := fmt.Sprintf("app = %q\ndomains = [\"orphan-%d.example.com\"]\n[web]\nport = %d\n", appName, port, port)
+	orphanRaw := fmt.Sprintf("app = %q\n[[routes]]\nport = %d\ndomains = [\"orphan-%d.example.com\"]\n", appName, port, port)
 
 	// Stage without SaveMeta (simulating crash before commit); committed model must not change.
 	if err := m.store.WithExistingApp(appName, func(tx *AppTx) error {
@@ -321,7 +319,7 @@ func (m *storeStateMachine) RuleClaimAndCommitDomains(tc hegel.TestCase) {
 		return
 	}
 	// Persist a committed release matching cand so on-disk authoritative state agrees with .alloc.state.
-	raw := fmt.Sprintf("app = %q\ndomains = %s\n[web]\nport = 3000\n", appName, formatManifestDomains(cand))
+	raw := fmt.Sprintf("app = %q\n[[routes]]\nport = 3000\ndomains = %s\n", appName, formatManifestDomains(cand))
 	var stagedID string
 	if err := m.store.WithExistingApp(appName, func(tx *AppTx) error {
 		snap, sErr := tx.StageRelease(ReleaseSnapshot{Image: fmt.Sprintf("localhost/sublet-%s:dom", appName)}, []byte(raw))
@@ -552,7 +550,7 @@ func (m *storeStateMachine) checkAppInvariants(tc hegel.TestCase, listed []*Meta
 		}
 		model := m.apps[meta.App]
 		if meta.ID != model.id || meta.UIDOffset != model.uidOffset ||
-			meta.PortA != model.portA || meta.PortB != model.portB ||
+			!maps.Equal(meta.Ports, model.ports) ||
 			meta.ActiveSlot != model.slot || meta.ActiveImage != model.image ||
 			(meta.Status == StatusPurging) != model.purging {
 			tc.Errorf("meta mismatch for %q: got %+v, want %+v", meta.App, meta, model)
@@ -560,8 +558,10 @@ func (m *storeStateMachine) checkAppInvariants(tc hegel.TestCase, listed []*Meta
 		if !maps.Equal(meta.ActiveSecrets, model.secrets) {
 			tc.Errorf("secrets mismatch for %q: got %v, want %v", meta.App, meta.ActiveSecrets, model.secrets)
 		}
-		if meta.PortA < BasePort+2 || meta.PortA%2 != 0 || meta.PortB != meta.PortA+1 {
-			tc.Errorf("invalid port pair for %q: PortA=%d PortB=%d", meta.App, meta.PortA, meta.PortB)
+		for k, pair := range meta.Ports {
+			if pair.PortA < MinAppPort || pair.PortA%2 != 0 || pair.PortB != pair.PortA+1 || pair.PortB > MaxAppPort {
+				tc.Errorf("invalid port pair for %q[%s]: PortA=%d PortB=%d", meta.App, k, pair.PortA, pair.PortB)
+			}
 		}
 		m.checkReleaseInvariants(tc, meta.App, model)
 
@@ -570,7 +570,7 @@ func (m *storeStateMachine) checkAppInvariants(tc hegel.TestCase, listed []*Meta
 		}
 		seenIDs[meta.ID] = meta.App
 
-		for _, p := range []int{meta.PortA, meta.PortB} {
+		for _, p := range meta.AllAllocatedPorts() {
 			if prev, dup := seenPorts[p]; dup {
 				tc.Errorf("duplicate port %d shared by %q and %q", p, prev, meta.App)
 			}

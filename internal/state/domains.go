@@ -585,12 +585,18 @@ func (s *Store) committedReleaseDomains(app string, meta *Meta) ([]string, error
 		return nil, fmt.Errorf("read active release manifest for %q: %w", app, err)
 	}
 	var m struct {
-		Domains []string `toml:"domains"`
+		Routes []struct {
+			Domains []string `toml:"domains"`
+		} `toml:"routes"`
 	}
 	if err := toml.Unmarshal(raw, &m); err != nil {
 		return nil, fmt.Errorf("decode active release manifest for %q: %w", app, err)
 	}
-	return normalizeDomains(m.Domains)
+	var all []string
+	for _, r := range m.Routes {
+		all = append(all, r.Domains...)
+	}
+	return normalizeDomains(all)
 }
 
 var traefikHostRuleRe = regexp.MustCompile("Host\\(`([^`]+)`\\)")

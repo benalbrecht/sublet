@@ -32,9 +32,9 @@ func TestConcurrentAppAllocation(t *testing.T) {
 	for i := range n {
 		wg.Go(func() {
 			app := fmt.Sprintf("app-%02d", i)
-			err := store.WithEnsuredApp(app, func(id int) int {
+			err := store.WithEnsuredAppPorts(app, func(id int) int {
 				return (id-1)*65536 + 1
-			}, func(tx *AppTx) error {
+			}, []int{8080}, func(tx *AppTx) error {
 				if !tx.Created() {
 					return fmt.Errorf("expected created=true for %s", app)
 				}
@@ -62,7 +62,7 @@ func TestConcurrentAppAllocation(t *testing.T) {
 			t.Fatalf("duplicate UIDOffset %d", m.UIDOffset)
 		}
 		seenOffsets[m.UIDOffset] = struct{}{}
-		for _, p := range []int{m.PortA, m.PortB} {
+		for _, p := range m.AllAllocatedPorts() {
 			if _, dup := seenPorts[p]; dup {
 				t.Fatalf("duplicate port %d", p)
 			}
@@ -111,13 +111,11 @@ func TestWithExistingAppDoesNotCreateOrphanDirAndStrayDirsIgnored(t *testing.T) 
 	if err := os.Mkdir(filepath.Join(baseDir, "apps", "NOT_AN_APP"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.WithEnsuredApp("valid-app", func(id int) int { return (id-1)*65536 + 1 }, func(tx *AppTx) error {
-		if tx.Meta().ActiveSlot != SlotBlue || tx.Meta().ActivePort() != tx.Meta().PortA {
+	if err := store.WithEnsuredAppPorts("valid-app", func(id int) int { return (id-1)*65536 + 1 }, []int{8080}, func(tx *AppTx) error {
+		pBlue, okB := tx.Meta().PortFor(SlotBlue, 8080)
+		pGreen, okG := tx.Meta().PortFor(SlotGreen, 8080)
+		if tx.Meta().ActiveSlot != SlotBlue || !okB || !okG || tx.Meta().ActivePorts()[8080] != pBlue || pBlue == pGreen {
 			t.Fatalf("unexpected initial slot/port: %+v", tx.Meta())
-		}
-		otherSlot, otherPort := tx.Meta().InactiveSlot()
-		if otherSlot != SlotGreen || otherPort != tx.Meta().PortB {
-			t.Fatalf("unexpected InactiveSlot: %s/%d", otherSlot, otherPort)
 		}
 		snap, err := tx.StageRelease(ReleaseSnapshot{Image: "localhost/sublet-valid-app:v1"}, []byte("app = \"valid-app\"\n"))
 		if err != nil {
@@ -326,7 +324,7 @@ func TestMonotonicIDWraparoundAndDecoupledPortProbe(t *testing.T) {
 	uidFn := func(id int) int { return (id-1)*65536 + 1 }
 
 	var first *Meta
-	if err := store.WithEnsuredApp("app-one", uidFn, func(tx *AppTx) error {
+	if err := store.WithEnsuredAppPorts("app-one", uidFn, []int{8080}, func(tx *AppTx) error {
 		first = tx.Meta()
 		return nil
 	}); err != nil {
@@ -335,9 +333,10 @@ func TestMonotonicIDWraparoundAndDecoupledPortProbe(t *testing.T) {
 	if first.ID != 1 {
 		t.Fatalf("first.ID = %d, want 1", first.ID)
 	}
-	if first.PortA != MinAppPort+4 || first.PortB != MinAppPort+5 {
+	firstPair := first.Ports["8080"]
+	if firstPair.PortA != MinAppPort+4 || firstPair.PortB != MinAppPort+5 {
 		t.Fatalf("first ports = %d/%d, want %d/%d (skipped occupied 18002 and 18005)",
-			first.PortA, first.PortB, MinAppPort+4, MinAppPort+5)
+			firstPair.PortA, firstPair.PortB, MinAppPort+4, MinAppPort+5)
 	}
 
 	// Purge app-one and allocate app-two: monotonic cursor must advance to ID=2 (no immediate ABA reuse).
@@ -345,7 +344,7 @@ func TestMonotonicIDWraparoundAndDecoupledPortProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	var second *Meta
-	if err := store.WithEnsuredApp("app-two", uidFn, func(tx *AppTx) error {
+	if err := store.WithEnsuredAppPorts("app-two", uidFn, []int{8080}, func(tx *AppTx) error {
 		second = tx.Meta()
 		return nil
 	}); err != nil {
@@ -360,17 +359,18 @@ func TestMonotonicIDWraparoundAndDecoupledPortProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	var third, fourth *Meta
-	if err := store.WithEnsuredApp("app-max", uidFn, func(tx *AppTx) error {
+	if err := store.WithEnsuredAppPorts("app-max", uidFn, []int{8080}, func(tx *AppTx) error {
 		third = tx.Meta()
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if third.ID != MaxAppID || third.PortA != MaxAppPort-1 || third.PortB != MaxAppPort {
+	thirdPair := third.Ports["8080"]
+	if third.ID != MaxAppID || thirdPair.PortA != MaxAppPort-1 || thirdPair.PortB != MaxAppPort {
 		t.Fatalf("third = id:%d ports:%d/%d, want id:%d ports:%d/%d",
-			third.ID, third.PortA, third.PortB, MaxAppID, MaxAppPort-1, MaxAppPort)
+			third.ID, thirdPair.PortA, thirdPair.PortB, MaxAppID, MaxAppPort-1, MaxAppPort)
 	}
-	if err := store.WithEnsuredApp("app-wrap", uidFn, func(tx *AppTx) error {
+	if err := store.WithEnsuredAppPorts("app-wrap", uidFn, []int{8080}, func(tx *AppTx) error {
 		fourth = tx.Meta()
 		return nil
 	}); err != nil {
@@ -380,9 +380,10 @@ func TestMonotonicIDWraparoundAndDecoupledPortProbe(t *testing.T) {
 		t.Fatalf("fourth.ID = %d, want 1 after wraparound", fourth.ID)
 	}
 	// Wrapped NextPort to MinAppPort (18002 blocked, 18004/18005 blocked -> lands on 18006/18007).
-	if fourth.PortA != MinAppPort+4 || fourth.PortB != MinAppPort+5 {
+	fourthPair := fourth.Ports["8080"]
+	if fourthPair.PortA != MinAppPort+4 || fourthPair.PortB != MinAppPort+5 {
 		t.Fatalf("fourth ports = %d/%d, want %d/%d after wraparound",
-			fourth.PortA, fourth.PortB, MinAppPort+4, MinAppPort+5)
+			fourthPair.PortA, fourthPair.PortB, MinAppPort+4, MinAppPort+5)
 	}
 
 	// Verify uidmap.json reflects exact active apps and incremented generation.
@@ -415,13 +416,14 @@ func TestMonotonicIDWraparoundAndDecoupledPortProbe(t *testing.T) {
 	if err == nil {
 		defer ln.Close()
 		var probed *Meta
-		if err := store2.WithEnsuredApp("probe-app", uidFn, func(tx *AppTx) error {
+		if err := store2.WithEnsuredAppPorts("probe-app", uidFn, []int{8080}, func(tx *AppTx) error {
 			probed = tx.Meta()
 			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if probed.PortA == MinAppPort || probed.PortB == MinAppPort {
+		probedPair := probed.Ports["8080"]
+		if probedPair.PortA == MinAppPort || probedPair.PortB == MinAppPort {
 			t.Fatalf("allocator assigned occupied port %d: %+v", MinAppPort, probed)
 		}
 	}
@@ -447,7 +449,7 @@ func TestMaxAppIDPoolExhaustionAndReclaim(t *testing.T) {
 		app := fmt.Sprintf("pool-%04d", id)
 		pA := BasePort + 2*id
 		pB := pA + 1
-		raw := fmt.Sprintf("app = %q\nid = %d\nuid_offset = %d\nport_a = %d\nport_b = %d\nactive_slot = \"blue\"\nstatus = \"running\"\n",
+		raw := fmt.Sprintf("app = %q\nid = %d\nuid_offset = %d\nactive_slot = \"blue\"\nstatus = \"running\"\n[ports.\"8080\"]\nport_a = %d\nport_b = %d\n",
 			app, id, uidFn(id), pA, pB)
 		appDir := filepath.Join(baseDir, "apps", app)
 		if err := os.MkdirAll(appDir, 0o750); err != nil {
@@ -470,13 +472,14 @@ func TestMaxAppIDPoolExhaustionAndReclaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	var reclaimed *Meta
-	if err := store.WithEnsuredApp("pool-reclaimed", uidFn, func(tx *AppTx) error {
+	if err := store.WithEnsuredAppPorts("pool-reclaimed", uidFn, []int{8080}, func(tx *AppTx) error {
 		reclaimed = tx.Meta()
 		return nil
 	}); err != nil {
 		t.Fatalf("reclaim after freeing 1 slot: %v", err)
 	}
-	if reclaimed.ID != 500 || reclaimed.PortA != BasePort+1000 || reclaimed.PortB != BasePort+1001 {
+	reclaimedPair := reclaimed.Ports["8080"]
+	if reclaimed.ID != 500 || reclaimedPair.PortA != BasePort+1000 || reclaimedPair.PortB != BasePort+1001 {
 		t.Fatalf("unexpected reclaimed allocation: %+v", reclaimed)
 	}
 }
@@ -1015,5 +1018,72 @@ func TestWithEnsuredAppTrackedCountsPurgeRetry(t *testing.T) {
 	}
 	if n != 2 {
 		t.Fatalf("allocations = %d, want 2", n)
+	}
+}
+
+func TestMultiPortAllocationEnsurePortsAndSecretBeforeDeploy(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := openTestStore(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.PortAvailable = func(int) bool { return true }
+	uidFn := func(id int) int { return (id-1)*65536 + 1 }
+
+	// 1. Secret set before first deploy allocates ID/UIDOffset with empty Ports.
+	if err := store.WithEnsuredApp("minio", uidFn, func(tx *AppTx) error {
+		if len(tx.Meta().Ports) != 0 {
+			return fmt.Errorf("expected empty Ports before first deploy, got %+v", tx.Meta().Ports)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithEnsuredApp (pre-deploy secret): %v", err)
+	}
+
+	// 2. First deploy allocates ports 9000 and 9001 atomically.
+	var p9000, p9001 PortPair
+	if err := store.WithEnsuredAppPorts("minio", uidFn, []int{9000, 9001}, func(tx *AppTx) error {
+		m := tx.Meta()
+		if len(m.Ports) != 2 {
+			return fmt.Errorf("expected 2 allocated port pairs, got %+v", m.Ports)
+		}
+		p9000 = m.Ports["9000"]
+		p9001 = m.Ports["9001"]
+		return nil
+	}); err != nil {
+		t.Fatalf("WithEnsuredAppPorts: %v", err)
+	}
+	if p9000.PortA == p9001.PortA || p9000.PortB == p9001.PortB {
+		t.Fatalf("overlapping port pairs: 9000=%+v 9001=%+v", p9000, p9001)
+	}
+
+	// 3. EnsurePorts adds port 9002 without mutating existing 9000/9001 allocations.
+	if err := store.EnsurePorts("minio", []int{9000, 9002}); err != nil {
+		t.Fatalf("EnsurePorts: %v", err)
+	}
+	loaded, err := store.LoadMeta("minio")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Ports["9000"] != p9000 || loaded.Ports["9001"] != p9001 {
+		t.Fatalf("EnsurePorts mutated existing ports: got %+v", loaded.Ports)
+	}
+	if _, ok := loaded.Ports["9002"]; !ok {
+		t.Fatalf("EnsurePorts did not allocate 9002: %+v", loaded.Ports)
+	}
+
+	// 4. Post-stop pruning removes 9001 and frees its ports for another app.
+	if err := store.WithExistingApp("minio", func(tx *AppTx) error {
+		m := tx.Meta()
+		delete(m.Ports, "9001")
+		return tx.SaveMeta(m)
+	}); err != nil {
+		t.Fatalf("prune 9001: %v", err)
+	}
+	if loaded, err := store.LoadMeta("minio"); err != nil {
+		t.Fatal(err)
+	} else if _, stillThere := loaded.Ports["9001"]; stillThere {
+		t.Fatalf("expected 9001 pruned, still present: %+v", loaded.Ports)
 	}
 }
