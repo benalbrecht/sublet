@@ -2,6 +2,7 @@ package quadlet
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -91,25 +92,26 @@ func TestRenderSingleAndMultiContainer(t *testing.T) {
 	// 1. Single-container app uses pasta:--no-map-gw and renders no .network unit.
 	singleManifest, err := manifest.Parse([]byte(`
 app = "solo"
-domains = ["solo.example.com"]
 [env]
 GREETING = "hello world 100%"
 QUOTED = "a\"b\\c"
-[web]
+[[routes]]
 port = 8080
+domains = ["solo.example.com"]
+[web]
 command = "/app/server --port 8080"
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
-	singleMeta := &state.Meta{App: "solo", ID: 1, UIDOffset: 1, PortA: 18002, PortB: 18003, ActiveSlot: state.SlotBlue}
+	singleMeta := &state.Meta{App: "solo", ID: 1, UIDOffset: 1, Ports: map[string]state.PortPair{"8080": {PortA: 18002, PortB: 18003}}, ActiveSlot: state.SlotBlue}
 	singleUnits, err := RenderApp(RenderOptions{
-		Manifest: singleManifest,
-		Meta:     singleMeta,
-		Backend:  b,
-		Image:    "localhost/sublet-solo:v1",
-		Slot:     state.SlotBlue,
-		HostPort: 18002,
+		Manifest:  singleManifest,
+		Meta:      singleMeta,
+		Backend:   b,
+		Image:     "localhost/sublet-solo:v1",
+		Slot:      state.SlotBlue,
+		HostPorts: map[int]int{8080: 18002},
 	})
 	if err != nil {
 		t.Fatalf("single RenderApp failed: %v", err)
@@ -139,21 +141,21 @@ command = "/app/server --port 8080"
 		App:           "api",
 		ID:            2,
 		UIDOffset:     65537,
-		PortA:         18004,
-		PortB:         18005,
+		Ports:         map[string]state.PortPair{"3000": {PortA: 18004, PortB: 18005}},
 		ActiveSlot:    state.SlotBlue,
 		ActiveSecrets: map[string]string{"DB_PASS": "api_DB_PASS_deadbeef"},
 	}
 	m, err := manifest.Parse([]byte(`
 app = "api"
-domains = ["api.example.com"]
 [env]
 NODE_ENV = "production"
 [resources]
 memory = "1G"
 cpu = "200%"
-[web]
+[[routes]]
 port = 3000
+domains = ["api.example.com"]
+[web]
 volumes = ["uploads:/app/uploads"]
 [workers.default]
 command = ["/app", "worker", "--concurrency=4"]
@@ -174,7 +176,7 @@ image = "docker.io/library/redis:7-alpine"
 		Image:      "localhost/sublet-api:abc1234",
 		LocalImage: true,
 		Slot:       state.SlotGreen,
-		HostPort:   meta.PortB,
+		HostPorts:  map[int]int{3000: 18005},
 		VolumeDir:  "/var/lib/sublet/apps/api/volumes",
 		LogDir:     "/var/lib/sublet/telemetry/apps/api",
 	}
@@ -340,17 +342,17 @@ image = "docker.io/library/redis:7-alpine"
 
 func TestSystemdWriterRejectsTrailingBackslash(t *testing.T) {
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: "/home/sublet-runtime"})
-	m, err := manifest.Parse([]byte("app = \"ok\"\ndomains = [\"ok.example.com\"]\n[web]\nport = 3000\n[cron.tick]\non_calendar = \"daily \\\\\"\ncommand = \"tick\"\n"))
+	m, err := manifest.Parse([]byte("app = \"ok\"\n[[routes]]\nport = 3000\ndomains = [\"ok.example.com\"]\n[cron.tick]\non_calendar = \"daily \\\\\"\ncommand = \"tick\"\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = RenderApp(RenderOptions{
-		Manifest: m,
-		Meta:     &state.Meta{App: "ok", UIDOffset: 1},
-		Backend:  b,
-		Image:    "localhost/sublet-ok:v1",
-		Slot:     state.SlotBlue,
-		HostPort: 18002,
+		Manifest:  m,
+		Meta:      &state.Meta{App: "ok", UIDOffset: 1},
+		Backend:   b,
+		Image:     "localhost/sublet-ok:v1",
+		Slot:      state.SlotBlue,
+		HostPorts: map[int]int{3000: 18002},
 	})
 	if err == nil || !strings.Contains(err.Error(), "backslash") {
 		t.Fatalf("expected trailing backslash rejection, got %v", err)
@@ -359,7 +361,7 @@ func TestSystemdWriterRejectsTrailingBackslash(t *testing.T) {
 
 func TestRenderEgressSidecar(t *testing.T) {
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: "/home/sublet-runtime"})
-	m, err := manifest.Parse([]byte("app = \"sso-app\"\ndomains = [\"sso.example.com\"]\n[web]\nport = 3000\n"))
+	m, err := manifest.Parse([]byte("app = \"sso-app\"\n[[routes]]\nport = 3000\ndomains = [\"sso.example.com\"]\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +390,7 @@ allow_apps = ["sso-app"]
 		Image:      "localhost/sublet-sso-app:v1",
 		LocalImage: true,
 		Slot:       state.SlotBlue,
-		HostPort:   18004,
+		HostPorts:  map[int]int{3000: 18004},
 		EgressSpec: spec,
 	})
 	if err != nil {
@@ -445,7 +447,7 @@ allow_apps = ["sso-app"]
 	}
 
 	// Verify egress alias colliding with an addon name is rejected.
-	mConflict, err := manifest.Parse([]byte("app = \"sso-app\"\ndomains = [\"sso.example.com\"]\n[web]\nport = 3000\n[addons.shared-pg]\nimage = \"postgres:16\"\n"))
+	mConflict, err := manifest.Parse([]byte("app = \"sso-app\"\n[[routes]]\nport = 3000\ndomains = [\"sso.example.com\"]\n[addons.shared-pg]\nimage = \"postgres:16\"\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -456,7 +458,7 @@ allow_apps = ["sso-app"]
 		Image:      "localhost/sublet-sso-app:v1",
 		LocalImage: true,
 		Slot:       state.SlotBlue,
-		HostPort:   18004,
+		HostPorts:  map[int]int{3000: 18004},
 		EgressSpec: spec,
 	}); err == nil || !strings.Contains(err.Error(), "conflicts with addon") {
 		t.Fatalf("expected addon/egress alias conflict error, got %v", err)
@@ -509,11 +511,11 @@ func TestRenderO11ySidecarAndUnitParsing(t *testing.T) {
 
 	m, err := manifest.Parse([]byte(`
 app = "obs"
-domains = ["obs.example.com"]
 [env]
 OTEL_SERVICE_NAME = "custom-name"
-[web]
+[[routes]]
 port = 8080
+domains = ["obs.example.com"]
 [telemetry]
 otlp = true
 metrics_path = "/metrics"
@@ -523,7 +525,7 @@ metrics_interval = "20s"
 		t.Fatalf("Parse: %v", err)
 	}
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
-	meta := &state.Meta{App: "obs", ID: 1, UIDOffset: 100000, PortA: 18002, PortB: 18003, ActiveSlot: state.SlotBlue}
+	meta := &state.Meta{App: "obs", ID: 1, UIDOffset: 100000, Ports: map[string]state.PortPair{"8080": {PortA: 18002, PortB: 18003}}, ActiveSlot: state.SlotBlue}
 	units, err := RenderApp(RenderOptions{
 		Manifest:      m,
 		Meta:          meta,
@@ -531,7 +533,7 @@ metrics_interval = "20s"
 		Image:         "localhost/sublet-obs:v1",
 		LocalImage:    true,
 		Slot:          state.SlotBlue,
-		HostPort:      18002,
+		HostPorts:     map[int]int{8080: 18002},
 		O11ySocketDir: "/run/sublet-o11y",
 	})
 	if err != nil {
@@ -582,7 +584,7 @@ metrics_interval = "20s"
 			Backend:    b,
 			Image:      "localhost/sublet-obs:v1",
 			Slot:       state.SlotBlue,
-			HostPort:   18002,
+			HostPorts:  map[int]int{8080: 18002},
 			EgressSpec: &egress.AppSidecarSpec{Aliases: []string{badAlias}, Routes: []egress.SidecarRoute{{Port: 443, SocketRelPath: "sni/sni.sock"}}},
 		}); err == nil {
 			t.Fatalf("expected egress alias %q conflict with telemetry sidecar", badAlias)
@@ -592,46 +594,46 @@ metrics_interval = "20s"
 
 func TestRenderAppAdversarialContainerPathAddonAndCron(t *testing.T) {
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
-	meta := &state.Meta{App: "adv", ID: 1, UIDOffset: 1, PortA: 18002, PortB: 18003}
+	meta := &state.Meta{App: "adv", ID: 1, UIDOffset: 1, Ports: map[string]state.PortPair{"3000": {PortA: 18002, PortB: 18003}}}
 
 	// Trailing backslash in AddonConfig.Command or CronConfig.OnCalendar must be rejected
 	// by systemdWriter to prevent INI line-continuation injection.
 	badAddon := &manifest.Manifest{
-		App:     "adv",
-		Domains: []string{"adv.example.com"},
-		Web:     manifest.WebConfig{Port: 3000, Healthcheck: "/"},
+		App:    "adv",
+		Routes: []manifest.RouteConfig{{Port: 3000, Domains: []string{"adv.example.com"}}},
+		Web:    manifest.WebConfig{Healthcheck: "/"},
 		Addons: map[string]manifest.AddonConfig{
 			"cache": {Image: "redis:7", Command: manifest.Command{Argv: []string{"redis-server", `\`}}},
 		},
 	}
 	// Note: formatQuadletExec quotes `\` as `"\\"` so it cannot inject an INI line continuation;
 	// verify backslash-only raw OnCalendar still rejects trailing backslash.
-	if _, err := RenderApp(RenderOptions{Manifest: badAddon, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPort: 18002}); err != nil {
+	if _, err := RenderApp(RenderOptions{Manifest: badAddon, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPorts: map[int]int{3000: 18002}}); err != nil {
 		t.Fatalf("expected quoted backslash arg in addon Exec= to render safely, got: %v", err)
 	}
 
 	badCron := &manifest.Manifest{
-		App:     "adv",
-		Domains: []string{"adv.example.com"},
-		Web:     manifest.WebConfig{Port: 3000, Healthcheck: "/"},
+		App:    "adv",
+		Routes: []manifest.RouteConfig{{Port: 3000, Domains: []string{"adv.example.com"}}},
+		Web:    manifest.WebConfig{Healthcheck: "/"},
 		Cron: map[string]manifest.CronConfig{
 			"job": {OnCalendar: "*-*-* 00:00:00\\", Command: manifest.Command{Argv: []string{"echo", "ok"}}},
 		},
 	}
-	if _, err := RenderApp(RenderOptions{Manifest: badCron, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPort: 18002}); err == nil {
+	if _, err := RenderApp(RenderOptions{Manifest: badCron, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPorts: map[int]int{3000: 18002}}); err == nil {
 		t.Fatal("expected trailing backslash in cron OnCalendar to be rejected")
 	}
 
 	// Percent signs in AddonConfig.Command must be escaped as %% (preventing systemd specifier expansion).
 	pctAddon := &manifest.Manifest{
-		App:     "adv",
-		Domains: []string{"adv.example.com"},
-		Web:     manifest.WebConfig{Port: 3000, Healthcheck: "/"},
+		App:    "adv",
+		Routes: []manifest.RouteConfig{{Port: 3000, Domains: []string{"adv.example.com"}}},
+		Web:    manifest.WebConfig{Healthcheck: "/"},
 		Addons: map[string]manifest.AddonConfig{
 			"cache": {Image: "redis:7", Command: manifest.Command{Argv: []string{"redis-server", "--appendfilename", "%H.aof"}}},
 		},
 	}
-	units, err := RenderApp(RenderOptions{Manifest: pctAddon, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPort: 18002})
+	units, err := RenderApp(RenderOptions{Manifest: pctAddon, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPorts: map[int]int{3000: 18002}})
 	if err != nil {
 		t.Fatalf("RenderApp with %% in addon command: %v", err)
 	}
@@ -643,15 +645,14 @@ func TestRenderAppAdversarialContainerPathAddonAndCron(t *testing.T) {
 	volDir := t.TempDir()
 	for _, badTarget := range []string{"/data\nExec=/bin/sh", "/data:ro", `/data\`} {
 		badVol := &manifest.Manifest{
-			App:     "adv",
-			Domains: []string{"adv.example.com"},
+			App:    "adv",
+			Routes: []manifest.RouteConfig{{Port: 3000, Domains: []string{"adv.example.com"}}},
 			Web: manifest.WebConfig{
-				Port:          3000,
 				Healthcheck:   "/",
 				ParsedVolumes: []manifest.VolumeMount{{Name: "data", Target: badTarget}},
 			},
 		}
-		if _, err := RenderApp(RenderOptions{Manifest: badVol, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPort: 18002, VolumeDir: volDir}); err == nil {
+		if _, err := RenderApp(RenderOptions{Manifest: badVol, Meta: meta, Backend: b, Image: "localhost/sublet-adv:v1", Slot: state.SlotBlue, HostPorts: map[int]int{3000: 18002}, VolumeDir: volDir}); err == nil {
 			t.Fatalf("expected adversarial volume target %q to be rejected", badTarget)
 		}
 	}
@@ -660,12 +661,12 @@ func TestRenderAppAdversarialContainerPathAddonAndCron(t *testing.T) {
 func TestRenderRejectsZeroUIDOffset(t *testing.T) {
 	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir()})
 	m := &manifest.Manifest{
-		App:     "zero",
-		Domains: []string{"zero.example.com"},
-		Web:     manifest.WebConfig{Port: 3000, Healthcheck: "/"},
+		App:    "zero",
+		Routes: []manifest.RouteConfig{{Port: 3000, Domains: []string{"zero.example.com"}}},
+		Web:    manifest.WebConfig{Healthcheck: "/"},
 	}
 	meta := &state.Meta{App: "zero", ID: 1, UIDOffset: 0, ActiveSlot: state.SlotBlue}
-	if _, err := RenderApp(RenderOptions{Manifest: m, Meta: meta, Backend: b, Image: "localhost/sublet-zero:v1", Slot: state.SlotBlue, HostPort: 18002}); err == nil || !strings.Contains(err.Error(), "uid_offset") {
+	if _, err := RenderApp(RenderOptions{Manifest: m, Meta: meta, Backend: b, Image: "localhost/sublet-zero:v1", Slot: state.SlotBlue, HostPorts: map[int]int{3000: 18002}}); err == nil || !strings.Contains(err.Error(), "uid_offset") {
 		t.Fatalf("expected RenderApp to reject UIDOffset=0, got: %v", err)
 	}
 }
@@ -676,17 +677,17 @@ func TestQuadletComposeEntrypointPortAndCronHooks(t *testing.T) {
 		App:           "comp",
 		ID:            1,
 		UIDOffset:     1,
-		PortA:         18002,
-		PortB:         18003,
+		Ports:         map[string]state.PortPair{"4000": {PortA: 18002, PortB: 18003}},
 		ActiveSlot:    state.SlotBlue,
 		ActiveSecrets: map[string]string{},
 	}
 
 	m, err := manifest.Parse([]byte(`
 app = "comp"
+[[routes]]
+port = 4000
 domains = ["comp.example.com"]
 [web]
-port = 4000
 entrypoint = ""
 command = ["/app", "serve"]
 [workers.bg]
@@ -700,12 +701,12 @@ command = "tick --once"
 		t.Fatalf("Parse: %v", err)
 	}
 	units, err := RenderApp(RenderOptions{
-		Manifest: m,
-		Meta:     meta,
-		Backend:  b,
-		Image:    "localhost/sublet-comp:v1",
-		Slot:     state.SlotBlue,
-		HostPort: 18002,
+		Manifest:  m,
+		Meta:      meta,
+		Backend:   b,
+		Image:     "localhost/sublet-comp:v1",
+		Slot:      state.SlotBlue,
+		HostPorts: map[int]int{4000: 18002},
 	})
 	if err != nil {
 		t.Fatalf("RenderApp: %v", err)
@@ -738,11 +739,11 @@ command = "tick --once"
 	}
 
 	// Explicit PORT in [env] overrides auto-injection.
-	mEnvPort, err := manifest.Parse([]byte("app = \"comp\"\ndomains = [\"comp.example.com\"]\n[env]\nPORT = \"9999\"\n[web]\nport = 4000\n"))
+	mEnvPort, err := manifest.Parse([]byte("app = \"comp\"\n[env]\nPORT = \"9999\"\n[[routes]]\nport = 4000\ndomains = [\"comp.example.com\"]\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	envUnits, err := RenderApp(RenderOptions{Manifest: mEnvPort, Meta: meta, Backend: b, Image: "localhost/sublet-comp:v1", Slot: state.SlotBlue, HostPort: 18002})
+	envUnits, err := RenderApp(RenderOptions{Manifest: mEnvPort, Meta: meta, Backend: b, Image: "localhost/sublet-comp:v1", Slot: state.SlotBlue, HostPorts: map[int]int{4000: 18002}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -753,15 +754,90 @@ command = "tick --once"
 	// Explicit PORT in ActiveSecrets suppresses Environment=PORT=.
 	secMeta := *meta
 	secMeta.ActiveSecrets = map[string]string{"PORT": "comp_PORT_1234567890abcdef"}
-	mNoEnv, err := manifest.Parse([]byte("app = \"comp\"\ndomains = [\"comp.example.com\"]\n[web]\nport = 4000\n"))
+	mNoEnv, err := manifest.Parse([]byte("app = \"comp\"\n[[routes]]\nport = 4000\ndomains = [\"comp.example.com\"]\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	secUnits, err := RenderApp(RenderOptions{Manifest: mNoEnv, Meta: &secMeta, Backend: b, Image: "localhost/sublet-comp:v1", Slot: state.SlotBlue, HostPort: 18002})
+	secUnits, err := RenderApp(RenderOptions{Manifest: mNoEnv, Meta: &secMeta, Backend: b, Image: "localhost/sublet-comp:v1", Slot: state.SlotBlue, HostPorts: map[int]int{4000: 18002}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(secUnits[WebUnitFile("comp", state.SlotBlue)], "Environment=PORT=") {
 		t.Fatalf("secret PORT should suppress Environment=PORT= auto-injection:\n%s", secUnits[WebUnitFile("comp", state.SlotBlue)])
+	}
+}
+
+func TestRenderAndValidateMultiPortAndMetricsPort(t *testing.T) {
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+	m, err := manifest.Parse([]byte(`
+app = "minio"
+[web]
+healthcheck = "/minio/health/live"
+healthcheck_port = 9000
+[[routes]]
+port = 9000
+domains = ["s3.example.com"]
+[[routes]]
+port = 9001
+domains = ["console.example.com"]
+[telemetry]
+metrics_path = "/minio/v2/metrics/cluster"
+metrics_port = 9002
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	meta := &state.Meta{
+		App:       "minio",
+		ID:        1,
+		UIDOffset: 1,
+		Ports: map[string]state.PortPair{
+			"9000": {PortA: 18002, PortB: 18003},
+			"9001": {PortA: 18004, PortB: 18005},
+		},
+		ActiveSlot: state.SlotBlue,
+	}
+	opts := RenderOptions{
+		Manifest:  m,
+		Meta:      meta,
+		Backend:   b,
+		Image:     "localhost/sublet-minio:v1",
+		Slot:      state.SlotBlue,
+		HostPorts: map[int]int{9000: 18002, 9001: 18004},
+	}
+	units, err := RenderApp(opts)
+	if err != nil {
+		t.Fatalf("RenderApp: %v", err)
+	}
+	if err := ValidateRenderedUnits(opts, PhaseFinal, units); err != nil {
+		t.Fatalf("ValidateRenderedUnits: %v", err)
+	}
+	web := units[WebUnitFile("minio", state.SlotBlue)]
+	if !strings.Contains(web, "PublishPort=127.0.0.1:18002:9000\nPublishPort=127.0.0.1:18004:9001\n") {
+		t.Fatalf("web unit missing sorted multi PublishPort lines:\n%s", web)
+	}
+	if strings.Contains(web, "Environment=PORT=") {
+		t.Fatalf("multi-port web unit must not auto-inject PORT=:\n%s", web)
+	}
+	o11y := units[O11yUnitFile("minio")]
+	if !strings.Contains(o11y, `"--scrape-url","http://web:9002/minio/v2/metrics/cluster"`) {
+		t.Fatalf("o11y unit missing metrics_port 9002 scrape-url:\n%s", o11y)
+	}
+
+	// Negative validator tests: missing PublishPort, unexpected PublishPort, wrong metrics_port.
+	badMissing := maps.Clone(units)
+	badMissing[WebUnitFile("minio", state.SlotBlue)] = strings.Replace(web, "PublishPort=127.0.0.1:18004:9001\n", "", 1)
+	if err := ValidateRenderedUnits(opts, PhaseFinal, badMissing); err == nil {
+		t.Fatal("expected validator error for missing extra PublishPort")
+	}
+	badExtra := maps.Clone(units)
+	badExtra[WebUnitFile("minio", state.SlotBlue)] = strings.Replace(web, "PublishPort=127.0.0.1:18004:9001\n", "PublishPort=127.0.0.1:18004:9001\nPublishPort=127.0.0.1:18006:9002\n", 1)
+	if err := ValidateRenderedUnits(opts, PhaseFinal, badExtra); err == nil {
+		t.Fatal("expected validator error for unexpected extra PublishPort")
+	}
+	badScrape := maps.Clone(units)
+	badScrape[O11yUnitFile("minio")] = strings.Replace(o11y, "http://web:9002/", "http://web:9000/", 1)
+	if err := ValidateRenderedUnits(opts, PhaseFinal, badScrape); err == nil {
+		t.Fatal("expected validator error for wrong o11y metrics_port")
 	}
 }

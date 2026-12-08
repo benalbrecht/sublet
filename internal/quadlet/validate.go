@@ -91,12 +91,6 @@ func validatePhaseAndOptions(opts RenderOptions, phase RenderPhase) error {
 	if err := validate.AppName(opts.Manifest.App); err != nil {
 		return fmt.Errorf("quadlet validate: %w", err)
 	}
-	if opts.HostPort < 1 || opts.HostPort > 65535 {
-		return fmt.Errorf("quadlet validate: invalid HostPort %d", opts.HostPort)
-	}
-	if opts.Manifest.Web.Port < 1 || opts.Manifest.Web.Port > 65535 {
-		return fmt.Errorf("quadlet validate: invalid web port %d", opts.Manifest.Web.Port)
-	}
 	return nil
 }
 
@@ -632,9 +626,11 @@ func expectedAppEnv(opts RenderOptions, exp expectedUnit) map[string]string {
 		}
 	}
 	if exp.role == "web" {
-		if _, inEnv := env["PORT"]; !inEnv {
-			if _, inSec := opts.Meta.ActiveSecrets["PORT"]; !inSec {
-				env["PORT"] = fmt.Sprintf("%d", m.Web.Port)
+		if envPort, ok := m.DefaultEnvPort(); ok {
+			if _, inEnv := env["PORT"]; !inEnv {
+				if _, inSec := opts.Meta.ActiveSecrets["PORT"]; !inSec {
+					env["PORT"] = fmt.Sprintf("%d", envPort)
+				}
 			}
 		}
 	}
@@ -785,8 +781,18 @@ func validateAppPublishPort(opts RenderOptions, filename, role string, u *parsed
 		}
 		return nil
 	}
-	want := fmt.Sprintf("127.0.0.1:%d:%d", opts.HostPort, opts.Manifest.Web.Port)
-	return requireExactSpecifier(filename, role, u, "Container", "PublishPort", want)
+	got, err := u.containerSpecifierValues(filename, role, "PublishPort")
+	if err != nil {
+		return err
+	}
+	want := make([]string, 0, len(opts.HostPorts))
+	for _, cp := range slices.Sorted(maps.Keys(opts.HostPorts)) {
+		want = append(want, fmt.Sprintf("127.0.0.1:%d:%d", opts.HostPorts[cp], cp))
+	}
+	if !equalMultiset(got, want) {
+		return fmt.Errorf("%s (%s): [Container] PublishPort= mismatch", filename, role)
+	}
+	return nil
 }
 
 func validateAppInstall(phase RenderPhase, filename, role string, u *parsedUnit) error {
@@ -1019,7 +1025,7 @@ func sidecarExpectedSpec(opts RenderOptions, role string) (caps, vols, entrypoin
 	}
 	if m.Telemetry.MetricsPath != "" {
 		entrypoint = append(entrypoint,
-			"--scrape-url", fmt.Sprintf("http://web:%d%s", m.Web.Port, m.Telemetry.MetricsPath),
+			"--scrape-url", fmt.Sprintf("http://web:%d%s", m.EffectiveMetricsPort(), m.Telemetry.MetricsPath),
 			"--scrape-interval", m.MetricsIntervalDuration().String(),
 		)
 	}

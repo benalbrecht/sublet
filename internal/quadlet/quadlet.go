@@ -137,7 +137,7 @@ type RenderOptions struct {
 	Image            string                 // e.g. "localhost/sublet-myapp:<sha>" or "ghcr.io/..."
 	LocalImage       bool                   // emits Pull=never when true
 	Slot             state.Slot             // SlotBlue or SlotGreen
-	HostPort         int                    // 127.0.0.1:<HostPort> -> web.port
+	HostPorts        map[int]int            // containerPort -> 127.0.0.1:<hostPort>
 	VolumeDir        string                 // host directory containing <volName>/ dirs (e.g. /var/lib/sublet/apps/<app>/volumes)
 	ConfigDir        string                 // host directory containing <64-hex-sha256> config files (e.g. /var/lib/sublet/apps/<app>/configs)
 	DeployedFiles    map[string]string      // normalized rel source path -> 64-hex sha256 digest
@@ -408,6 +408,9 @@ func validateRenderOptions(opts RenderOptions) error {
 	if err := validate.NoControlChars(opts.Image); err != nil {
 		return fmt.Errorf("invalid image %q: %w", opts.Image, err)
 	}
+	if err := validateHostPorts(opts); err != nil {
+		return err
+	}
 	if opts.HasEgress() {
 		for _, alias := range opts.EgressSpec.Aliases {
 			if _, conflict := opts.Manifest.Addons[alias]; conflict {
@@ -625,9 +628,14 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 	if opts.HasO11y() && m.Telemetry.MetricsPath != "" {
 		w.kv("NetworkAlias", "web")
 	}
-	w.kv("PublishPort", fmt.Sprintf("127.0.0.1:%d:%d", opts.HostPort, m.Web.Port))
+	for _, cp := range slices.Sorted(maps.Keys(opts.HostPorts)) {
+		w.kv("PublishPort", fmt.Sprintf("127.0.0.1:%d:%d", opts.HostPorts[cp], cp))
+	}
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("web-%s.log", opts.Slot))
-	webEnv := webEnvWithPort(appEnvWithTelemetry(opts), m.Web.Port, opts.Meta.ActiveSecrets)
+	webEnv := appEnvWithTelemetry(opts)
+	if envPort, ok := m.DefaultEnvPort(); ok {
+		webEnv = webEnvWithPort(webEnv, envPort, opts.Meta.ActiveSecrets)
+	}
 	writeHardeningAndCommon(&w, webEnv, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, opts.VolumeDir, m.Web.ParsedFiles, opts.ConfigDir, opts.DeployedFiles)
 	stopSec := max(1, int(m.DrainTimeoutDuration().Seconds()))
 	w.kv("StopTimeout", fmt.Sprintf("%d", stopSec))
@@ -893,6 +901,31 @@ func writeConfigFileMounts(w *systemdWriter, files []manifest.FileMount, configD
 		}
 		w.kv("Volume", fmt.Sprintf("%s:%s:ro", filepath.Join(configDir, hash), fm.Target))
 	}
+}
+
+func validateHostPorts(opts RenderOptions) error {
+	want := opts.Manifest.ContainerPorts()
+	if len(want) == 0 {
+		return fmt.Errorf("manifest has no container ports to publish")
+	}
+	if len(opts.HostPorts) != len(want) {
+		return fmt.Errorf("HostPorts count %d does not match manifest container ports %v", len(opts.HostPorts), want)
+	}
+	seenHost := make(map[int]struct{}, len(want))
+	for _, cp := range want {
+		hp, ok := opts.HostPorts[cp]
+		if !ok {
+			return fmt.Errorf("missing HostPorts mapping for container port %d", cp)
+		}
+		if cp < 1 || cp > 65535 || hp < 1 || hp > 65535 {
+			return fmt.Errorf("invalid port mapping %d -> %d", hp, cp)
+		}
+		if _, dup := seenHost[hp]; dup {
+			return fmt.Errorf("duplicate host port %d in HostPorts", hp)
+		}
+		seenHost[hp] = struct{}{}
+	}
+	return nil
 }
 
 func webEnvWithPort(env map[string]string, port int, activeSecrets map[string]string) map[string]string {

@@ -31,7 +31,7 @@ func TestHegelQuadletTopologyAndAutostartInvariants(t *testing.T) {
 		hasOrphanSlot := hegel.Draw(ht, hegel.Booleans())
 
 		var sb strings.Builder
-		fmt.Fprintf(&sb, "app = %q\ndomains = [%q]\n[web]\nport = 3000\n", app, app+".example.com")
+		fmt.Fprintf(&sb, "app = %q\n[[routes]]\nport = 3000\ndomains = [%q]\n[web]\n", app, app+".example.com")
 		if hasPG {
 			sb.WriteString("[addons.pg]\nimage = \"postgres:16\"\n")
 		}
@@ -63,7 +63,7 @@ func TestHegelQuadletTopologyAndAutostartInvariants(t *testing.T) {
 			}
 		}
 
-		meta := &state.Meta{App: app, ID: 1, UIDOffset: 1, PortA: 18002, PortB: 18003, ActiveSlot: activeSlot}
+		meta := &state.Meta{App: app, ID: 1, UIDOffset: 1, Ports: map[string]state.PortPair{"3000": {PortA: 18002, PortB: 18003}}, ActiveSlot: activeSlot}
 		opts := RenderOptions{
 			Manifest:         m,
 			Meta:             meta,
@@ -71,7 +71,7 @@ func TestHegelQuadletTopologyAndAutostartInvariants(t *testing.T) {
 			Image:            "localhost/sublet-" + app + ":v1",
 			LocalImage:       true,
 			Slot:             activeSlot,
-			HostPort:         meta.ActivePort(),
+			HostPorts:        meta.ActivePorts(),
 			EgressSpec:       egSpec,
 			OmitWebAutostart: omitWebAutostart,
 		}
@@ -217,7 +217,7 @@ func TestHegelQuadletValidatorRejectsMutations(t *testing.T) {
 		}))
 
 		var sb strings.Builder
-		fmt.Fprintf(&sb, "app = %q\ndomains = [%q]\n[web]\nport = 3000\n", app, app+".example.com")
+		fmt.Fprintf(&sb, "app = %q\n[[routes]]\nport = 3000\ndomains = [%q]\n[web]\n", app, app+".example.com")
 		if hasAddon {
 			sb.WriteString("[addons.pg]\nimage = \"postgres:16\"\n")
 		}
@@ -241,7 +241,7 @@ func TestHegelQuadletValidatorRejectsMutations(t *testing.T) {
 			}
 		}
 
-		meta := &state.Meta{App: app, ID: 1, UIDOffset: 1, PortA: 18002, PortB: 18003, ActiveSlot: slot}
+		meta := &state.Meta{App: app, ID: 1, UIDOffset: 1, Ports: map[string]state.PortPair{"3000": {PortA: 18002, PortB: 18003}}, ActiveSlot: slot}
 		opts := RenderOptions{
 			Manifest:         m,
 			Meta:             meta,
@@ -249,7 +249,7 @@ func TestHegelQuadletValidatorRejectsMutations(t *testing.T) {
 			Image:            "localhost/sublet-" + app + ":v1",
 			LocalImage:       true,
 			Slot:             slot,
-			HostPort:         meta.ActivePort(),
+			HostPorts:        meta.ActivePorts(),
 			EgressSpec:       egSpec,
 			OmitWebAutostart: isCandidate,
 		}

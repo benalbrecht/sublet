@@ -18,7 +18,6 @@ func fullTestRenderOptions(t *testing.T, omitWebAutostart bool) RenderOptions {
 	t.Helper()
 	rawManifest := `
 app = "demo"
-domains = ["demo.example.com"]
 
 [env]
 APP_SECRET_ENV = "super-sensitive-env-value-999"
@@ -31,8 +30,11 @@ cpu = "200%"
 metrics_path = "/metrics"
 metrics_interval = "15s"
 
-[web]
+[[routes]]
 port = 8080
+domains = ["demo.example.com"]
+
+[web]
 entrypoint = ["/bin/app", "--fmt=%s"]
 command = ["serve", "a b", "\"q\"", "\\path", "", "--pct=100%"]
 volumes = ["data:/data"]
@@ -59,8 +61,7 @@ command = ["cleanup", "--dry-run=false"]
 		App:        "demo",
 		ID:         2,
 		UIDOffset:  65537,
-		PortA:      18002,
-		PortB:      18003,
+		Ports:      map[string]state.PortPair{"8080": {PortA: 18002, PortB: 18003}},
 		ActiveSlot: state.SlotBlue,
 		ActiveSecrets: map[string]string{
 			"DB_PASS": "sublet_demo_DB_PASS_v3_deadbeef",
@@ -74,7 +75,7 @@ command = ["cleanup", "--dry-run=false"]
 		Image:      "localhost/sublet-demo:v1",
 		LocalImage: true,
 		Slot:       state.SlotBlue,
-		HostPort:   18002,
+		HostPorts:  map[int]int{8080: 18002},
 		VolumeDir:  "/var/lib/sublet/apps/demo/volumes",
 		LogDir:     "/var/lib/sublet/telemetry/apps/demo",
 		EgressSpec: &egress.AppSidecarSpec{
@@ -148,18 +149,18 @@ func TestValidateRenderedUnitsValidFixtures(t *testing.T) {
 	})
 
 	t.Run("single_container_cleared_entrypoint_no_volumes_no_secrets", func(t *testing.T) {
-		m, err := manifest.Parse([]byte("app = \"solo\"\ndomains = [\"solo.example.com\"]\n[web]\nport = 3000\nentrypoint = \"\"\n"))
+		m, err := manifest.Parse([]byte("app = \"solo\"\n[[routes]]\nport = 3000\ndomains = [\"solo.example.com\"]\n[web]\nentrypoint = \"\"\n"))
 		if err != nil {
 			t.Fatalf("parse: %v", err)
 		}
 		b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: "/home/sublet-runtime"})
 		opts := RenderOptions{
-			Manifest: m,
-			Meta:     &state.Meta{App: "solo", ID: 1, UIDOffset: 1, PortA: 18002, PortB: 18003, ActiveSlot: state.SlotGreen},
-			Backend:  b,
-			Image:    "ghcr.io/example/solo:v1",
-			Slot:     state.SlotGreen,
-			HostPort: 18003,
+			Manifest:  m,
+			Meta:      &state.Meta{App: "solo", ID: 1, UIDOffset: 1, Ports: map[string]state.PortPair{"3000": {PortA: 18002, PortB: 18003}}, ActiveSlot: state.SlotGreen},
+			Backend:   b,
+			Image:     "ghcr.io/example/solo:v1",
+			Slot:      state.SlotGreen,
+			HostPorts: map[int]int{3000: 18003},
 		}
 		units, err := RenderApp(opts)
 		if err != nil {
@@ -580,9 +581,9 @@ func TestValidateRenderedUnitsRejectsPhaseTopologyTimerNetworkHashAndParserError
 
 	t.Run("invalid_host_port_and_relative_volume_dir", func(t *testing.T) {
 		badPort := finalOpts
-		badPort.HostPort = 0
+		badPort.HostPorts = map[int]int{8080: 0}
 		if err := ValidateRenderedUnits(badPort, PhaseFinal, finalUnits); err == nil {
-			t.Fatal("expected error for HostPort=0")
+			t.Fatal("expected error for HostPorts[8080]=0")
 		}
 		badVol := finalOpts
 		badVol.VolumeDir = "relative/volumes"

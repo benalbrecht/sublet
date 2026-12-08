@@ -120,7 +120,7 @@ func renderO11y(opts RenderOptions, uidMap string, netLines []string) (string, e
 	}
 	if m.Telemetry.MetricsPath != "" {
 		argv = append(argv,
-			"--scrape-url", fmt.Sprintf("http://web:%d%s", m.Web.Port, m.Telemetry.MetricsPath),
+			"--scrape-url", fmt.Sprintf("http://web:%d%s", m.EffectiveMetricsPort(), m.Telemetry.MetricsPath),
 			"--scrape-interval", m.MetricsIntervalDuration().String(),
 		)
 	}
