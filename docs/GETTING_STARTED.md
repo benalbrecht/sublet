@@ -234,6 +234,61 @@ image = "ghcr.io/myorg/myapp:1.4.2"
 
 ---
 
+## Coming from Docker Compose
+
+Sublet covers the same day-1 workflows as a single-host `docker-compose.yml` stack while adding rootless UID-slice isolation, zero-downtime blue/green cutovers, automatic TLS, and atomic rollbacks.
+
+### Concept Mapping
+
+| Docker Compose | Sublet (`sublet.toml`) | Notes |
+| :--- | :--- | :--- |
+| Primary HTTP `services.<app>` | `[web]` | One public HTTP service per app behind Traefik. |
+| Companion `services.<db>` (Postgres, Redis, PgBouncer) | `[addons.<name>]` | Runs on the app's private `isolate=strict` network; reachable as `<name>:<port>`. Use `secret_env`, `files`, and `healthcheck`. |
+| `depends_on` + `healthcheck:` | `[addons.<name>].healthcheck` | Polled before `[deploy].release` and `[web]` start. For Postgres, always pass `-h 127.0.0.1` (`["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]`) so it waits past `initdb`'s Unix-socket phase. |
+| `.env` (non-secret vs secret) | `[env]` + `sublet secret set` | Commit non-secrets in `[env]`; stage passwords/tokens via `sublet secret set --stdin <KEY>` (or `sublet secret import`). |
+| Named `volumes:` | `volumes = ["<name>:<path>[:uid=U,gid=G]"]` | Persisted under `/var/lib/sublet/apps/<app>/volumes/<name>` inside the app's UID slice. |
+| Config file bind mounts (`./Caddyfile:/etc/caddy/Caddyfile:ro`) | `files = ["Caddyfile:/etc/caddy/Caddyfile"]` | Git-tracked, read-only (`0444`), uploaded on `sublet deploy`, and rewound atomically on `sublet rollback`. |
+| One-off migration container | `[deploy].release` | Runs after addons are healthy and before cutover; inherits `[web].volumes` unless [`release_volumes`](./MANIFEST.md#deploy) is set. |
+| Background worker service | `[workers.<name>]` | Shares app image, `[env]`, secrets, and private network. |
+| Cron sidecar / `while sleep` loop | `[cron.<name>]` | Native systemd user timers (`schedule = "0 3 * * *"` or `on_calendar`). |
+
+### Config Files for Addons & Prebuilt Images
+
+Use `files = ["<rel_path>:<container_path>"]` on any role (`[web]`, `[workers.*]`, `[cron.*]`, `[addons.*]`) to mount plain, git-tracked configuration files (such as `Caddyfile`, `pgbouncer.ini`, `mosquitto.conf`, or `prometheus.yml`):
+
+- Files are uploaded automatically on `sublet deploy`, stored content-addressed as read-only (`0444`), and rewound atomically on `sublet rollback`.
+- **Never put secrets in `files`** (no passwords, API keys, or TLS private keys) — use `sublet secret set` and `[addons.<name>].secret_env` for secrets.
+- For simple Postgres or Redis tuning, passing CLI flags via `command` is often even simpler. When mounting a custom `pg_hba.conf` into Postgres, mount it **outside `PGDATA`** (mounting a file inside a volume directory is rejected and breaks `initdb`):
+
+```toml
+[addons.db]
+image = "docker.io/library/postgres:16-alpine"
+volumes = ["pgdata:/var/lib/postgresql/data:uid=70,gid=0"]
+secret_env = { POSTGRES_PASSWORD = "DB_PASSWORD" }
+files = ["pg_hba.conf:/etc/postgresql/pg_hba.conf"]
+command = ["-c", "hba_file=/etc/postgresql/pg_hba.conf"]
+healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+```
+
+### Two-Build Stacks (`frontend` + `api` + `db`)
+
+Sublet builds one app image per `sublet.toml`:
+
+1. **Multi-stage `Dockerfile` (recommended for SPA + API):** Build the frontend assets in stage 1 and serve them alongside the API in stage 2, giving you one image, one atomic release, and one hitless blue/green `[web]` cutover.
+2. **Two independent apps (`api/sublet.toml` and `frontend/sublet.toml`):** Deploy each with `sublet deploy -f api/sublet.toml` and `sublet deploy -f frontend/sublet.toml`.
+   - **Browser-side SPA fetches** from `https://app.example.com` to `https://api.example.com` work directly over public domains with no egress configuration.
+   - **SSR server-to-server fetches** (e.g., Next.js/Remix calling `api` over private/LAN/internal-CA hosts) are blocked by `nftables` by default; enable `[ingress] internal_egress = true` on `api` and authorize the route in root-owned `/etc/sublet/egress.toml` (see [`HOST_SETUP.md`](./HOST_SETUP.md)).
+
+### Intentional Divergences & Non-Goals
+
+- **No arbitrary host bind mounts:** Use named `volumes` for persistent writable data and `files` for git-tracked read-only configs.
+- **Clearing `ENTRYPOINT`:** Use `entrypoint = []` or `entrypoint = ""` (not Compose's `entrypoint: [""]`).
+- **No multiline env values or commands:** Newlines (`\n`/`\r`) are rejected in `[env]` and `command` to prevent Quadlet INI injection; use `files` for structured config.
+- **Single public HTTP service per app:** Multiple public HTTP endpoints should be separate apps or routed behind one `[web]` reverse proxy.
+- **No `privileged`, `network_mode: host`, or arbitrary host `ports:`:** All public ingress terminates at Traefik and all app containers run unprivileged inside isolated UID slices.
+
+---
+
 ## Next Steps
 
 - [`MANIFEST.md`](./MANIFEST.md) — Complete `sublet.toml` reference (volumes, UIDs, timeouts, telemetry, egress)

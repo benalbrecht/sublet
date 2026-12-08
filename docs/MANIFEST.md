@@ -37,11 +37,11 @@ Configures the primary HTTP service served behind Traefik.
 
 ## `[build]`
 
-Selects how the app image is obtained. Specify **either** `dockerfile` **or** `image`, not both.
+Selects how the app image is obtained. Specify **either** `dockerfile` **or** `image`, not both. For source builds, the build context and `rsync` root are the directory containing `sublet.toml`, and `dockerfile` is relative to that directory.
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `dockerfile` | `string` | `"Dockerfile"` | Relative path to the Dockerfile/Containerfile inside the project directory. |
+| `dockerfile` | `string` | `"Dockerfile"` | Relative path to the Dockerfile/Containerfile inside the manifest's directory. |
 | `target` | `string` | `""` | Optional multi-stage build target (`--target`). |
 | `image` | `string` | `""` | Prebuilt OCI image reference (e.g. `"ghcr.io/org/app:v1.2.0"`). Skips source rsync and host build. |
 
@@ -69,9 +69,9 @@ Controls cutover behavior, timeouts, and release hooks.
 | `auto_rollback` | `bool` | `true` | Only for `"recreate"`: automatically restore the previous release if the new one fails healthcheck. |
 | `deploy_timeout` | `duration` | `"30s"` | Maximum time to wait for healthcheck readiness (Go duration, e.g. `"60s"`, `"2m"`). |
 | `drain_timeout` | `duration` | `"30s"` | Graceful `SIGTERM` drain window before `SIGKILL` when stopping an old slot. |
-| `release` | `string` or `[]string` | *(none)* | One-off command run before cutover (e.g. DB migrations: `["python3", "manage.py", "migrate"]`). |
+| `release` | `string` or `[]string` | *(none)* | One-off command run before cutover (e.g. DB migrations: `["python3", "manage.py", "migrate"]`). Volume mounts are controlled by `release_volumes` below. |
 | `release_entrypoint` | `string` or `[]string` | *(image default)* | Optional entrypoint override for the `release` hook container. |
-| `release_volumes` | `[]string` | `[]` | Volume mounts attached to the `release` hook container (same syntax as `[web].volumes`). |
+| `release_volumes` | `[]string` | *(inherits `[web].volumes`)* | Volume mounts attached to the `release` hook container (same syntax as `[web].volumes`). Set `release_volumes = []` to explicitly opt out of inheriting `[web].volumes`. |
 
 > **Build tags & rollback:** Every source deploy automatically receives a unique build tag (`<git_sha>-<nonce>`) so uncommitted or repeated deploys on the same commit never overwrite a retained release's image. Passing an explicit `--tag` that is already used by a retained release is rejected unless `--force` is set.
 >
@@ -167,7 +167,7 @@ healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `max_body_size` | `string` | *(Traefik default)* | Maximum HTTP request body size (e.g. `"10M"`, `"50MiB"`). |
-| `internal_egress` | `bool` | `false` | Opt this app into Traefik's loopback `sublet-internal` entrypoint (`127.0.0.1:17443`) so other apps explicitly authorized in `/etc/sublet/egress.toml` can call it over TLS. |
+| `internal_egress` | `bool` | `false` | Exposes this app on Traefik's loopback `sublet-internal` entrypoint (`127.0.0.1:17443`); the app's public `domains` remain routed, and callers still require a root-managed `/etc/sublet/egress.toml` rule + `systemctl reload sublet-egress` + `sublet egress apply`. |
 
 ---
 
