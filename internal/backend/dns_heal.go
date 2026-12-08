@@ -339,33 +339,6 @@ func (r *Rootless) HealNetworkDNS(ctx context.Context) error {
 	return cleanAardvarkDir(ctx, aardvarkDir, snap, ops)
 }
 
-// NetNSRejoinStatus reports whether a live rootless-netns currently exists, its
-// inode, and its Podman ref-count (0 if missing or unreadable). Callers use this
-// to decide whether stranded siblings must be evacuated before container start
-// (!Live) or can safely be restarted after container start (Live && RefCount > len(displaced))
-// without driving Podman's global ref-count to zero and destroying the live netns.
-func (r *Rootless) NetNSRejoinStatus() NetNSStatus {
-	ops, ok := r.resolvedDNSOps()
-	if !ok {
-		return NetNSStatus{}
-	}
-	ns, _, hasLive := resolveLiveRootlessNetNSWithPath(ops)
-	if !hasLive {
-		return NetNSStatus{}
-	}
-	st := NetNSStatus{Live: true, Inode: ns.ino}
-	raw, err := os.ReadFile(filepath.Join(ops.runtimeDir, "containers", "networks", "rootless-netns", "ref-count")) // #nosec G304 -- fixed runtime path under /run/user/<uid>
-	if err != nil {
-		return st
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil || n < 0 {
-		return st
-	}
-	st.RefCount = n
-	return st
-}
-
 // DisplacedAppUnits returns the sorted systemd unit names (e.g.
 // "app_myapp_addon-redis.service") of running containers belonging to app's
 // bridge network (`app_<app>_net`) that are still attached to an older,

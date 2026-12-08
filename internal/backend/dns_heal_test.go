@@ -812,28 +812,6 @@ func TestHealNetworkDNS_RetriesStaleNetPruneAfterPriorProbeFailure(t *testing.T)
 	}
 }
 
-func TestNetNSRejoinStatus(t *testing.T) {
-	t.Parallel()
-	live := netnsID{dev: 4, ino: 4026532001, ctime: time.Now()}
-
-	bNoLive, _, _, _ := setupFakeDNSRuntime(t, 1002, nil, "", nil, nil)
-	if st := bNoLive.NetNSRejoinStatus(); st.Live || st.RefCount != 0 || st.Inode != 0 {
-		t.Fatalf("without live netns: got %+v, want zero NetNSStatus", st)
-	}
-
-	bLive, _, _, _ := setupFakeDNSRuntime(t, 1002, &live, "5001", nil, nil)
-	refPath := filepath.Join(bLive.dnsOps.runtimeDir, "containers", "networks", "rootless-netns", "ref-count")
-	if err := os.MkdirAll(filepath.Dir(refPath), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(refPath, []byte("3\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if st := bLive.NetNSRejoinStatus(); !st.Live || st.RefCount != 3 || st.Inode != live.ino {
-		t.Fatalf("with live netns + ref-count=3: got %+v, want {Live:true RefCount:3 Inode:%d}", st, live.ino)
-	}
-}
-
 func TestHealNetworkDNS_ConcurrentNetNSCreationPreservesNewFiles(t *testing.T) {
 	t.Parallel()
 	live := netnsID{dev: 4, ino: 4026532099}

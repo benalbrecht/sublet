@@ -159,13 +159,6 @@ type OneOffRunSpec struct {
 	CPUQuota       string
 }
 
-// NetNSStatus describes the current state of rootless Podman's shared network namespace.
-type NetNSStatus struct {
-	Live     bool
-	RefCount int
-	Inode    uint64
-}
-
 // Backend isolates the runtime differences between Rootless (v0.1 default)
 // and Rootful (v0.3 opt-in) modes.
 type Backend interface {
@@ -180,7 +173,6 @@ type Backend interface {
 	RemoveNetwork(ctx context.Context, app string) error
 	HealNetworkDNS(ctx context.Context) error
 	DisplacedAppUnits(ctx context.Context, app string) ([]string, error)
-	NetNSRejoinStatus() NetNSStatus
 	NetworkDirectives(app string, multiContainer bool) []string
 	ValidateNetworkDirectives(app string, multiContainer bool, networks []string) error
 	OneOffRunCmd(spec OneOffRunSpec) Cmd

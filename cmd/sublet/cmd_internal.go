@@ -3,19 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json/v2"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/benalbrecht/sublet/internal/atomicfile"
-	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/build"
 	"github.com/benalbrecht/sublet/internal/doctor"
 	"github.com/benalbrecht/sublet/internal/egress"
@@ -23,11 +19,6 @@ import (
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/o11y"
 	"github.com/benalbrecht/sublet/internal/prune"
-	"github.com/benalbrecht/sublet/internal/quadlet"
-	"github.com/benalbrecht/sublet/internal/state"
-	"github.com/benalbrecht/sublet/internal/validate"
-
-	"golang.org/x/sys/unix"
 )
 
 type internalServerCmd struct {
@@ -131,287 +122,18 @@ func (cmd *internalHealDNSCmd) Execute(ctx context.Context, c *cli) error {
 	return b.HealNetworkDNS(ctx)
 }
 
+// internalRejoinNetCmd is a deprecated no-op compatibility stub retained so
+// pre-existing on-disk Quadlets upgraded from older releases do not emit hook
+// exit errors before their next deploy/reconcile rewrites them. Rootless netns
+// stability is now provided by sublet-netns-anchor.service.
 type internalRejoinNetCmd struct {
-	App     string `name:"app" required:"" help:"Target app name for intra-app split-brain check."`
-	Exclude string `name:"exclude" help:"Optional systemd unit name to exclude from restart (e.g. %n)."`
-	Phase   string `name:"phase" default:"post" enum:"pre,post" help:"Startup hook phase: pre evacuates stranded siblings before rootless-netns creation; post starts evacuated siblings and guards restart by ref-count."`
+	App     string `name:"app" help:"Deprecated no-op flag."`
+	Exclude string `name:"exclude" help:"Deprecated no-op flag."`
+	Phase   string `name:"phase" default:"post" enum:"pre,post" help:"Deprecated no-op flag."`
 }
 
-func (cmd *internalRejoinNetCmd) Execute(ctx context.Context, c *cli) error {
-	if err := validate.AppName(cmd.App); err != nil {
-		return err
-	}
-	b, err := c.backendFactory()
-	if err != nil {
-		return err
-	}
-	unlock, err := lockRejoinApp(rejoinStateDir(c), cmd.App)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
-	if cmd.Phase == "pre" {
-		return cmd.executePre(ctx, c, b)
-	}
-	return cmd.executePost(ctx, c, b)
-}
-
-func (cmd *internalRejoinNetCmd) executePre(ctx context.Context, c *cli, b backend.Backend) error {
-	st := b.NetNSRejoinStatus()
-	if st.Live {
-		return nil
-	}
-	units, err := b.DisplacedAppUnits(ctx, cmd.App)
-	if err != nil || len(units) == 0 {
-		return err
-	}
-	exclude := strings.TrimSpace(cmd.Exclude)
-	bgStaging := bothWebSlotsStaged(b.Systemd().UnitDir, cmd.App)
-	units = slices.DeleteFunc(units, func(u string) bool {
-		return shouldSkipRejoinUnit(cmd.App, exclude, u, bgStaging)
-	})
-	if len(units) == 0 {
-		return nil
-	}
-	if err := recordEvacuatedUnits(rejoinStateDir(c), cmd.App, units); err != nil {
-		return err
-	}
-	rejoinLogger(c).Info("rejoin-net evacuate",
-		"app", cmd.App,
-		"phase", "pre",
-		"exclude", exclude,
-		"netns_live", st.Live,
-		"netns_ino", st.Inode,
-		"ref_count", st.RefCount,
-		"units", units,
-	)
-	args := append([]string{"stop"}, units...)
-	_, err = c.runner.Run(ctx, b.Systemd().SystemctlCmd(args...))
-	return err
-}
-
-func (cmd *internalRejoinNetCmd) executePost(ctx context.Context, c *cli, b backend.Backend) error {
-	exclude := strings.TrimSpace(cmd.Exclude)
-	st := b.NetNSRejoinStatus()
-	started, err := cmd.startEvacuatedUnits(ctx, c, b, st, exclude)
-	if err != nil {
-		return err
-	}
-	if !st.Live {
-		return nil
-	}
-	displaced, err := b.DisplacedAppUnits(ctx, cmd.App)
-	if err != nil || len(displaced) == 0 {
-		return err
-	}
-	bgStaging := bothWebSlotsStaged(b.Systemd().UnitDir, cmd.App)
-	displaced = slices.DeleteFunc(displaced, func(u string) bool {
-		return started[u] || shouldSkipRejoinUnit(cmd.App, exclude, u, bgStaging)
-	})
-	if len(displaced) == 0 {
-		return nil
-	}
-	if st.RefCount <= len(displaced) {
-		rejoinLogger(c).Info("rejoin-net skip restart (low ref-count)",
-			"app", cmd.App,
-			"phase", "post",
-			"exclude", exclude,
-			"netns_live", st.Live,
-			"netns_ino", st.Inode,
-			"ref_count", st.RefCount,
-			"units", displaced,
-		)
-		return nil
-	}
-	rejoinLogger(c).Info("rejoin-net restart displaced",
-		"app", cmd.App,
-		"phase", "post",
-		"exclude", exclude,
-		"netns_live", st.Live,
-		"netns_ino", st.Inode,
-		"ref_count", st.RefCount,
-		"units", displaced,
-	)
-	args := append([]string{"restart", "--no-block"}, displaced...)
-	_, err = c.runner.Run(ctx, b.Systemd().SystemctlCmd(args...))
-	return err
-}
-
-func (cmd *internalRejoinNetCmd) startEvacuatedUnits(ctx context.Context, c *cli, b backend.Backend, st backend.NetNSStatus, exclude string) (map[string]bool, error) {
-	started := map[string]bool{}
-	evacuated, err := takeEvacuatedUnits(rejoinStateDir(c), cmd.App)
-	if err != nil {
-		return started, err
-	}
-	if len(evacuated) == 0 {
-		return started, nil
-	}
-	if exclude != "" {
-		evacuated = slices.DeleteFunc(evacuated, func(u string) bool { return u == exclude })
-	}
-	if len(evacuated) == 0 {
-		return started, nil
-	}
-	for _, u := range evacuated {
-		started[u] = true
-	}
-	rejoinLogger(c).Info("rejoin-net start evacuated",
-		"app", cmd.App,
-		"phase", "post",
-		"exclude", exclude,
-		"netns_live", st.Live,
-		"netns_ino", st.Inode,
-		"ref_count", st.RefCount,
-		"units", evacuated,
-	)
-	args := append([]string{"start", "--no-block"}, evacuated...)
-	if _, sErr := c.runner.Run(ctx, b.Systemd().SystemctlCmd(args...)); sErr != nil {
-		return started, sErr
-	}
-	return started, nil
-}
-
-func rejoinLogger(c *cli) *slog.Logger {
-	return slog.New(slog.NewTextHandler(c.stderr, nil))
-}
-
-func lockRejoinApp(dir, app string) (func(), error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("create rejoin lock dir %q: %w", dir, err)
-	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, fmt.Errorf("open rejoin lock dir %q: %w", dir, err)
-	}
-	f, err := root.OpenFile(app+".lock", os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		_ = root.Close()
-		return nil, fmt.Errorf("open rejoin lock for %q: %w", app, err)
-	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
-		_ = f.Close()
-		_ = root.Close()
-		return nil, fmt.Errorf("lock rejoin state for %q: %w", app, err)
-	}
-	return func() {
-		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
-		_ = f.Close()
-		_ = root.Close()
-	}, nil
-}
-
-// bothWebSlotsStaged reports whether both blue and green web Quadlet unit files
-// for app currently exist on disk, indicating a blue-green deploy is actively
-// staging a candidate slot while the live slot serves traffic.
-func bothWebSlotsStaged(unitDir, app string) bool {
-	if strings.TrimSpace(unitDir) == "" {
-		return false
-	}
-	root, err := os.OpenRoot(unitDir)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = root.Close() }()
-	_, blueErr := root.Stat(quadlet.WebUnitFile(app, state.SlotBlue))
-	_, greenErr := root.Stat(quadlet.WebUnitFile(app, state.SlotGreen))
-	return blueErr == nil && greenErr == nil
-}
-
-// shouldSkipRejoinUnit reports whether unit u must be left untouched when
-// exclude is the invoking systemd unit (%n) for app. It always skips self,
-// skips all sibling units when a web slot starts while both web slots are
-// staged on disk (so candidate web startup never disrupts old-release-only
-// infra units or live traffic before cutover), skips web slots while both web
-// slots are staged on disk (protecting live traffic when deploy or recovery
-// restarts addon/egress/o11y units before cutover; failed blue-green deploys
-// inspect surviving units and heal a split-brained serving web slot during
-// rollback), skips the opposite web slot when a web slot starts, and skips
-// web slots when a cron or worker unit starts (workers and crons have no
-// NetworkAlias, so web cannot address them over the bridge network).
-func shouldSkipRejoinUnit(app, exclude, u string, blueGreenStaging bool) bool {
-	if exclude == "" {
-		return false
-	}
-	if u == exclude {
-		return true
-	}
-	webPrefix := "app_" + app + "_web-"
-	if blueGreenStaging && strings.HasPrefix(exclude, webPrefix) {
-		return true
-	}
-	if !strings.HasPrefix(u, webPrefix) {
-		return false
-	}
-	if blueGreenStaging {
-		return true
-	}
-	cronPrefix := "app_" + app + "_cron-"
-	workerPrefix := "app_" + app + "_worker-"
-	return strings.HasPrefix(exclude, webPrefix) ||
-		strings.HasPrefix(exclude, cronPrefix) ||
-		strings.HasPrefix(exclude, workerPrefix)
-}
-
-func rejoinStateDir(c *cli) string {
-	if dir := strings.TrimSpace(c.getenv("XDG_RUNTIME_DIR")); dir != "" {
-		return filepath.Join(dir, "sublet-rejoin")
-	}
-	return filepath.Join(fmt.Sprintf("/run/user/%d", os.Getuid()), "sublet-rejoin")
-}
-
-func recordEvacuatedUnits(dir, app string, units []string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = root.Close() }()
-
-	name := app + ".units"
-	merged := slices.Clone(units)
-	if existing, rErr := root.ReadFile(name); rErr == nil {
-		for line := range strings.SplitSeq(string(existing), "\n") {
-			if u := strings.TrimSpace(line); u != "" {
-				merged = append(merged, u)
-			}
-		}
-	}
-	slices.Sort(merged)
-	merged = slices.Compact(merged)
-	body := strings.Join(merged, "\n") + "\n"
-	return atomicfile.Write(root, name, []byte(body), 0o600)
-}
-
-func takeEvacuatedUnits(dir, app string) ([]string, error) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer func() { _ = root.Close() }()
-
-	name := app + ".units"
-	raw, err := root.ReadFile(name)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	_ = root.Remove(name)
-	var units []string
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		if u := strings.TrimSpace(line); u != "" {
-			units = append(units, u)
-		}
-	}
-	slices.Sort(units)
-	return slices.Compact(units), nil
+func (cmd *internalRejoinNetCmd) Execute(_ context.Context, _ *cli) error {
+	return nil
 }
 
 type internalO11ySidecarCmd struct {

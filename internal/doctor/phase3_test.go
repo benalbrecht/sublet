@@ -196,6 +196,7 @@ func TestDoctorLiveProbesRootAndUnprivileged(t *testing.T) {
 			"systemctl is-active user@1001.service":      {Stdout: "active\n"},
 			"systemctl is-active user@1002.service":      {Stdout: "active\n"},
 			"runuser -u sublet-runtime -- env HOME=/home/sublet-runtime XDG_CONFIG_HOME=/home/sublet-runtime/.config XDG_DATA_HOME=/home/sublet-runtime/.local/share XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus systemctl --user is-system-running":                                     {Stdout: "running\n"},
+			"runuser -u sublet-runtime -- env HOME=/home/sublet-runtime XDG_CONFIG_HOME=/home/sublet-runtime/.config XDG_DATA_HOME=/home/sublet-runtime/.local/share XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus systemctl --user is-active sublet-netns-anchor.service":                 {Stdout: "active\n"},
 			"runuser -u sublet-builder -- env HOME=/home/sublet-builder XDG_CONFIG_HOME=/home/sublet-builder/.config XDG_DATA_HOME=/home/sublet-builder/.local/share XDG_RUNTIME_DIR=/run/user/1002 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1002/bus systemctl --user is-system-running":                                     {Stdout: "running\n"},
 			"runuser -u sublet-builder -- env HOME=/home/sublet-builder XDG_CONFIG_HOME=/home/sublet-builder/.config XDG_DATA_HOME=/home/sublet-builder/.local/share XDG_RUNTIME_DIR=/run/user/1002 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1002/bus podman unshare true":                                                    {},
 			"runuser -u sublet-runtime -- env HOME=/home/sublet-runtime XDG_CONFIG_HOME=/home/sublet-runtime/.config XDG_DATA_HOME=/home/sublet-runtime/.local/share XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus podman unshare true":                                                    {},
@@ -211,7 +212,7 @@ func TestDoctorLiveProbesRootAndUnprivileged(t *testing.T) {
 	if !rep.OK() {
 		t.Fatalf("expected all live probes to pass as root, got: %+v", rep.Checks)
 	}
-	for _, name := range []string{"probe-linger", "probe-cgroup-delegation", "probe-podman", "probe-quadlet", "probe-traefik-api", "probe-egress-block"} {
+	for _, name := range []string{"probe-linger", "probe-netns-anchor", "probe-cgroup-delegation", "probe-podman", "probe-quadlet", "probe-traefik-api", "probe-egress-block"} {
 		if c, ok := checkByName(rep, name); !ok || c.Status != StatusOK {
 			t.Errorf("probe %q = %+v, want ok", name, c)
 		}
@@ -229,6 +230,7 @@ func TestDoctorLiveProbesRootAndUnprivileged(t *testing.T) {
 			"systemctl is-active user@1001.service":                                  {Stdout: "active\n"},
 			"systemctl is-active user@1002.service":                                  {Stdout: "active\n"},
 			"systemctl --user is-system-running":                                     {Stdout: "running\n"},
+			"systemctl --user is-active sublet-netns-anchor.service":                 {Stdout: "active\n"},
 			"podman unshare true":                                                    {},
 			"podman info --format json":                                              {Stdout: `{"store":{"graphDriverName":"overlay","graphStatus":{"Supports shifting":"true"}}}`},
 			"/usr/lib/systemd/user-generators/podman-system-generator -user -dryrun": {},
@@ -521,6 +523,52 @@ func TestProbeLingerWaitsForStarting(t *testing.T) {
 		got := d.probeLingeredSystemdFor(t.Context(), "probe-linger", []string{d.RuntimeUser})
 		if got.Status != StatusFail || !strings.Contains(got.Message, `state="starting"`) || !strings.Contains(got.Message, "sublet-boot-converge.service") {
 			t.Fatalf("expected StatusFail with starting state and jobs list, got %+v", got)
+		}
+	})
+}
+
+func TestDoctorProbeRuntimeNetNSAnchor(t *testing.T) {
+	t.Run("active returns OK", func(t *testing.T) {
+		d := healthyDoctor()
+		d.initDefaults()
+		d.CurrentUID = func() int { return 1001 }
+		d.Runner = &fakeDoctorRunner{
+			results: map[string]backend.Result{
+				"systemctl --user is-active sublet-netns-anchor.service": {Stdout: "active\n"},
+			},
+			errs: map[string]error{},
+		}
+		got := d.probeRuntimeNetNSAnchor(t.Context())
+		if got.Status != StatusOK {
+			t.Fatalf("expected StatusOK, got %+v", got)
+		}
+	})
+
+	t.Run("inactive returns Fail", func(t *testing.T) {
+		d := healthyDoctor()
+		d.initDefaults()
+		d.CurrentUID = func() int { return 1001 }
+		d.Runner = &fakeDoctorRunner{
+			results: map[string]backend.Result{
+				"systemctl --user is-active sublet-netns-anchor.service": {Stdout: "inactive\n"},
+			},
+			errs: map[string]error{
+				"systemctl --user is-active sublet-netns-anchor.service": errors.New("exit status 3"),
+			},
+		}
+		got := d.probeRuntimeNetNSAnchor(t.Context())
+		if got.Status != StatusFail || !strings.Contains(got.Message, `state="inactive"`) {
+			t.Fatalf("expected StatusFail with inactive state, got %+v", got)
+		}
+	})
+
+	t.Run("cross-user unprivileged warns", func(t *testing.T) {
+		d := healthyDoctor()
+		d.initDefaults()
+		d.CurrentUID = func() int { return 1002 }
+		got := d.probeRuntimeNetNSAnchor(t.Context())
+		if got.Status != StatusWarn {
+			t.Fatalf("expected StatusWarn for cross-user unprivileged check, got %+v", got)
 		}
 	})
 }

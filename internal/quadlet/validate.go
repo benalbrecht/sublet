@@ -816,7 +816,7 @@ func validateContainerServiceSection(opts RenderOptions, multi bool, filename, r
 		return fmt.Errorf("%s (%s): missing [Service] section", filename, role)
 	}
 	wantBridgeHooks := multi || role != "web"
-	if err := validateServiceBridgeHooks(opts.Manifest.App, filename, role, u, wantBridgeHooks); err != nil {
+	if err := validateServiceBridgeHooks(filename, role, u, wantBridgeHooks); err != nil {
 		return err
 	}
 	if opts.LogDir != "" {
@@ -859,7 +859,7 @@ func validateContainerServiceSection(opts RenderOptions, multi bool, filename, r
 	return requireOptionalRawDirective(filename, role, u, "Service", "CPUQuota", wantCPU)
 }
 
-func validateServiceBridgeHooks(app, filename, role string, u *parsedUnit, wantHooks bool) error {
+func validateServiceBridgeHooks(filename, role string, u *parsedUnit, wantHooks bool) error {
 	pre := u.values("Service", "ExecStartPre")
 	post := u.values("Service", "ExecStartPost")
 	if !wantHooks {
@@ -868,18 +868,12 @@ func validateServiceBridgeHooks(app, filename, role string, u *parsedUnit, wantH
 		}
 		return nil
 	}
-	wantPre := []string{
-		fmt.Sprintf("-/usr/bin/sublet _rejoin-net --phase pre --app %s --exclude %%n", app),
-		"-/usr/bin/sublet _heal-dns",
-	}
-	wantPost := []string{
-		fmt.Sprintf("-/usr/bin/sublet _rejoin-net --phase post --app %s --exclude %%n", app),
-	}
+	wantPre := []string{"-/usr/bin/sublet _heal-dns"}
 	if !slices.Equal(pre, wantPre) {
 		return fmt.Errorf("%s (%s): [Service] ExecStartPre= mismatch", filename, role)
 	}
-	if !slices.Equal(post, wantPost) {
-		return fmt.Errorf("%s (%s): [Service] ExecStartPost= mismatch", filename, role)
+	if len(post) > 0 {
+		return fmt.Errorf("%s (%s): [Service] unexpected ExecStartPost= directives", filename, role)
 	}
 	return nil
 }

@@ -65,7 +65,7 @@ func renderManagedSidecar(opts RenderOptions, sc ManagedSidecar, uidMap string, 
 	w.kv("Entrypoint", string(epRaw))
 
 	w.section("Service")
-	writeBridgeDNSStartupHooks(&w, m.App, true)
+	writeBridgeDNSStartupHooks(&w, true)
 	w.kv("Restart", "always")
 	w.kv("RestartSec", "1s")
 	w.kv("SuccessExitStatus", "143")

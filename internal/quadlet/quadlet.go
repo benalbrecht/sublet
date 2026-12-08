@@ -539,17 +539,14 @@ func appBootDeps(app string) string {
 	return runtimeHealService + " " + ReconcileServiceName(app)
 }
 
-// writeBridgeDNSStartupHooks emits best-effort ExecStartPre/ExecStartPost hooks
-// on multi-container (bridge-networked) units so autonomous Restart=always
-// revivals heal stale aardvark-dns state before container start and restart any
-// sibling containers of app stranded in a displaced rootless-netns afterward.
-func writeBridgeDNSStartupHooks(w *systemdWriter, app string, multi bool) {
+// writeBridgeDNSStartupHooks emits a best-effort ExecStartPre hook on
+// multi-container (bridge-networked) units so autonomous Restart=always
+// revivals heal stale aardvark-dns state before container start.
+func writeBridgeDNSStartupHooks(w *systemdWriter, multi bool) {
 	if !multi {
 		return
 	}
-	w.kvNoSpecifier("ExecStartPre", fmt.Sprintf("-/usr/bin/sublet _rejoin-net --phase pre --app %s --exclude %%n", app))
 	w.kv("ExecStartPre", "-/usr/bin/sublet _heal-dns")
-	w.kvNoSpecifier("ExecStartPost", fmt.Sprintf("-/usr/bin/sublet _rejoin-net --phase post --app %s --exclude %%n", app))
 }
 
 func renderNetwork(app string) string {
@@ -637,7 +634,7 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 	writeEntrypointAndCommand(&w, m.Web.Entrypoint, m.Web.Command)
 
 	w.section("Service")
-	writeBridgeDNSStartupHooks(&w, m.App, m.IsMultiContainer() || opts.HasEgress())
+	writeBridgeDNSStartupHooks(&w, m.IsMultiContainer() || opts.HasEgress())
 	w.kv("Restart", "always")
 	w.kv("RestartSec", "1s")
 	w.kv("SuccessExitStatus", "143")
@@ -698,7 +695,7 @@ func renderAddon(opts RenderOptions, name string, addon manifest.AddonConfig, ui
 	writeEntrypointAndCommand(&w, addon.Entrypoint, addon.Command)
 
 	w.section("Service")
-	writeBridgeDNSStartupHooks(&w, m.App, true)
+	writeBridgeDNSStartupHooks(&w, true)
 	w.kv("Restart", "always")
 	w.kv("RestartSec", "1s")
 	w.kv("SuccessExitStatus", "143")
@@ -755,7 +752,7 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 	writeEntrypointAndCommand(&w, wk.Entrypoint, wk.Command)
 
 	w.section("Service")
-	writeBridgeDNSStartupHooks(&w, m.App, true)
+	writeBridgeDNSStartupHooks(&w, true)
 	w.kv("Restart", "always")
 	w.kv("RestartSec", "1s")
 	w.kv("SuccessExitStatus", "143")
@@ -813,7 +810,7 @@ func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig,
 
 	w.section("Service")
 	w.kv("Type", "oneshot")
-	writeBridgeDNSStartupHooks(&w, m.App, true)
+	writeBridgeDNSStartupHooks(&w, true)
 	if opts.LogDir != "" {
 		w.kv("UMask", "0027")
 	}

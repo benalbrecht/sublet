@@ -99,6 +99,7 @@ func (d *Doctor) runLiveProbes(ctx context.Context) []CheckResult {
 	}
 	return []CheckResult{
 		d.probeLingeredSystemdFor(ctx, "probe-linger", lingerUsers),
+		d.probeRuntimeNetNSAnchor(ctx),
 		d.probeCgroupDelegationFor("probe-cgroup-delegation", lingerUsers),
 		d.probePodmanUsernsFor(ctx, "probe-podman", podmanUsers),
 		d.probeQuadletGenerator(ctx),
@@ -267,6 +268,35 @@ func (d *Doctor) probeLingeredSystemdFor(ctx context.Context, checkName string, 
 		Name:    checkName,
 		Status:  StatusOK,
 		Message: "lingered user@<uid>.service and D-Bus sessions responsive for " + strings.Join(users, " and "),
+	}
+}
+
+func (d *Doctor) probeRuntimeNetNSAnchor(ctx context.Context) CheckResult {
+	res, err := d.runAsUser(ctx, d.RuntimeUser, "systemctl", "--user", "is-active", "sublet-netns-anchor.service")
+	if errors.Is(err, errCrossUserUnavailable) {
+		return CheckResult{
+			Name:    "probe-netns-anchor",
+			Status:  StatusWarn,
+			Message: fmt.Sprintf("%s: cross-user netns anchor check requires root", d.RuntimeUser),
+			Hint:    "run `sudo sublet doctor --probe` to verify sublet-netns-anchor.service",
+		}
+	}
+	state := strings.TrimSpace(res.Stdout)
+	if err != nil || state != "active" {
+		if state == "" {
+			state = "unknown"
+		}
+		return CheckResult{
+			Name:    "probe-netns-anchor",
+			Status:  StatusFail,
+			Message: fmt.Sprintf("sublet-netns-anchor.service is not active for %s (state=%q)", d.RuntimeUser, state),
+			Hint:    fmt.Sprintf("upgrade sublet-host or run `sudo systemctl --machine=%s@.host --user enable --now sublet-netns-anchor.service`", d.RuntimeUser),
+		}
+	}
+	return CheckResult{
+		Name:    "probe-netns-anchor",
+		Status:  StatusOK,
+		Message: fmt.Sprintf("sublet-netns-anchor.service is active for %s", d.RuntimeUser),
 	}
 }
 
