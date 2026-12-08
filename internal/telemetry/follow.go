@@ -214,10 +214,7 @@ func (s *Store) followAppLogs(ctx context.Context, app, service string, initialL
 	defer t.close()
 
 	svcName := strings.TrimSuffix(logName, ".log")
-	var joiner *K8sLogJoiner
-	if asJSON {
-		joiner = NewK8sLogJoiner(0)
-	}
+	joiner := NewK8sLogJoiner(0)
 
 	ticker := time.NewTicker(cmp.Or(pollInterval, defaultFollowPoll))
 	defer ticker.Stop()
@@ -231,31 +228,20 @@ func (s *Store) followAppLogs(ctx context.Context, app, service string, initialL
 	}
 	if waited {
 		t.resetReader()
-	} else if asJSON {
-		if err := primeExistingJSON(t, logName, svcName, initialLines, out, joiner); err != nil {
-			return err
-		}
-	} else if err := primeExisting(t, logName, initialLines, out); err != nil {
+	} else if err := primeExistingRecords(t, logName, svcName, initialLines, out, joiner, asJSON); err != nil {
 		return err
 	}
 
 	emit := func(line string) error {
-		_, werr := io.WriteString(out, line)
-		return werr
-	}
-	var onSwap func() error
-	if asJSON {
-		emit = func(line string) error {
-			for _, rec := range joiner.Push(svcName, line) {
-				if err := WriteLogRecordJSONL(out, rec); err != nil {
-					return err
-				}
+		for _, rec := range joiner.Push(svcName, line) {
+			if err := writeLogRecord(out, rec, asJSON, ""); err != nil {
+				return err
 			}
-			return nil
 		}
-		onSwap = func() error {
-			return flushServiceJSON(out, joiner, svcName)
-		}
+		return nil
+	}
+	onSwap := func() error {
+		return flushService(out, joiner, svcName, asJSON, "")
 	}
 
 	for {
@@ -270,12 +256,19 @@ func (s *Store) followAppLogs(ctx context.Context, app, service string, initialL
 	}
 }
 
-func flushServiceJSON(out io.Writer, joiner *K8sLogJoiner, service string) error {
+func writeLogRecord(out io.Writer, rec LogRecord, asJSON bool, prefix string) error {
+	if asJSON {
+		return WriteLogRecordJSONL(out, rec)
+	}
+	return WriteLogRecordText(out, rec, prefix)
+}
+
+func flushService(out io.Writer, joiner *K8sLogJoiner, service string, asJSON bool, prefix string) error {
 	if joiner == nil {
 		return nil
 	}
 	for _, rec := range joiner.FlushService(service) {
-		if err := WriteLogRecordJSONL(out, rec); err != nil {
+		if err := writeLogRecord(out, rec, asJSON, prefix); err != nil {
 			return err
 		}
 	}
@@ -308,28 +301,7 @@ func (t *logTailer) openOrWait(ctx context.Context, ticker *time.Ticker) (bool, 
 	}
 }
 
-func primeExisting(t *logTailer, logName string, initialLines int, out io.Writer) error {
-	if initialLines > 0 {
-		lines, err := readTrailingLines(t.f, initialLines)
-		if err != nil {
-			return fmt.Errorf("scan %s: %w", logName, err)
-		}
-		for _, line := range lines {
-			if _, err := fmt.Fprintln(out, line); err != nil {
-				return err
-			}
-		}
-		t.resetReader()
-		return nil
-	}
-	if _, err := t.f.Seek(0, io.SeekEnd); err != nil {
-		return fmt.Errorf("seek %s: %w", logName, err)
-	}
-	t.resetReader()
-	return nil
-}
-
-func primeExistingJSON(t *logTailer, logName, service string, initialLines int, out io.Writer, joiner *K8sLogJoiner) error {
+func primeExistingRecords(t *logTailer, logName, service string, initialLines int, out io.Writer, joiner *K8sLogJoiner, asJSON bool) error {
 	if initialLines <= 0 {
 		if _, err := t.f.Seek(0, io.SeekEnd); err != nil {
 			return fmt.Errorf("seek %s: %w", logName, err)
@@ -359,7 +331,7 @@ func primeExistingJSON(t *logTailer, logName, service string, initialLines int, 
 		}
 	}
 	for _, rec := range ring.snapshot() {
-		if err := WriteLogRecordJSONL(out, rec); err != nil {
+		if err := writeLogRecord(out, rec, asJSON, ""); err != nil {
 			return err
 		}
 	}
@@ -386,9 +358,7 @@ func (s *Store) FollowWebLogs(ctx context.Context, cfg WebLogFollow, out io.Writ
 		resolve: cfg.ResolveSlot,
 		poll:    cmp.Or(cfg.PollInterval, defaultFollowPoll),
 		json:    cfg.JSON,
-	}
-	if cfg.JSON {
-		f.joiner = NewK8sLogJoiner(0)
+		joiner:  NewK8sLogJoiner(0),
 	}
 	var err error
 	if f.blue, err = newSlotWatch(s, cfg.App, "blue"); err != nil {
@@ -443,10 +413,11 @@ func (f *webFollower) run(ctx context.Context) error {
 			return err
 		}
 		now := time.Now()
-		if err := f.blue.dropIfIdle(f.active == "blue", f.idle, now, f.out, f.joiner); err != nil {
+		both := f.blue.emitting && f.green.emitting
+		if err := f.blue.dropIfIdle(f.active == "blue", f.idle, now, f.out, f.joiner, f.json, both); err != nil {
 			return err
 		}
-		if err := f.green.dropIfIdle(f.active == "green", f.idle, now, f.out, f.joiner); err != nil {
+		if err := f.green.dropIfIdle(f.active == "green", f.idle, now, f.out, f.joiner, f.json, both); err != nil {
 			return err
 		}
 	}
@@ -458,7 +429,7 @@ func (f *webFollower) prime() error {
 	}
 	for _, w := range []*slotWatch{f.blue, f.green} {
 		if w.slot == f.active {
-			if err := w.primeActive(f.out, f.initial, f.joiner); err != nil {
+			if err := w.primeActive(f.out, f.initial, f.joiner, f.json); err != nil {
 				return err
 			}
 			continue
@@ -490,7 +461,7 @@ func (f *webFollower) refreshActive() error {
 func (f *webFollower) drainAll() error {
 	both := f.blue.emitting && f.green.emitting
 	for _, w := range []*slotWatch{f.blue, f.green} {
-		if err := w.drain(f.out, both, f.joiner); err != nil {
+		if err := w.drain(f.out, both, f.joiner, f.json); err != nil {
 			return err
 		}
 	}
@@ -541,7 +512,7 @@ func (w *slotWatch) snapshot() error {
 	return nil
 }
 
-func (w *slotWatch) primeActive(out io.Writer, initialLines int, joiner *K8sLogJoiner) error {
+func (w *slotWatch) primeActive(out io.Writer, initialLines int, joiner *K8sLogJoiner, asJSON bool) error {
 	err := w.tail.open()
 	if errors.Is(err, os.ErrNotExist) {
 		w.clearMark()
@@ -550,11 +521,7 @@ func (w *slotWatch) primeActive(out io.Writer, initialLines int, joiner *K8sLogJ
 	if err != nil {
 		return fmt.Errorf("read %s: %w", w.tail.label, err)
 	}
-	if joiner != nil {
-		if err := primeExistingJSON(w.tail, w.tail.label, "web-"+w.slot, initialLines, out, joiner); err != nil {
-			return err
-		}
-	} else if err := primeExisting(w.tail, w.tail.label, initialLines, out); err != nil {
+	if err := primeExistingRecords(w.tail, w.tail.label, "web-"+w.slot, initialLines, out, joiner, asJSON); err != nil {
 		return err
 	}
 	w.emitting = true
@@ -631,53 +598,42 @@ func (w *slotWatch) startAt(off int64) error {
 	return nil
 }
 
-func (w *slotWatch) drain(out io.Writer, both bool, joiner *K8sLogJoiner) error {
+func (w *slotWatch) drain(out io.Writer, both bool, joiner *K8sLogJoiner, asJSON bool) error {
 	if !w.emitting {
 		return nil
 	}
-	var (
-		wrote bool
-		err   error
-	)
-	if joiner != nil {
-		svc := "web-" + w.slot
-		emit := func(line string) error {
-			for _, rec := range joiner.Push(svc, line) {
-				if err := WriteLogRecordJSONL(out, rec); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		onSwap := func() error {
-			return flushServiceJSON(out, joiner, svc)
-		}
-		wrote, err = w.tail.catchUp(emit, onSwap)
-	} else {
-		prefix := ""
-		if both {
-			prefix = "[" + w.slot + "] "
-		}
-		emit := func(line string) error {
-			if prefix != "" {
-				line = prefix + line
-			}
-			_, werr := io.WriteString(out, line)
-			return werr
-		}
-		wrote, err = w.tail.catchUp(emit, nil)
+	svc := "web-" + w.slot
+	prefix := ""
+	if !asJSON && both {
+		prefix = "[" + w.slot + "] "
 	}
+	emit := func(line string) error {
+		for _, rec := range joiner.Push(svc, line) {
+			if err := writeLogRecord(out, rec, asJSON, prefix); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	onSwap := func() error {
+		return flushService(out, joiner, svc, asJSON, prefix)
+	}
+	wrote, err := w.tail.catchUp(emit, onSwap)
 	if wrote {
 		w.lastByte = time.Now()
 	}
 	return err
 }
 
-func (w *slotWatch) dropIfIdle(isActive bool, idle time.Duration, now time.Time, out io.Writer, joiner *K8sLogJoiner) error {
+func (w *slotWatch) dropIfIdle(isActive bool, idle time.Duration, now time.Time, out io.Writer, joiner *K8sLogJoiner, asJSON, both bool) error {
 	if !w.emitting || isActive || now.Sub(w.lastByte) < idle {
 		return nil
 	}
-	if err := flushServiceJSON(out, joiner, "web-"+w.slot); err != nil {
+	prefix := ""
+	if !asJSON && both {
+		prefix = "[" + w.slot + "] "
+	}
+	if err := flushService(out, joiner, "web-"+w.slot, asJSON, prefix); err != nil {
 		return err
 	}
 	w.tail.close()

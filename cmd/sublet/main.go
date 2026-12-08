@@ -82,8 +82,9 @@ type rootCLI struct {
 	Registry registryCmd `cmd:"" group:"Config" help:"Authenticate against private OCI registries."`
 	Egress   egressCmd   `cmd:"" group:"Config" help:"List and apply host-configured internal egress routes."`
 
-	Doctor doctorCmd `cmd:"" group:"System" help:"Verify host setup, isolation, and prerequisites."`
-	MCP    mcpCmd    `cmd:"" group:"System" help:"Start the stdio MCP server for AI agents."`
+	Doctor  doctorCmd  `cmd:"" group:"System" help:"Verify host setup, isolation, and prerequisites."`
+	MCP     mcpCmd     `cmd:"" group:"System" help:"Start the stdio MCP server for AI agents."`
+	Version versionCmd `cmd:"" group:"System" help:"Print version and exit."`
 
 	InternalBuild         internalBuildCmd         `cmd:"" name:"_build" hidden:""`
 	InternalPrune         internalPruneCmd         `cmd:"" name:"_prune" hidden:""`
@@ -299,7 +300,7 @@ func (c *cli) run(ctx context.Context, args []string) (retErr error) {
 	c.remoteTarget = clientcfg.ResolvedTarget{}
 	c.dirFlagSet = kongFlagIsSet(kctx, "dir")
 
-	if cmdPath == "init" || strings.HasPrefix(cmdPath, "_") {
+	if cmdPath == "init" || cmdPath == "version" || strings.HasPrefix(cmdPath, "_") {
 		return cmd.Execute(ctx, c)
 	}
 

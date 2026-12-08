@@ -193,7 +193,7 @@ func (r *Rootless) ValidateQuadlets(ctx context.Context, units map[string]string
 		return &HintError{
 			Err:      fmt.Errorf("quadlet generator skipped expected unit(s) %s%s", strings.Join(missing, ", "), detail),
 			Category: "quadlet",
-			Hint:     "check Podman version compatibility and unit directives with `sublet diagnose <app>`",
+			Hint:     "check Podman version compatibility and unit directives with `sublet diagnose -a <app>`",
 		}
 	}
 	return nil

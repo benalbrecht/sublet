@@ -88,10 +88,10 @@ func matchErrorSignature(cmdBase string, args []string, lower string) (category,
 		return "fuse-overlayfs", "fuse-overlayfs runtime mount failed; verify `fuse-overlayfs` is installed, /dev/fuse is accessible, and runtime storage.conf configures mount_program"
 
 	case isQuadletError(cmdBase, lower):
-		return "quadlet", "systemd could not load the generated Quadlet unit; inspect unit generation with `sublet diagnose <app>` or `podman-system-generator -user -dryrun`"
+		return "quadlet", "systemd could not load the generated Quadlet unit; inspect unit generation with `sublet diagnose -a <app>` or `podman-system-generator -user -dryrun`"
 
 	case isVolumePermissionError(cmdBase, args, lower):
-		return "volume-eacces", "volume permission denied; if the image USER changed, set an explicit `:uid=U,gid=G` suffix on the volume in sublet.toml or run `sublet diagnose <app>`"
+		return "volume-eacces", "volume permission denied; if the image USER changed, set an explicit `:uid=U,gid=G` suffix on the volume in sublet.toml or run `sublet diagnose -a <app>`"
 
 	case isEgressBlockedError(cmdBase, lower):
 		return "egress-blocked", "outbound connection to private/LAN space is blocked by Sublet's nftables egress policy; authorize specific targets in /etc/sublet/egress.toml"

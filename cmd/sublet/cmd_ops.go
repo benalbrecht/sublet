@@ -48,6 +48,13 @@ func writeJSONValue(c *cli, v any) error {
 	return nil
 }
 
+type versionCmd struct{}
+
+func (*versionCmd) Execute(_ context.Context, c *cli) error {
+	_, err := fmt.Fprintf(c.stdout, "sublet %s\n", version)
+	return err
+}
+
 type statusCmd struct {
 	App  string `name:"app" short:"a" help:"Show detailed status for a single app."`
 	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
@@ -560,7 +567,7 @@ type logsCmd struct {
 	App     string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir     string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Service string `name:"service" help:"Target role or log name (web, worker:<name>, cron:<name>, addon:<name>, or raw log name like web-blue). web follows both slots during a blue/green overlap."`
-	Lines   int    `name:"lines" default:"100" help:"Number of trailing log lines to print."`
+	Lines   int    `name:"lines" short:"n" default:"100" help:"Number of trailing log lines to print."`
 	Follow  bool   `name:"follow" short:"f" help:"Stream appended log lines until interrupted. Waits if the log file does not exist yet."`
 	JSON    bool   `name:"json" help:"Emit parsed log records as JSON Lines (NDJSON)."`
 }
@@ -735,7 +742,7 @@ func resolveLogTarget(c *cli, baseDir, app, service string) (string, error) {
 type historyCmd struct {
 	App   string `name:"app" short:"a" help:"Optional app name filter."`
 	Dir   string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
-	Limit int    `name:"limit" default:"20" help:"Maximum number of deploy events to show."`
+	Limit int    `name:"limit" short:"n" default:"20" help:"Maximum number of deploy events to show."`
 	JSON  bool   `name:"json" help:"Emit canonical deploy wide events as JSON."`
 }
 

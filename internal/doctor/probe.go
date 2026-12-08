@@ -382,7 +382,7 @@ func (d *Doctor) probeQuadletGenerator(ctx context.Context) CheckResult {
 			Name:    "probe-quadlet",
 			Status:  StatusFail,
 			Message: fmt.Sprintf("quadlet generator dry-run failed: %s", strings.TrimSpace(cmp.Or(res.Stderr, err.Error()))),
-			Hint:    "inspect units under ~/.config/containers/systemd/ with `sublet diagnose <app>`",
+			Hint:    "inspect units under ~/.config/containers/systemd/ with `sublet diagnose -a <app>`",
 		}
 	}
 	if stderr := strings.TrimSpace(res.Stderr); strings.Contains(strings.ToLower(stderr), "error") {
@@ -390,7 +390,7 @@ func (d *Doctor) probeQuadletGenerator(ctx context.Context) CheckResult {
 			Name:    "probe-quadlet",
 			Status:  StatusWarn,
 			Message: "quadlet generator reported stderr: " + stderr,
-			Hint:    "inspect affected app unit with `sublet diagnose <app>`",
+			Hint:    "inspect affected app unit with `sublet diagnose -a <app>`",
 		}
 	}
 	return CheckResult{

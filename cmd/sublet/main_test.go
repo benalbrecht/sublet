@@ -175,8 +175,8 @@ func TestKongSchemaAndEdgeCases(t *testing.T) {
 		}
 	}
 
-	// --version and -v print `sublet <version>` and return nil; `version` subcommand is dropped.
-	for _, argv := range [][]string{{"--version"}, {"-v"}} {
+	// --version, -v, and `version` print `sublet <version>` and return nil.
+	for _, argv := range [][]string{{"--version"}, {"-v"}, {"version"}} {
 		stdout.Reset()
 		if err := c.run(ctx, argv); err != nil {
 			t.Fatalf("%v failed: %v", argv, err)
@@ -184,9 +184,6 @@ func TestKongSchemaAndEdgeCases(t *testing.T) {
 		if got := strings.TrimSpace(stdout.String()); got != "sublet "+version {
 			t.Fatalf("%v output = %q, want %q", argv, got, "sublet "+version)
 		}
-	}
-	if err := c.run(ctx, []string{"version"}); err == nil {
-		t.Fatal("expected dropped `version` subcommand to fail")
 	}
 
 	if err := c.run(ctx, []string{"nope"}); err == nil {

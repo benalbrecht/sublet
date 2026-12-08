@@ -249,7 +249,6 @@ func TestNFPMConfigsContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"d /var/lib/sublet/traefik/apps.d ",
 		"d /var/lib/sublet/traefik/certs ",
 		"d /var/lib/sublet/telemetry/traefik ",
 	} {
@@ -257,11 +256,15 @@ func TestNFPMConfigsContract(t *testing.T) {
 			t.Errorf("tmpfiles.d/sublet-traefik.conf missing %q", want)
 		}
 	}
+	if strings.Contains(string(traefikTmpfiles), "\nd /var/lib/sublet/traefik/apps.d ") {
+		t.Errorf("tmpfiles.d/sublet-traefik.conf must not duplicate /var/lib/sublet/traefik/apps.d (owned by sublet-host.conf)")
+	}
 	hostTmpfiles, err := os.ReadFile(filepath.Join(root, "packaging", "tmpfiles.d", "sublet-host.conf"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
+		"d /var/lib/sublet/traefik/apps.d ",
 		"d /var/lib/sublet/egress",
 		"d /run/sublet-egress ",
 		"d /run/sublet-egress/sni ",

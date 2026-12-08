@@ -16,6 +16,7 @@ if [ -f /usr/lib/tmpfiles.d/sublet-host.conf ] \
   systemd-tmpfiles --create /usr/lib/tmpfiles.d/sublet-host.conf /usr/lib/tmpfiles.d/sublet-traefik.conf
 else
   systemd-tmpfiles --create /usr/lib/tmpfiles.d/sublet-traefik.conf
+  install -d -m 0750 -o sublet-ingress -g sublet-ingress /var/lib/sublet/traefik/apps.d
 fi
 
 SUBLET_TRAEFIK_RESTART_ON_UPGRADE=true

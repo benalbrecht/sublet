@@ -74,7 +74,7 @@ Heroku `config:set` and Dokku `config:set` restart immediately. Dokku has `--no-
 
 `sublet secret set`, `import` and `unset` write `active_secrets` only. Running units keep the release's `deployed_secrets` until the next deploy, and boot reconcile renders from the active release and ignores a secret that was staged but never released ([SPEC §4.3](./SPEC.md#43-end-to-end-secret-lifecycle)).
 
-`sublet secret ls <app>` shows each key as `deployed`, `staged`, `staged (updated)` or `staged (removed)`. `sublet status` shows a pending-secret count when staged and deployed differ.
+`sublet secret ls -a <app>` shows each key as `deployed`, `staged`, `staged (updated)` or `staged (removed)`. `sublet status` shows a pending-secret count when staged and deployed differ.
 
 **Rollback is code-only.** It runs the target release's image and manifest with the current `active_secrets`, and warns naming the keys that differ. Heroku restores config with the release, whereas Dokku and Kamal roll back the image and keep the current env, which is the closer match. A pending `secret set` therefore survives a rollback.
 
@@ -120,7 +120,7 @@ Sublet runs one web, one of each named worker, and cron from `schedule` or from 
 | :--- | :--- | :--- |
 | Tail logs | `dokku logs -t`, `kamal app logs -f`, dashboards stream | `sublet logs -f <app>`, with `--service web\|worker:<name>\|cron:<name>\|addon:<name>`. The default `web` follows both slots during a blue/green overlap and prefixes lines `[blue]` / `[green]`. |
 | See per-role health | One process list or one dashboard row per service | `sublet status` shows the live slot in `LIVE` and addon, worker, cron, egress and stray-slot health in a `ROLES` column. A drifted role is flagged with `!`. |
-| List releases | `heroku releases` | `sublet releases <app>` lists retained snapshots newest-first with ID, active marker, timestamp, image and deployed secret keys. `rollback` defaults to the previous release and accepts `--release`. |
+| List releases | `heroku releases` | `sublet releases -a <app>` lists retained snapshots newest-first with ID, active marker, timestamp, image and deployed secret keys. `rollback` defaults to the previous release and accepts `--release`. |
 | Confirm a destroy | `dokku apps:destroy` asks you to type the app name | `rm --purge-data` needs `--yes` or an interactive confirmation typing the app name. Non-interactive runs without `--yes` fail before changing anything. |
 | Retention setting | Dashboards expose it, Kamal keeps the previous container | Fixed at 3 releases. Close enough that it is not a habit break. |
 
@@ -144,7 +144,7 @@ These match the Heroku-style CLI tools. Changing them to match the dashboards wo
 | Data survives a plain remove | Dokku storage, Kamal accessory directories | `rm` keeps volumes. `--purge-data` is the explicit delete. |
 | Unchanged sidecars stay up | Kamal accessories sit outside `kamal deploy` | An addon unit that did not change is started if it is down, and otherwise left running. |
 | Cron is declared with the app | Dokku scheduler plugin, Coolify scheduled tasks, a supercronic sidecar | `schedule` takes ordinary crontab. `on_calendar` is the escape hatch. |
-| Maintenance without stopping | Dokku's maintenance plugin serves a static page | `sublet maintenance <app> on` returns 503 and leaves the containers up. |
+| Maintenance without stopping | Dokku's maintenance plugin serves a static page | `sublet maintenance -a <app> on` returns 503 and leaves the containers up. |
 | Deploy from a checkout | Kamal and `caprover deploy` ship the working tree | `sublet deploy` rsyncs the directory. |
 | Stats dashboard has no login | Coolify and Dokploy authenticate their dashboards | `sublet-stats` binds only to loopback and refuses any non-loopback `--listen`. Access is an SSH tunnel to `127.0.0.1:9090`. This is a deliberate divergence. |
 

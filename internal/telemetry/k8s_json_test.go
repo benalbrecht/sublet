@@ -384,3 +384,44 @@ func TestFollowWebLogsJSONSlotSwitchPreservesService(t *testing.T) {
 		t.Fatalf("web-green records = %v", byService["web-green"])
 	}
 }
+
+func TestReadAppLogsJoinsK8sPartialsInTextMode(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	logPath := filepath.Join(dir, "apps", "pyapp", "web-blue.log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	const (
+		ts1 = "2026-12-08T00:04:59.361198717+00:00"
+		ts2 = "2026-12-08T00:04:59.378255742+00:00"
+		ts3 = "2026-12-08T00:04:59.378291982+00:00"
+	)
+	content := strings.Join([]string{
+		ts1 + " stdout F listening on :8080",
+		ts2 + ` stdout P 192.168.0.60 - "GET / HTTP/1.1" 200 -`,
+		ts3 + " stdout F ",
+		"plain fallback line",
+	}, "\n") + "\n"
+	if err := os.WriteFile(logPath, []byte(content), 0o640); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	got, err := store.ReadAppLogs("pyapp", "web-blue", 10)
+	if err != nil {
+		t.Fatalf("ReadAppLogs: %v", err)
+	}
+	want := []string{
+		ts1 + " stdout listening on :8080",
+		ts2 + ` stdout 192.168.0.60 - "GET / HTTP/1.1" 200 -`,
+		"plain fallback line",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ReadAppLogs:\n got=%q\nwant=%q", got, want)
+	}
+}

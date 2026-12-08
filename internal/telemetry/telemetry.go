@@ -6,7 +6,6 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -193,52 +192,21 @@ func resolveAppLogRelPath(app, service string) (relPath, logName string, err err
 	return filepath.Join("apps", app, logName), logName, nil
 }
 
-// ReadAppLogs reads up to maxLines trailing lines from apps/<app>/<service>.log via *os.Root.
-// Shared by both `sublet logs` and the MCP `sublet_logs` tool.
+// ReadAppLogs reads up to maxLines trailing logical lines from apps/<app>/<service>.log via *os.Root,
+// joining Podman k8s-file "P"/"F" partial records for human-readable output.
+// Shared by `sublet logs`, `sublet diagnose`, deploy failure diagnostics, and MCP `sublet_logs`.
 func (s *Store) ReadAppLogs(app, service string, maxLines int) ([]string, error) {
-	relPath, logName, err := resolveAppLogRelPath(app, service)
+	recs, err := s.ReadAppLogsJSON(app, service, maxLines)
 	if err != nil {
 		return nil, err
 	}
-	if maxLines <= 0 {
-		maxLines = 100
-	}
-	f, err := s.root.Open(relPath)
-	if err != nil {
-		return nil, fmt.Errorf("read %s for %q: %w", logName, app, err)
-	}
-	defer func() { _ = f.Close() }()
-
-	lines, err := readTrailingLines(f, maxLines)
-	if err != nil {
-		return nil, fmt.Errorf("scan %s for %q: %w", logName, app, err)
-	}
-	return lines, nil
-}
-
-func readTrailingLines(r io.Reader, maxLines int) ([]string, error) {
-	// Ring buffer keeps memory bounded to O(maxLines) rather than loading the entire 10MB file.
-	ring := make([]string, maxLines)
-	count := 0
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
-	for sc.Scan() {
-		ring[count%maxLines] = sc.Text()
-		count++
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	if count == 0 {
+	if len(recs) == 0 {
 		return nil, nil
 	}
-	if count <= maxLines {
-		return ring[:count], nil
+	out := make([]string, len(recs))
+	for i, rec := range recs {
+		out[i] = FormatLogRecordText(rec, "")
 	}
-	start := count % maxLines
-	out := make([]string, 0, maxLines)
-	out = append(out, ring[start:]...)
-	out = append(out, ring[:start]...)
 	return out, nil
 }
 

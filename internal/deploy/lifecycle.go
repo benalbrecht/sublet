@@ -319,9 +319,6 @@ func (e *Engine) rollbackLocked(ctx context.Context, tx *state.AppTx, app, relea
 	})
 	if secretWarn != "" && out != nil {
 		out.Warnings = append(out.Warnings, secretWarn)
-		if e.Logger != nil {
-			e.Logger.Warn("rollback applied current active_secrets", "app", app, "target_release", snap.ID, "warning", secretWarn)
-		}
 	}
 	return out, depErr
 }
@@ -485,7 +482,7 @@ func (e *Engine) startLocked(ctx context.Context, tx *state.AppTx, app string) e
 
 	sd := e.Backend.Systemd()
 	if rawUnit, uErr := quadlet.ReadTargetUnit(sd, quadlet.WebUnitFile(m.App, meta.ActiveSlot)); uErr != nil || len(rawUnit) == 0 {
-		return fmt.Errorf("app %q has no active web unit (%s) on disk; redeploy a fix or run `sublet rollback %s`", app, quadlet.WebUnitFile(m.App, meta.ActiveSlot), app)
+		return fmt.Errorf("app %q has no active web unit (%s) on disk; redeploy a fix or run `sublet rollback -a %s`", app, quadlet.WebUnitFile(m.App, meta.ActiveSlot), app)
 	}
 	netUnit, netErr := quadlet.ReadTargetUnit(sd, quadlet.NetworkUnitFile(m.App))
 	displaced, err := e.ensureAppNetwork(ctx, sd, m.App, netErr == nil && len(netUnit) > 0)

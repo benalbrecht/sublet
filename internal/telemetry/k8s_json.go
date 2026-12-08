@@ -36,6 +36,25 @@ func WriteLogRecordJSONL(w io.Writer, rec LogRecord) error {
 	return err
 }
 
+// FormatLogRecordText renders a parsed LogRecord for human-readable output:
+// k8s-file records emit "<prefix><ts> <stream> <line>" (with P/F partials already
+// joined and the P/F tag stripped); fallback non-k8s lines emit "<prefix><line>".
+func FormatLogRecordText(rec LogRecord, prefix string) string {
+	if rec.Timestamp != "" && rec.Stream != "" {
+		if rec.Line == "" {
+			return prefix + rec.Timestamp + " " + rec.Stream
+		}
+		return prefix + rec.Timestamp + " " + rec.Stream + " " + rec.Line
+	}
+	return prefix + rec.Line
+}
+
+// WriteLogRecordText writes FormatLogRecordText(rec, prefix) followed by a newline to w.
+func WriteLogRecordText(w io.Writer, rec LogRecord, prefix string) error {
+	_, err := io.WriteString(w, FormatLogRecordText(rec, prefix)+"\n")
+	return err
+}
+
 type partialKey struct {
 	service string
 	stream  string

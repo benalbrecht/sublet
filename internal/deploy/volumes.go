@@ -97,7 +97,7 @@ func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest
 			}
 			if prior == priorRunning && strat == manifest.StrategyBlueGreen {
 				return nil, nil, fmt.Errorf(
-					"volume %q ownership change (%s -> %s) cannot run during blue-green deploy while previous slot is live; use strategy = \"recreate\" or run `sublet stop %s` first",
+					"volume %q ownership change (%s -> %s) cannot run during blue-green deploy while previous slot is live; use strategy = \"recreate\" or run `sublet stop -a %s` first",
 					vm.Name, recorded, wantOwner, m.App,
 				)
 			}

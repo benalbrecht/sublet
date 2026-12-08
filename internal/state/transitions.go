@@ -146,12 +146,12 @@ func transitionError(app string, from AppStatus, event LifecycleEvent) error {
 		return fmt.Errorf("%s has not been deployed yet", label)
 	case StatusStopped:
 		if app != "" {
-			return fmt.Errorf("%s is stopped (run `sublet start %s` first)", label, app)
+			return fmt.Errorf("%s is stopped (run `sublet start -a %s` first)", label, app)
 		}
 		return fmt.Errorf("%s is stopped (run `sublet start` first)", label)
 	case StatusFailed:
 		if app != "" {
-			return fmt.Errorf("%s is in failed state with no active web unit on disk; redeploy a fix or run `sublet rollback %s`", label, app)
+			return fmt.Errorf("%s is in failed state with no active web unit on disk; redeploy a fix or run `sublet rollback -a %s`", label, app)
 		}
 		return fmt.Errorf("%s is in failed state with no active web unit on disk; redeploy a fix or run `sublet rollback`", label)
 	case StatusPurging:
