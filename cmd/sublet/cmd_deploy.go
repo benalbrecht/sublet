@@ -28,7 +28,7 @@ import (
 
 type deployCmd struct {
 	App   string `name:"app" short:"a" help:"Target app name (inferred from sublet.toml when omitted)."`
-	File  string `name:"file" default:"sublet.toml" help:"Path to sublet.toml."`
+	File  string `name:"file" short:"f" default:"sublet.toml" help:"Path to sublet.toml."`
 	Image string `name:"image" help:"Pre-built OCI image tag or digest (skips remote build when set)."`
 	Tag   string `name:"tag" help:"Explicit release image tag (fails if already used by a retained release unless --force is set; auto-generated uniquely when empty)."`
 	Force bool   `name:"force" help:"Allow overwriting an image tag already used by a retained release."`

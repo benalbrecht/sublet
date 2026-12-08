@@ -453,6 +453,9 @@ func validateEnvMap(prefix string, env map[string]string) error {
 		if err := validate.EnvKey(k); err != nil {
 			return fmt.Errorf("%s.%s: %w", prefix, k, err)
 		}
+		if strings.ContainsAny(env[k], "\r\n") {
+			return fmt.Errorf("%s.%s value: multiline environment values (containing newlines) are not supported in sublet.toml", prefix, k)
+		}
 		if err := validate.NoControlChars(env[k]); err != nil {
 			return fmt.Errorf("%s.%s value: %w", prefix, k, err)
 		}
@@ -468,6 +471,9 @@ func ParseVolume(spec string) (VolumeMount, error) {
 	name, rest, ok := strings.Cut(spec, ":")
 	if !ok {
 		return VolumeMount{}, fmt.Errorf("invalid volume %q: expected <name>:<container_path>[:options]", spec)
+	}
+	if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "~") || strings.Contains(name, "/") {
+		return VolumeMount{}, fmt.Errorf("host bind mounts are not supported (%q); use a named volume (<name>:<container_path>[:uid=U,gid=G])", spec)
 	}
 	if err := validate.VolumeName(name); err != nil {
 		return VolumeMount{}, err

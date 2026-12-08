@@ -146,6 +146,9 @@ func parseStringArgv(field string, raw []any, allowEmpty bool) ([]string, error)
 		argv[i] = s
 	}
 	if strings.TrimSpace(argv[0]) == "" {
+		if field == "entrypoint" {
+			return nil, fmt.Errorf("%s array executable (element 0) must not be empty; to clear the image ENTRYPOINT, use entrypoint = [] or entrypoint = \"\"", field)
+		}
 		return nil, fmt.Errorf("%s array executable (element 0) must not be empty", field)
 	}
 	return argv, nil

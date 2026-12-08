@@ -517,3 +517,41 @@ func TestPrintRemoteDeploySummaryTimingBreakdown(t *testing.T) {
 		t.Fatalf("full summary = %q, want %q", got, wantFull)
 	}
 }
+
+func TestDeployShortFileFlag(t *testing.T) {
+	c, _, _, stdout, _ := newTestCLI(t)
+	ctx := t.Context()
+
+	ssh := &fakeSSH{}
+	c.sshFactory = func(int) sshRunner { return ssh }
+
+	manifestDir := t.TempDir()
+	manifestFile := filepath.Join(manifestDir, "custom.toml")
+	if err := os.WriteFile(manifestFile, []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 8080\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ssh.onRun = func(_ string, _ string, remoteArgs []string) (backend.Result, error) {
+		if slices.Contains(remoteArgs, "_build") && !slices.Contains(remoteArgs, "--cleanup") && !slices.Contains(remoteArgs, "--cleanup-src") {
+			b, _ := json.Marshal(build.Result{Image: "localhost/sublet-web:abc1234", StageName: "web_abc1234_1234", BuildMS: 10})
+			return backend.Result{Stdout: string(b) + "\n"}, nil
+		}
+		if slices.Contains(remoteArgs, "_server") && slices.Contains(remoteArgs, "deploy") {
+			b, _ := json.Marshal(deploy.Result{
+				App:        "web",
+				ActiveSlot: state.SlotBlue,
+				ActivePort: 18002,
+				Strategy:   "blue-green",
+			})
+			return backend.Result{Stdout: string(b) + "\n"}, nil
+		}
+		return backend.Result{}, nil
+	}
+
+	if err := c.run(ctx, []string{"deploy", "-f", manifestFile, "--host", "prod.example.com", "--tag", "abc1234"}); err != nil {
+		t.Fatalf("deploy -f failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Deployed web") {
+		t.Fatalf("unexpected deploy -f output: %q", stdout.String())
+	}
+}

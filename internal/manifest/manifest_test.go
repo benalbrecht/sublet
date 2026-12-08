@@ -543,3 +543,73 @@ func TestHealthcheckAllowRedirectDefaultAndToggle(t *testing.T) {
 		t.Fatal("HealthcheckAllowsRedirect() = false, want true when explicitly enabled")
 	}
 }
+
+func TestActionableValidationErrors(t *testing.T) {
+	t.Run("host bind mounts", func(t *testing.T) {
+		for _, spec := range []string{
+			"./config:/etc/app",
+			"/etc/caddy/Caddyfile:/etc/caddy/Caddyfile",
+			"~/data:/data",
+			"sub/dir:/data",
+			"../other:/data",
+		} {
+			_, err := ParseVolume(spec)
+			if err == nil {
+				t.Fatalf("ParseVolume(%q) succeeded, want error", spec)
+			}
+			if !strings.Contains(err.Error(), "host bind mounts are not supported") ||
+				!strings.Contains(err.Error(), "use a named volume (<name>:<container_path>[:uid=U,gid=G])") {
+				t.Errorf("ParseVolume(%q) error = %q, want host bind mount hint", spec, err.Error())
+			}
+		}
+	})
+
+	t.Run("empty entrypoint array vs command array", func(t *testing.T) {
+		_, err := Parse([]byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\nentrypoint = [\"\"]\n"))
+		if err == nil {
+			t.Fatal("expected error for entrypoint = [\"\"]")
+		}
+		if !strings.Contains(err.Error(), "entrypoint = []") || !strings.Contains(err.Error(), "entrypoint = \"\"") {
+			t.Errorf("entrypoint = [\"\"] error = %q, want entrypoint clear hint", err.Error())
+		}
+
+		_, err = Parse([]byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\ncommand = [\"\"]\n"))
+		if err == nil {
+			t.Fatal("expected error for command = [\"\"]")
+		}
+		if strings.Contains(err.Error(), "entrypoint = []") || strings.Contains(err.Error(), "[]") {
+			t.Errorf("command = [\"\"] error = %q, should not suggest []", err.Error())
+		}
+	})
+
+	t.Run("multiline env values", func(t *testing.T) {
+		cases := []struct {
+			name string
+			toml string
+		}{
+			{
+				name: "app env LF",
+				toml: "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[env]\nKEY = \"line1\\nline2\"\n[web]\nport = 8080\n",
+			},
+			{
+				name: "app env CR",
+				toml: "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[env]\nKEY = \"line1\\rline2\"\n[web]\nport = 8080\n",
+			},
+			{
+				name: "addon env LF",
+				toml: "app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n[addons.db]\nimage = \"postgres:16\"\n[addons.db.env]\nCONF = \"a\\nb\"\n",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := Parse([]byte(tc.toml))
+				if err == nil {
+					t.Fatal("expected error for multiline env value")
+				}
+				if !strings.Contains(err.Error(), "multiline environment values") {
+					t.Errorf("error = %q, want multiline environment values message", err.Error())
+				}
+			})
+		}
+	})
+}
