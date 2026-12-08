@@ -30,20 +30,32 @@ const (
 	StrategyRecreate  Strategy = "recreate"
 )
 
+const (
+	// MaxRoutes caps the number of [[routes]] entries per manifest.
+	MaxRoutes = 8
+)
+
 // Manifest represents an application's sublet.toml file.
 type Manifest struct {
 	App       string                  `toml:"app"`
-	Domains   []string                `toml:"domains"`
 	Build     BuildConfig             `toml:"build"`
 	Env       map[string]string       `toml:"env"`
 	Deploy    DeployConfig            `toml:"deploy"`
 	Resources ResourceConfig          `toml:"resources"`
 	Web       WebConfig               `toml:"web"`
+	Routes    []RouteConfig           `toml:"routes"`
 	Workers   map[string]WorkerConfig `toml:"workers"`
 	Cron      map[string]CronConfig   `toml:"cron"`
 	Addons    map[string]AddonConfig  `toml:"addons"`
-	Ingress   IngressConfig           `toml:"ingress"`
 	Telemetry TelemetryConfig         `toml:"telemetry"`
+}
+
+// RouteConfig defines one HTTP(S) ingress route exposed behind Traefik.
+type RouteConfig struct {
+	Port           int      `toml:"port"`
+	Domains        []string `toml:"domains"`
+	MaxBodySize    string   `toml:"max_body_size"`
+	InternalEgress bool     `toml:"internal_egress"`
 }
 
 type BuildConfig struct {
@@ -69,8 +81,8 @@ type ResourceConfig struct {
 }
 
 type WebConfig struct {
-	Port                     int           `toml:"port"`
 	Healthcheck              string        `toml:"healthcheck"`
+	HealthcheckPort          int           `toml:"healthcheck_port"`
 	HealthcheckAllowRedirect *bool         `toml:"healthcheck_allow_redirect"`
 	Strategy                 Strategy      `toml:"strategy"`
 	Entrypoint               Entrypoint    `toml:"entrypoint"`
@@ -120,15 +132,11 @@ type AddonConfig struct {
 	ParsedFiles   []FileMount       `toml:"-"`
 }
 
-type IngressConfig struct {
-	MaxBodySize    string `toml:"max_body_size"`
-	InternalEgress bool   `toml:"internal_egress"`
-}
-
 // TelemetryConfig enables the managed UDS-bridged O11y sidecar on app_<app>_net.
 type TelemetryConfig struct {
 	OTLP            bool   `toml:"otlp"`
 	MetricsPath     string `toml:"metrics_path"`
+	MetricsPort     int    `toml:"metrics_port"`
 	MetricsInterval string `toml:"metrics_interval"`
 }
 
@@ -196,6 +204,9 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 	if err := m.validateIdentity(); err != nil {
 		return err
 	}
+	if err := m.validateRoutes(); err != nil {
+		return err
+	}
 	if err := m.validateBuild(); err != nil {
 		return err
 	}
@@ -226,33 +237,42 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 	if n := len(m.AllUniqueFileSources()); n > MaxFilesPerRelease {
 		return fmt.Errorf("files: at most %d distinct source files allowed per release (got %d)", MaxFilesPerRelease, n)
 	}
-	if err := m.validateTelemetry(); err != nil {
-		return err
-	}
-	if m.Ingress.MaxBodySize != "" {
-		if _, err := ParseByteSize(m.Ingress.MaxBodySize); err != nil {
-			return fmt.Errorf("ingress.max_body_size: %w", err)
-		}
-	}
-	return nil
+	return m.validateTelemetry()
 }
 
 func (m *Manifest) validateIdentity() error {
-	if err := validate.AppName(m.App); err != nil {
-		return err
+	return validate.AppName(m.App)
+}
+
+func (m *Manifest) validateRoutes() error {
+	if len(m.Routes) == 0 {
+		return fmt.Errorf("routes: at least one [[routes]] entry is required")
 	}
-	if len(m.Domains) == 0 {
-		return fmt.Errorf("domains: at least one domain is required")
+	if len(m.Routes) > MaxRoutes {
+		return fmt.Errorf("routes: at most %d routes allowed (got %d)", MaxRoutes, len(m.Routes))
 	}
-	seenDomains := make(map[string]struct{}, len(m.Domains))
-	for _, d := range m.Domains {
-		if err := validate.Domain(d); err != nil {
-			return err
+	seenDomains := make(map[string]struct{}, len(m.Routes))
+	for i, r := range m.Routes {
+		if r.Port < 1 || r.Port > 65535 {
+			return fmt.Errorf("routes[%d].port: must be between 1 and 65535, got %d", i, r.Port)
 		}
-		if _, dup := seenDomains[d]; dup {
-			return fmt.Errorf("duplicate domain %q", d)
+		if len(r.Domains) == 0 {
+			return fmt.Errorf("routes[%d].domains: at least one domain is required", i)
 		}
-		seenDomains[d] = struct{}{}
+		for _, d := range r.Domains {
+			if err := validate.Domain(d); err != nil {
+				return fmt.Errorf("routes[%d].domains: %w", i, err)
+			}
+			if _, dup := seenDomains[d]; dup {
+				return fmt.Errorf("duplicate domain %q", d)
+			}
+			seenDomains[d] = struct{}{}
+		}
+		if r.MaxBodySize != "" {
+			if _, err := ParseByteSize(r.MaxBodySize); err != nil {
+				return fmt.Errorf("routes[%d].max_body_size: %w", i, err)
+			}
+		}
 	}
 	return nil
 }
@@ -329,8 +349,12 @@ func (m *Manifest) validateResources() error {
 }
 
 func (m *Manifest) validateWeb() error {
-	if m.Web.Port < 1 || m.Web.Port > 65535 {
-		return fmt.Errorf("web.port: must be between 1 and 65535, got %d", m.Web.Port)
+	if m.Web.HealthcheckPort != 0 {
+		if m.Web.HealthcheckPort < 1 || m.Web.HealthcheckPort > 65535 {
+			return fmt.Errorf("web.healthcheck_port: must be between 1 and 65535, got %d", m.Web.HealthcheckPort)
+		}
+	} else if len(m.uniqueRoutePorts()) != 1 {
+		return fmt.Errorf("web.healthcheck_port: required when routes expose multiple container ports")
 	}
 	m.Web.Healthcheck = cmp.Or(m.Web.Healthcheck, "/")
 	if !strings.HasPrefix(m.Web.Healthcheck, "/") {
@@ -458,6 +482,9 @@ func (m *Manifest) validateTelemetry() error {
 		if m.Telemetry.MetricsInterval != "" {
 			return fmt.Errorf("telemetry.metrics_interval requires telemetry.metrics_path")
 		}
+		if m.Telemetry.MetricsPort != 0 {
+			return fmt.Errorf("telemetry.metrics_port requires telemetry.metrics_path")
+		}
 		return nil
 	}
 	if _, conflict := m.Addons[O11yNetworkAlias]; conflict {
@@ -473,13 +500,25 @@ func (m *Manifest) validateTelemetry() error {
 		if !strings.HasPrefix(m.Telemetry.MetricsPath, "/") || strings.ContainsAny(m.Telemetry.MetricsPath, " \t?#") {
 			return fmt.Errorf("telemetry.metrics_path %q: must start with '/' and contain no whitespace, '?', or '#'", m.Telemetry.MetricsPath)
 		}
+		if m.Telemetry.MetricsPort != 0 {
+			if m.Telemetry.MetricsPort < 1 || m.Telemetry.MetricsPort > 65535 {
+				return fmt.Errorf("telemetry.metrics_port: must be between 1 and 65535, got %d", m.Telemetry.MetricsPort)
+			}
+		} else if len(m.uniqueRoutePorts()) != 1 {
+			return fmt.Errorf("telemetry.metrics_port: required when routes expose multiple container ports")
+		}
 		m.Telemetry.MetricsInterval = cmp.Or(m.Telemetry.MetricsInterval, DefaultMetricsInterval.String())
 		d, err := time.ParseDuration(m.Telemetry.MetricsInterval)
 		if err != nil || d < MinMetricsInterval || d > MaxMetricsInterval {
 			return fmt.Errorf("telemetry.metrics_interval %q: must be between %s and %s", m.Telemetry.MetricsInterval, MinMetricsInterval, MaxMetricsInterval)
 		}
-	} else if m.Telemetry.MetricsInterval != "" {
-		return fmt.Errorf("telemetry.metrics_interval requires telemetry.metrics_path")
+	} else {
+		if m.Telemetry.MetricsInterval != "" {
+			return fmt.Errorf("telemetry.metrics_interval requires telemetry.metrics_path")
+		}
+		if m.Telemetry.MetricsPort != 0 {
+			return fmt.Errorf("telemetry.metrics_port requires telemetry.metrics_path")
+		}
 	}
 	return nil
 }
@@ -782,12 +821,78 @@ func (m *Manifest) validateVolumeConflicts() error {
 	return nil
 }
 
-// AllDomains returns a sorted, deduplicated slice of all domains declared in the manifest.
-func (m *Manifest) AllDomains() []string {
-	if len(m.Domains) == 0 {
+func (m *Manifest) uniqueRoutePorts() []int {
+	if len(m.Routes) == 0 {
 		return nil
 	}
-	out := slices.Clone(m.Domains)
+	out := make([]int, 0, len(m.Routes))
+	for _, r := range m.Routes {
+		if r.Port > 0 {
+			out = append(out, r.Port)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// EffectiveHealthcheckPort returns the container port probed for web readiness.
+// Uses web.healthcheck_port when set, or defaults to the sole unique route port.
+func (m *Manifest) EffectiveHealthcheckPort() int {
+	if m.Web.HealthcheckPort > 0 {
+		return m.Web.HealthcheckPort
+	}
+	if ports := m.uniqueRoutePorts(); len(ports) == 1 {
+		return ports[0]
+	}
+	return 0
+}
+
+// EffectiveMetricsPort returns the container port scraped by the managed O11y sidecar.
+// Uses telemetry.metrics_port when set, or defaults to the sole unique route port.
+func (m *Manifest) EffectiveMetricsPort() int {
+	if m.Telemetry.MetricsPort > 0 {
+		return m.Telemetry.MetricsPort
+	}
+	if ports := m.uniqueRoutePorts(); len(ports) == 1 {
+		return ports[0]
+	}
+	return 0
+}
+
+// DefaultEnvPort returns the single routed container port for auto-injecting PORT=,
+// or (0, false) when routes span multiple distinct container ports.
+func (m *Manifest) DefaultEnvPort() (int, bool) {
+	if ports := m.uniqueRoutePorts(); len(ports) == 1 {
+		return ports[0], true
+	}
+	return 0, false
+}
+
+// ContainerPorts returns the sorted, deduplicated union of EffectiveHealthcheckPort()
+// and all route container ports that must be published on loopback.
+func (m *Manifest) ContainerPorts() []int {
+	out := make([]int, 0, len(m.Routes)+1)
+	if hc := m.EffectiveHealthcheckPort(); hc > 0 {
+		out = append(out, hc)
+	}
+	for _, r := range m.Routes {
+		if r.Port > 0 {
+			out = append(out, r.Port)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// AllDomains returns a sorted, deduplicated slice of all domains declared across [[routes]].
+func (m *Manifest) AllDomains() []string {
+	var out []string
+	for _, r := range m.Routes {
+		out = append(out, r.Domains...)
+	}
+	if len(out) == 0 {
+		return nil
+	}
 	slices.Sort(out)
 	return slices.Compact(out)
 }

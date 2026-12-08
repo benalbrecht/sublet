@@ -37,9 +37,9 @@ func TestCronToOnCalendar(t *testing.T) {
 func TestManifestCronScheduleParsing(t *testing.T) {
 	m, err := Parse([]byte(`
 app = "cronapp"
-domains = ["cronapp.example.com"]
-[web]
+[[routes]]
 port = 3000
+domains = ["cronapp.example.com"]
 [cron.sync]
 schedule = "*/15 * * * 1-5"
 command = "npm run sync"
@@ -54,9 +54,9 @@ command = "npm run sync"
 	// Reject specifying both on_calendar and schedule.
 	if _, err := Parse([]byte(`
 app = "cronapp"
-domains = ["cronapp.example.com"]
-[web]
+[[routes]]
 port = 3000
+domains = ["cronapp.example.com"]
 [cron.sync]
 on_calendar = "daily"
 schedule = "0 3 * * *"

@@ -16,11 +16,12 @@ func TestParseFilesAndTargetValidation(t *testing.T) {
 	t.Run("normalizes leading dot-slash and cleans target", func(t *testing.T) {
 		raw := `
 app = "cfgapp"
-domains = ["cfg.example.com"]
 [build]
 image = "docker.io/library/caddy:2"
-[web]
+[[routes]]
 port = 8080
+domains = ["cfg.example.com"]
+[web]
 files = ["./Caddyfile:/etc/caddy//Caddyfile"]
 [workers.w1]
 command = ["run"]
@@ -104,9 +105,10 @@ files = ["./pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini"]
 				}
 				raw := fmt.Sprintf(`
 app = "colapp"
+[[routes]]
+port = 8080
 domains = ["col.example.com"]
 [web]
-port = 8080
 %sfiles = %s
 `, volLine, tc.files)
 				if _, err := Parse([]byte(raw)); err == nil {
@@ -119,9 +121,10 @@ port = 8080
 	t.Run("allows non-overlapping sibling paths", func(t *testing.T) {
 		raw := `
 app = "sibapp"
+[[routes]]
+port = 8080
 domains = ["sib.example.com"]
 [web]
-port = 8080
 volumes = ["data:/etc/app"]
 files = ["a.conf:/etc/app2/a.conf", "b.conf:/etc/app-extra"]
 `
@@ -164,7 +167,7 @@ func TestLoadFilesSecurityAndLimits(t *testing.T) {
 		}
 		defer root.Close()
 
-		mDirect, err := Parse([]byte("app = \"a\"\ndomains = [\"a.example.com\"]\n[web]\nport = 8080\nfiles = [\"linkfile.conf:/etc/a.conf\"]\n"))
+		mDirect, err := Parse([]byte("app = \"a\"\n[[routes]]\nport = 8080\ndomains = [\"a.example.com\"]\n[web]\nfiles = [\"linkfile.conf:/etc/a.conf\"]\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -172,7 +175,7 @@ func TestLoadFilesSecurityAndLimits(t *testing.T) {
 			t.Fatalf("expected direct symlink rejection, got: %v", err)
 		}
 
-		mInter, err := Parse([]byte("app = \"a\"\ndomains = [\"a.example.com\"]\n[web]\nport = 8080\nfiles = [\"linkdir/a.conf:/etc/a.conf\"]\n"))
+		mInter, err := Parse([]byte("app = \"a\"\n[[routes]]\nport = 8080\ndomains = [\"a.example.com\"]\n[web]\nfiles = [\"linkdir/a.conf:/etc/a.conf\"]\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -196,7 +199,7 @@ func TestLoadFilesSecurityAndLimits(t *testing.T) {
 		}
 		defer root.Close()
 
-		mDir, err := Parse([]byte("app = \"a\"\ndomains = [\"a.example.com\"]\n[web]\nport = 8080\nfiles = [\"adir:/etc/adir\"]\n"))
+		mDir, err := Parse([]byte("app = \"a\"\n[[routes]]\nport = 8080\ndomains = [\"a.example.com\"]\n[web]\nfiles = [\"adir:/etc/adir\"]\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -206,7 +209,7 @@ func TestLoadFilesSecurityAndLimits(t *testing.T) {
 
 		// Note: opening a FIFO for read blocks on POSIX unless O_NONBLOCK; Lstat before Open catches it if we check regular?
 		// Wait: verify that our LoadFiles rejects FIFO without hanging!
-		mFifo, err := Parse([]byte("app = \"a\"\ndomains = [\"a.example.com\"]\n[web]\nport = 8080\nfiles = [\"afifo:/etc/afifo\"]\n"))
+		mFifo, err := Parse([]byte("app = \"a\"\n[[routes]]\nport = 8080\ndomains = [\"a.example.com\"]\n[web]\nfiles = [\"afifo:/etc/afifo\"]\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -230,7 +233,7 @@ func TestLoadFilesSecurityAndLimits(t *testing.T) {
 		}
 		defer root.Close()
 
-		m, err := Parse([]byte("app = \"a\"\ndomains = [\"a.example.com\"]\n[web]\nport = 8080\nfiles = [\"empty.conf:/etc/empty.conf\", \"nl.conf:/etc/nl.conf\"]\n"))
+		m, err := Parse([]byte("app = \"a\"\n[[routes]]\nport = 8080\ndomains = [\"a.example.com\"]\n[web]\nfiles = [\"empty.conf:/etc/empty.conf\", \"nl.conf:/etc/nl.conf\"]\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -252,7 +255,7 @@ func TestLoadFilesSecurityAndLimits(t *testing.T) {
 		for i := range MaxFilesPerRelease + 1 {
 			many = append(many, fmt.Sprintf(`"f%d.conf:/etc/f%d.conf"`, i, i))
 		}
-		raw17 := fmt.Sprintf("app = \"a\"\ndomains = [\"a.example.com\"]\n[web]\nport = 8080\nfiles = [%s]\n", strings.Join(many, ", "))
+		raw17 := fmt.Sprintf("app = \"a\"\n[[routes]]\nport = 8080\ndomains = [\"a.example.com\"]\n[web]\nfiles = [%s]\n", strings.Join(many, ", "))
 		if _, err := Parse([]byte(raw17)); err == nil || !strings.Contains(err.Error(), "at most 16") {
 			t.Fatalf("expected 16-file cap error, got: %v", err)
 		}
@@ -274,9 +277,10 @@ func TestLoadFilesSecurityAndLimits(t *testing.T) {
 		// 4 distinct 64 KiB files = 256 KiB, shared across web and addon -> should succeed!
 		mShared, err := Parse([]byte(`
 app = "a"
+[[routes]]
+port = 8080
 domains = ["a.example.com"]
 [web]
-port = 8080
 files = ["f0.conf:/etc/f0", "f1.conf:/etc/f1", "f2.conf:/etc/f2", "f3.conf:/etc/f3"]
 [addons.db]
 image = "docker.io/library/alpine:3.21"
@@ -295,9 +299,10 @@ files = ["f0.conf:/etc/f0", "f1.conf:/etc/f1"]
 		}
 		mOverTotal, err := Parse([]byte(`
 app = "a"
+[[routes]]
+port = 8080
 domains = ["a.example.com"]
 [web]
-port = 8080
 files = ["f0.conf:/etc/f0", "f1.conf:/etc/f1", "f2.conf:/etc/f2", "f3.conf:/etc/f3", "f4.conf:/etc/f4"]
 `))
 		if err != nil {
@@ -313,9 +318,10 @@ files = ["f0.conf:/etc/f0", "f1.conf:/etc/f1", "f2.conf:/etc/f2", "f3.conf:/etc/
 		}
 		mBig, err := Parse([]byte(`
 app = "a"
+[[routes]]
+port = 8080
 domains = ["a.example.com"]
 [web]
-port = 8080
 files = ["big.conf:/etc/big"]
 `))
 		if err != nil {

@@ -11,9 +11,9 @@ import (
 )
 
 func FuzzParse(f *testing.F) {
-	f.Add([]byte("app = \"demo\"\ndomains = [\"demo.example.com\"]\n[web]\nport = 8080\n"))
-	f.Add([]byte("app = \"demo\"\ndomains = [\"a.example.com\"]\n[build]\nimage = \"alpine:3\"\n[web]\nport = 3000\nvolumes = [\"data:/data:uid=1000,gid=1000\"]\nfiles = [\"./Caddyfile:/etc/caddy/Caddyfile\"]\n[ingress]\nmax_body_size = \"50MiB\"\n"))
-	f.Add([]byte("app = \"../evil\"\ndomains = [\"a.example.com\"]\n[web]\nport = 8080\n"))
+	f.Add([]byte("app = \"demo\"\n[[routes]]\nport = 8080\ndomains = [\"demo.example.com\"]\n"))
+	f.Add([]byte("app = \"demo\"\n[build]\nimage = \"alpine:3\"\n[[routes]]\nport = 3000\ndomains = [\"a.example.com\"]\nmax_body_size = \"50MiB\"\n[web]\nvolumes = [\"data:/data:uid=1000,gid=1000\"]\nfiles = [\"./Caddyfile:/etc/caddy/Caddyfile\"]\n"))
+	f.Add([]byte("app = \"../evil\"\n[[routes]]\nport = 8080\ndomains = [\"a.example.com\"]\n"))
 	f.Add([]byte(""))
 	f.Add([]byte("[web]\ncommand = \"/app --flag 'unterminated\"\n"))
 
@@ -31,22 +31,30 @@ func FuzzParse(f *testing.F) {
 		if err := validate.AppName(m.App); err != nil {
 			t.Fatalf("accepted invalid app name %q: %v", m.App, err)
 		}
-		if len(m.Domains) == 0 {
-			t.Fatal("accepted manifest with no domains")
+		if len(m.Routes) == 0 || len(m.Routes) > MaxRoutes {
+			t.Fatalf("accepted invalid routes count %d", len(m.Routes))
 		}
-		for _, d := range m.Domains {
-			if err := validate.Domain(d); err != nil {
-				t.Fatalf("accepted invalid domain %q: %v", d, err)
+		for i, r := range m.Routes {
+			if r.Port < 1 || r.Port > 65535 {
+				t.Fatalf("accepted invalid route[%d] port %d", i, r.Port)
+			}
+			if len(r.Domains) == 0 {
+				t.Fatalf("accepted route[%d] with no domains", i)
+			}
+			for _, d := range r.Domains {
+				if err := validate.Domain(d); err != nil {
+					t.Fatalf("accepted invalid domain %q: %v", d, err)
+				}
+			}
+			if r.MaxBodySize != "" {
+				sz, err := ParseByteSize(r.MaxBodySize)
+				if err != nil || sz <= 0 {
+					t.Fatalf("accepted manifest with invalid max_body_size %q: sz=%d err=%v", r.MaxBodySize, sz, err)
+				}
 			}
 		}
-		if m.Web.Port < 1 || m.Web.Port > 65535 {
-			t.Fatalf("accepted invalid web port %d", m.Web.Port)
-		}
-		if m.Ingress.MaxBodySize != "" {
-			sz, err := ParseByteSize(m.Ingress.MaxBodySize)
-			if err != nil || sz <= 0 {
-				t.Fatalf("accepted manifest with invalid max_body_size %q: sz=%d err=%v", m.Ingress.MaxBodySize, sz, err)
-			}
+		if hc := m.EffectiveHealthcheckPort(); hc < 1 || hc > 65535 {
+			t.Fatalf("accepted invalid effective healthcheck port %d", hc)
 		}
 		for _, v := range m.AllUniqueVolumes() {
 			if err := validate.VolumeName(v.Name); err != nil {
