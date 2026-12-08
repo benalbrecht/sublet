@@ -16,8 +16,9 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| [`REL-026`](#rel-026--soak-nemesis-pkill--f-patterns-missed--a-flag-migration-leaving-in-flight-redeployrollbacksecret-running-concurrently) | `verifying` | `test/soak` | Soak nemesis `pkill -f` patterns missed `-a` flag migration, leaving in-flight `redeploy`/`rollback`/`secret` running concurrently | `baa7f09` | `9dd00ec` |
 | [`REL-025`](#rel-025--podman-54-rootless-netns-creator-crash-teardown-triggers-_rejoin-net-evacuation-and-http-502s-on-o11y-sidecar-kill) | `verifying` | `packaging/quadlet` | Podman 5.4 `rootless-netns` creator-crash teardown (`UIDMap=`) triggers `_rejoin-net` evacuation and HTTP 502s on `o11y` sidecar kill | `ac2107f` | `568c6b5`, `baa7f09` |
-| [`REL-024`](#rel-024--soakctl-after-drain-deadlock-on-user-restart--hegel-drain-replay-short-circuit) | `verifying` | `test/soak` | `soakctl` `After=` drain deadlock on `user@` restart & Hegel drain replay short-circuit | `ade5178` | `0501221` |
+| [`REL-024`](#rel-024--soakctl-after-drain-deadlock-on-user-restart--hegel-drain-replay-short-circuit) | `verified` | `test/soak` | `soakctl` `After=` drain deadlock on `user@` restart & Hegel drain replay short-circuit | `ade5178` | `0501221` (verified on `ac2107f`–`baa7f09`) |
 | [`REL-023`](#rel-023--blue-green-post-commit-drain-before-worker-order-drops-rootless-netns-ref-count-to-0-splitting-web-and-worker) | `verified` | `deploy` | Blue-green post-commit drain-before-worker order drops `rootless-netns` `ref-count` to `0`, splitting web and worker | `cd6d5c8` | `a31353a` (verified on `ac2107f`) |
 | [`REL-022`](#rel-022--idempotent-sublet-start-restarts-displaced-web-only-app-causing-http-502) | `verified` | `deploy` | Idempotent `sublet start` restarts displaced web-only app, causing HTTP 502 | `dafe39a` | `28a767e` (verified on `35b99e6`/`cd6d5c8`) |
 | [`REL-021`](#rel-021--blue-green-candidate-_rejoin-net-splits-old-release-addon-from-serving-web-slot-and-pre-cutover-dependency-gap) | `verified` | `cmd/deploy` | Blue-green candidate `_rejoin-net` splits old-release addon from serving web slot & pre-cutover dependency verification gap | `dafe39a` | `28a767e` (verified on `35b99e6`/`cd6d5c8`) |
@@ -50,6 +51,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 | Bundle Category | Related Incident(s) | Notes |
 | :--- | :--- | :--- |
+| `nemesis_redeploy_recover`, `rollback_body_settle`, `http_body_mismatch` | `REL-026` | `pkill -9 -f "redeploy <app>"` failed to match `sublet redeploy -a <app>`, leaving the SIGKILLed redeploy running concurrently so recovery hit `active release changed concurrently` and skipped `reconcileAppTracker`. |
 | `nemesis_stats_recover` | `REL-018` | `sublet-stats.service /api/stats` (default 24h window) exceeding 2s per-request HTTP timeout after ~3M accumulated `http_requests` rows in `stats.duckdb`. |
 | `nemesis_usermgr_converge`, `scale_boot_converge` | `REL-019` | `sublet-boot-converge.service` failing after `user@<uid>.service` restart when Ubuntu 26.04's 5s `TimeoutStopSec` `SIGKILL`s Podman mid-teardown and `convergeOneUnit` fails on the joined first boot `start` job (`netavark: setns EINVAL` or sidecar start race) instead of falling through to `restart`. |
 | `scale_usermgr_restart` | `REL-024` | `systemctl restart user@<uid>.service` hanging 60s during `drained=true` `fleet-roll` / `vm-soak-stop` when `systemctl stop sublet-soak.service` holds an active stop job ordered `After=user@<uid>.service`. |
@@ -59,7 +61,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 | `scale_doctor` | `REL-007` | `sublet doctor --probe` failing `runtime-dns` after `user@<uid>.service` restart at scale. |
 | `worker_unit_inactive` | `REL-007`, `REL-009` | Worker caught in `deactivating` / `activating (start-pre)` after `_rejoin-net` cascade or stale reconcile. |
 | `fault_crash_diagnose_err` | `REL-007` | Post-`GET /crash` `sublet diagnose` failing because web/addon entered `failed` during `_rejoin-net`. |
-| `http_5xx`, `http_slow_status`, `http_probe_err` | `REL-001`, `REL-007`, `REL-013`, `REL-022`, `REL-025` | Early runs: unconfirmed Traefik swaps (`REL-001`). `0c98219`: `REL-007` cascade. `8106bae`: `_rejoin-net` restarting live sibling web slot during blue-green deploy (`REL-013`). `dafe39a`: idempotent `sublet start` restarting a displaced live web-only app (`REL-022`). `ac2107f`: Podman 5.4 creator-crash teardown of `rootless-netns` on `o11y` kill (`REL-025`). |
+| `http_5xx`, `http_slow_status`, `http_probe_err` | `REL-001`, `REL-007`, `REL-013`, `REL-022`, `REL-025`, `REL-026` | Early runs: unconfirmed Traefik swaps (`REL-001`). `0c98219`: `REL-007` cascade. `8106bae`: `_rejoin-net` restarting live sibling web slot during blue-green deploy (`REL-013`). `dafe39a`: idempotent `sublet start` restarting a displaced live web-only app (`REL-022`). `ac2107f`: Podman 5.4 creator-crash teardown of `rootless-netns` on `o11y` kill (`REL-025`). `baa7f09`: harness tracker drift after `REL-026` caused a recreate rollback to be probed as blue-green. |
 | `fault_exit_boot_slow` | *(investigating)* | `20261205-231655-sublet-soak-2-chaos` (`debian-13`, `dafe39a`, seed `1796512614524673202`, batch 82): `EXIT_ON_BOOT=1` deploy took `22.895s` (`healthcheck_ms=14798`) vs `5.641s` median / `6.583s` 2nd slowest across 27 probes; `13.32s` gap between crash #1 and crash #2 preceded `async_daemon_reload` (`340ms`). Threshold kept at `18s`; bundle now captures `candidate-unit-journal.txt` for the attempted slot. |
 | `availability_window_violation` | `REL-001`, `REL-007`, `REL-013` | Offline wide-event prober check flagging unexcused `502` or timeout outside disruptive nemesis windows. |
 | `scale_route_body`, `deploy_body_settle`, `missing_route`, `http_status_mismatch` | `REL-001` | Route propagation / stale backend / `purging` status race before `publishRoute` confirmation & fencing. |
@@ -86,7 +88,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ### Rootless Podman Networking, NetNS & `aardvark-dns`
 
 #### `REL-025` — Podman 5.4 `rootless-netns` creator-crash teardown triggers `_rejoin-net` evacuation and HTTP 502s on `o11y` sidecar kill
-- **Status:** `verifying` (fixed via `sublet-netns-anchor.service`; verified on Debian 13 `sublet-dev` replay; awaiting fleet roll) · **Subsystem:** `packaging/quadlet`
+- **Status:** `verifying` (fixed via `sublet-netns-anchor.service`; first 9.87h `baa7f09` fleet soak logged 0 `o11y`-kill 502s / 0 creator-crash teardowns across all 6 hosts; awaiting clean `chaos` pass after `REL-026` roll) · **Subsystem:** `packaging/quadlet`
 - **Observed Symptoms:** `http_5xx`, `http_slow_status`, `availability_window_violation` (7/12 `chaos` runs on `ac2107f`: 4× `sublet-soak-2` Debian 13, 3× `sublet-soak-5` Ubuntu 26.04; 0 netns split-brains and 0 `/otlp-emit` failures).
   - `unexpected HTTP 502 on live blue-green app soak-b` (5.0–7.5s after `nemesis: podman kill o11y sidecar for soak-b`).
 - **Representative Evidence:**
@@ -394,8 +396,19 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ### Diagnostics, OOM Detection & Harness Calibration
 
+#### `REL-026` — Soak nemesis `pkill -f` patterns missed `-a` flag migration, leaving in-flight `redeploy`/`rollback`/`secret` running concurrently
+- **Status:** `verifying` (fixed in `9dd00ec`; awaiting fleet roll) · **Subsystem:** `test/soak`
+- **Observed Symptoms:** `nemesis_redeploy_recover` (8× across 2/2 `chaos` runs on `baa7f09`: 3× `sublet-soak-2` Debian 13, 5× `sublet-soak-5` Ubuntu 26.04), plus 1× batch-23 tracker-drift cascade on `sublet-soak-2` (`3× http_5xx`, `2× http_slow_status`, `1× rollback_body_settle`, `5× http_body_mismatch`, `10× availability_window_violation`). Zero Sublet product bugs.
+  - `recovery redeploy on soak-a after SIGKILL failed: exit status 1 (sublet: redeploy "soak-a": active release changed concurrently (000002 -> 000003); retry redeploy)`
+  - `rollback soak-a immediate Traefik check failed: GET https://soak-a.sublet.test/ returned status=200 body="v259:e3b0c44298fc1c14", want status=200 body="b23-init:e3b0c44298fc1c14"`
+- **Representative Evidence:**
+  - `20261207-215829-sublet-soak-2-chaos` (`sublet-soak-2`, `debian-13`, `baa7f09`, seed `1796680707313794117`, batches `9`, `23`, `49`) — in batch `23`, `SIGKILL redeploy` killed only the `sudo` wrapper while `sublet redeploy -a soak-a` finished committing `000003`; the recovery redeploy rejected the concurrent release change and returned before `reconcileAppTracker`, causing the subsequent `rollback soak-a` to roll back `000003 -> 000002` (`recreate`, `v259`) while the harness expected `000002 -> 000001` (`blue-green`, `b23-init`).
+  - `20261207-220019-sublet-soak-5-chaos` (`sublet-soak-5`, `ubuntu-26.04`, `baa7f09`, seed `1796680814781459933`, batches `17`, `27`, `40`, `52`, `70`) — 5× `nemesis_redeploy_recover`, `0` HTTP 5xx, `0` body errors, `0` WS drops across 232,867 live HTTP probes.
+- **Root Cause:** Three `pkill -9 -f` patterns in `test/soak` were missed during the CLI `-a <app>` flag migration: `killAndRecoverRedeploy` (`test/soak/soak_test.go`, `"redeploy "+target` vs `redeploy -a <target>`), `nemesisKillRollback` (`test/soak/host_nemesis.go`, `"sublet rollback "+app` vs `rollback -a <app>`), and `nemesisKillSecret` (`test/soak/host_nemesis.go`, `"secret set --stdin "+app` vs `secret set --stdin -a <app> API_KEY`). Killing `sudo` without matching the child `sublet` process left the original command holding `app.lock` and committing while the recovery command started. Additionally, early returns on recovery failure skipped `reconcileAppTracker`.
+- **Fix (`9dd00ec`):** Update all three `pkill -9 -f` patterns to include `-a` and anchor with `$` (`"redeploy -a "+target+"$"`, `"rollback -a "+app+"$"`, `"secret set --stdin -a "+app+" API_KEY$"`), and invoke `reconcileAppTracker` before early failure returns in `killAndRecoverRedeploy` and `nemesisKillRollback`.
+
 #### `REL-024` — `soakctl` `After=` drain deadlock on `user@` restart & Hegel drain replay short-circuit
-- **Status:** `verifying` (fixed; awaiting fleet roll) · **Subsystem:** `test/soak`
+- **Status:** `verified` (fixed in `0501221`; verified across `ac2107f`–`baa7f09` fleet rolls with clean `SIGUSR1` drains on all 6 hosts and 0 `scale_usermgr_restart` / Hegel drain replay failures) · **Subsystem:** `test/soak`
 - **Observed Symptoms:** `scale_usermgr_restart` (2× on `drained=true` `scale` runs, cascading into 25× `scale_rm` + 80× leak assertions = 106 failures each); Hegel `unconfirmed failure: failed 0 of 10 replays` with no captured bundle on 1× `drained=true` `hegel` run (`0` Sublet bugs across 39/39 non-drained `ade5178` runs).
   - `systemctl restart user@1002.service failed: signal: killed` (after 60.0s `env.runAs` timeout)
   - `unconfirmed failure: failed 0 of 10 replays` (`round_19`, `sublet-soak-3`)
@@ -442,7 +455,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ## 4. Fleet Verification Milestones
 
-Summary of cumulative soak history from `.soak/history.jsonl` (**431 runs · 578.71 h · 835,676 ops · 29,551,360 live HTTP probes · 0 body errors · 90 WS drops** — all 90 WS drops occurred during the `1cbc536` host-shutdown ordering race fixed in `1e78a46` — as of `2026-12-07`):
+Summary of cumulative soak history from `.soak/history.jsonl` (**486 runs · 654.59 h · 920,681 ops · 33,900,096 live HTTP probes · 8 body errors · 154 WS drops** — 5 body errors were `REL-026` harness tracker drift on `baa7f09` — as of `2026-12-08`):
 
 | SHA | Window (UTC) | Hours | Runs (P/F) | Key Reliability Changes / Findings |
 | :--- | :--- | ---: | :--- | :--- |
@@ -470,6 +483,7 @@ Summary of cumulative soak history from `.soak/history.jsonl` (**431 runs · 578
 | `cd6d5c8` | `2026-12-06 12:45–19:20` | 39.55 h | 24 (23p / 1f) | First multi-hour soak with `netns-parity` checker active (`0` `http_5xx`, `0` `addon_dns_err`, confirming `REL-020`–`REL-022` verified); `sublet-soak-6` `hegel` exposed `REL-023` (`app_netns_split_brain` between `web-green` and `worker-bg`, fixed in `a31353a`). |
 | `ade5178` | `2026-12-06 19:20–2026-12-07 09:40` | 85.07 h | 51 (48p / 3f) | 85h 6-host fleet soak (`39/39` non-drained steady-state runs green; `4.80M` HTTP probes, `0` 5xx, `0` body mismatches, `0` WS drops, `20,966` NetNS parity checks / `0` split-brains, `1,944` linearizability checks / `0` inconclusive); all 3 failures occurred only on `drained=true` slices during `fleet-roll` (`REL-024`: 2× `scale_usermgr_restart` `After=` stop-job deadlock, 1× Hegel `round_19` drain replay short-circuit). Also exposed `fleet-roll` missing `sublet-egress.service` restart (fixed in `724671e`). |
 | `ac2107f` | `2026-12-07 09:35–20:34` | 65.28 h | 36 (29p / 7f) | 65h 6-host fleet soak with O11y sidecar + `sublet-stats` ingestion/SSE coverage: `scale` 12/12 and `hegel` 12/12 100% green (`0` NetNS split-brains verifying `REL-023`; `0` O11y/stats ingestion failures); all 7 `chaos` failures (`sublet-soak-2` 4×, `sublet-soak-5` 3×) were `REL-025` (Podman 5.4 `rootless-netns` creator-crash teardown on `o11y` sidecar kill, mitigated by `sublet-netns-anchor.service`). |
+| `baa7f09` | `2026-12-07 21:57–23:39` | 9.87 h | 6 (4p / 2f) | First fleet soak with `sublet-netns-anchor.service` (`568c6b5`/`baa7f09`): `scale` 2/2 and `hegel` 2/2 100% green, **0** `REL-025` `o11y`-kill 502s / creator-crash teardowns, and clean `SIGUSR1` drains across all 6 hosts (verifying `REL-024`); both `chaos` failures (`sublet-soak-2`, `sublet-soak-5`) were harness-only `REL-026` (stale `pkill -f` missing `-a` flag after CLI UX migration). |
 
 ---
 
