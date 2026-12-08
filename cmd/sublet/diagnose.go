@@ -67,6 +67,15 @@ func (c *cli) printDiagnoseReport(rep *diagnose.Report) {
 		}
 		return "[FAIL]"
 	}
+	unitTag := func(u diagnose.UnitHop) string {
+		if !u.OK {
+			return "[FAIL]"
+		}
+		if u.NRestarts > 0 {
+			return "[WARN]"
+		}
+		return "[OK]  "
+	}
 	fmt.Fprintf(c.stdout, "App: %s (id=%d status=%s slot=%s port=%d uid_offset=%d)\n",
 		rep.App, rep.State.ID, rep.State.DesiredStatus, rep.State.ActiveSlot, rep.State.ActivePort, rep.State.UIDOffset)
 	fmt.Fprintf(c.stdout, "%s %-14s %s\n", tag(rep.State.SubIDOK), "subuid", rep.State.SubIDMessage)
@@ -76,7 +85,7 @@ func (c *cli) printDiagnoseReport(rep *diagnose.Report) {
 	fmt.Fprintf(c.stdout, "%s %-14s %s\n", tag(rep.QuadletCheck.OK), "quadlet", rep.QuadletCheck.Message)
 	for _, u := range rep.Units {
 		fmt.Fprintf(c.stdout, "%s %-14s %s (%s/%s, result=%s, exit=%d, restarts=%d)\n",
-			tag(u.OK), "unit:"+u.Role, u.Unit, u.ActiveState, u.SubState, u.Result, u.ExecMainStatus, u.NRestarts)
+			unitTag(u), "unit:"+u.Role, u.Unit, u.ActiveState, u.SubState, u.Result, u.ExecMainStatus, u.NRestarts)
 	}
 	for _, v := range rep.Volumes {
 		fmt.Fprintf(c.stdout, "%s %-14s %s -> %s (actual=%s expected=%s)\n",

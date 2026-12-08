@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -363,7 +364,11 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 		onRun: func(_, _ string, remoteArgs []string) (backend.Result, error) {
 			joined := strings.Join(remoteArgs, " ")
 			if strings.Contains(joined, "sublet _build --app demo") {
-				return backend.Result{Stdout: `{"image":"localhost/sublet-demo:abc1234","stage_name":"demo_abc1234","build_ms":42}` + "\n"}, nil
+				tag := "abc1234"
+				if idx := slices.Index(remoteArgs, "--tag"); idx >= 0 && idx+1 < len(remoteArgs) {
+					tag = remoteArgs[idx+1]
+				}
+				return backend.Result{Stdout: `{"image":"localhost/sublet-demo:` + tag + `","stage_name":"demo_` + tag + `","build_ms":42}` + "\n"}, nil
 			}
 			if strings.Contains(joined, "sublet _server deploy") {
 				return backend.Result{Stdout: `{"App":"demo","ActiveSlot":"blue","ActivePort":18002,"ReleaseID":"000003","Strategy":"blue-green"}` + "\n"}, nil

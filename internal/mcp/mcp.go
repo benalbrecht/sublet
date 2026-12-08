@@ -137,7 +137,7 @@ type historyInput struct {
 
 type logsInput struct {
 	App     string `json:"app" jsonschema:"App name"`
-	Service string `json:"service,omitempty" jsonschema:"Optional service log name (e.g. web-blue, worker-default, addon-redis)"`
+	Service string `json:"service,omitempty" jsonschema:"Optional service log name (e.g. web, web-blue, worker:default, worker-default, addon:redis, addon-redis)"`
 	Lines   int    `json:"lines,omitempty" jsonschema:"Trailing lines to return (default 100, max 500, output capped at 64 KiB)"`
 }
 

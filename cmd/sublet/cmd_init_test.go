@@ -282,10 +282,20 @@ func TestAppInferenceMatrixAndHalfEditedManifest(t *testing.T) {
 
 	stdout.Reset()
 	if err := c.run(ctx, []string{"history", "--dir", baseDir}); err != nil {
-		t.Fatalf("host-wide history: %v", err)
+		t.Fatalf("inferred history: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "alpha") || strings.Contains(stdout.String(), "beta") {
+		t.Fatalf("history inside alpha repo should infer alpha:\n%s", stdout.String())
+	}
+	stdout.Reset()
+	if err := c.run(ctx, []string{"history", "--dir", baseDir, "--all"}); err != nil {
+		t.Fatalf("host-wide history --all: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "alpha") || !strings.Contains(stdout.String(), "beta") {
-		t.Fatalf("history without -a should include both alpha and beta:\n%s", stdout.String())
+		t.Fatalf("history --all should include both alpha and beta:\n%s", stdout.String())
+	}
+	if err := c.run(ctx, []string{"history", "--dir", baseDir, "-a", "beta", "--all"}); err == nil {
+		t.Fatal("expected error when combining -a and --all on history")
 	}
 	stdout.Reset()
 	if err := c.run(ctx, []string{"history", "--dir", baseDir, "-a", "beta"}); err != nil {

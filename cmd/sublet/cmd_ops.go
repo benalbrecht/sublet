@@ -329,9 +329,17 @@ func formatAppRoleStatus(st deploy.AppStatus) string {
 	for _, r := range st.Roles {
 		if r.Drifted {
 			parts = append(parts, fmt.Sprintf("%s=%s !", r.Role, cmp.Or(r.Active, "unknown")))
-		} else {
-			parts = append(parts, r.Role+"=ok")
+			continue
 		}
+		if st.Status == state.StatusStopped {
+			stateLabel := r.Active
+			if stateLabel == "" || stateLabel == "inactive" {
+				stateLabel = "stopped"
+			}
+			parts = append(parts, r.Role+"="+stateLabel)
+			continue
+		}
+		parts = append(parts, r.Role+"=ok")
 	}
 	return strings.Join(parts, ",")
 }
@@ -740,10 +748,35 @@ func resolveLogTarget(c *cli, baseDir, app, service string) (string, error) {
 }
 
 type historyCmd struct {
-	App   string `name:"app" short:"a" help:"Optional app name filter."`
+	App   string `name:"app" short:"a" help:"App name filter (inferred from sublet.toml when present; omit outside a project dir or pass --all for host-wide history)."`
+	All   bool   `name:"all" help:"Show deploy history for all apps on the host (overrides sublet.toml app inference)."`
 	Dir   string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Limit int    `name:"limit" short:"n" default:"20" help:"Maximum number of deploy events to show."`
 	JSON  bool   `name:"json" help:"Emit canonical deploy wide events as JSON."`
+}
+
+func (c *cli) resolveHistoryApp(explicitApp string, all bool) (string, error) {
+	if explicitApp != "" && all {
+		return "", fmt.Errorf("cannot combine -a/--app with --all")
+	}
+	if explicitApp != "" {
+		if err := validate.AppName(explicitApp); err != nil {
+			return "", err
+		}
+		return explicitApp, nil
+	}
+	if all {
+		return "", nil
+	}
+	app, err := c.resolveApp("")
+	if err != nil {
+		// Outside a project directory (no sublet.toml), fall back to host-wide history.
+		if errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "no sublet.toml found") {
+			return "", nil
+		}
+		return "", err
+	}
+	return app, nil
 }
 
 func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
@@ -753,10 +786,9 @@ func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
 		}
 		return err
 	}
-	if cmd.App != "" {
-		if err := validate.AppName(cmd.App); err != nil {
-			return fail(err)
-		}
+	app, err := c.resolveHistoryApp(cmd.App, cmd.All)
+	if err != nil {
+		return fail(err)
 	}
 	tel, err := telemetry.Open(filepath.Join(cmd.Dir, "telemetry"))
 	if err != nil {
@@ -764,7 +796,7 @@ func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
 	}
 	defer tel.Close()
 
-	events, err := tel.ReadDeploys(cmd.App, cmd.Limit)
+	events, err := tel.ReadDeploys(app, cmd.Limit)
 	if err != nil {
 		return fail(err)
 	}
@@ -901,7 +933,7 @@ type execCmd struct {
 	App         string   `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
 	Dir         string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Interactive bool     `name:"it" help:"Allocate interactive TTY (-it)."`
-	Args        []string `arg:"" optional:"" passthrough:"" name:"args" help:"[web|worker-<name>|addon-<name>] -- <cmd...>"`
+	Args        []string `arg:"" optional:"" passthrough:"" name:"args" help:"[web|worker:<name>|addon:<name>] -- <cmd...>"`
 }
 
 func parseExecArgs(args []string) (svc string, cmdArgs []string, err error) {

@@ -205,7 +205,7 @@ allow_apps = ["shop"]
 	}
 	foundMismatch := false
 	for _, v := range repBad.Volumes {
-		if v.Name == "uploads" && !v.OK && strings.Contains(v.Hint, "uploads:/app/uploads:uid=1000,gid=1000") {
+		if v.Name == "uploads" && !v.OK && strings.Contains(v.Hint, "uploads:/app/uploads:uid=0,gid=0") && strings.Contains(v.Hint, "re-chown to 1000:1000") {
 			foundMismatch = true
 		}
 	}

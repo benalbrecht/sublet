@@ -523,49 +523,6 @@ func PullImage(ctx context.Context, b backend.Backend, runner backend.Runner, im
 	return nil
 }
 
-// InspectImageUser inspects an image's Config.User via `podman image inspect` and parses
-// numeric uid/gid pairs for volume ownership (defaulting to 0:0 if unset or non-numeric).
-func InspectImageUser(ctx context.Context, b backend.Backend, runner backend.Runner, image string) (uid, gid int, err error) {
-	if err := ValidateImageRef(image); err != nil {
-		return 0, 0, err
-	}
-	if runner == nil {
-		runner = backend.ExecRunner{}
-	}
-	res, err := runner.Run(ctx, backend.Cmd{
-		Name: "podman",
-		Args: []string{"image", "inspect", "--format", "{{.Config.User}}", "--", image},
-		Env:  b.Systemd().Env,
-	})
-	if err != nil {
-		return 0, 0, fmt.Errorf("inspect image user for %q: %w", image, err)
-	}
-	uid, gid = ParseImageUser(res.Stdout)
-	return uid, gid, nil
-}
-
-// ParseImageUser parses a Docker/OCI Config.User string ("1000", "1000:2000", "root", "").
-// Non-numeric usernames safely fall back to (0, 0) unless overridden via manifest `:uid=U,gid=G`.
-func ParseImageUser(raw string) (uid, gid int) {
-	s := strings.TrimSpace(raw)
-	if s == "" || s == "root" || s == "root:root" {
-		return 0, 0
-	}
-	uStr, gStr, hasColon := strings.Cut(s, ":")
-	u, err := strconv.Atoi(strings.TrimSpace(uStr))
-	if err != nil || u < 0 || u >= backend.UIDSliceSize {
-		return 0, 0
-	}
-	if !hasColon || strings.TrimSpace(gStr) == "" {
-		return u, u
-	}
-	g, err := strconv.Atoi(strings.TrimSpace(gStr))
-	if err != nil || g < 0 || g >= backend.UIDSliceSize {
-		return u, u
-	}
-	return u, g
-}
-
 func makeGroupReadable(root *os.Root, stageName string) error {
 	return fs.WalkDir(root.FS(), stageName, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {

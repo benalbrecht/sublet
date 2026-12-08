@@ -105,6 +105,7 @@ func (t *podmanTimestamp) UnmarshalJSON(data []byte) error {
 
 type podmanExternalContainerJSON struct {
 	ID      string          `json:"Id"`
+	Names   []string        `json:"Names"`
 	Command []string        `json:"Command"`
 	State   string          `json:"State"`
 	Created podmanTimestamp `json:"Created"`
@@ -216,6 +217,53 @@ func pruneBuilderWithClock(ctx context.Context, b backend.Backend, runner backen
 		return nil, err
 	}
 	return rep, nil
+}
+
+func sweepStaleUserProbeContainers(ctx context.Context, runner backend.Runner, env []string, graceWindow time.Duration, now time.Time) []string {
+	res, err := runner.Run(ctx, backend.Cmd{
+		Name: "podman",
+		Args: []string{"ps", "-a", "--filter", "name=^" + build.UserProbeContainerPrefix, "--format", "json"},
+		Env:  env,
+	})
+	if err != nil {
+		return nil
+	}
+	raw := strings.TrimSpace(res.Stdout)
+	if raw == "" || raw == "null" {
+		return nil
+	}
+	var entries []podmanExternalContainerJSON
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		return nil
+	}
+	var removed []string
+	for _, ent := range entries {
+		if ent.ID == "" {
+			continue
+		}
+		matched := false
+		for _, n := range ent.Names {
+			if strings.HasPrefix(strings.TrimPrefix(n, "/"), build.UserProbeContainerPrefix) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		if graceWindow > 0 && !ent.Created.Time.IsZero() && now.Sub(ent.Created.Time) < graceWindow {
+			continue
+		}
+		if _, err := runner.Run(ctx, backend.Cmd{
+			Name: "podman",
+			Args: []string{"rm", "-f", "--", ent.ID},
+			Env:  env,
+		}); err == nil {
+			removed = append(removed, ent.ID)
+		}
+	}
+	slices.Sort(removed)
+	return removed
 }
 
 func isOrphanedBuildContainer(ent podmanExternalContainerJSON) bool {
@@ -420,12 +468,16 @@ func pruneRuntimeAt(ctx context.Context, b backend.Backend, runner backend.Runne
 		return rep, errors.Join(keepSetErrs...)
 	}
 
+	env := b.Systemd().Env
+	// Sweep stale throwaway user-probe containers (e.g. from SIGKILLed InspectImageUser)
+	// before listing/removing images so a leaked probe container never pins an evicted tag.
+	rep.RemovedContainers = sweepStaleUserProbeContainers(ctx, runner, env, graceWindow, now)
+
 	images, err := listSubletImages(ctx, b, runner)
 	if err != nil {
 		return nil, err
 	}
 	graceCutoff := now.Add(-graceWindow).Unix()
-	env := b.Systemd().Env
 	for _, img := range images {
 		if _, keep := protected[img.Ref]; keep {
 			continue

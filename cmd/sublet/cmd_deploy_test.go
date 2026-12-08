@@ -69,6 +69,99 @@ func TestRemoteDeployAndBadServerJSON(t *testing.T) {
 	}
 }
 
+func TestRemoteDeployAutoTagUniquePerBuildAndPreservesGitSHA(t *testing.T) {
+	c, _, _, _, _ := newTestCLI(t)
+	ctx := t.Context()
+
+	ssh := &fakeSSH{}
+	c.sshFactory = func(int) sshRunner { return ssh }
+
+	manifestDir := t.TempDir()
+	manifestFile := filepath.Join(manifestDir, "sublet.toml")
+	if err := os.WriteFile(manifestFile, []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 8080\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var buildTags []string
+	var serverGitSHAs []string
+	ssh.onRun = func(_ string, _ string, remoteArgs []string) (backend.Result, error) {
+		if slices.Contains(remoteArgs, "_build") && !slices.Contains(remoteArgs, "--cleanup") && !slices.Contains(remoteArgs, "--cleanup-src") {
+			idx := slices.Index(remoteArgs, "--tag")
+			if idx < 0 || idx+1 >= len(remoteArgs) {
+				t.Fatalf("_build missing --tag: %v", remoteArgs)
+			}
+			tag := remoteArgs[idx+1]
+			buildTags = append(buildTags, tag)
+			b, _ := json.Marshal(build.Result{Image: "localhost/sublet-web:" + tag, StageName: "web_" + tag + "_1234", BuildMS: 10})
+			return backend.Result{Stdout: string(b) + "\n"}, nil
+		}
+		if slices.Contains(remoteArgs, "_server") && slices.Contains(remoteArgs, "deploy") {
+			if idx := slices.Index(remoteArgs, "--git-sha"); idx >= 0 && idx+1 < len(remoteArgs) {
+				serverGitSHAs = append(serverGitSHAs, remoteArgs[idx+1])
+			}
+			b, _ := json.Marshal(deploy.Result{App: "web", ActiveSlot: state.SlotBlue, ActivePort: 18002, Strategy: "blue-green"})
+			return backend.Result{Stdout: string(b) + "\n"}, nil
+		}
+		return backend.Result{}, nil
+	}
+
+	for range 2 {
+		if err := c.run(ctx, []string{"deploy", "-a", "web", "--host", "prod.example.com", "--file", manifestFile}); err != nil {
+			t.Fatalf("remote deploy: %v", err)
+		}
+	}
+	if len(buildTags) != 2 || buildTags[0] == buildTags[1] {
+		t.Fatalf("expected 2 distinct auto build tags, got %v", buildTags)
+	}
+	for _, tag := range buildTags {
+		if !strings.HasPrefix(tag, "abc1234-") || len(tag) != len("abc1234-")+8 {
+			t.Fatalf("auto build tag = %q, want abc1234-<8chars>", tag)
+		}
+		if err := build.ValidateTag(tag); err != nil {
+			t.Fatalf("invalid auto build tag %q: %v", tag, err)
+		}
+	}
+	if !slices.Equal(serverGitSHAs, []string{"abc1234", "abc1234"}) {
+		t.Fatalf("--git-sha args = %v, want [abc1234 abc1234]", serverGitSHAs)
+	}
+}
+
+func TestServerDeployRejectsRetainedTagOverwriteWithoutForce(t *testing.T) {
+	c, baseDir, runner, _, _ := newTestCLI(t)
+	ctx := t.Context()
+
+	stageRoot := t.TempDir()
+	stage1 := "tagapp_v1_1111"
+	if err := os.MkdirAll(filepath.Join(stageRoot, stage1), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	runner.Handle = func(cmd backend.Cmd) (backend.Result, bool, error) {
+		if cmd.Name == "podman" && len(cmd.Args) >= 1 && cmd.Args[0] == "pull" {
+			return backend.Result{Stdout: "sha256:1111111111111111\n"}, true, nil
+		}
+		return backend.Result{}, false, nil
+	}
+
+	manifestBody := "app = \"tagapp\"\ndomains = [\"tagapp.example.com\"]\n[web]\nport = 8080\n"
+	c.stdin = strings.NewReader(manifestBody)
+	if err := c.run(ctx, []string{"_server", "deploy", "--dir", baseDir, "--stage-root", stageRoot, "--app", "tagapp", "--image", "localhost/sublet-tagapp:v1", "--stage", stage1, "--local"}); err != nil {
+		t.Fatalf("initial staged deploy failed: %v", err)
+	}
+
+	// Reusing the retained tag without --force must fail before PullStagedImage.
+	c.stdin = strings.NewReader(manifestBody)
+	err := c.run(ctx, []string{"_server", "deploy", "--dir", baseDir, "--stage-root", stageRoot, "--app", "tagapp", "--image", "localhost/sublet-tagapp:v1", "--stage", stage1, "--local"})
+	if err == nil || !strings.Contains(err.Error(), "pass --force to overwrite it") {
+		t.Fatalf("expected retained-tag overwrite error, got %v", err)
+	}
+
+	// With --force, overwriting succeeds.
+	c.stdin = strings.NewReader(manifestBody)
+	if err := c.run(ctx, []string{"_server", "deploy", "--dir", baseDir, "--stage-root", stageRoot, "--app", "tagapp", "--image", "localhost/sublet-tagapp:v1", "--stage", stage1, "--local", "--force"}); err != nil {
+		t.Fatalf("forced overwrite deploy failed: %v", err)
+	}
+}
+
 func TestDeployAppArgValidationAndMismatchRejection(t *testing.T) {
 	c, baseDir, _, stdout, _ := newTestCLI(t)
 	ctx := t.Context()

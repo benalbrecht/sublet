@@ -116,6 +116,87 @@ func TestPruneBuilderKeepsLatestPerAppAndSweepsStaleStages(t *testing.T) {
 	}
 }
 
+func TestPruneRuntimeKeepsKeepRollbackNUniqueTagsForSharedGitSHA(t *testing.T) {
+	store, err := statetest.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	tags := []string{"de6458c-00000001", "de6458c-00000002", "de6458c-00000003", "de6458c-00000004"}
+	if err := store.WithEnsuredApp("myapp", func(id int) int { return (id-1)*65536 + 1 }, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		meta.ActiveImage = "localhost/sublet-myapp:" + tags[3]
+		for _, tag := range tags {
+			snap, err := tx.StageRelease(state.ReleaseSnapshot{
+				Image:      "localhost/sublet-myapp:" + tag,
+				LocalImage: true,
+				GitSHA:     "de6458c",
+			}, []byte("app = \"myapp\"\ndomains = [\"myapp.example.com\"]\n[web]\nport = 8080\n"))
+			if err != nil {
+				return err
+			}
+			meta.RecordRelease(snap.ID, 5)
+		}
+		if err := tx.SaveMeta(meta); err != nil {
+			return err
+		}
+		return tx.PruneReleases()
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fr := &fakePruneRunner{
+		imagesStdout: `[
+			{"Names":["localhost/sublet-myapp:de6458c-00000001"],"Created":1000},
+			{"Names":["localhost/sublet-myapp:de6458c-00000002"],"Created":1001},
+			{"Names":["localhost/sublet-myapp:de6458c-00000003"],"Created":1002},
+			{"Names":["localhost/sublet-myapp:de6458c-00000004"],"Created":1003}
+		]`,
+	}
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+	rep, err := pruneRuntimeAt(t.Context(), b, fr, store, 2, time.Unix(10000, 0), time.Hour)
+	if err != nil {
+		t.Fatalf("Runtime prune failed: %v", err)
+	}
+	// keepRollbackN=2 retains the 2 newest tags (tags[3], tags[2]) and prunes tags[0], tags[1].
+	wantRemoved := []string{"localhost/sublet-myapp:de6458c-00000001", "localhost/sublet-myapp:de6458c-00000002"}
+	if !slices.Equal(rep.RemovedImages, wantRemoved) {
+		t.Fatalf("RemovedImages = %v, want %v", rep.RemovedImages, wantRemoved)
+	}
+}
+
+func TestPruneRuntimeSweepsStaleUserProbeContainers(t *testing.T) {
+	store, err := statetest.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	now := time.Unix(10_000, 0).UTC()
+	staleTS := now.Add(-2 * time.Hour).Format(time.RFC3339)
+	freshTS := now.Add(-5 * time.Minute).Format(time.RFC3339)
+	fr := &fakePruneRunner{
+		psStdout: `[
+			{"Id":"probe-stale","Names":["` + build.UserProbeContainerPrefix + `aaaa1111"],"State":"created","Created":"` + staleTS + `"},
+			{"Id":"probe-fresh","Names":["` + build.UserProbeContainerPrefix + `bbbb2222"],"State":"created","Created":"` + freshTS + `"},
+			{"Id":"other-ctr","Names":["systemd-app_demo_web-blue"],"State":"running","Created":"` + staleTS + `"}
+		]`,
+		imagesStdout: `[]`,
+	}
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+	rep, err := pruneRuntimeAt(t.Context(), b, fr, store, DefaultKeepRollbackTags, now, time.Hour)
+	if err != nil {
+		t.Fatalf("pruneRuntimeAt failed: %v", err)
+	}
+	if !slices.Equal(rep.RemovedContainers, []string{"probe-stale"}) {
+		t.Fatalf("RemovedContainers = %v, want [probe-stale]", rep.RemovedContainers)
+	}
+	if !slices.Equal(fr.removedCtrs, []string{"probe-stale"}) {
+		t.Fatalf("podman rm targets = %v, want [probe-stale]", fr.removedCtrs)
+	}
+}
+
 func TestPruneRuntimeKeepsRollbackTagsGraceWindowAndPrunesOrphanedSecrets(t *testing.T) {
 	store, err := statetest.Open(t.TempDir())
 	if err != nil {

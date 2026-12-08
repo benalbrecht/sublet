@@ -22,6 +22,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/sshclient"
+	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
@@ -30,7 +31,8 @@ type deployCmd struct {
 	Dir   string `name:"dir" default:"${default_dir}" help:"Sublet state directory (local mode)."`
 	File  string `name:"file" default:"sublet.toml" help:"Path to sublet.toml."`
 	Image string `name:"image" help:"Pre-built OCI image tag or digest (skips remote build when set)."`
-	Tag   string `name:"tag" help:"Release image tag / git sha (auto-generated when empty)."`
+	Tag   string `name:"tag" help:"Explicit release image tag (fails if already used by a retained release unless --force is set; auto-generated uniquely when empty)."`
+	Force bool   `name:"force" help:"Allow overwriting an image tag already used by a retained release."`
 	Local bool   `name:"local" help:"Use a local container image without pulling from a remote registry."`
 	JSON  bool   `name:"json" help:"Emit machine-readable deploy result as JSON."`
 }
@@ -80,6 +82,7 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 			ManifestRaw: raw,
 			Image:       cmd.Image,
 			Tag:         cmd.Tag,
+			Force:       cmd.Force,
 			JSON:        cmd.JSON,
 		})
 	}
@@ -98,7 +101,10 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 	}
 	defer cleanup()
 
-	uid, gid, known := c.inspectOrPullImageUser(ctx, eng.Backend, img, cmd.Local)
+	uid, gid, known, err := c.inspectOrPullImageUser(ctx, eng.Backend, img, cmd.Local, manifestNeedsAppImageUser(m))
+	if err != nil {
+		return fail(err)
+	}
 	res, err := eng.Deploy(ctx, deploy.Request{
 		ManifestRaw:    raw,
 		Manifest:       m,
@@ -165,6 +171,7 @@ type remoteDeployOptions struct {
 	ManifestRaw []byte
 	Image       string
 	Tag         string
+	Force       bool
 	JSON        bool
 }
 
@@ -266,13 +273,17 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 	}
 	protoPrefix := sshclient.ProtocolPrefix(cliProtocol)
 
-	releaseTag := opts.Tag
-	if releaseTag == "" {
-		releaseTag = c.gitSHADetector(ctx, opts.SrcDir)
+	gitSHA := c.gitSHADetector(ctx, opts.SrcDir)
+	buildTag := opts.Tag
+	if buildTag == "" {
+		nonce := strings.ToLower(rand.Text()[:8])
+		if gitSHA != "" {
+			buildTag = gitSHA + "-" + nonce
+		} else {
+			buildTag = fmt.Sprintf("r%d-%s", time.Now().UTC().Unix(), nonce)
+		}
 	}
-	if releaseTag == "" {
-		releaseTag = fmt.Sprintf("r%d", time.Now().UTC().Unix())
-	}
+	releaseGitSHA := cmp.Or(gitSHA, opts.Tag, buildTag)
 
 	var (
 		rsyncMS   int64
@@ -283,7 +294,7 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 	)
 
 	if image == "" {
-		built, cleanupStage, err := runRemoteBuild(ctx, client, opts, releaseTag, protoPrefix)
+		built, cleanupStage, err := runRemoteBuild(ctx, client, opts, buildTag, protoPrefix)
 		if err != nil {
 			return fail(err)
 		}
@@ -299,7 +310,7 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 		"sublet", "_server", "deploy",
 		"--app", opts.Manifest.App,
 		"--image", image,
-		"--git-sha", releaseTag,
+		"--git-sha", releaseGitSHA,
 		"--rsync-ms", strconv.FormatInt(rsyncMS, 10),
 		"--build-ms", strconv.FormatInt(buildMS, 10),
 	)
@@ -308,6 +319,9 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 	}
 	if stageName != "" {
 		serverArgs = append(serverArgs, "--stage", stageName)
+	}
+	if opts.Force {
+		serverArgs = append(serverArgs, "--force")
 	}
 
 	srvOut, err := client.Run(ctx, runtimeTarget, bytes.NewReader(opts.ManifestRaw), serverArgs...)
@@ -356,6 +370,23 @@ func (c *cli) finishRemoteDeploy(opts remoteDeployOptions, runtimeTarget string,
 	return nil
 }
 
+func rejectRetainedTagOverwrite(store *state.Store, app, img string) error {
+	meta, err := store.LoadMeta(app)
+	if err != nil {
+		return nil //nolint:nilerr // brand-new or unreadable app; let eng.Deploy handle meta errors
+	}
+	if meta.ActiveImage == img {
+		return fmt.Errorf("image tag %q is already used by a retained release of %q; pass --force to overwrite it (overwriting breaks rollback to that release)", img, app)
+	}
+	for _, relID := range meta.Releases {
+		snap, _, lErr := store.LoadRelease(app, relID)
+		if lErr == nil && snap.Image == img {
+			return fmt.Errorf("image tag %q is already used by retained release %s of %q; pass --force to overwrite it (overwriting breaks rollback to that release)", img, relID, app)
+		}
+	}
+	return nil
+}
+
 func (c *cli) printRemoteDeploySummary(dres *deploy.Result) {
 	c.printWarnings(dres.Warnings)
 	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, total=%dms rsync=%dms build=%dms transfer=%dms)\n",
@@ -363,20 +394,39 @@ func (c *cli) printRemoteDeploySummary(dres *deploy.Result) {
 		dres.Event.DurationMS, dres.Event.RsyncMS, dres.Event.BuildMS, dres.Event.StageTransferMS)
 }
 
-func (c *cli) inspectOrPullImageUser(ctx context.Context, b backend.Backend, img string, local bool) (uid, gid int, known bool) {
-	uid, gid, err := build.InspectImageUser(ctx, b, c.runner, img)
+func manifestNeedsAppImageUser(m *manifest.Manifest) bool {
+	if m == nil {
+		return false
+	}
+	addonOnly := m.AddonOnlyVolumeImages()
+	for _, vm := range m.AllUniqueVolumes() {
+		if _, isAddonOnly := addonOnly[vm.Name]; isAddonOnly {
+			continue
+		}
+		if vm.UID == nil || vm.GID == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *cli) inspectOrPullImageUser(ctx context.Context, b backend.Backend, img string, local, requireUser bool) (uid, gid int, known bool, err error) {
+	uid, gid, err = build.InspectImageUser(ctx, b, c.runner, img)
 	if err == nil {
-		return uid, gid, true
+		return uid, gid, true, nil
 	}
 	if !local {
 		if pullErr := build.PullImage(ctx, b, c.runner, img); pullErr == nil {
 			if uid, gid, err = build.InspectImageUser(ctx, b, c.runner, img); err == nil {
-				return uid, gid, true
+				return uid, gid, true, nil
 			}
 		}
 	}
+	if requireUser {
+		return 0, 0, false, err
+	}
 	fmt.Fprintf(c.stderr, "sublet: warning: inspect image user for %s failed: %v (defaulting to uid=0 gid=0)\n", img, err)
-	return 0, 0, false
+	return 0, 0, false, nil
 }
 
 type serverDeployCmd struct {
@@ -386,6 +436,7 @@ type serverDeployCmd struct {
 	Stage     string `name:"stage" help:"Staged OCI directory name under stage-root."`
 	Image     string `name:"image" help:"Image tag to deploy."`
 	Local     bool   `name:"local" help:"Emit Pull=never."`
+	Force     bool   `name:"force" help:"Allow overwriting an image tag already used by a retained release."`
 	GitSHA    string `name:"git-sha" help:"Git sha / release tag."`
 	RsyncMS   int64  `name:"rsync-ms" default:"0" help:"Client rsync duration in ms."`
 	BuildMS   int64  `name:"build-ms" default:"0" help:"Builder build duration in ms."`
@@ -434,6 +485,11 @@ func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
 
 	var transferMS int64
 	if cmd.Stage != "" {
+		if !cmd.Force {
+			if err := rejectRetainedTagOverwrite(eng.Store, cmd.App, img); err != nil {
+				return err
+			}
+		}
 		transferMS, err = build.PullStagedImage(ctx, eng.Backend, eng.Runner, cmd.StageRoot, cmd.Stage, img)
 		if err != nil {
 			return err
@@ -441,7 +497,10 @@ func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
 	}
 
 	isLocal := cmd.Local || cmd.Stage != ""
-	uid, gid, known := c.inspectOrPullImageUser(ctx, eng.Backend, img, isLocal)
+	uid, gid, known, err := c.inspectOrPullImageUser(ctx, eng.Backend, img, isLocal, manifestNeedsAppImageUser(m))
+	if err != nil {
+		return err
+	}
 	res, err := eng.Deploy(ctx, deploy.Request{
 		ManifestRaw:     raw,
 		Manifest:        m,

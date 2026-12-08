@@ -16,24 +16,26 @@ type imageUIDGID struct {
 	uid   int
 	gid   int
 	known bool
+	err   error
 }
 
 func (e *Engine) inspectAddonImageUser(ctx context.Context, addonImg string) imageUIDGID {
-	if u, g, err := build.InspectImageUser(ctx, e.Backend, e.Runner, addonImg); err == nil {
+	u, g, err := build.InspectImageUser(ctx, e.Backend, e.Runner, addonImg)
+	if err == nil {
 		return imageUIDGID{uid: u, gid: g, known: true}
 	}
 	// If the addon image is not yet in local storage, pull it once and retry inspect.
-	if err := build.PullImage(ctx, e.Backend, e.Runner, addonImg); err == nil {
-		if u, g, err := build.InspectImageUser(ctx, e.Backend, e.Runner, addonImg); err == nil {
+	if pullErr := build.PullImage(ctx, e.Backend, e.Runner, addonImg); pullErr == nil {
+		if u, g, err = build.InspectImageUser(ctx, e.Backend, e.Runner, addonImg); err == nil {
 			return imageUIDGID{uid: u, gid: g, known: true}
 		}
 	}
-	return imageUIDGID{}
+	return imageUIDGID{err: err}
 }
 
-func (e *Engine) resolveVolumeOwner(ctx context.Context, vm manifest.VolumeMount, req Request, addonVolImage map[string]string, inspectedAddons map[string]imageUIDGID) (uid, gid int, known bool) {
+func (e *Engine) resolveVolumeOwner(ctx context.Context, vm manifest.VolumeMount, req Request, addonVolImage map[string]string, inspectedAddons map[string]imageUIDGID) (uid, gid int, known bool, err error) {
 	if vm.UID != nil && vm.GID != nil {
-		return *vm.UID, *vm.GID, true
+		return *vm.UID, *vm.GID, true, nil
 	}
 	uid, gid = req.ImageUID, req.ImageGID
 	known = req.ImageUserKnown || req.ImageUID != 0 || req.ImageGID != 0
@@ -43,6 +45,9 @@ func (e *Engine) resolveVolumeOwner(ctx context.Context, vm manifest.VolumeMount
 			cached = e.inspectAddonImageUser(ctx, addonImg)
 			inspectedAddons[addonImg] = cached
 		}
+		if cached.err != nil {
+			return 0, 0, false, fmt.Errorf("volume %q (addon image %q): %w", vm.Name, addonImg, cached.err)
+		}
 		uid, gid, known = cached.uid, cached.gid, cached.known
 	}
 	if vm.UID != nil {
@@ -51,7 +56,7 @@ func (e *Engine) resolveVolumeOwner(ctx context.Context, vm manifest.VolumeMount
 	if vm.GID != nil {
 		gid = *vm.GID
 	}
-	return uid, gid, known
+	return uid, gid, known, nil
 }
 
 func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, meta *state.Meta, req Request, strat manifest.Strategy, prior priorState) (map[string]string, []pendingVolChown, error) {
@@ -81,7 +86,10 @@ func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest
 		if err != nil {
 			return nil, nil, err
 		}
-		uid, gid, known := e.resolveVolumeOwner(ctx, vm, req, addonVolImage, inspectedAddons)
+		uid, gid, known, err := e.resolveVolumeOwner(ctx, vm, req, addonVolImage, inspectedAddons)
+		if err != nil {
+			return nil, nil, err
+		}
 		wantOwner := fmt.Sprintf("%d:%d", uid, gid)
 		recorded, hasRec := meta.VolumeOwners[vm.Name]
 

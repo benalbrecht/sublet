@@ -424,6 +424,7 @@ func (d *Diagnoser) querySystemdUnits(ctx context.Context, sd backend.SystemdTar
 type addonImageOwner struct {
 	uid, gid int
 	ok       bool
+	err      error
 }
 
 func (d *Diagnoser) checkVolumes(ctx context.Context, meta *state.Meta, m *manifest.Manifest) []VolumeHop {
@@ -468,10 +469,14 @@ func (d *Diagnoser) checkVolumes(ctx context.Context, meta *state.Meta, m *manif
 			vh.OK = false
 			vh.Hint = "cannot verify volume ownership: subuid/subgid baseline unreadable"
 		} else {
-			wantCtrUID, wantCtrGID, resolved := d.resolveExpectedVolumeOwner(ctx, vm, imgUID, imgGID, addonVolImage, inspectedAddons)
+			wantCtrUID, wantCtrGID, resolved, resolveErr := d.resolveExpectedVolumeOwner(ctx, vm, imgUID, imgGID, addonVolImage, inspectedAddons)
 			if !resolved {
 				vh.OK = false
-				vh.Hint = "cannot verify volume ownership: failed to resolve expected container UID/GID"
+				if resolveErr != nil {
+					vh.Hint = fmt.Sprintf("cannot verify volume ownership: %v", resolveErr)
+				} else {
+					vh.Hint = "cannot verify volume ownership: failed to resolve expected container UID/GID"
+				}
 			} else {
 				expU, uok := subid.HostID(subUID, meta.UIDOffset, wantCtrUID)
 				expG, gok := subid.HostID(subGID, meta.UIDOffset, wantCtrGID)
@@ -482,7 +487,7 @@ func (d *Diagnoser) checkVolumes(ctx context.Context, meta *state.Meta, m *manif
 					vh.ExpectedOwner = fmt.Sprintf("%d:%d", expU, expG)
 					if gotU != expU || gotG != expG {
 						vh.OK = false
-						vh.Hint = fmt.Sprintf("ownership mismatch; set `%s:%s:uid=%d,gid=%d` in sublet.toml and redeploy to re-chown", vm.Name, vm.Target, wantCtrUID, wantCtrGID)
+						vh.Hint = volumeMismatchHint(vm, subUID, subGID, meta.UIDOffset, gotU, gotG, wantCtrUID, wantCtrGID)
 					}
 				}
 			}
@@ -492,27 +497,46 @@ func (d *Diagnoser) checkVolumes(ctx context.Context, meta *state.Meta, m *manif
 	return out
 }
 
+func volumeMismatchHint(vm manifest.VolumeMount, subUID, subGID, uidOffset int, gotU, gotG uint32, wantCtrUID, wantCtrGID int) string {
+	baseU, uok := subid.HostID(subUID, uidOffset, 0)
+	baseG, gok := subid.HostID(subGID, uidOffset, 0)
+	if uok && gok && gotU >= baseU && gotG >= baseG {
+		gotCtrUID := int(gotU - baseU)
+		gotCtrGID := int(gotG - baseG)
+		if gotCtrUID < backend.UIDSliceSize && gotCtrGID < backend.UIDSliceSize {
+			return fmt.Sprintf(
+				"ownership mismatch; if the container uses %d:%d at runtime, set `%s:%s:uid=%d,gid=%d` in sublet.toml (or redeploy to re-chown to %d:%d)",
+				gotCtrUID, gotCtrGID, vm.Name, vm.Target, gotCtrUID, gotCtrGID, wantCtrUID, wantCtrGID,
+			)
+		}
+	}
+	return fmt.Sprintf("ownership mismatch; set `%s:%s:uid=%d,gid=%d` in sublet.toml and redeploy to re-chown", vm.Name, vm.Target, wantCtrUID, wantCtrGID)
+}
+
 func (d *Diagnoser) resolveExpectedVolumeOwner(
 	ctx context.Context,
 	vm manifest.VolumeMount,
 	imgUID, imgGID int,
 	addonVolImage map[string]string,
 	inspectedAddons map[string]addonImageOwner,
-) (uid, gid int, ok bool) {
+) (uid, gid int, ok bool, err error) {
 	uid, gid = imgUID, imgGID
 	if addonImg, isAddonOnly := addonVolImage[vm.Name]; isAddonOnly {
 		if vm.UID == nil || vm.GID == nil {
 			cached, seen := inspectedAddons[addonImg]
 			if !seen {
 				if d.Runner != nil {
-					if u, g, err := build.InspectImageUser(ctx, d.Backend, d.Runner, addonImg); err == nil {
+					u, g, iErr := build.InspectImageUser(ctx, d.Backend, d.Runner, addonImg)
+					if iErr == nil {
 						cached = addonImageOwner{uid: u, gid: g, ok: true}
+					} else {
+						cached = addonImageOwner{err: iErr}
 					}
 				}
 				inspectedAddons[addonImg] = cached
 			}
 			if !cached.ok {
-				return 0, 0, false
+				return 0, 0, false, cached.err
 			}
 			uid, gid = cached.uid, cached.gid
 		} else {
@@ -525,7 +549,7 @@ func (d *Diagnoser) resolveExpectedVolumeOwner(
 	if vm.GID != nil {
 		gid = *vm.GID
 	}
-	return uid, gid, true
+	return uid, gid, true, nil
 }
 
 func (d *Diagnoser) lookupSubIDStarts() (uidStart, gidStart int, ok bool) {

@@ -239,6 +239,15 @@ func (e *Engine) teardownRuntime(ctx context.Context, sd backend.SystemdTarget, 
 	if _, err := e.stopUnitFilesOrdered(ctx, sd, names, defaultCmdTimeout); err != nil {
 		return err
 	}
+	var resetUnits []string
+	for _, name := range names {
+		if unitName, _, ok := quadlet.SystemdUnitFromFile(name); ok {
+			resetUnits = append(resetUnits, unitName)
+		}
+	}
+	if len(resetUnits) > 0 {
+		_ = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd(append([]string{"reset-failed"}, resetUnits...)...))
+	}
 	if !deleteUnits {
 		return nil
 	}

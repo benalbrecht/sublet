@@ -32,20 +32,20 @@ func (e *Engine) ExecCommand(app, svc string, interactive bool, cmdArgs []string
 	switch {
 	case svc == "" || svc == "web":
 		unitBase = fmt.Sprintf("app_%s_web-%s", app, meta.ActiveSlot)
-	case strings.HasPrefix(svc, "worker-"):
-		name := strings.TrimPrefix(svc, "worker-")
+	case strings.HasPrefix(svc, "worker-") || strings.HasPrefix(svc, "worker:"):
+		name := svc[len("worker-"):]
 		if err := validate.ServiceName(name); err != nil {
 			return backend.Cmd{}, err
 		}
 		unitBase = fmt.Sprintf("app_%s_worker-%s", app, name)
-	case strings.HasPrefix(svc, "addon-"):
-		name := strings.TrimPrefix(svc, "addon-")
+	case strings.HasPrefix(svc, "addon-") || strings.HasPrefix(svc, "addon:"):
+		name := svc[len("addon-"):]
 		if err := validate.ServiceName(name); err != nil {
 			return backend.Cmd{}, err
 		}
 		unitBase = fmt.Sprintf("app_%s_addon-%s", app, name)
 	default:
-		return backend.Cmd{}, fmt.Errorf("invalid service %q: expected web, worker-<name>, or addon-<name>", svc)
+		return backend.Cmd{}, fmt.Errorf("invalid service %q: expected web, worker:<name> (or worker-<name>), or addon:<name> (or addon-<name>)", svc)
 	}
 
 	return e.Backend.ExecContainerCmd(unitBase, interactive, cmdArgs), nil

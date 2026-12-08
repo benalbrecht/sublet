@@ -248,7 +248,11 @@ func (c *cli) applyCommandForwardDetails(cmd command, spec *remoteForwardSpec) e
 	case *statusCmd:
 		return appendOptionalAppFlag(typed.App, spec, true)
 	case *historyCmd:
-		return appendOptionalAppFlag(typed.App, spec, true)
+		app, err := c.resolveHistoryApp(typed.App, typed.All)
+		if err != nil {
+			return err
+		}
+		return appendOptionalAppFlag(app, spec, true)
 	case *egressLsCmd:
 		spec.exitOnStdinEOF = true
 		return nil
