@@ -119,7 +119,6 @@ type cli struct {
 	statPath         func(string) (os.FileInfo, error)
 	goos             string
 	remoteTarget     clientcfg.ResolvedTarget
-	dirFlagSet       bool
 	httpClient       *http.Client
 	healthURLFunc    func(port int, healthPath string) string
 	cutoverDelay     time.Duration
@@ -210,7 +209,6 @@ func (c *cli) defaultBaseDir() string {
 func (c *cli) kongVars() kong.Vars {
 	return kong.Vars{
 		"version":               "sublet " + version,
-		"default_dir":           c.defaultBaseDir(),
 		"default_egress_config": cmp.Or(c.egressConfigPath, egress.DefaultConfigPath),
 		"default_stage_root":    build.DefaultStageRoot,
 		"default_nftables_path": hostsync.DefaultNFTablesPath,
@@ -301,7 +299,6 @@ func (c *cli) run(ctx context.Context, args []string) (retErr error) {
 
 	cmdPath := kongCommandPath(kctx)
 	c.remoteTarget = clientcfg.ResolvedTarget{}
-	c.dirFlagSet = kongFlagIsSet(kctx, "dir")
 
 	if cmdPath == "init" || cmdPath == "version" || strings.HasPrefix(cmdPath, "_") {
 		return cmd.Execute(ctx, c)
@@ -331,7 +328,7 @@ func (c *cli) run(ctx context.Context, args []string) (retErr error) {
 		return err
 	}
 	err = cmd.Execute(ctx, c)
-	return c.maybeAppendWorkstationHint(err, kctx)
+	return c.maybeAppendWorkstationHint(err)
 }
 
 func wantJSONOnParseError(args []string) bool {

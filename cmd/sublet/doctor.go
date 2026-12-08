@@ -13,7 +13,6 @@ import (
 )
 
 type doctorCmd struct {
-	Dir    string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	JSON   bool   `name:"json" help:"Emit preflight report as JSON."`
 	Probe  bool   `name:"probe" help:"Run live synthetic probes (linger bus, podman unshare, quadlet dryrun, Traefik API, egress block)."`
 	Scope  string `name:"scope" default:"all" help:"Check scope: all, runtime, or builder."`
@@ -38,14 +37,14 @@ func (cmd *doctorCmd) Execute(ctx context.Context, c *cli) error {
 		if c.remoteTarget.Remote {
 			return fail(fmt.Errorf("--fix cannot be combined with --host; run `sudo sublet doctor --fix` directly on the target host"))
 		}
-		return c.runDoctorFix(ctx, cmd.Dir, cmd.DryRun, cmd.JSON)
+		return c.runDoctorFix(ctx, c.defaultBaseDir(), cmd.DryRun, cmd.JSON)
 	}
 
 	var rep doctor.Report
 	if c.remoteTarget.Remote {
-		rep = c.runDoctorRemote(ctx, c.remoteTarget, cmd.Dir, c.dirFlagSet, cmd.Probe)
+		rep = c.runDoctorRemote(ctx, c.remoteTarget, cmd.Probe)
 	} else {
-		rep = c.doctorRunner(ctx, cmd.Dir, cmd.Probe, cmd.Scope)
+		rep = c.doctorRunner(ctx, c.defaultBaseDir(), cmd.Probe, cmd.Scope)
 	}
 
 	if err := c.printDoctorReport(rep, cmd.JSON); err != nil {
@@ -105,7 +104,7 @@ func (c *cli) runDoctorFix(ctx context.Context, baseDir string, dryRun, asJSON b
 	return nil
 }
 
-func (c *cli) runDoctorRemote(ctx context.Context, target clientcfg.ResolvedTarget, baseDir string, dirExplicit, probe bool) doctor.Report {
+func (c *cli) runDoctorRemote(ctx context.Context, target clientcfg.ResolvedTarget, probe bool) doctor.Report {
 	ssh := c.sshFactory(target.Port)
 	var checks []doctor.CheckResult
 
@@ -127,19 +126,16 @@ func (c *cli) runDoctorRemote(ctx context.Context, target clientcfg.ResolvedTarg
 	}
 
 	if rtChk.Status == doctor.StatusOK {
-		checks = append(checks, runRemoteScopedDoctor(ctx, ssh, rtTarget, baseDir, dirExplicit, "runtime", probe)...)
+		checks = append(checks, runRemoteScopedDoctor(ctx, ssh, rtTarget, "runtime", probe)...)
 	}
 	if bldChk.Status == doctor.StatusOK {
-		checks = append(checks, runRemoteScopedDoctor(ctx, ssh, bldTarget, baseDir, dirExplicit, "builder", probe)...)
+		checks = append(checks, runRemoteScopedDoctor(ctx, ssh, bldTarget, "builder", probe)...)
 	}
 	return doctor.Report{Checks: checks}
 }
 
-func runRemoteScopedDoctor(ctx context.Context, ssh sshRunner, target, baseDir string, dirExplicit bool, scope string, probe bool) []doctor.CheckResult {
+func runRemoteScopedDoctor(ctx context.Context, ssh sshRunner, target, scope string, probe bool) []doctor.CheckResult {
 	remoteArgs := append(sshclient.ProtocolPrefix(cliProtocol), "sublet", "doctor", "--scope", scope, "--json")
-	if dirExplicit {
-		remoteArgs = append(remoteArgs, "--dir", baseDir)
-	}
 	if probe {
 		remoteArgs = append(remoteArgs, "--probe")
 	}

@@ -9,7 +9,6 @@ import (
 
 type diagnoseCmd struct {
 	App  string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	JSON bool   `name:"json" help:"Emit diagnostic report as JSON."`
 }
 
@@ -26,7 +25,7 @@ func (cmd *diagnoseCmd) Execute(ctx context.Context, c *cli) error {
 		return fail(err)
 	}
 
-	eng, cleanup, err := c.openEngine(cmd.Dir)
+	eng, cleanup, err := c.openEngine(c.defaultBaseDir())
 	if err != nil {
 		return fail(err)
 	}

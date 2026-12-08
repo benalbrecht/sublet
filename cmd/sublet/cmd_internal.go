@@ -439,11 +439,10 @@ func (cmd *internalO11ySidecarCmd) Execute(ctx context.Context, _ *cli) error {
 type internalReconcileCmd struct {
 	Phase string `name:"phase" default:"converge" help:"Reconcile phase: prestart or converge."`
 	App   string `name:"app" help:"Target app name (required for --phase=prestart)."`
-	Dir   string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 }
 
 func (cmd *internalReconcileCmd) Execute(ctx context.Context, c *cli) error {
-	eng, cleanup, err := c.openEngine(cmd.Dir)
+	eng, cleanup, err := c.openEngine(c.defaultBaseDir())
 	if err != nil {
 		return err
 	}
@@ -464,7 +463,6 @@ func (cmd *internalReconcileCmd) Execute(ctx context.Context, c *cli) error {
 
 type internalPruneCmd struct {
 	Role        string        `name:"role" help:"Prune role: builder or runtime."`
-	Dir         string        `name:"dir" default:"${default_dir}" help:"Sublet state directory (runtime role)."`
 	StageRoot   string        `name:"stage-root" default:"${default_stage_root}" help:"oci-stage directory (builder role)."`
 	Keep        int           `name:"keep" default:"${default_keep_tags}" help:"Number of rollback image tags to retain per app (runtime role)."`
 	MaxStageAge time.Duration `name:"max-stage-age" default:"${default_max_stage_age}" help:"Delete orphaned oci-stage dirs older than this (builder role)."`
@@ -480,7 +478,7 @@ func (cmd *internalPruneCmd) Execute(ctx context.Context, c *cli) error {
 	case "builder":
 		rep, err = prune.Builder(ctx, b, c.runner, cmd.StageRoot, cmd.MaxStageAge)
 	case "runtime":
-		store, openErr := c.openStore(cmd.Dir)
+		store, openErr := c.openStore(c.defaultBaseDir())
 		if openErr != nil {
 			return openErr
 		}

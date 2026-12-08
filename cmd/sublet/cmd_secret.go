@@ -29,7 +29,6 @@ type secretCmd struct {
 
 type secretSetCmd struct {
 	App   string   `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir   string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Stdin bool     `name:"stdin" help:"Read single secret value from stdin (with: secret set --stdin [-a <app>] <KEY>)."`
 	JSON  bool     `name:"json" help:"Emit machine-readable disposition as JSON (key names and version tokens only, never secret values)."`
 	Items []string `arg:"" optional:"" name:"items" help:"KEY=VALUE pairs, or single KEY when --stdin is set."`
@@ -61,7 +60,7 @@ func (cmd *secretSetCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		return fail(err)
 	}
-	store, err := c.openStore(cmd.Dir)
+	store, err := c.openStore(c.defaultBaseDir())
 	if err != nil {
 		return fail(err)
 	}
@@ -87,7 +86,6 @@ func (cmd *secretSetCmd) Execute(ctx context.Context, c *cli) error {
 
 type secretUnsetCmd struct {
 	App  string   `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir  string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	JSON bool     `name:"json" help:"Emit machine-readable disposition as JSON (key names only, never secret values)."`
 	Keys []string `arg:"" name:"keys" help:"Secret keys to unset."`
 }
@@ -111,7 +109,7 @@ func (cmd *secretUnsetCmd) Execute(_ context.Context, c *cli) error {
 	if err != nil {
 		return fail(err)
 	}
-	store, err := c.openStore(cmd.Dir)
+	store, err := c.openStore(c.defaultBaseDir())
 	if err != nil {
 		return fail(err)
 	}
@@ -161,7 +159,6 @@ func (cmd *secretUnsetCmd) Execute(_ context.Context, c *cli) error {
 
 type secretLsCmd struct {
 	App  string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	JSON bool   `name:"json" help:"Emit secret key metadata as JSON (never secret values)."`
 }
 
@@ -182,7 +179,7 @@ func (cmd *secretLsCmd) Execute(_ context.Context, c *cli) error {
 	if err != nil {
 		return fail(err)
 	}
-	store, err := c.openStore(cmd.Dir)
+	store, err := c.openStore(c.defaultBaseDir())
 	if err != nil {
 		return fail(err)
 	}
@@ -225,7 +222,6 @@ func (cmd *secretLsCmd) Execute(_ context.Context, c *cli) error {
 
 type secretImportCmd struct {
 	App    string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir    string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Format string `name:"format" default:"dotenv" enum:"dotenv,json" help:"Input format: dotenv or json."`
 	JSON   bool   `name:"json" help:"Emit machine-readable disposition as JSON (key names and version tokens only, never secret values)."`
 }
@@ -258,7 +254,7 @@ func (cmd *secretImportCmd) Execute(ctx context.Context, c *cli) error {
 		fmt.Fprintln(c.stdout, "No secrets found on stdin.")
 		return nil
 	}
-	store, err := c.openStore(cmd.Dir)
+	store, err := c.openStore(c.defaultBaseDir())
 	if err != nil {
 		return fail(err)
 	}

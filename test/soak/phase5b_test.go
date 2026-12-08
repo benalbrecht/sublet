@@ -120,7 +120,7 @@ func TestSoakDiskFullENOSPC(t *testing.T) {
 	// 1. Real CLI secret set (writes meta.toml atomically) MUST fail closed with ENOSPC.
 	env.hasSentinels.Store(true)
 	_, stderr, secErr := env.runAs(ctx, "sublet-runtime", soakSentinelPrefix+"ENOSPC_FAIL\n",
-		env.subletBin, "secret", "set", "--dir", mntDir, "--stdin", "-a", app, "API_KEY")
+		"env", "SUBLET_DIR="+mntDir, env.subletBin, "secret", "set", "--stdin", "-a", app, "API_KEY")
 	if secErr == nil {
 		t.Fatal("expected sublet secret set to fail under ENOSPC, but it succeeded")
 	}
@@ -153,7 +153,7 @@ func TestSoakDiskFullENOSPC(t *testing.T) {
 		t.Fatalf("remove filler: %v (%s)", err, stderr)
 	}
 	if _, stderr, err := env.runAs(ctx, "sublet-runtime", soakSentinelPrefix+"ENOSPC_RECOVER\n",
-		env.subletBin, "secret", "set", "--dir", mntDir, "--stdin", "-a", app, "API_KEY"); err != nil {
+		"env", "SUBLET_DIR="+mntDir, env.subletBin, "secret", "set", "--stdin", "-a", app, "API_KEY"); err != nil {
 		t.Fatalf("recovery secret set after freeing space failed: %v (%s)", err, stderr)
 	}
 	if err := tw.WriteApp(updatedRoute); err != nil {

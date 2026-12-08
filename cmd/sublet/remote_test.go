@@ -50,7 +50,7 @@ func TestRemoteFlagSetOnlyAndAppResolutionForwarding(t *testing.T) {
 		return nil
 	}
 
-	// Default flags (--dir, --lines, --config) must NOT be forwarded when unset; inferred -a myapp MUST be sent.
+	// Default flags (--lines, --service) must NOT be forwarded when unset; inferred -a myapp MUST be sent.
 	if err := c.run(ctx, []string{"logs", "-H", "paas.example.com", "-f"}); err != nil {
 		t.Fatalf("remote logs: %v", err)
 	}
@@ -58,7 +58,7 @@ func TestRemoteFlagSetOnlyAndAppResolutionForwarding(t *testing.T) {
 		t.Fatalf("expected ssh cmd, got %q", got.Name)
 	}
 	remoteCmd := got.Args[len(got.Args)-1]
-	for _, forbidden := range []string{"--dir", "--lines", "--host", "--ssh-port"} {
+	for _, forbidden := range []string{"--service", "--lines", "--host", "--ssh-port"} {
 		if strings.Contains(remoteCmd, forbidden) {
 			t.Errorf("unset/local flag %q leaked into remote argv: %s", forbidden, remoteCmd)
 		}
@@ -73,12 +73,12 @@ func TestRemoteFlagSetOnlyAndAppResolutionForwarding(t *testing.T) {
 		}
 	}
 
-	// Explicitly set flags (--dir, --lines) MUST be forwarded.
-	if err := c.run(ctx, []string{"logs", "-H", "paas.example.com", "--dir", "/custom/dir", "--lines", "42", "-a", "other"}); err != nil {
+	// Explicitly set flags (--service, --lines) MUST be forwarded.
+	if err := c.run(ctx, []string{"logs", "-H", "paas.example.com", "--service", "worker:bg", "--lines", "42", "-a", "other"}); err != nil {
 		t.Fatalf("remote logs explicit flags: %v", err)
 	}
 	remoteCmd = got.Args[len(got.Args)-1]
-	for _, want := range []string{"'--dir=/custom/dir'", "'--lines=42'", "'-a' 'other'"} {
+	for _, want := range []string{"'--service=worker:bg'", "'--lines=42'", "'-a' 'other'"} {
 		if !strings.Contains(remoteCmd, want) {
 			t.Errorf("explicit flag missing %q:\n%s", want, remoteCmd)
 		}
@@ -355,7 +355,7 @@ func TestRemoteStdinEOFPipeAndLocalExitOnEOF(t *testing.T) {
 	}
 
 	// 2. Server-side `--exit-on-stdin-eof` cancels command ctx promptly when c.stdin reaches EOF.
-	c2, baseDir, _, _, _ := newTestCLI(t)
+	c2, _, _, _, _ := newTestCLI(t)
 	pr, pw := io.Pipe()
 	c2.stdin = pr
 	// Run `logs --exit-on-stdin-eof -f -a missing`? Even better: seed app + run `logs -f`, close pw!
@@ -364,12 +364,12 @@ func TestRemoteStdinEOFPipeAndLocalExitOnEOF(t *testing.T) {
 		t.Fatal(err)
 	}
 	c2.getwd = func() (string, error) { return dir, nil }
-	if err := c2.run(t.Context(), []string{"deploy", "--dir", baseDir}); err != nil {
+	if err := c2.run(t.Context(), []string{"deploy"}); err != nil {
 		t.Fatalf("seed deploy: %v", err)
 	}
 	done := make(chan error, 1)
 	go func() {
-		done <- c2.run(t.Context(), []string{"--exit-on-stdin-eof", "logs", "--dir", baseDir, "-a", "demo", "-f"})
+		done <- c2.run(t.Context(), []string{"--exit-on-stdin-eof", "logs", "-a", "demo", "-f"})
 	}()
 	time.Sleep(50 * time.Millisecond)
 	_ = pw.Close()
@@ -414,7 +414,7 @@ func TestNonLinuxGuardAndLinuxWorkstationHint(t *testing.T) {
 		t.Fatalf("darwin --help should succeed: %v", err)
 	}
 
-	// 2. Linux workstation missing /var/lib/sublet appends actionable hint when neither --dir nor SUBLET_DIR is set.
+	// 2. Linux workstation missing /var/lib/sublet appends actionable hint when SUBLET_DIR is unset.
 	cLinux, _, _, _, _ := newTestCLI(t)
 	cLinux.goos = "linux"
 	cLinux.getenv = func(string) string { return "" }
@@ -425,10 +425,16 @@ func TestNonLinuxGuardAndLinuxWorkstationHint(t *testing.T) {
 		t.Fatalf("expected Linux workstation hint, got %v", err)
 	}
 
-	// Explicit --dir suppresses the workstation hint.
-	err = cLinux.run(ctx, []string{"status", "--dir", "/custom/missing"})
+	// Explicit SUBLET_DIR suppresses the workstation hint.
+	cLinux.getenv = func(k string) string {
+		if k == "SUBLET_DIR" {
+			return "/custom/missing"
+		}
+		return ""
+	}
+	err = cLinux.run(ctx, []string{"status"})
 	if err == nil || strings.Contains(err.Error(), "if this is a workstation") {
-		t.Fatalf("explicit --dir should suppress workstation hint, got %v", err)
+		t.Fatalf("explicit SUBLET_DIR should suppress workstation hint, got %v", err)
 	}
 }
 

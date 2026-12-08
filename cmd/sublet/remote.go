@@ -73,15 +73,6 @@ func kongCommandPath(kctx *kong.Context) string {
 	return strings.Join(parts, " ")
 }
 
-func kongFlagIsSet(kctx *kong.Context, name string) bool {
-	for _, p := range kctx.Path {
-		if p.Flag != nil && p.Flag.Name == name && p.Flag.Set {
-			return true
-		}
-	}
-	return false
-}
-
 func kongBoolFlagTrue(kctx *kong.Context, name string) bool {
 	for _, p := range kctx.Path {
 		if p.Flag != nil && p.Flag.Name == name && p.Flag.Set && p.Flag.Target.Kind() == reflect.Bool {
@@ -314,7 +305,7 @@ func (c *cli) applyCommandForwardDetails(cmd command, spec *remoteForwardSpec) e
 			return err
 		}
 		if typed.PurgeData && !typed.Yes {
-			if err := confirmPurgeData(c, typed.Dir, typed.App); err != nil {
+			if err := confirmPurgeData(c, c.defaultBaseDir(), typed.App); err != nil {
 				return err
 			}
 			spec.args = append(spec.args, "--yes")
@@ -449,11 +440,11 @@ func encodeFlagValue(f *kong.Flag) []string {
 	}
 }
 
-func (c *cli) maybeAppendWorkstationHint(err error, kctx *kong.Context) error {
+func (c *cli) maybeAppendWorkstationHint(err error) error {
 	if err == nil || c.effectiveGOOS() != "linux" || !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if kongFlagIsSet(kctx, "dir") || strings.TrimSpace(c.getenv("SUBLET_DIR")) != "" {
+	if strings.TrimSpace(c.getenv("SUBLET_DIR")) != "" {
 		return err
 	}
 	statFn := c.statPath

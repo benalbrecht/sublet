@@ -92,7 +92,7 @@ allow_apps = ["rich"]
 	}
 
 	// Set one secret before deploy (becomes deployed), deploy a rich manifest, then stage another secret.
-	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "-a", "rich", "DEPLOYED_KEY=topsecret_deployed"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "set", "-a", "rich", "DEPLOYED_KEY=topsecret_deployed"}); err != nil {
 		t.Fatalf("secret set deployed: %v", err)
 	}
 
@@ -120,16 +120,16 @@ volumes = ["redis:/var/lib/redis"]
 	if err := os.WriteFile(manifestPath, []byte(richManifest), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestPath, "--image", "localhost/sublet-rich:v1", "--local"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--file", manifestPath, "--image", "localhost/sublet-rich:v1", "--local"}); err != nil {
 		t.Fatalf("deploy rich: %v", err)
 	}
-	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "-a", "rich", "STAGED_KEY=topsecret_staged"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "set", "-a", "rich", "STAGED_KEY=topsecret_staged"}); err != nil {
 		t.Fatalf("secret set staged: %v", err)
 	}
 
 	// 1. CLI `sublet status --json`
 	stdout.Reset()
-	if err := c.run(ctx, []string{"status", "--dir", baseDir, "--json"}); err != nil {
+	if err := c.run(ctx, []string{"status", "--json"}); err != nil {
 		t.Fatalf("status --json: %v", err)
 	}
 	cliRaw := stdout.String()
@@ -209,11 +209,11 @@ volumes = ["redis:/var/lib/redis"]
 
 func TestStatusSingleAppDetailAndJSON(t *testing.T) {
 	ctx := t.Context()
-	c, baseDir, _, stdout, _ := newTestCLI(t)
+	c, _, _, stdout, _ := newTestCLI(t)
 
 	// Empty store -> host-wide `--json` emits `[]` (never `null`).
 	stdout.Reset()
-	if err := c.run(ctx, []string{"status", "--dir", baseDir, "--json"}); err != nil {
+	if err := c.run(ctx, []string{"status", "--json"}); err != nil {
 		t.Fatalf("empty status --json: %v", err)
 	}
 	if strings.TrimSpace(stdout.String()) != "[]" {
@@ -264,16 +264,16 @@ command = "nightly-job"
 	if err := os.WriteFile(mPath, []byte(mBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "-a", "detail", "API_TOKEN=canary_detail_secret"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "set", "-a", "detail", "API_TOKEN=canary_detail_secret"}); err != nil {
 		t.Fatalf("secret set: %v", err)
 	}
-	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", mPath, "--image", "localhost/sublet-detail:v1", "--local"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--file", mPath, "--image", "localhost/sublet-detail:v1", "--local"}); err != nil {
 		t.Fatalf("deploy: %v", err)
 	}
 
 	// Single-app human detail view.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"status", "--dir", baseDir, "-a", "detail"}); err != nil {
+	if err := c.run(ctx, []string{"status", "-a", "detail"}); err != nil {
 		t.Fatalf("status -a detail: %v", err)
 	}
 	human := stdout.String()
@@ -302,7 +302,7 @@ command = "nightly-job"
 
 	// Single-app `--json` emits a single AppStatus object (not an array).
 	stdout.Reset()
-	if err := c.run(ctx, []string{"status", "--dir", baseDir, "-a", "detail", "--json"}); err != nil {
+	if err := c.run(ctx, []string{"status", "-a", "detail", "--json"}); err != nil {
 		t.Fatalf("status -a detail --json: %v", err)
 	}
 	if !strings.HasPrefix(strings.TrimSpace(stdout.String()), "{") {
@@ -315,7 +315,7 @@ command = "nightly-job"
 
 	// Unknown app with `--json` -> non-zero error AND valid JSON error on stdout.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"status", "--dir", baseDir, "-a", "missing", "--json"}); err == nil {
+	if err := c.run(ctx, []string{"status", "-a", "missing", "--json"}); err == nil {
 		t.Fatal("expected error for unknown app in status -a missing --json")
 	}
 	assertJSONErrorStdout(t, stdout.String(), `app "missing" not found`)
@@ -323,7 +323,7 @@ command = "nightly-job"
 
 func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 	ctx := t.Context()
-	c, baseDir, _, stdout, stderr := newTestCLI(t)
+	c, _, _, stdout, stderr := newTestCLI(t)
 
 	mDir := t.TempDir()
 	mPath := filepath.Join(mDir, "sublet.toml")
@@ -334,7 +334,7 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 
 	// 1. Local `deploy --json` success + early failure.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", mPath, "--image", "localhost/sublet-demo:v1", "--local", "--json"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--file", mPath, "--image", "localhost/sublet-demo:v1", "--local", "--json"}); err != nil {
 		t.Fatalf("local deploy v1 --json: %v", err)
 	}
 	d1 := decodeJSONStrict[deploy.Result](t, stdout.String())
@@ -344,7 +344,7 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 
 	// Deploy v2 so rollback has a previous release.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", mPath, "--image", "localhost/sublet-demo:v2", "--local", "--json"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--file", mPath, "--image", "localhost/sublet-demo:v2", "--local", "--json"}); err != nil {
 		t.Fatalf("local deploy v2 --json: %v", err)
 	}
 	d2 := decodeJSONStrict[deploy.Result](t, stdout.String())
@@ -354,7 +354,7 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 
 	// Local `deploy --json` early failure (missing --image).
 	stdout.Reset()
-	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", mPath, "--json"}); err == nil {
+	if err := c.run(ctx, []string{"deploy", "--file", mPath, "--json"}); err == nil {
 		t.Fatal("expected error for local deploy without --image")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "is required")
@@ -413,7 +413,7 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 
 	// 3. `rollback --json` success + early failure.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"rollback", "--dir", baseDir, "-a", "demo", "--json"}); err != nil {
+	if err := c.run(ctx, []string{"rollback", "-a", "demo", "--json"}); err != nil {
 		t.Fatalf("rollback --json: %v", err)
 	}
 	rb := decodeJSONStrict[deploy.Result](t, stdout.String())
@@ -422,14 +422,14 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 	}
 
 	stdout.Reset()
-	if err := c.run(ctx, []string{"rollback", "--dir", baseDir, "-a", "nonexistent", "--json"}); err == nil {
+	if err := c.run(ctx, []string{"rollback", "-a", "nonexistent", "--json"}); err == nil {
 		t.Fatal("expected rollback error for unknown app")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "")
 
 	// `redeploy --json` early failure (missing sublet.toml inference).
 	stdout.Reset()
-	if err := c.run(ctx, []string{"redeploy", "--dir", baseDir, "--json"}); err == nil {
+	if err := c.run(ctx, []string{"redeploy", "--json"}); err == nil {
 		t.Fatal("expected redeploy error with missing app")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "no app specified")
@@ -437,7 +437,7 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 	// 4. `egress ls --json`: missing config -> `[]`, configured -> entries, malformed -> JSON error.
 	missingCfg := filepath.Join(t.TempDir(), "missing-egress.toml")
 	stdout.Reset()
-	if err := c.run(ctx, []string{"egress", "ls", "--dir", baseDir, "--config", missingCfg, "--json"}); err != nil {
+	if err := c.run(ctx, []string{"egress", "ls", "--config", missingCfg, "--json"}); err != nil {
 		t.Fatalf("egress ls missing --json: %v", err)
 	}
 	if strings.TrimSpace(stdout.String()) != "[]" {
@@ -457,7 +457,7 @@ allow_apps = ["demo"]
 		t.Fatal(err)
 	}
 	stdout.Reset()
-	if err := c.run(ctx, []string{"egress", "ls", "--dir", baseDir, "--config", goodCfg, "--json"}); err != nil {
+	if err := c.run(ctx, []string{"egress", "ls", "--config", goodCfg, "--json"}); err != nil {
 		t.Fatalf("egress ls --json: %v", err)
 	}
 	egEntries := decodeJSONStrict[[]egressListEntry](t, stdout.String())
@@ -470,14 +470,14 @@ allow_apps = ["demo"]
 		t.Fatal(err)
 	}
 	stdout.Reset()
-	if err := c.run(ctx, []string{"egress", "ls", "--dir", baseDir, "--config", badCfg, "--json"}); err == nil {
+	if err := c.run(ctx, []string{"egress", "ls", "--config", badCfg, "--json"}); err == nil {
 		t.Fatal("expected egress ls error on malformed config")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "")
 
 	// 5. `secret ls`, `secret set`, `secret import`, `secret unset` `--json` success + failure.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "-a", "demo", "--json"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "ls", "-a", "demo", "--json"}); err != nil {
 		t.Fatalf("secret ls empty --json: %v", err)
 	}
 	if strings.TrimSpace(stdout.String()) != "[]" {
@@ -485,7 +485,7 @@ allow_apps = ["demo"]
 	}
 
 	stdout.Reset()
-	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "-a", "demo", "--json", "K1=v1"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "set", "-a", "demo", "--json", "K1=v1"}); err != nil {
 		t.Fatalf("secret set --json: %v", err)
 	}
 	setRes := decodeJSONStrict[secretSetResult](t, stdout.String())
@@ -495,7 +495,7 @@ allow_apps = ["demo"]
 
 	c.stdin = strings.NewReader("K2=v2\n")
 	stdout.Reset()
-	if err := c.run(ctx, []string{"secret", "import", "--dir", baseDir, "-a", "demo", "--json"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "import", "-a", "demo", "--json"}); err != nil {
 		t.Fatalf("secret import --json: %v", err)
 	}
 	impRes := decodeJSONStrict[secretSetResult](t, stdout.String())
@@ -504,7 +504,7 @@ allow_apps = ["demo"]
 	}
 
 	stdout.Reset()
-	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "-a", "demo", "--json"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "ls", "-a", "demo", "--json"}); err != nil {
 		t.Fatalf("secret ls --json: %v", err)
 	}
 	lsEntries := decodeJSONStrict[[]secretListEntry](t, stdout.String())
@@ -513,7 +513,7 @@ allow_apps = ["demo"]
 	}
 
 	stdout.Reset()
-	if err := c.run(ctx, []string{"secret", "unset", "--dir", baseDir, "-a", "demo", "--json", "K1"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "unset", "-a", "demo", "--json", "K1"}); err != nil {
 		t.Fatalf("secret unset --json: %v", err)
 	}
 	unsetRes := decodeJSONStrict[secretUnsetResult](t, stdout.String())
@@ -522,13 +522,13 @@ allow_apps = ["demo"]
 	}
 
 	stdout.Reset()
-	if err := c.run(ctx, []string{"secret", "unset", "--dir", baseDir, "-a", "missing", "--json", "K1"}); err == nil {
+	if err := c.run(ctx, []string{"secret", "unset", "-a", "missing", "--json", "K1"}); err == nil {
 		t.Fatal("expected secret unset error for unknown app")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "")
 
 	stdout.Reset()
-	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "-a", "missing", "--json"}); err == nil {
+	if err := c.run(ctx, []string{"secret", "ls", "-a", "missing", "--json"}); err == nil {
 		t.Fatal("expected secret ls error for unknown app")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "")
@@ -553,7 +553,7 @@ allow_apps = ["demo"]
 
 func TestSecretJSONNeverLeaksValues(t *testing.T) {
 	ctx := t.Context()
-	c, baseDir, _, stdout, stderr := newTestCLI(t)
+	c, _, _, stdout, stderr := newTestCLI(t)
 
 	const canary = "SUPER_SECRET_CANARY_987654321"
 	assertNoLeak := func(label string) {
@@ -566,7 +566,7 @@ func TestSecretJSONNeverLeaksValues(t *testing.T) {
 	// Success paths: set, import (dotenv), import (json), ls, unset.
 	stdout.Reset()
 	stderr.Reset()
-	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "-a", "vault", "--json", "S1=" + canary}); err != nil {
+	if err := c.run(ctx, []string{"secret", "set", "-a", "vault", "--json", "S1=" + canary}); err != nil {
 		t.Fatalf("secret set --json: %v", err)
 	}
 	decodeJSONStrict[secretSetResult](t, stdout.String())
@@ -575,7 +575,7 @@ func TestSecretJSONNeverLeaksValues(t *testing.T) {
 	c.stdin = strings.NewReader("S2=" + canary + "\n")
 	stdout.Reset()
 	stderr.Reset()
-	if err := c.run(ctx, []string{"secret", "import", "--dir", baseDir, "-a", "vault", "--json"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "import", "-a", "vault", "--json"}); err != nil {
 		t.Fatalf("secret import dotenv --json: %v", err)
 	}
 	decodeJSONStrict[secretSetResult](t, stdout.String())
@@ -584,7 +584,7 @@ func TestSecretJSONNeverLeaksValues(t *testing.T) {
 	c.stdin = strings.NewReader(`{"S3":"` + canary + `"}`)
 	stdout.Reset()
 	stderr.Reset()
-	if err := c.run(ctx, []string{"secret", "import", "--dir", baseDir, "-a", "vault", "--format", "json", "--json"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "import", "-a", "vault", "--format", "json", "--json"}); err != nil {
 		t.Fatalf("secret import json --json: %v", err)
 	}
 	decodeJSONStrict[secretSetResult](t, stdout.String())
@@ -592,7 +592,7 @@ func TestSecretJSONNeverLeaksValues(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if err := c.run(ctx, []string{"secret", "ls", "--dir", baseDir, "-a", "vault", "--json"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "ls", "-a", "vault", "--json"}); err != nil {
 		t.Fatalf("secret ls --json: %v", err)
 	}
 	decodeJSONStrict[[]secretListEntry](t, stdout.String())
@@ -600,7 +600,7 @@ func TestSecretJSONNeverLeaksValues(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if err := c.run(ctx, []string{"secret", "unset", "--dir", baseDir, "-a", "vault", "--json", "S1"}); err != nil {
+	if err := c.run(ctx, []string{"secret", "unset", "-a", "vault", "--json", "S1"}); err != nil {
 		t.Fatalf("secret unset --json: %v", err)
 	}
 	decodeJSONStrict[secretUnsetResult](t, stdout.String())
@@ -609,7 +609,7 @@ func TestSecretJSONNeverLeaksValues(t *testing.T) {
 	// Failure paths containing canary value in input.
 	stdout.Reset()
 	stderr.Reset()
-	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "-a", "vault", "--json", canary}); err == nil {
+	if err := c.run(ctx, []string{"secret", "set", "-a", "vault", "--json", canary}); err == nil {
 		t.Fatal("expected error for malformed secret pair")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "expected KEY=VALUE")
@@ -617,7 +617,7 @@ func TestSecretJSONNeverLeaksValues(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if err := c.run(ctx, []string{"secret", "set", "--dir", baseDir, "-a", "vault", "--json", "1BAD=" + canary}); err == nil {
+	if err := c.run(ctx, []string{"secret", "set", "-a", "vault", "--json", "1BAD=" + canary}); err == nil {
 		t.Fatal("expected error for invalid secret key")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "")
@@ -626,7 +626,7 @@ func TestSecretJSONNeverLeaksValues(t *testing.T) {
 	c.stdin = strings.NewReader("BAD=\"unterminated_" + canary)
 	stdout.Reset()
 	stderr.Reset()
-	if err := c.run(ctx, []string{"secret", "import", "--dir", baseDir, "-a", "vault", "--json"}); err == nil {
+	if err := c.run(ctx, []string{"secret", "import", "-a", "vault", "--json"}); err == nil {
 		t.Fatal("expected error for malformed dotenv")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "redacted")
@@ -635,7 +635,7 @@ func TestSecretJSONNeverLeaksValues(t *testing.T) {
 	c.stdin = strings.NewReader(`{"BAD": "` + canary)
 	stdout.Reset()
 	stderr.Reset()
-	if err := c.run(ctx, []string{"secret", "import", "--dir", baseDir, "-a", "vault", "--format", "json", "--json"}); err == nil {
+	if err := c.run(ctx, []string{"secret", "import", "-a", "vault", "--format", "json", "--json"}); err == nil {
 		t.Fatal("expected error for malformed json")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "redacted")
@@ -651,7 +651,7 @@ func TestLogsJSONSnapshotAndFollow(t *testing.T) {
 	if err := os.WriteFile(mPath, []byte(manifestBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", mPath, "--image", "localhost/sublet-logapp:v1", "--local"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--file", mPath, "--image", "localhost/sublet-logapp:v1", "--local"}); err != nil {
 		t.Fatalf("deploy logapp: %v", err)
 	}
 
@@ -674,7 +674,7 @@ func TestLogsJSONSnapshotAndFollow(t *testing.T) {
 
 	// Snapshot with --lines 2 must return the last 2 logical joined records as JSONL.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "-a", "logapp", "--lines", "2", "--json"}); err != nil {
+	if err := c.run(ctx, []string{"logs", "-a", "logapp", "--lines", "2", "--json"}); err != nil {
 		t.Fatalf("logs --json: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
@@ -697,13 +697,13 @@ func TestLogsJSONSnapshotAndFollow(t *testing.T) {
 
 	// Early error with --json emits clean not-found JSON error envelope on stdout (snapshot & follow).
 	stdout.Reset()
-	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "-a", "missing", "--json"}); err == nil {
+	if err := c.run(ctx, []string{"logs", "-a", "missing", "--json"}); err == nil {
 		t.Fatal("expected error for unknown app in logs --json")
 	}
 	assertJSONErrorStdout(t, stdout.String(), `app "missing" not found`)
 
 	stdout.Reset()
-	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "-a", "missing", "-f", "--json"}); err == nil {
+	if err := c.run(ctx, []string{"logs", "-a", "missing", "-f", "--json"}); err == nil {
 		t.Fatal("expected error for unknown app in logs -f --json")
 	}
 	assertJSONErrorStdout(t, stdout.String(), `app "missing" not found`)
@@ -721,7 +721,7 @@ func TestLogsJSONSnapshotAndFollow(t *testing.T) {
 	followCtx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() {
-		done <- c.run(followCtx, []string{"logs", "--dir", baseDir, "-a", "logapp", "-f", "--lines", "1", "--json"})
+		done <- c.run(followCtx, []string{"logs", "-a", "logapp", "-f", "--lines", "1", "--json"})
 	}()
 	deadline := time.Now().Add(3 * time.Second)
 	var streamed string
@@ -746,13 +746,13 @@ func TestLogsJSONSnapshotAndFollow(t *testing.T) {
 
 func TestDiagnoseDoctorLifecycleRemoveHistoryJSONErrors(t *testing.T) {
 	ctx := t.Context()
-	c, baseDir, _, stdout, _ := newTestCLI(t)
+	c, _, _, stdout, _ := newTestCLI(t)
 	emptyDir := t.TempDir()
 	c.getwd = func() (string, error) { return emptyDir, nil }
 
 	// 1. diagnose --json early failures: resolveApp, openEngine, diag.Run (unknown app).
 	stdout.Reset()
-	if err := c.run(ctx, []string{"diagnose", "--dir", baseDir, "--json"}); err == nil {
+	if err := c.run(ctx, []string{"diagnose", "--json"}); err == nil {
 		t.Fatal("expected diagnose --json without -a or sublet.toml to fail")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "sublet.toml")
@@ -762,19 +762,27 @@ func TestDiagnoseDoctorLifecycleRemoveHistoryJSONErrors(t *testing.T) {
 	if err := os.WriteFile(badDir, []byte("file"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.run(ctx, []string{"diagnose", "--dir", badDir, "-a", "demo", "--json"}); err == nil {
-		t.Fatal("expected diagnose --json with invalid --dir to fail")
+	origGetenv := c.getenv
+	c.getenv = func(k string) string {
+		if k == "SUBLET_DIR" {
+			return badDir
+		}
+		return origGetenv(k)
 	}
+	if err := c.run(ctx, []string{"diagnose", "-a", "demo", "--json"}); err == nil {
+		t.Fatal("expected diagnose --json with invalid SUBLET_DIR to fail")
+	}
+	c.getenv = origGetenv
 	assertJSONErrorStdout(t, stdout.String(), "")
 
 	stdout.Reset()
-	if err := c.run(ctx, []string{"diagnose", "--dir", baseDir, "-a", "missing", "--json"}); err == nil {
+	if err := c.run(ctx, []string{"diagnose", "-a", "missing", "--json"}); err == nil {
 		t.Fatal("expected diagnose --json for unknown app to fail")
 	}
 	assertJSONErrorStdout(t, stdout.String(), `app "missing" not found`)
 
 	stdout.Reset()
-	if err := c.run(ctx, []string{"releases", "--dir", baseDir, "-a", "missing", "--json"}); err == nil {
+	if err := c.run(ctx, []string{"releases", "-a", "missing", "--json"}); err == nil {
 		t.Fatal("expected releases --json for unknown app to fail")
 	}
 	assertJSONErrorStdout(t, stdout.String(), `app "missing" not found`)
@@ -805,7 +813,7 @@ func TestDiagnoseDoctorLifecycleRemoveHistoryJSONErrors(t *testing.T) {
 
 	// 3. lifecycle (stop/start) and rm --json post-openEngine errors include "error".
 	stdout.Reset()
-	if err := c.run(ctx, []string{"stop", "--dir", baseDir, "-a", "missing", "--json"}); err == nil {
+	if err := c.run(ctx, []string{"stop", "-a", "missing", "--json"}); err == nil {
 		t.Fatal("expected stop --json for missing app to fail")
 	}
 	stopRes := decodeJSONStrict[lifecycleResult](t, stdout.String())
@@ -814,7 +822,7 @@ func TestDiagnoseDoctorLifecycleRemoveHistoryJSONErrors(t *testing.T) {
 	}
 
 	stdout.Reset()
-	if err := c.run(ctx, []string{"start", "--dir", baseDir, "-a", "missing", "--json"}); err == nil {
+	if err := c.run(ctx, []string{"start", "-a", "missing", "--json"}); err == nil {
 		t.Fatal("expected start --json for missing app to fail")
 	}
 	startRes := decodeJSONStrict[lifecycleResult](t, stdout.String())
@@ -823,7 +831,7 @@ func TestDiagnoseDoctorLifecycleRemoveHistoryJSONErrors(t *testing.T) {
 	}
 
 	stdout.Reset()
-	if err := c.run(ctx, []string{"rm", "--dir", baseDir, "--json", "missing"}); err == nil {
+	if err := c.run(ctx, []string{"rm", "--json", "missing"}); err == nil {
 		t.Fatal("expected rm --json for missing app to fail")
 	}
 	rmRes := decodeJSONStrict[deploy.RemoveResult](t, stdout.String())
@@ -833,11 +841,11 @@ func TestDiagnoseDoctorLifecycleRemoveHistoryJSONErrors(t *testing.T) {
 
 	// 4. history -a validates app name locally (plain and --json).
 	stdout.Reset()
-	if err := c.run(ctx, []string{"history", "--dir", baseDir, "-a", "../bad"}); err == nil {
+	if err := c.run(ctx, []string{"history", "-a", "../bad"}); err == nil {
 		t.Fatal("expected history -a with invalid app name to fail")
 	}
 	stdout.Reset()
-	if err := c.run(ctx, []string{"history", "--dir", baseDir, "-a", "../bad", "--json"}); err == nil {
+	if err := c.run(ctx, []string{"history", "-a", "../bad", "--json"}); err == nil {
 		t.Fatal("expected history -a --json with invalid app name to fail")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "")

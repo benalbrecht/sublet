@@ -26,7 +26,7 @@ func (f *doctorFakeSSH) Run(_ context.Context, target string, _ io.Reader, args 
 }
 
 func TestDoctorRemoteHostAndFixCLI(t *testing.T) {
-	c, baseDir, _, stdout, _ := newTestCLI(t)
+	c, _, _, stdout, _ := newTestCLI(t)
 	runtimeReport, err := json.Marshal(doctor.Report{
 		Checks: []doctor.CheckResult{
 			{Name: "nftables-egress", Status: doctor.StatusWarn, Message: "run as root"},
@@ -51,18 +51,18 @@ func TestDoctorRemoteHostAndFixCLI(t *testing.T) {
 	c.sshFactory = func(_ int) sshRunner {
 		return &doctorFakeSSH{
 			responses: map[string]backend.Result{
-				"sublet-builder@paas.example.com " + proto + "sublet --version":                                                   {Stdout: "sublet " + version + "\n"},
-				"sublet-builder@paas.example.com rsync --version":                                                                 {Stdout: "rsync 3.4\n"},
-				"sublet-runtime@paas.example.com " + proto + "sublet --version":                                                   {Stdout: "sublet " + version + "\n"},
-				"sublet-runtime@paas.example.com rsync --version":                                                                 {Stdout: "rsync 3.4\n"},
-				"sublet-runtime@paas.example.com " + proto + "sublet doctor --scope runtime --json --dir " + baseDir + " --probe": {Stdout: string(runtimeReport) + "\n"},
-				"sublet-builder@paas.example.com " + proto + "sublet doctor --scope builder --json --dir " + baseDir + " --probe": {Stdout: string(builderReport) + "\n"},
+				"sublet-builder@paas.example.com " + proto + "sublet --version":                             {Stdout: "sublet " + version + "\n"},
+				"sublet-builder@paas.example.com rsync --version":                                           {Stdout: "rsync 3.4\n"},
+				"sublet-runtime@paas.example.com " + proto + "sublet --version":                             {Stdout: "sublet " + version + "\n"},
+				"sublet-runtime@paas.example.com rsync --version":                                           {Stdout: "rsync 3.4\n"},
+				"sublet-runtime@paas.example.com " + proto + "sublet doctor --scope runtime --json --probe": {Stdout: string(runtimeReport) + "\n"},
+				"sublet-builder@paas.example.com " + proto + "sublet doctor --scope builder --json --probe": {Stdout: string(builderReport) + "\n"},
 			},
 			errs: map[string]error{},
 		}
 	}
 
-	if err := c.run(t.Context(), []string{"doctor", "--dir", baseDir, "--host", "paas.example.com", "--probe", "--json"}); err != nil {
+	if err := c.run(t.Context(), []string{"doctor", "--host", "paas.example.com", "--probe", "--json"}); err != nil {
 		t.Fatalf("doctor --host --probe failed: %v\nstdout=%s", err, stdout.String())
 	}
 	var got doctor.Report
@@ -141,7 +141,7 @@ func TestDoctorRemoteHostAndFixCLI(t *testing.T) {
 		return nil
 	}
 	stdout.Reset()
-	if err := c.run(t.Context(), []string{"diagnose", "--dir", baseDir, "--host", "paas.example.com", "-a", "web"}); err != nil {
+	if err := c.run(t.Context(), []string{"diagnose", "--host", "paas.example.com", "-a", "web"}); err != nil {
 		t.Fatalf("diagnose --host failed: %v\nstdout=%s", err, stdout.String())
 	}
 	if gotDiag.Name != "ssh" || !strings.Contains(strings.Join(gotDiag.Args, " "), "diagnose") || !strings.Contains(strings.Join(gotDiag.Args, " "), "-a") {

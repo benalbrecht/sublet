@@ -28,7 +28,6 @@ import (
 
 type deployCmd struct {
 	App   string `name:"app" short:"a" help:"Target app name (inferred from sublet.toml when omitted)."`
-	Dir   string `name:"dir" default:"${default_dir}" help:"Sublet state directory (local mode)."`
 	File  string `name:"file" default:"sublet.toml" help:"Path to sublet.toml."`
 	Image string `name:"image" help:"Pre-built OCI image tag or digest (skips remote build when set)."`
 	Tag   string `name:"tag" help:"Explicit release image tag (fails if already used by a retained release unless --force is set; auto-generated uniquely when empty)."`
@@ -95,7 +94,7 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 		return fail(err)
 	}
 
-	eng, cleanup, err := c.openEngine(cmd.Dir)
+	eng, cleanup, err := c.openEngine(c.defaultBaseDir())
 	if err != nil {
 		return fail(err)
 	}
@@ -482,7 +481,6 @@ func (c *cli) inspectOrPullImageUser(ctx context.Context, b backend.Backend, img
 
 type serverDeployCmd struct {
 	App       string `name:"app" help:"Expected app name (must match manifest app)."`
-	Dir       string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	StageRoot string `name:"stage-root" default:"${default_stage_root}" help:"Ephemeral oci-stage directory."`
 	Stage     string `name:"stage" help:"Staged OCI directory name under stage-root."`
 	Image     string `name:"image" help:"Image tag to deploy."`
@@ -528,7 +526,7 @@ func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
 			return fmt.Errorf("staged image tag %q must have prefix %q", img, wantPrefix)
 		}
 	}
-	eng, cleanup, err := c.openEngine(cmd.Dir)
+	eng, cleanup, err := c.openEngine(c.defaultBaseDir())
 	if err != nil {
 		return err
 	}
@@ -590,7 +588,6 @@ func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
 
 type rollbackCmd struct {
 	App            string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir            string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Release        string `name:"release" help:"Specific release ID to restore (defaults to previous release)."`
 	RunReleaseHook bool   `name:"run-release-hook" help:"Run manifest deploy.release hook during rollback (default skips it)."`
 	JSON           bool   `name:"json" help:"Emit machine-readable rollback result as JSON."`
@@ -607,7 +604,7 @@ func (cmd *rollbackCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		return fail(err)
 	}
-	eng, cleanup, err := c.openEngine(cmd.Dir)
+	eng, cleanup, err := c.openEngine(c.defaultBaseDir())
 	if err != nil {
 		return fail(err)
 	}
@@ -637,7 +634,6 @@ func (cmd *rollbackCmd) Execute(ctx context.Context, c *cli) error {
 
 type redeployCmd struct {
 	App            string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir            string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	RunReleaseHook bool   `name:"run-release-hook" help:"Run manifest deploy.release hook during redeploy (default skips it)."`
 	JSON           bool   `name:"json" help:"Emit machine-readable redeploy result as JSON."`
 }
@@ -653,7 +649,7 @@ func (cmd *redeployCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		return fail(err)
 	}
-	eng, cleanup, err := c.openEngine(cmd.Dir)
+	eng, cleanup, err := c.openEngine(c.defaultBaseDir())
 	if err != nil {
 		return fail(err)
 	}

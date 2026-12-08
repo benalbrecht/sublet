@@ -56,7 +56,6 @@ func (*versionCmd) Execute(_ context.Context, c *cli) error {
 
 type statusCmd struct {
 	App  string `name:"app" short:"a" help:"Show detailed status for a single app."`
-	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	JSON bool   `name:"json" help:"Emit machine-readable status as JSON."`
 }
 
@@ -74,7 +73,7 @@ func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
 		}
 	}
 
-	eng, cleanup, err := c.openStatusEngine(cmd.Dir)
+	eng, cleanup, err := c.openStatusEngine(c.defaultBaseDir())
 	if err != nil {
 		return fail(err)
 	}
@@ -383,7 +382,6 @@ func writeLifecycleJSON(c *cli, app, op string, err error) error {
 
 type maintenanceCmd struct {
 	App   string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir   string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	JSON  bool   `name:"json" help:"Emit machine-readable lifecycle disposition as JSON."`
 	State string `arg:"" name:"state" help:"Maintenance mode state: on or off."`
 }
@@ -415,7 +413,7 @@ func (cmd *maintenanceCmd) Execute(ctx context.Context, c *cli) error {
 		return fail(err)
 	}
 
-	eng, cleanup, err := c.openEngine(cmd.Dir)
+	eng, cleanup, err := c.openEngine(c.defaultBaseDir())
 	if err != nil {
 		return fail(err)
 	}
@@ -438,7 +436,6 @@ func (cmd *maintenanceCmd) Execute(ctx context.Context, c *cli) error {
 
 type stopCmd struct {
 	App  string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	JSON bool   `name:"json" help:"Emit machine-readable lifecycle disposition as JSON."`
 }
 
@@ -453,7 +450,7 @@ func (cmd *stopCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		return fail(err)
 	}
-	eng, cleanup, err := c.openEngine(cmd.Dir)
+	eng, cleanup, err := c.openEngine(c.defaultBaseDir())
 	if err != nil {
 		return fail(err)
 	}
@@ -472,7 +469,6 @@ func (cmd *stopCmd) Execute(ctx context.Context, c *cli) error {
 
 type startCmd struct {
 	App  string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	JSON bool   `name:"json" help:"Emit machine-readable lifecycle disposition as JSON."`
 }
 
@@ -487,7 +483,7 @@ func (cmd *startCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		return fail(err)
 	}
-	eng, cleanup, err := c.openEngine(cmd.Dir)
+	eng, cleanup, err := c.openEngine(c.defaultBaseDir())
 	if err != nil {
 		return fail(err)
 	}
@@ -505,7 +501,6 @@ func (cmd *startCmd) Execute(ctx context.Context, c *cli) error {
 }
 
 type rmCmd struct {
-	Dir       string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	PurgeData bool   `name:"purge-data" help:"Permanently delete /var/lib/sublet/apps/<app> including persistent volumes."`
 	Yes       bool   `name:"yes" short:"y" help:"Skip interactive confirmation for --purge-data."`
 	JSON      bool   `name:"json" help:"Emit machine-readable removal disposition as JSON."`
@@ -519,13 +514,14 @@ func (cmd *rmCmd) Execute(ctx context.Context, c *cli) error {
 		}
 		return err
 	}
+	baseDir := c.defaultBaseDir()
 	if cmd.PurgeData && !cmd.Yes {
-		if err := confirmPurgeData(c, cmd.Dir, cmd.App); err != nil {
+		if err := confirmPurgeData(c, baseDir, cmd.App); err != nil {
 			return fail(err)
 		}
 	}
 
-	eng, cleanup, err := c.openEngine(cmd.Dir)
+	eng, cleanup, err := c.openEngine(baseDir)
 	if err != nil {
 		return fail(err)
 	}
@@ -547,7 +543,7 @@ func (cmd *rmCmd) Execute(ctx context.Context, c *cli) error {
 	if cmd.PurgeData {
 		fmt.Fprintf(c.stdout, "Removed %s (data purged)\n", cmd.App)
 	} else {
-		fmt.Fprintf(c.stdout, "Removed %s (volumes preserved under %s/apps/%s/volumes)\n", cmd.App, cmd.Dir, cmd.App)
+		fmt.Fprintf(c.stdout, "Removed %s (volumes preserved under %s/apps/%s/volumes)\n", cmd.App, baseDir, cmd.App)
 	}
 	return nil
 }
@@ -572,7 +568,6 @@ func confirmPurgeData(c *cli, baseDir, app string) error {
 
 type logsCmd struct {
 	App     string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir     string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Service string `name:"service" help:"Target role or log name (web, worker:<name>, cron:<name>, addon:<name>, or raw log name like web-blue). web follows both slots during a blue/green overlap."`
 	Lines   int    `name:"lines" short:"n" default:"100" help:"Number of trailing log lines to print."`
 	Follow  bool   `name:"follow" short:"f" help:"Stream appended log lines until interrupted. Waits if the log file does not exist yet."`
@@ -600,12 +595,13 @@ func (cmd *logsCmd) Execute(ctx context.Context, c *cli) error {
 		return nil
 	}
 
-	logName, err := resolveLogTarget(c, cmd.Dir, app, cmd.Service)
+	baseDir := c.defaultBaseDir()
+	logName, err := resolveLogTarget(c, baseDir, app, cmd.Service)
 	if err != nil {
 		return fail(err)
 	}
 
-	tel, err := telemetry.Open(filepath.Join(cmd.Dir, "telemetry"))
+	tel, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
 	if err != nil {
 		return fail(err)
 	}
@@ -639,7 +635,8 @@ func (cmd *logsCmd) Execute(ctx context.Context, c *cli) error {
 }
 
 func (cmd *logsCmd) followLogs(ctx context.Context, c *cli, app string) error {
-	store, err := c.openStore(cmd.Dir)
+	baseDir := c.defaultBaseDir()
+	store, err := c.openStore(baseDir)
 	if err != nil {
 		return err
 	}
@@ -658,7 +655,7 @@ func (cmd *logsCmd) followLogs(ctx context.Context, c *cli, app string) error {
 		}
 	}
 
-	tel, err := telemetry.Open(filepath.Join(cmd.Dir, "telemetry"))
+	tel, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
 	if err != nil {
 		return err
 	}
@@ -672,7 +669,7 @@ func (cmd *logsCmd) followLogs(ctx context.Context, c *cli, app string) error {
 			JSON:         cmd.JSON,
 		}, c.stdout)
 	}
-	logName, err := resolveLogTarget(c, cmd.Dir, app, cmd.Service)
+	logName, err := resolveLogTarget(c, baseDir, app, cmd.Service)
 	if err != nil {
 		return err
 	}
@@ -760,7 +757,6 @@ func resolveLogTarget(c *cli, baseDir, app, service string) (string, error) {
 type historyCmd struct {
 	App   string `name:"app" short:"a" help:"App name filter (inferred from sublet.toml when present; omit outside a project dir or pass --all for host-wide history)."`
 	All   bool   `name:"all" help:"Show deploy history for all apps on the host (overrides sublet.toml app inference)."`
-	Dir   string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Limit int    `name:"limit" short:"n" default:"20" help:"Maximum number of deploy events to show."`
 	JSON  bool   `name:"json" help:"Emit canonical deploy wide events as JSON."`
 }
@@ -800,7 +796,7 @@ func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
 	if err != nil {
 		return fail(err)
 	}
-	tel, err := telemetry.Open(filepath.Join(cmd.Dir, "telemetry"))
+	tel, err := telemetry.Open(filepath.Join(c.defaultBaseDir(), "telemetry"))
 	if err != nil {
 		return fail(err)
 	}
@@ -848,7 +844,6 @@ func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
 
 type releasesCmd struct {
 	App  string `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir  string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	JSON bool   `name:"json" help:"Emit retained release snapshots as JSON."`
 }
 
@@ -863,7 +858,7 @@ func (cmd *releasesCmd) Execute(_ context.Context, c *cli) error {
 	if err != nil {
 		return fail(err)
 	}
-	store, err := c.openStore(cmd.Dir)
+	store, err := c.openStore(c.defaultBaseDir())
 	if err != nil {
 		return fail(err)
 	}
@@ -903,7 +898,6 @@ func (cmd *releasesCmd) Execute(_ context.Context, c *cli) error {
 
 type execCmd struct {
 	App         string   `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir         string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Interactive bool     `name:"it" help:"Allocate interactive TTY (-it)."`
 	Args        []string `arg:"" optional:"" passthrough:"" name:"args" help:"[web|worker:<name>|addon:<name>] -- <cmd...>"`
 }
@@ -935,7 +929,7 @@ func (cmd *execCmd) Execute(ctx context.Context, c *cli) error {
 		return err
 	}
 
-	eng, cleanup, err := c.openEngine(cmd.Dir)
+	eng, cleanup, err := c.openEngine(c.defaultBaseDir())
 	if err != nil {
 		return err
 	}
@@ -956,7 +950,6 @@ func (cmd *execCmd) Execute(ctx context.Context, c *cli) error {
 
 type runCmd struct {
 	App         string   `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
-	Dir         string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Interactive bool     `name:"it" help:"Allocate interactive TTY (-it)."`
 	Entrypoint  *string  `name:"entrypoint" help:"Override container ENTRYPOINT (pass --entrypoint \"\" to clear)."`
 	Args        []string `arg:"" optional:"" passthrough:"" name:"args" help:"-- <cmd...>"`
@@ -996,7 +989,7 @@ func (cmd *runCmd) Execute(ctx context.Context, c *cli) error {
 		return err
 	}
 
-	eng, cleanup, err := c.openEngine(cmd.Dir)
+	eng, cleanup, err := c.openEngine(c.defaultBaseDir())
 	if err != nil {
 		return err
 	}
@@ -1024,7 +1017,6 @@ type egressCmd struct {
 }
 
 type egressLsCmd struct {
-	Dir    string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	Config string `name:"config" default:"${default_egress_config}" help:"Path to egress.toml."`
 	JSON   bool   `name:"json" help:"Emit host-authorized egress services as JSON."`
 }
@@ -1056,7 +1048,7 @@ func (cmd *egressLsCmd) Execute(_ context.Context, c *cli) error {
 		return emitEmptyEgressList(c, cmd.JSON)
 	}
 
-	appStatus := collectEgressAppStatuses(c, cmd.Dir, cfg, svcs)
+	appStatus := collectEgressAppStatuses(c, c.defaultBaseDir(), cfg, svcs)
 	entries := buildEgressListEntries(svcs, appStatus)
 	if cmd.JSON {
 		return writeJSONValue(c, entries)
@@ -1149,7 +1141,6 @@ func formatEgressServiceApplied(apps []string, appStatus map[string]deploy.AppEg
 
 type egressApplyCmd struct {
 	Apps   []string `name:"app" short:"a" sep:"none" help:"Target app name (repeatable; inferred from sublet.toml when omitted unless --all is set)."`
-	Dir    string   `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
 	All    bool     `name:"all" help:"Apply egress changes to all deployed apps."`
 	DryRun bool     `name:"dry-run" help:"Preview egress unit diffs without modifying units or restarting egress proxies."`
 	Config string   `name:"config" default:"${default_egress_config}" help:"Path to egress.toml."`
@@ -1190,7 +1181,7 @@ func (cmd *egressApplyCmd) Execute(ctx context.Context, c *cli) error {
 		return fail(err)
 	}
 
-	eng, cleanup, err := c.openEngine(cmd.Dir)
+	eng, cleanup, err := c.openEngine(c.defaultBaseDir())
 	if err != nil {
 		return fail(err)
 	}
@@ -1266,12 +1257,11 @@ func printEgressApplyResult(w io.Writer, r *deploy.EgressApplyResult) {
 	}
 }
 
-type mcpCmd struct {
-	Dir string `name:"dir" default:"${default_dir}" help:"Sublet state directory."`
-}
+type mcpCmd struct{}
 
 func (cmd *mcpCmd) Execute(ctx context.Context, c *cli) error {
-	eng, cleanup, err := c.openEngine(cmd.Dir)
+	baseDir := c.defaultBaseDir()
+	eng, cleanup, err := c.openEngine(baseDir)
 	if err != nil {
 		return err
 	}
@@ -1279,7 +1269,7 @@ func (cmd *mcpCmd) Execute(ctx context.Context, c *cli) error {
 
 	srv := &mcp.Server{
 		Version: version,
-		BaseDir: cmd.Dir,
+		BaseDir: baseDir,
 		Engine:  eng,
 	}
 	return srv.ServeStdio(ctx, c.stdin, c.stdout)

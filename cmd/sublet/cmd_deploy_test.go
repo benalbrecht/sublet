@@ -128,7 +128,7 @@ func TestRemoteDeployAutoTagUniquePerBuildAndPreservesGitSHA(t *testing.T) {
 }
 
 func TestServerDeployRejectsRetainedTagOverwriteWithoutForce(t *testing.T) {
-	c, baseDir, runner, _, _ := newTestCLI(t)
+	c, _, runner, _, _ := newTestCLI(t)
 	ctx := t.Context()
 
 	stageRoot := t.TempDir()
@@ -145,26 +145,26 @@ func TestServerDeployRejectsRetainedTagOverwriteWithoutForce(t *testing.T) {
 
 	manifestBody := "app = \"tagapp\"\ndomains = [\"tagapp.example.com\"]\n[web]\nport = 8080\n"
 	c.stdin = strings.NewReader(manifestBody)
-	if err := c.run(ctx, []string{"_server", "deploy", "--dir", baseDir, "--stage-root", stageRoot, "--app", "tagapp", "--image", "localhost/sublet-tagapp:v1", "--stage", stage1, "--local"}); err != nil {
+	if err := c.run(ctx, []string{"_server", "deploy", "--stage-root", stageRoot, "--app", "tagapp", "--image", "localhost/sublet-tagapp:v1", "--stage", stage1, "--local"}); err != nil {
 		t.Fatalf("initial staged deploy failed: %v", err)
 	}
 
 	// Reusing the retained tag without --force must fail before PullStagedImage.
 	c.stdin = strings.NewReader(manifestBody)
-	err := c.run(ctx, []string{"_server", "deploy", "--dir", baseDir, "--stage-root", stageRoot, "--app", "tagapp", "--image", "localhost/sublet-tagapp:v1", "--stage", stage1, "--local"})
+	err := c.run(ctx, []string{"_server", "deploy", "--stage-root", stageRoot, "--app", "tagapp", "--image", "localhost/sublet-tagapp:v1", "--stage", stage1, "--local"})
 	if err == nil || !strings.Contains(err.Error(), "pass --force to overwrite it") {
 		t.Fatalf("expected retained-tag overwrite error, got %v", err)
 	}
 
 	// With --force, overwriting succeeds.
 	c.stdin = strings.NewReader(manifestBody)
-	if err := c.run(ctx, []string{"_server", "deploy", "--dir", baseDir, "--stage-root", stageRoot, "--app", "tagapp", "--image", "localhost/sublet-tagapp:v1", "--stage", stage1, "--local", "--force"}); err != nil {
+	if err := c.run(ctx, []string{"_server", "deploy", "--stage-root", stageRoot, "--app", "tagapp", "--image", "localhost/sublet-tagapp:v1", "--stage", stage1, "--local", "--force"}); err != nil {
 		t.Fatalf("forced overwrite deploy failed: %v", err)
 	}
 }
 
 func TestDeployAppArgValidationAndMismatchRejection(t *testing.T) {
-	c, baseDir, _, stdout, _ := newTestCLI(t)
+	c, _, _, stdout, _ := newTestCLI(t)
 	ctx := t.Context()
 
 	manifestDir := t.TempDir()
@@ -175,23 +175,23 @@ func TestDeployAppArgValidationAndMismatchRejection(t *testing.T) {
 
 	// Omitting -a infers app name from --file.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--file", manifestFile}); err != nil {
 		t.Fatalf("deploy inferring app from --file: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "Deployed demo") {
 		t.Fatalf("unexpected deploy output: %q", stdout.String())
 	}
 	// Invalid -a app name.
-	if err := c.run(ctx, []string{"deploy", "-a", "../bad", "--dir", baseDir, "--file", manifestFile}); err == nil {
+	if err := c.run(ctx, []string{"deploy", "-a", "../bad", "--file", manifestFile}); err == nil {
 		t.Fatal("expected invalid app name rejection")
 	}
 	// Mismatched -a vs manifest app.
-	if err := c.run(ctx, []string{"deploy", "-a", "other", "--dir", baseDir, "--file", manifestFile}); err == nil || !strings.Contains(err.Error(), `manifest app "demo" does not match requested app "other"`) {
+	if err := c.run(ctx, []string{"deploy", "-a", "other", "--file", manifestFile}); err == nil || !strings.Contains(err.Error(), `manifest app "demo" does not match requested app "other"`) {
 		t.Fatalf("expected app mismatch rejection, got %v", err)
 	}
 	// Explicit matching -a works cleanly.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"deploy", "--dir", baseDir, "--file", manifestFile, "-a", "demo"}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "--file", manifestFile, "-a", "demo"}); err != nil {
 		t.Fatalf("deploy with explicit -a: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "Deployed demo") {
@@ -200,17 +200,17 @@ func TestDeployAppArgValidationAndMismatchRejection(t *testing.T) {
 
 	// _server deploy rejects missing --app and mismatched --app.
 	c.stdin = strings.NewReader("app = \"srvapp\"\ndomains = [\"srv.example.com\"]\n[web]\nport = 8080\n")
-	if err := c.run(ctx, []string{"_server", "deploy", "--dir", baseDir, "--image", "ghcr.io/org/srv:v1"}); err == nil || !strings.Contains(err.Error(), "_server deploy requires valid --app") {
+	if err := c.run(ctx, []string{"_server", "deploy", "--image", "ghcr.io/org/srv:v1"}); err == nil || !strings.Contains(err.Error(), "_server deploy requires valid --app") {
 		t.Fatalf("expected _server deploy missing --app error, got %v", err)
 	}
 	c.stdin = strings.NewReader("app = \"srvapp\"\ndomains = [\"srv.example.com\"]\n[web]\nport = 8080\n")
-	if err := c.run(ctx, []string{"_server", "deploy", "--app", "wrong", "--dir", baseDir, "--image", "ghcr.io/org/srv:v1"}); err == nil || !strings.Contains(err.Error(), `manifest app "srvapp" does not match --app "wrong"`) {
+	if err := c.run(ctx, []string{"_server", "deploy", "--app", "wrong", "--image", "ghcr.io/org/srv:v1"}); err == nil || !strings.Contains(err.Error(), `manifest app "srvapp" does not match --app "wrong"`) {
 		t.Fatalf("expected _server deploy mismatch error, got %v", err)
 	}
 }
 
 func TestPostCommitWarningAcrossLocalRemoteAndRollback(t *testing.T) {
-	c, baseDir, runner, stdout, stderr := newTestCLI(t)
+	c, _, runner, stdout, stderr := newTestCLI(t)
 	ctx := t.Context()
 
 	manifestDir := t.TempDir()
@@ -229,7 +229,7 @@ image = "ghcr.io/org/warn:v1"
 		t.Fatal(err)
 	}
 	// Initial deploy v1 succeeds.
-	if err := c.run(ctx, []string{"deploy", "-a", "warnapp", "--dir", baseDir, "--file", manifestFile}); err != nil {
+	if err := c.run(ctx, []string{"deploy", "-a", "warnapp", "--file", manifestFile}); err != nil {
 		t.Fatalf("deploy v1: %v", err)
 	}
 
@@ -247,7 +247,7 @@ image = "ghcr.io/org/warn:v1"
 	}
 	stdout.Reset()
 	stderr.Reset()
-	err := c.run(ctx, []string{"deploy", "-a", "warnapp", "--dir", baseDir, "--file", manifestFile, "--image", "ghcr.io/org/warn:v2"})
+	err := c.run(ctx, []string{"deploy", "-a", "warnapp", "--file", manifestFile, "--image", "ghcr.io/org/warn:v2"})
 	if _, ok := errors.AsType[*deploy.PostCommitWarningError](err); !ok {
 		t.Fatalf("expected *deploy.PostCommitWarningError on post-commit warning, got %v", err)
 	}
@@ -265,7 +265,7 @@ image = "ghcr.io/org/warn:v1"
 	}
 	stdout.Reset()
 	c.stdin = strings.NewReader(manifestContent)
-	err = c.run(ctx, []string{"_server", "deploy", "--app", "warnapp", "--dir", baseDir, "--image", "ghcr.io/org/warn:v3"})
+	err = c.run(ctx, []string{"_server", "deploy", "--app", "warnapp", "--image", "ghcr.io/org/warn:v3"})
 	if err == nil {
 		t.Fatal("expected non-zero error from _server deploy on post-commit warning")
 	}
@@ -286,13 +286,13 @@ image = "ghcr.io/org/warn:v1"
 		}
 		return backend.Result{}, false, nil
 	}
-	if err := c.run(ctx, []string{"rollback", "-a", "warnapp", "--dir", baseDir}); err != nil {
+	if err := c.run(ctx, []string{"rollback", "-a", "warnapp"}); err != nil {
 		t.Fatalf("default rollback: %v", err)
 	}
 	if sawRelease {
 		t.Fatal("default rollback unexpectedly executed deploy.release")
 	}
-	if err := c.run(ctx, []string{"rollback", "-a", "warnapp", "--run-release-hook", "--dir", baseDir}); err != nil {
+	if err := c.run(ctx, []string{"rollback", "-a", "warnapp", "--run-release-hook"}); err != nil {
 		t.Fatalf("rollback --run-release-hook: %v", err)
 	}
 	if !sawRelease {

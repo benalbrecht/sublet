@@ -23,7 +23,7 @@ import (
 )
 
 func TestInternalBuildPruneServerDoctorAndMCP(t *testing.T) {
-	c, baseDir, runner, stdout, _ := newTestCLI(t)
+	c, _, runner, stdout, _ := newTestCLI(t)
 	ctx := context.Background()
 
 	// _build validation.
@@ -45,7 +45,7 @@ func TestInternalBuildPruneServerDoctorAndMCP(t *testing.T) {
 		return backend.Result{}, false, nil
 	}
 	stdout.Reset()
-	if err := c.run(ctx, []string{"_prune", "--role", "runtime", "--dir", baseDir}); err != nil {
+	if err := c.run(ctx, []string{"_prune", "--role", "runtime"}); err != nil {
 		t.Fatalf("_prune runtime: %v", err)
 	}
 	if !strings.Contains(stdout.String(), `"role":"runtime"`) {
@@ -60,7 +60,7 @@ func TestInternalBuildPruneServerDoctorAndMCP(t *testing.T) {
 	// _server deploy reads manifest from stdin and outputs JSON.
 	stdout.Reset()
 	c.stdin = strings.NewReader("app = \"srvapp\"\ndomains = [\"srv.example.com\"]\n[web]\nport = 8080\n")
-	if err := c.run(ctx, []string{"_server", "deploy", "--app", "srvapp", "--dir", baseDir, "--image", "ghcr.io/org/srv:v1"}); err != nil {
+	if err := c.run(ctx, []string{"_server", "deploy", "--app", "srvapp", "--image", "ghcr.io/org/srv:v1"}); err != nil {
 		t.Fatalf("_server deploy: %v", err)
 	}
 	var dres deploy.Result
@@ -70,7 +70,7 @@ func TestInternalBuildPruneServerDoctorAndMCP(t *testing.T) {
 
 	// doctor --json ok & fail.
 	stdout.Reset()
-	if err := c.run(ctx, []string{"doctor", "--dir", baseDir, "--json"}); err != nil {
+	if err := c.run(ctx, []string{"doctor", "--json"}); err != nil {
 		t.Fatalf("doctor ok: %v", err)
 	}
 	if !strings.Contains(stdout.String(), `"status":"ok"`) {
@@ -80,7 +80,7 @@ func TestInternalBuildPruneServerDoctorAndMCP(t *testing.T) {
 		return doctor.Report{Checks: []doctor.CheckResult{{Name: "podman", Status: doctor.StatusFail, Message: "missing", Hint: "install podman"}}}
 	}
 	stdout.Reset()
-	if err := c.run(ctx, []string{"doctor", "--dir", baseDir}); err == nil {
+	if err := c.run(ctx, []string{"doctor"}); err == nil {
 		t.Fatal("expected doctor failure error")
 	}
 	if !strings.Contains(stdout.String(), "[FAIL]") || !strings.Contains(stdout.String(), "install podman") {
@@ -94,7 +94,7 @@ func TestInternalBuildPruneServerDoctorAndMCP(t *testing.T) {
 	c.stdout = mcpOutW
 	mcpErrCh := make(chan error, 1)
 	go func() {
-		mcpErrCh <- c.run(ctx, []string{"mcp", "--dir", baseDir})
+		mcpErrCh <- c.run(ctx, []string{"mcp"})
 	}()
 	_, _ = io.WriteString(mcpInW, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}`+"\n")
 	sc := bufio.NewScanner(mcpOutR)
@@ -575,18 +575,18 @@ func TestPhase4BuilderScopingStdinBoundsAndBuildFlags(t *testing.T) {
 		{"_server", "deploy", "--app", "web", "--image", "localhost/sublet-web:v1", "--stage", "victim_v1_1234"},
 		{"_server", "deploy", "--app", "web", "--image", "localhost/sublet-web:v1", "--stage", "web-admin_v1_1234"},
 	} {
-		c, baseDir, _, _, _ := newTestCLI(t)
+		c, _, _, _, _ := newTestCLI(t)
 		c.stdin = strings.NewReader(manifestRaw)
-		if err := c.run(t.Context(), append(args, "--dir", baseDir)); err == nil {
+		if err := c.run(t.Context(), args); err == nil {
 			t.Fatalf("expected serverDeployCmd to reject %v", args)
 		}
 	}
 
 	// 3. Oversized stdin must be rejected on _server deploy (> 1 MiB) and registry login (> 64 KiB).
 	{
-		c, baseDir, _, _, _ := newTestCLI(t)
+		c, _, _, _, _ := newTestCLI(t)
 		c.stdin = strings.NewReader(strings.Repeat("a", maxManifestStdinBytes+10))
-		if err := c.run(t.Context(), []string{"_server", "deploy", "--dir", baseDir, "--app", "web"}); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		if err := c.run(t.Context(), []string{"_server", "deploy", "--app", "web"}); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
 			t.Fatalf("expected oversized manifest error, got: %v", err)
 		}
 	}
