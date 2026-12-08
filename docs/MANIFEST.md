@@ -31,6 +31,7 @@ Configures the primary HTTP service served behind Traefik.
 | `entrypoint` | `string` or `[]string` | *(image default)* | Override container `ENTRYPOINT`. Pass `""` or `[]` to clear the image's entrypoint. |
 | `command` | `string` or `[]string` | *(image default)* | Override container `CMD`. |
 | `volumes` | `[]string` | `[]` | Persistent volume mounts (`"<name>:<container_path>[:uid=U,gid=G]"`). See [Volumes](#volumes). |
+| `files` | `[]string` | `[]` | Git-tracked read-only config file mounts (`"<rel_path>:<container_path>"`). See [Config Files](#config-files-files). |
 
 ---
 
@@ -100,6 +101,7 @@ Long-running background processes sharing the app image, `[env]`, secrets, and p
 | `command` | `string` or `[]string` | Yes* | Command to run (*may be omitted if a non-empty `entrypoint` is set). |
 | `entrypoint` | `string` or `[]string` | No | Optional entrypoint override (`""` or `[]` clears image entrypoint). |
 | `volumes` | `[]string` | No | Persistent volume mounts. |
+| `files` | `[]string` | No | Git-tracked read-only config file mounts. |
 
 ```toml
 [workers.queue]
@@ -120,6 +122,7 @@ Scheduled one-shot jobs backed by systemd user timers. Specify **either** `sched
 | `command` | `string` or `[]string` | Yes* | Command to run (*may be omitted if a non-empty `entrypoint` is set). |
 | `entrypoint` | `string` or `[]string` | No | Optional entrypoint override. |
 | `volumes` | `[]string` | No | Persistent volume mounts. |
+| `files` | `[]string` | No | Git-tracked read-only config file mounts. |
 
 ```toml
 [cron.vacuum]
@@ -142,6 +145,7 @@ Managed companion containers (e.g. Redis, Postgres) running on the app's private
 | `env` | `map[string]string` | No | Environment variables scoped to this addon (addons do not inherit app `[env]` or secrets). |
 | `secret_env` | `map[string]string` | No | Maps `TARGET_ENV_VAR = "STAGED_SECRET_KEY"` from the app's staged secrets (`sublet secret set --stdin <KEY>`) into this addon. Target keys must not collide with `env`. |
 | `volumes` | `[]string` | No | Persistent volume mounts. |
+| `files` | `[]string` | No | Git-tracked read-only config file mounts. |
 
 > **Addon secret scope & rotation:** Addons only receive secrets explicitly listed in `secret_env`. Because `secret_env` references keys in the app's staged secrets, any secret staged for an addon is also injected into `web`, `workers`, and `cron` — do not assume addon-only secret isolation. Also note that images like Postgres only apply `POSTGRES_PASSWORD` during initial `initdb` on an empty data directory (whereas addons like Redis `--requirepass` or MinIO keys pick up rotated env values on restart).
 
@@ -188,3 +192,28 @@ Volume specs use the format:
 - **Automatic UID ownership:** Sublet inspects the image's `USER` (resolving numeric `uid[:gid]` as well as named users/groups against `/etc/passwd` and `/etc/group` inside the image) and `chown`s the volume to match inside the app's UID slice.
 - **Images that drop privileges at runtime:** If a container starts as `root` and `chown`s its data directory in an entrypoint (such as `redis:7-alpine` or `postgres`), pass container-relative `:uid=U,gid=G` (Sublet maps it into the app's UID slice automatically). To discover the right values for an unfamiliar image, deploy once without `:uid=U,gid=G` and run `sublet diagnose` (which prints the observed container-relative `uid:gid` in its hint) or inspect inside the running container with `sublet exec addon:<name> -- ls -nd <path>`.
 - **Sharing volumes:** Multiple roles in the same app (e.g. `web` and `cron`) can mount the same `<name>` as long as they agree on ownership. Data persists across deploys and `sublet rm --yes <app>` unless `--purge-data` is passed.
+
+---
+
+## Config Files (`files`)
+
+Any service role (`[web]`, `[workers.<name>]`, `[cron.<name>]`, `[addons.<name>]`) can mount git-tracked, read-only configuration files from the directory containing `sublet.toml`:
+
+```text
+<rel_source_path>:<container_path>
+```
+
+```toml
+[web]
+port = 8080
+files = ["./Caddyfile:/etc/caddy/Caddyfile"]
+
+[addons.pgbouncer]
+image = "docker.io/edoburu/pgbouncer:latest"
+files = ["pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini"]
+```
+
+- **Read-only & non-secret:** Mounted files are always read-only (`:ro`, stored content-addressed with mode `0444` inside `0750` `/var/lib/sublet/apps/<app>/configs/`); omit `:ro`/`:rw` suffixes. **Never put passwords, API keys, or private keys in `files`** — use `sublet secret set --stdin <KEY>` (and `[addons.<name>].secret_env` for addons) for secrets.
+- **Paths & collisions:** Leading `./` on `<rel_source_path>` is stripped automatically. Symlinks (at any path component) and non-regular files are rejected. `<container_path>` must be a clean absolute file path and cannot overlap (exact or path-prefix) with another `files` mount or any `volumes` mount on the same role.
+- **Limits:** At most `16` distinct source files per release (a source file shared across multiple roles counts once), `64 KiB` per file, and `256 KiB` total distinct payload per release.
+- **Rollback & stability:** Unchanged files hash to the same content-addressed path (so addons do not restart when only web config changes), and `sublet rollback` atomically rewinds mounted `files` to the target release's snapshot. `deploy.release` hooks do not mount `files`.

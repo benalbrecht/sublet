@@ -136,6 +136,7 @@ func (t SystemdTarget) JournalctlCmd(args ...string) Cmd {
 type VolumeBind struct {
 	HostPath      string
 	ContainerPath string
+	ReadOnly      bool
 }
 
 // OneOffRunSpec configures an isolated one-off container execution (used for both

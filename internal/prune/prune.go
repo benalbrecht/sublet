@@ -46,6 +46,7 @@ type Report struct {
 	RepairedImages    []string `json:"repaired_images,omitempty"`
 	RemovedStages     []string `json:"removed_stages"`
 	PrunedSecrets     []string `json:"pruned_secrets"`
+	PrunedConfigs     []string `json:"pruned_configs,omitempty"`
 	RemovedTempFiles  []string `json:"removed_temp_files,omitempty"`
 	DurationMS        int64    `json:"duration_ms"`
 }
@@ -455,13 +456,16 @@ func pruneRuntimeAt(ctx context.Context, b backend.Backend, runner backend.Runne
 
 	var keepSetErrs []error
 	for _, meta := range apps {
-		pruned, kErr := collectAppRuntimeKeepSet(ctx, b, store, secMgr, meta, keepRollbackN, protected)
+		pruned, prunedConfigs, sweptTemps, kErr := collectAppRuntimeKeepSet(ctx, b, store, secMgr, meta, keepRollbackN, now, protected)
 		rep.PrunedSecrets = append(rep.PrunedSecrets, pruned...)
+		rep.PrunedConfigs = append(rep.PrunedConfigs, prunedConfigs...)
+		rep.RemovedTempFiles = append(rep.RemovedTempFiles, sweptTemps...)
 		if kErr != nil {
 			keepSetErrs = append(keepSetErrs, kErr)
 		}
 	}
 	slices.Sort(rep.PrunedSecrets)
+	slices.Sort(rep.PrunedConfigs)
 
 	if len(keepSetErrs) > 0 {
 		rep.DurationMS = time.Since(started).Milliseconds()
@@ -533,10 +537,15 @@ func collectAppRuntimeKeepSet(
 	secMgr *secrets.Manager,
 	meta *state.Meta,
 	keepRollbackN int,
+	now time.Time,
 	protected map[string]struct{},
-) ([]string, error) {
-	// Acquire each app's flock to read consistent active/rollback refs and prune orphaned secrets safely.
-	var prunedSecrets []string
+) ([]string, []string, []string, error) {
+	// Acquire each app's flock to read consistent active/rollback refs and prune orphaned secrets/configs safely.
+	var (
+		prunedSecrets []string
+		prunedConfigs []string
+		sweptTemps    []string
+	)
 	entered := false
 	wErr := store.WithExistingApp(meta.App, func(tx *state.AppTx) error {
 		entered = true
@@ -551,32 +560,46 @@ func collectAppRuntimeKeepSet(
 		if rErr != nil {
 			return fmt.Errorf("list releases for %q: %w", meta.App, rErr)
 		}
-		activeDeployedSecrets := collectReleaseProtectedRefs(rels, latest.ActiveReleaseID, keepRollbackN, protected)
+		activeDeployedSecrets, keepConfigs := collectReleaseProtectedRefs(rels, latest.ActiveReleaseID, keepRollbackN, protected)
 		if unitSecs, uErr := quadlet.ReferencedSecrets(b.Systemd().UnitDir, latest.App); uErr == nil {
 			keepSecs := slices.Concat(unitSecs, activeDeployedSecrets)
 			if pruned, pErr := secMgr.PruneUnused(ctx, latest, keepSecs...); pErr == nil {
 				prunedSecrets = append(prunedSecrets, pruned...)
 			}
 		}
+		if configDir, cErr := store.ConfigDir(latest.App); cErr == nil {
+			if unitConfigs, uErr := quadlet.ReferencedConfigs(b.Systemd().UnitDir, latest.App, configDir); uErr == nil {
+				for _, hash := range unitConfigs {
+					keepConfigs[hash] = struct{}{}
+				}
+				if pruned, pErr := tx.PruneUnusedConfigs(keepConfigs); pErr == nil {
+					prunedConfigs = append(prunedConfigs, pruned...)
+				}
+			}
+		}
+		if swept, sErr := tx.SweepStaleConfigTemps(DefaultMaxStageAge, now); sErr == nil {
+			sweptTemps = append(sweptTemps, swept...)
+		}
 		return nil
 	})
 	if wErr == nil {
-		return prunedSecrets, nil
+		return prunedSecrets, prunedConfigs, sweptTemps, nil
 	}
 	if !entered && errors.Is(wErr, os.ErrNotExist) {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 	if !entered && errors.Is(wErr, state.ErrAppPurging) {
 		if pErr := protectPurgingAppImages(store, meta, keepRollbackN, protected); pErr != nil {
-			return nil, fmt.Errorf("app %q purging keep-set: %w", meta.App, pErr)
+			return nil, nil, nil, fmt.Errorf("app %q purging keep-set: %w", meta.App, pErr)
 		}
-		return nil, nil
+		return nil, nil, nil, nil
 	}
-	return prunedSecrets, fmt.Errorf("app %q keep-set: %w", meta.App, wErr)
+	return prunedSecrets, prunedConfigs, sweptTemps, fmt.Errorf("app %q keep-set: %w", meta.App, wErr)
 }
 
-func collectReleaseProtectedRefs(rels []state.ReleaseSnapshot, activeReleaseID string, keepRollbackN int, protected map[string]struct{}) []string {
+func collectReleaseProtectedRefs(rels []state.ReleaseSnapshot, activeReleaseID string, keepRollbackN int, protected map[string]struct{}) ([]string, map[string]struct{}) {
 	var activeDeployedSecrets []string
+	keepConfigs := make(map[string]struct{})
 	for i, r := range rels {
 		if r.ID == activeReleaseID {
 			for _, secName := range r.DeployedSecrets {
@@ -584,12 +607,24 @@ func collectReleaseProtectedRefs(rels []state.ReleaseSnapshot, activeReleaseID s
 					activeDeployedSecrets = append(activeDeployedSecrets, secName)
 				}
 			}
+			for _, hash := range r.DeployedFiles {
+				if hash != "" {
+					keepConfigs[hash] = struct{}{}
+				}
+			}
 		}
-		if i < keepRollbackN && r.Image != "" {
-			protected[r.Image] = struct{}{}
+		if i < keepRollbackN {
+			if r.Image != "" {
+				protected[r.Image] = struct{}{}
+			}
+			for _, hash := range r.DeployedFiles {
+				if hash != "" {
+					keepConfigs[hash] = struct{}{}
+				}
+			}
 		}
 	}
-	return activeDeployedSecrets
+	return activeDeployedSecrets, keepConfigs
 }
 
 func protectPurgingAppImages(store *state.Store, meta *state.Meta, keepRollbackN int, protected map[string]struct{}) error {

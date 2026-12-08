@@ -1501,3 +1501,132 @@ secret_env = { MAPPED_PASS = "DB_PASSWORD" }
 		t.Fatalf("addon env = %q, want %q", out, "addon-db-secret-value|unset|unset")
 	}
 }
+
+func TestConfigFilesLifecycle(t *testing.T) {
+	subletBin := buildSubletBinary(t)
+	const app = "t2cfgfiles"
+	const host = "t2cfgfiles.sublet.test"
+	cleanupApp(subletBin, app)
+	t.Cleanup(func() { cleanupApp(subletBin, app) })
+
+	manifest := fmt.Sprintf(`app = %q
+domains = [%q]
+[build]
+image = "docker.io/library/caddy:2-alpine"
+[web]
+port = 8080
+healthcheck = "/healthz"
+files = ["./Caddyfile:/etc/caddy/Caddyfile"]
+[addons.helper]
+image = "docker.io/library/alpine:3.21"
+command = ["sh", "-c", "sleep 300"]
+files = ["helper.conf:/etc/helper/helper.conf"]
+`, app, host)
+
+	caddyfile := func(body string) []byte {
+		return []byte(fmt.Sprintf(`{
+	auto_https off
+	admin off
+}
+:8080 {
+	handle /healthz {
+		respond "ok" 200
+	}
+	handle / {
+		respond %q 200
+	}
+}
+`, body))
+	}
+
+	makeBundle := func(caddyBody, helperBody string) string {
+		b, err := json.Marshal(struct {
+			Manifest []byte            `json:"manifest"`
+			Files    map[string][]byte `json:"files"`
+		}{
+			Manifest: []byte(manifest),
+			Files: map[string][]byte{
+				"Caddyfile":   caddyfile(caddyBody),
+				"helper.conf": []byte(helperBody),
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal bundle: %v", err)
+		}
+		return string(b)
+	}
+
+	client := traefikClient(host)
+	waitBody := func(want string) {
+		t.Helper()
+		var lastStatus int
+		var lastBody string
+		for range 30 {
+			resp, err := client.Get("https://" + host + "/")
+			if err == nil {
+				b, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				lastStatus, lastBody = resp.StatusCode, strings.TrimSpace(string(b))
+				if lastStatus == http.StatusOK && lastBody == want {
+					return
+				}
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		t.Fatalf("GET https://%s/ = %d %q, want 200 %q", host, lastStatus, lastBody, want)
+	}
+
+	// 1. Release 1: deploy prebuilt caddy:2-alpine + alpine addon with read-only config files.
+	runAs(t, "sublet-runtime", makeBundle("caddy-v1", "helper-config-v1\n"),
+		subletBin, "_server", "deploy", "--app", app, "--bundle-stdin", "--git-sha", "v1")
+	waitBody("caddy-v1")
+
+	// Verify non-root container read access (nobody) on the 0444 mounted file.
+	gotHelper := strings.TrimSpace(runAs(t, "sublet-runtime", "",
+		subletBin, "exec", "-a", app, "addon:helper", "--",
+		"su", "-s", "/bin/sh", "nobody", "-c", "cat /etc/helper/helper.conf"))
+	if gotHelper != "helper-config-v1" {
+		t.Fatalf("non-root read of /etc/helper/helper.conf = %q, want %q", gotHelper, "helper-config-v1")
+	}
+
+	// Verify read-only enforcement (EROFS).
+	roOut := runAs(t, "sublet-runtime", "",
+		subletBin, "exec", "-a", app, "addon:helper", "--",
+		"sh", "-c", `if echo x >> /etc/helper/helper.conf 2>&1; then echo WRITABLE; else echo EROFS_ENFORCED; fi`)
+	if !strings.Contains(roOut, "EROFS_ENFORCED") || strings.Contains(roOut, "WRITABLE") {
+		t.Fatalf("expected read-only mount enforcement, got: %q", roOut)
+	}
+
+	// Verify `sublet status` reports no drift.
+	statusOut := runAs(t, "sublet-runtime", "", subletBin, "status", "-a", app)
+	if strings.Contains(strings.ToLower(statusOut), "drift") || strings.Contains(strings.ToLower(statusOut), "stale") {
+		t.Fatalf("expected no drift in sublet status, got:\n%s", statusOut)
+	}
+
+	// Capture addon start timestamp before Release 2.
+	addonStartTS := func() string {
+		t.Helper()
+		return strings.TrimSpace(runAs(t, "sublet-runtime", "",
+			"sh", "-c",
+			`XDG_RUNTIME_DIR="/run/user/$(id -u)" DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus" systemctl --user show -p ExecMainStartTimestampMonotonic --value "$1"`,
+			"_", fmt.Sprintf("app_%s_addon-helper.service", app)))
+	}
+	addonStartBefore := addonStartTS()
+	if addonStartBefore == "" || addonStartBefore == "0" {
+		t.Fatalf("unexpected addon start timestamp before v2: %q", addonStartBefore)
+	}
+
+	// 2. Release 2: update Caddyfile only; helper.conf is unchanged so addon must NOT restart.
+	runAs(t, "sublet-runtime", makeBundle("caddy-v2", "helper-config-v1\n"),
+		subletBin, "_server", "deploy", "--app", app, "--bundle-stdin", "--git-sha", "v2")
+	waitBody("caddy-v2")
+
+	addonStartAfter := addonStartTS()
+	if addonStartAfter != addonStartBefore {
+		t.Fatalf("unchanged addon restarted on release 2: start timestamp %q -> %q", addonStartBefore, addonStartAfter)
+	}
+
+	// 3. Rollback atomically reverts Caddyfile without --run-release-hook.
+	runAs(t, "sublet-runtime", "", subletBin, "rollback", "-a", app)
+	waitBody("caddy-v1")
+}

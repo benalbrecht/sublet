@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -554,4 +555,131 @@ func TestDeployShortFileFlag(t *testing.T) {
 	if !strings.Contains(stdout.String(), "Deployed web") {
 		t.Fatalf("unexpected deploy -f output: %q", stdout.String())
 	}
+}
+
+func TestDeployFilesBundleTransportAndErrors(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("fails locally before remote build on missing or symlinked file", func(t *testing.T) {
+		c, _, _, _, _ := newTestCLI(t)
+		sshCalls := 0
+		ssh := &fakeSSH{
+			onRun: func(string, string, []string) (backend.Result, error) {
+				sshCalls++
+				return backend.Result{}, nil
+			},
+		}
+		c.sshFactory = func(int) sshRunner { return ssh }
+
+		dir := t.TempDir()
+		mf := filepath.Join(dir, "sublet.toml")
+		if err := os.WriteFile(mf, []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 8080\nfiles = [\"missing.conf:/etc/missing.conf\"]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := c.run(ctx, []string{"deploy", "-f", mf, "--host", "prod.example.com"})
+		if err == nil {
+			t.Fatal("expected error for missing file")
+		}
+		if sshCalls != 0 {
+			t.Fatalf("expected 0 SSH calls before local file validation failure, got %d", sshCalls)
+		}
+	})
+
+	t.Run("remote deploy sends --bundle-stdin JSON envelope and translates old-server unknown flag", func(t *testing.T) {
+		c, _, _, stdout, _ := newTestCLI(t)
+		var capturedArgs []string
+		var capturedStdin string
+		ssh := &fakeSSH{
+			onRun: func(_ string, stdin string, remoteArgs []string) (backend.Result, error) {
+				if slices.Contains(remoteArgs, "_server") && slices.Contains(remoteArgs, "deploy") {
+					capturedArgs = slices.Clone(remoteArgs)
+					capturedStdin = stdin
+					b, _ := json.Marshal(deploy.Result{
+						App:        "web",
+						ActiveSlot: state.SlotBlue,
+						ActivePort: 18002,
+						Strategy:   "blue-green",
+					})
+					return backend.Result{Stdout: string(b) + "\n"}, nil
+				}
+				return backend.Result{}, nil
+			},
+		}
+		c.sshFactory = func(int) sshRunner { return ssh }
+
+		dir := t.TempDir()
+		mf := filepath.Join(dir, "sublet.toml")
+		if err := os.WriteFile(mf, []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[build]\nimage = \"docker.io/library/caddy:2\"\n[web]\nport = 8080\nfiles = [\"./Caddyfile:/etc/caddy/Caddyfile\"]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "Caddyfile"), []byte(":8080 {\n\trespond \"hi\"\n}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.run(ctx, []string{"deploy", "-f", mf, "--host", "prod.example.com"}); err != nil {
+			t.Fatalf("remote deploy with files failed: %v", err)
+		}
+		if !slices.Contains(capturedArgs, "--bundle-stdin") {
+			t.Fatalf("expected --bundle-stdin in serverArgs, got %v", capturedArgs)
+		}
+		var b deployBundle
+		if err := json.Unmarshal([]byte(capturedStdin), &b); err != nil {
+			t.Fatalf("unmarshal bundle stdin: %v", err)
+		}
+		if string(b.Files["Caddyfile"]) != ":8080 {\n\trespond \"hi\"\n}\n" {
+			t.Fatalf("unexpected bundled Caddyfile: %q", string(b.Files["Caddyfile"]))
+		}
+		if !strings.Contains(stdout.String(), "Deployed web") {
+			t.Fatalf("unexpected stdout: %q", stdout.String())
+		}
+
+		// Old host rejecting --bundle-stdin returns actionable upgrade error.
+		cOld, _, _, _, _ := newTestCLI(t)
+		cOld.sshFactory = func(int) sshRunner {
+			return &fakeSSH{
+				onRun: func(string, string, []string) (backend.Result, error) {
+					return backend.Result{
+						Stderr: "sublet: error: unknown flag --bundle-stdin\n",
+					}, errors.New("exit status 1")
+				},
+			}
+		}
+		err := cOld.run(ctx, []string{"deploy", "-f", mf, "--host", "prod.example.com"})
+		if err == nil || !strings.Contains(err.Error(), "server too old for files; upgrade sublet on host") {
+			t.Fatalf("expected old-server upgrade hint, got: %v", err)
+		}
+	})
+
+	t.Run("readServerDeployStdin validates wire cap, bundle contents, and raw-stdin rejection", func(t *testing.T) {
+		raw := []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 8080\nfiles = [\"a.conf:/etc/a.conf\"]\n")
+
+		// Raw stdin without --bundle-stdin fails closed when manifest declares files.
+		if _, _, _, err := readServerDeployStdin(bytes.NewReader(raw), false); err == nil || !strings.Contains(err.Error(), "--bundle-stdin") {
+			t.Fatalf("expected --bundle-stdin required error, got: %v", err)
+		}
+
+		// Valid bundle decodes and passes validation.
+		validWire, err := json.Marshal(deployBundle{Manifest: raw, Files: map[string][]byte{"a.conf": []byte("hello\n")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotRaw, gotM, gotFiles, err := readServerDeployStdin(bytes.NewReader(validWire), true)
+		if err != nil {
+			t.Fatalf("valid bundle failed: %v", err)
+		}
+		if !bytes.Equal(gotRaw, raw) || gotM.App != "web" || string(gotFiles["a.conf"]) != "hello\n" {
+			t.Fatalf("unexpected decoded bundle: app=%q files=%v", gotM.App, gotFiles)
+		}
+
+		// Undeclared extra file fails closed.
+		extraWire, _ := json.Marshal(deployBundle{Manifest: raw, Files: map[string][]byte{"a.conf": []byte("ok"), "b.conf": []byte("bad")}})
+		if _, _, _, err := readServerDeployStdin(bytes.NewReader(extraWire), true); err == nil || !strings.Contains(err.Error(), "undeclared") {
+			t.Fatalf("expected undeclared file rejection, got: %v", err)
+		}
+
+		// Oversized wire payload exceeds maxBundleStdinBytes.
+		huge := bytes.Repeat([]byte("x"), maxBundleStdinBytes+1)
+		if _, _, _, err := readServerDeployStdin(bytes.NewReader(huge), true); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("expected wire cap error, got: %v", err)
+		}
+	})
 }

@@ -28,6 +28,7 @@ type ReleaseSnapshot struct {
 	ImageGID        int               `json:"image_gid,omitzero"`
 	GitSHA          string            `json:"git_sha,omitempty"`
 	DeployedSecrets map[string]string `json:"deployed_secrets,omitempty"`
+	DeployedFiles   map[string]string `json:"deployed_files,omitempty"`
 	CreatedAt       time.Time         `json:"created_at"`
 }
 

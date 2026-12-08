@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -17,6 +18,7 @@ var (
 	envKeyRe      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 	domainLabelRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 	releaseIDRe   = regexp.MustCompile(`^[0-9]{1,12}$`)
+	sha256HexRe   = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 // AppName validates an app identifier used in filenames, Quadlet unit names, and paths.
@@ -124,6 +126,49 @@ func ContainerPath(s string) error {
 		return fmt.Errorf("invalid container path %q: cannot mount over '/'", s)
 	}
 	return nil
+}
+
+// MountFileTarget validates an absolute container file mount target for manifest `files`.
+// It rejects Compose-style trailing :ro/:rw suffixes with an actionable hint, plus any
+// commas, colons, whitespace, '=', quotes, control characters, '..' segments, or trailing '/'.
+func MountFileTarget(s string) error {
+	if err := NoControlChars(s); err != nil {
+		return fmt.Errorf("invalid file mount target %q: %w", s, err)
+	}
+	if strings.HasSuffix(s, ":ro") {
+		return fmt.Errorf("invalid file mount target %q: files are always read-only; omit :ro", s)
+	}
+	if strings.HasSuffix(s, ":rw") {
+		return fmt.Errorf("invalid file mount target %q: files are always read-only; omit :rw (use a named volume for writable storage)", s)
+	}
+	if s == "" || !strings.HasPrefix(s, "/") {
+		return fmt.Errorf("invalid file mount target %q: must be an absolute path", s)
+	}
+	if strings.HasSuffix(s, "/") {
+		return fmt.Errorf("invalid file mount target %q: must be a file path, not a directory (trailing '/')", s)
+	}
+	if strings.ContainsAny(s, ",:=\"'") {
+		return fmt.Errorf("invalid file mount target %q: must not contain ',', ':', '=', or quotes", s)
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			return fmt.Errorf("invalid file mount target %q: must not contain whitespace", s)
+		}
+	}
+	for seg := range strings.SplitSeq(s, "/") {
+		if seg == ".." {
+			return fmt.Errorf("invalid file mount target %q: must not contain '..'", s)
+		}
+	}
+	if path.Clean(s) == "/" {
+		return fmt.Errorf("invalid file mount target %q: cannot mount over '/'", s)
+	}
+	return nil
+}
+
+// IsSHA256Hex reports whether s is a lowercase 64-character hexadecimal SHA-256 digest.
+func IsSHA256Hex(s string) bool {
+	return sha256HexRe.MatchString(s)
 }
 
 // RelativePath validates a safe relative file path inside an app repository (e.g. Dockerfile).

@@ -1032,3 +1032,102 @@ func TestSweepStaleStagesLiveAndCrashedMarkers(t *testing.T) {
 		t.Fatalf("stale dead marker should have been removed, got err=%v", err)
 	}
 }
+
+func TestPruneRuntimeConfigFilesAndStaleTemps(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := statetest.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.PortAvailable = func(int) bool { return true }
+	uidFn := func(id int) int { return (id-1)*65536 + 1 }
+
+	var hashActive, hashRetained, hashOrphan, hashUnitOnly string
+	manifestRaw := []byte("app = \"cfgprune\"\ndomains = [\"cfgprune.example.com\"]\n[web]\nport = 8080\nfiles = [\"a.conf:/etc/a.conf\"]\n")
+
+	if err := store.WithEnsuredApp("cfgprune", uidFn, func(tx *state.AppTx) error {
+		d1, err := tx.WriteConfigFiles(map[string][]byte{"a.conf": []byte("v1\n")})
+		if err != nil {
+			return err
+		}
+		hashOrphan = d1["a.conf"]
+
+		d2, err := tx.WriteConfigFiles(map[string][]byte{"a.conf": []byte("v2\n")})
+		if err != nil {
+			return err
+		}
+		hashRetained = d2["a.conf"]
+
+		d3, err := tx.WriteConfigFiles(map[string][]byte{"a.conf": []byte("v3\n")})
+		if err != nil {
+			return err
+		}
+		hashActive = d3["a.conf"]
+
+		dUnit, err := tx.WriteConfigFiles(map[string][]byte{"a.conf": []byte("unit-only\n")})
+		if err != nil {
+			return err
+		}
+		hashUnitOnly = dUnit["a.conf"]
+
+		meta := tx.Meta()
+		meta.ActiveImage = "localhost/sublet-cfgprune:v3"
+		snap2, err := tx.StageRelease(state.ReleaseSnapshot{Image: "localhost/sublet-cfgprune:v2", DeployedFiles: d2}, manifestRaw)
+		if err != nil {
+			return err
+		}
+		meta.RecordRelease(snap2.ID, 2)
+		snap3, err := tx.StageRelease(state.ReleaseSnapshot{Image: "localhost/sublet-cfgprune:v3", DeployedFiles: d3}, manifestRaw)
+		if err != nil {
+			return err
+		}
+		meta.RecordRelease(snap3.ID, 2)
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir()})
+	unitDir := b.Systemd().UnitDir
+	if err := os.MkdirAll(unitDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	cfgDir, err := store.ConfigDir("cfgprune")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// On-disk unit references hashUnitOnly — must be protected by quadlet.ReferencedConfigs!
+	if err := os.WriteFile(filepath.Join(unitDir, "app_cfgprune_web-blue.container"),
+		[]byte("[Container]\nVolume="+filepath.Join(cfgDir, hashUnitOnly)+":/etc/a.conf:ro\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stale .tmp. orphan in apps/cfgprune/configs/ must be swept by SweepStaleConfigTemps.
+	now := time.Unix(10000, 0)
+	staleTmp := filepath.Join(cfgDir, ".tmp.crashed-config")
+	if err := os.WriteFile(staleTmp, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := now.Add(-2 * time.Hour)
+	if err := os.Chtimes(staleTmp, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	fr := &fakePruneRunner{imagesStdout: `[]`}
+	rep, err := pruneRuntimeAt(t.Context(), b, fr, store, 2, now, 0)
+	if err != nil {
+		t.Fatalf("pruneRuntimeAt: %v", err)
+	}
+	if !slices.Equal(rep.PrunedConfigs, []string{hashOrphan}) {
+		t.Fatalf("PrunedConfigs = %v, want [%s]", rep.PrunedConfigs, hashOrphan)
+	}
+	for _, keep := range []string{hashActive, hashRetained, hashUnitOnly} {
+		if _, err := os.Stat(filepath.Join(cfgDir, keep)); err != nil {
+			t.Fatalf("expected protected config %s to remain on disk: %v", keep, err)
+		}
+	}
+	if _, err := os.Stat(staleTmp); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale .tmp. config file to be swept, stat err=%v", err)
+	}
+}

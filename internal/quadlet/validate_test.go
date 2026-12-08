@@ -2,6 +2,9 @@ package quadlet
 
 import (
 	"maps"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -791,5 +794,98 @@ func TestAddonSecretEnvRenderingAndValidation(t *testing.T) {
 	}
 	if err := ValidateRenderedUnits(missingOpts, PhaseFinal, units); err == nil || !strings.Contains(err.Error(), "DB_PASS") {
 		t.Fatalf("ValidateRenderedUnits with missing addon secret = %v, want fail-closed error", err)
+	}
+}
+
+func TestConfigFilesRenderingValidationAndReferencedConfigs(t *testing.T) {
+	opts := fullTestRenderOptions(t, false)
+	hashA := strings.Repeat("a", 64)
+	hashB := strings.Repeat("b", 64)
+	opts.ConfigDir = "/var/lib/sublet/apps/demo/configs"
+	opts.DeployedFiles = map[string]string{
+		"Caddyfile":     hashA,
+		"pgbouncer.ini": hashB,
+	}
+	opts.Manifest.Web.ParsedFiles = []manifest.FileMount{
+		{Source: "pgbouncer.ini", Target: "/etc/z/pgbouncer.ini"},
+		{Source: "Caddyfile", Target: "/etc/a/Caddyfile"},
+	}
+	pg := opts.Manifest.Addons["pg"]
+	pg.ParsedFiles = []manifest.FileMount{{Source: "pgbouncer.ini", Target: "/etc/pgbouncer/pgbouncer.ini"}}
+	opts.Manifest.Addons["pg"] = pg
+
+	units, err := RenderApp(opts)
+	if err != nil {
+		t.Fatalf("RenderApp with files: %v", err)
+	}
+	webFile := WebUnitFile("demo", state.SlotBlue)
+	webUnit := units[webFile]
+	wantA := "Volume=/var/lib/sublet/apps/demo/configs/" + hashA + ":/etc/a/Caddyfile:ro"
+	wantB := "Volume=/var/lib/sublet/apps/demo/configs/" + hashB + ":/etc/z/pgbouncer.ini:ro"
+	idxA := strings.Index(webUnit, wantA)
+	idxB := strings.Index(webUnit, wantB)
+	if idxA < 0 || idxB < 0 || idxA >= idxB {
+		t.Fatalf("expected sorted config Volume= lines %q before %q in web unit:\n%s", wantA, wantB, webUnit)
+	}
+	if err := ValidateRenderedUnits(opts, PhaseFinal, units); err != nil {
+		t.Fatalf("ValidateRenderedUnits failed for valid config files: %v", err)
+	}
+
+	// Reject cross-app config reference.
+	crossApp := maps.Clone(units)
+	crossApp[webFile] = restampContainer(strings.Replace(webUnit, "/apps/demo/configs/"+hashA, "/apps/other/configs/"+hashA, 1))
+	if err := ValidateRenderedUnits(opts, PhaseFinal, crossApp); err == nil {
+		t.Fatal("expected validation failure for cross-app config path")
+	}
+
+	// Reject disallowed mount options (:rw, :z, :Z, :U) and missing :ro.
+	for _, badOpt := range []string{":rw", ":z", ":Z", ":U", ""} {
+		tampered := maps.Clone(units)
+		tampered[webFile] = restampContainer(strings.Replace(webUnit, ":/etc/a/Caddyfile:ro", ":/etc/a/Caddyfile"+badOpt, 1))
+		if err := ValidateRenderedUnits(opts, PhaseFinal, tampered); err == nil {
+			t.Fatalf("expected validation failure for mount option %q", badOpt)
+		}
+	}
+
+	// Reject extra undeclared config mount.
+	extra := maps.Clone(units)
+	extra[webFile] = restampContainer(appendToSection(webUnit, "Container", "Volume=/var/lib/sublet/apps/demo/configs/"+strings.Repeat("c", 64)+":/etc/extra.conf:ro"))
+	if err := ValidateRenderedUnits(opts, PhaseFinal, extra); err == nil {
+		t.Fatal("expected validation failure for extra undeclared config mount")
+	}
+
+	// Fail closed when DeployedFiles is missing a hash.
+	missingOpts := opts
+	missingOpts.DeployedFiles = map[string]string{"Caddyfile": hashA}
+	if _, err := RenderApp(missingOpts); err == nil {
+		t.Fatal("expected RenderApp to fail closed on missing DeployedFiles hash")
+	}
+	if err := ValidateRenderedUnits(missingOpts, PhaseFinal, units); err == nil {
+		t.Fatal("expected ValidateRenderedUnits to fail closed on missing DeployedFiles hash")
+	}
+
+	// ReferencedConfigs scans on-disk units and matches only exact configDir prefix + 64-hex + :ro.
+	unitDir := t.TempDir()
+	for name, content := range units {
+		if strings.HasSuffix(name, ".container") {
+			if err := os.WriteFile(filepath.Join(unitDir, name), []byte(content), 0o640); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	gotRefs, err := ReferencedConfigs(unitDir, "demo", opts.ConfigDir)
+	if err != nil {
+		t.Fatalf("ReferencedConfigs: %v", err)
+	}
+	if !slices.Equal(gotRefs, []string{hashA, hashB}) {
+		t.Fatalf("ReferencedConfigs = %v, want [%s %s]", gotRefs, hashA, hashB)
+	}
+	// Wrong configDir prefix must return empty (exact prefix match).
+	otherRefs, err := ReferencedConfigs(unitDir, "demo", "/var/lib/sublet/apps/other/configs")
+	if err != nil {
+		t.Fatalf("ReferencedConfigs other dir: %v", err)
+	}
+	if len(otherRefs) != 0 {
+		t.Fatalf("expected 0 refs for other configDir, got %v", otherRefs)
 	}
 }

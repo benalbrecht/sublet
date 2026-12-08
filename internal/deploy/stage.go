@@ -21,6 +21,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
+	"github.com/benalbrecht/sublet/internal/validate"
 )
 
 func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, req Request, ev *telemetry.DeployEvent) (*deployPlan, string, error) {
@@ -40,10 +41,13 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 	}
 	prior := classifyPriorState(firstDeploy, m.App, oldSlot, meta, prevUnits)
 
-	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
-		if _, err := quadlet.ResolveAddonSecrets(name, m.Addons[name].SecretEnv, meta.ActiveSecrets); err != nil {
-			return nil, "secrets", err
-		}
+	if err := validateAddonSecrets(m, meta.ActiveSecrets); err != nil {
+		return nil, "secrets", err
+	}
+
+	deployedFiles, err := resolveDeployFiles(tx, m, req)
+	if err != nil {
+		return nil, "files", err
 	}
 
 	volOwners, pendingChowns, err := e.ensureVolumes(ctx, tx, m, meta, req, strat, prior)
@@ -99,6 +103,7 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 	}
 
 	volDir := filepath.Join(e.Store.BaseDir(), "apps", m.App, "volumes")
+	configDir := filepath.Join(e.Store.BaseDir(), "apps", m.App, "configs")
 	renderOpts := quadlet.RenderOptions{
 		Manifest:        m,
 		Meta:            meta,
@@ -108,6 +113,8 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		Slot:            targetSlot,
 		HostPort:        targetPort,
 		VolumeDir:       volDir,
+		ConfigDir:       configDir,
+		DeployedFiles:   deployedFiles,
 		LogDir:          logDir,
 		EgressSpec:      egressSpec,
 		EgressSocketDir: e.EgressSocketDir,
@@ -151,6 +158,8 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		targetSlot:     targetSlot,
 		targetPort:     targetPort,
 		volDir:         volDir,
+		configDir:      configDir,
+		deployedFiles:  deployedFiles,
 		volumeOwners:   volOwners,
 		pendingChowns:  pendingChowns,
 		routeCfg:       routeCfg,
@@ -161,6 +170,40 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		fullUnits:      fullUnits,
 		prevUnits:      prevUnits,
 	}, "", nil
+}
+
+func validateAddonSecrets(m *manifest.Manifest, activeSecrets map[string]string) error {
+	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
+		if _, err := quadlet.ResolveAddonSecrets(name, m.Addons[name].SecretEnv, activeSecrets); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveDeployFiles(tx *state.AppTx, m *manifest.Manifest, req Request) (map[string]string, error) {
+	if !m.HasFiles() {
+		if len(req.Files) > 0 {
+			return nil, fmt.Errorf("files: unexpected file payloads provided for manifest without files")
+		}
+		return nil, nil
+	}
+	if len(req.DeployedFiles) > 0 {
+		for _, src := range m.AllUniqueFileSources() {
+			hash, ok := req.DeployedFiles[src]
+			if !ok || !validate.IsSHA256Hex(hash) {
+				return nil, fmt.Errorf("files: release snapshot is missing valid hash for %q", src)
+			}
+		}
+		if err := tx.VerifyConfigFiles(req.DeployedFiles); err != nil {
+			return nil, err
+		}
+		return maps.Clone(req.DeployedFiles), nil
+	}
+	if err := manifest.ValidateFilePayloads(m, req.Files); err != nil {
+		return nil, err
+	}
+	return tx.WriteConfigFiles(req.Files)
 }
 
 func expectedQuadletServices(units map[string]string) []string {

@@ -2323,3 +2323,133 @@ secret_env = { POSTGRES_PASSWORD = "DB_PASSWORD" }
 		t.Fatalf("expected zero units written on missing addon secret_env, got %v", units)
 	}
 }
+
+func TestDeployFilesRollbackPreflightEgressAndGC(t *testing.T) {
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	})
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, _, _ := newTestEngine(t, fr, rt)
+	baseDir := eng.Store.BaseDir()
+
+	rawManifest := []byte(`
+app = "cfgapp"
+domains = ["cfgapp.example.com"]
+[deploy]
+strategy = "recreate"
+[web]
+port = 8080
+files = ["./Caddyfile:/etc/caddy/Caddyfile"]
+[addons.pgb]
+image = "docker.io/edoburu/pgbouncer:latest"
+files = ["pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini"]
+`)
+
+	// Release 1
+	r1, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: rawManifest,
+		Files: map[string][]byte{
+			"Caddyfile":     []byte("v1-caddy\n"),
+			"pgbouncer.ini": []byte("v1-pgb\n"),
+		},
+		Image:      "localhost/sublet-cfgapp:v1",
+		LocalImage: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy v1: %v", err)
+	}
+	snap1, _, err := eng.Store.LoadRelease("cfgapp", r1.ReleaseID)
+	if err != nil {
+		t.Fatalf("LoadRelease v1: %v", err)
+	}
+	hash1Caddy := snap1.DeployedFiles["Caddyfile"]
+	hash1Pgb := snap1.DeployedFiles["pgbouncer.ini"]
+	if hash1Caddy == "" || hash1Pgb == "" {
+		t.Fatalf("expected DeployedFiles in release 1 snapshot, got %+v", snap1.DeployedFiles)
+	}
+
+	// Verify 0444 file mode inside 0750 configs dir.
+	cfgDir := filepath.Join(baseDir, "apps", "cfgapp", "configs")
+	dirInfo, err := os.Stat(cfgDir)
+	if err != nil || dirInfo.Mode().Perm() != 0o750 {
+		t.Fatalf("configs dir mode = %v (err=%v), want 0750", dirInfo, err)
+	}
+	fileInfo, err := os.Stat(filepath.Join(cfgDir, hash1Caddy))
+	if err != nil || fileInfo.Mode().Perm() != 0o444 {
+		t.Fatalf("config file mode = %v (err=%v), want 0444", fileInfo, err)
+	}
+
+	// CheckAppEgressStatus reports no false drift for apps with files.
+	egStatus, err := eng.CheckAppEgressStatus("cfgapp", nil)
+	if err != nil {
+		t.Fatalf("CheckAppEgressStatus: %v", err)
+	}
+	if egStatus.Classification != EgressApplyUnchanged || egStatus.EgressStale {
+		t.Fatalf("expected no drift in CheckAppEgressStatus, got %+v", egStatus)
+	}
+
+	// Release 2 updates Caddyfile only (pgbouncer.ini unchanged).
+	r2, err := eng.Deploy(t.Context(), Request{
+		ManifestRaw: rawManifest,
+		Files: map[string][]byte{
+			"Caddyfile":     []byte("v2-caddy\n"),
+			"pgbouncer.ini": []byte("v1-pgb\n"),
+		},
+		Image:      "localhost/sublet-cfgapp:v2",
+		LocalImage: true,
+	})
+	if err != nil {
+		t.Fatalf("deploy v2: %v", err)
+	}
+	snap2, _, err := eng.Store.LoadRelease("cfgapp", r2.ReleaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash2Caddy := snap2.DeployedFiles["Caddyfile"]
+	if hash2Caddy == hash1Caddy || snap2.DeployedFiles["pgbouncer.ini"] != hash1Pgb {
+		t.Fatalf("unexpected v2 hashes: %+v", snap2.DeployedFiles)
+	}
+
+	// Rollback rewinds Caddyfile atomically to hash1Caddy.
+	rb, err := eng.Rollback(t.Context(), "cfgapp", r1.ReleaseID, RollbackOptions{})
+	if err != nil {
+		t.Fatalf("rollback to v1: %v", err)
+	}
+	snapRB, _, err := eng.Store.LoadRelease("cfgapp", rb.ReleaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapRB.DeployedFiles["Caddyfile"] != hash1Caddy {
+		t.Fatalf("rollback DeployedFiles[Caddyfile] = %q, want %q", snapRB.DeployedFiles["Caddyfile"], hash1Caddy)
+	}
+
+	// Redeploy preserves DeployedFiles.
+	redep, err := eng.Redeploy(t.Context(), "cfgapp", RedeployOptions{})
+	if err != nil {
+		t.Fatalf("redeploy: %v", err)
+	}
+	snapRedep, _, err := eng.Store.LoadRelease("cfgapp", redep.ReleaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapRedep.DeployedFiles["Caddyfile"] != hash1Caddy {
+		t.Fatalf("redeploy DeployedFiles[Caddyfile] = %q, want %q", snapRedep.DeployedFiles["Caddyfile"], hash1Caddy)
+	}
+
+	// Missing-file *os.Root preflight fails rollback BEFORE stopping live units in recreate mode.
+	if err := os.Remove(filepath.Join(cfgDir, hash2Caddy)); err != nil {
+		t.Fatal(err)
+	}
+	fr.mu.Lock()
+	fr.cmds = nil
+	fr.mu.Unlock()
+	if _, err := eng.Rollback(t.Context(), "cfgapp", r2.ReleaseID, RollbackOptions{}); err == nil || !strings.Contains(err.Error(), "missing config file") {
+		t.Fatalf("expected missing config file preflight error, got: %v", err)
+	}
+	fr.mu.Lock()
+	cmdsAfterFail := slices.Clone(fr.cmds)
+	fr.mu.Unlock()
+	if slices.ContainsFunc(cmdsAfterFail, func(s string) bool { return strings.Contains(s, " stop ") }) {
+		t.Fatalf("rollback preflight stopped live units despite missing config file: cmds=%v", cmdsAfterFail)
+	}
+}

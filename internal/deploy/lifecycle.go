@@ -166,6 +166,7 @@ func (e *Engine) redeployLocked(ctx context.Context, tx *state.AppTx, app, preAc
 	return e.deployLocked(ctx, tx, m, Request{
 		ManifestRaw:     raw,
 		Manifest:        m,
+		DeployedFiles:   maps.Clone(snap.DeployedFiles),
 		Image:           snap.Image,
 		LocalImage:      snap.LocalImage,
 		ImageUID:        snap.ImageUID,
@@ -308,6 +309,7 @@ func (e *Engine) rollbackLocked(ctx context.Context, tx *state.AppTx, app, relea
 	out, depErr := e.deployLocked(ctx, tx, m, Request{
 		ManifestRaw:     raw,
 		Manifest:        m,
+		DeployedFiles:   maps.Clone(snap.DeployedFiles),
 		Image:           snap.Image,
 		LocalImage:      snap.LocalImage,
 		ImageUID:        snap.ImageUID,

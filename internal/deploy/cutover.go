@@ -348,6 +348,7 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 			ImageGID:        p.req.ImageGID,
 			GitSHA:          p.req.GitSHA,
 			DeployedSecrets: maps.Clone(p.meta.ActiveSecrets),
+			DeployedFiles:   maps.Clone(p.deployedFiles),
 		}, p.req.ManifestRaw)
 		if err != nil {
 			if p.strat == manifest.StrategyRecreate && p.prior == priorRunning {
@@ -586,7 +587,7 @@ func (e *Engine) warnPostCommitNetNSSplit(ctx context.Context, p *deployPlan) {
 	))
 }
 
-func (e *Engine) convergePostCommit(ctx context.Context, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
+func (e *Engine) convergePostCommit(ctx context.Context, tx *state.AppTx, p *deployPlan, ev *telemetry.DeployEvent) (string, error) {
 	keepFiles := map[string]bool{}
 
 	// 1. Write and restart committed workers before draining the old blue-green web
@@ -624,8 +625,48 @@ func (e *Engine) convergePostCommit(ctx context.Context, p *deployPlan, ev *tele
 		}
 	}
 
+	// 7. Fail-closed GC of unused content-addressed config files under apps/<app>/configs/.
+	e.pruneUnusedConfigsPostCommit(tx, p)
+
 	if len(p.warnErrs) > 0 {
 		return p.warnStage, errors.Join(p.warnErrs...)
 	}
 	return "", nil
+}
+
+func (e *Engine) pruneUnusedConfigsPostCommit(tx *state.AppTx, p *deployPlan) {
+	if !tx.HasConfigsDir() {
+		return
+	}
+	rels, err := tx.ListReleases()
+	if err != nil {
+		p.addWarning("files", fmt.Errorf("list releases for config gc (fail-closed): %w", err))
+		return
+	}
+	refConfigs, err := quadlet.ReferencedConfigs(p.sd.UnitDir, p.m.App, p.configDir)
+	if err != nil {
+		p.addWarning("files", fmt.Errorf("scan referenced configs for gc (fail-closed): %w", err))
+		return
+	}
+	keep := make(map[string]struct{})
+	for _, hash := range p.deployedFiles {
+		if hash != "" {
+			keep[hash] = struct{}{}
+		}
+	}
+	for i, r := range rels {
+		if r.ID == p.meta.ActiveReleaseID || i < state.DefaultReleaseRetention {
+			for _, hash := range r.DeployedFiles {
+				if hash != "" {
+					keep[hash] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, hash := range refConfigs {
+		keep[hash] = struct{}{}
+	}
+	if _, err := tx.PruneUnusedConfigs(keep); err != nil {
+		p.addWarning("files", fmt.Errorf("prune unused config files: %w", err))
+	}
 }

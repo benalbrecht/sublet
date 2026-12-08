@@ -77,6 +77,8 @@ type WebConfig struct {
 	Command                  Command       `toml:"command"`
 	Volumes                  []string      `toml:"volumes"`
 	ParsedVolumes            []VolumeMount `toml:"-"`
+	Files                    []string      `toml:"files"`
+	ParsedFiles              []FileMount   `toml:"-"`
 }
 
 // HealthcheckAllowsRedirect reports whether 3xx HTTP responses count as healthy
@@ -90,6 +92,8 @@ type WorkerConfig struct {
 	Command       Command       `toml:"command"`
 	Volumes       []string      `toml:"volumes"`
 	ParsedVolumes []VolumeMount `toml:"-"`
+	Files         []string      `toml:"files"`
+	ParsedFiles   []FileMount   `toml:"-"`
 }
 
 type CronConfig struct {
@@ -99,6 +103,8 @@ type CronConfig struct {
 	Command       Command       `toml:"command"`
 	Volumes       []string      `toml:"volumes"`
 	ParsedVolumes []VolumeMount `toml:"-"`
+	Files         []string      `toml:"files"`
+	ParsedFiles   []FileMount   `toml:"-"`
 }
 
 type AddonConfig struct {
@@ -109,6 +115,8 @@ type AddonConfig struct {
 	SecretEnv     map[string]string `toml:"secret_env"`
 	Volumes       []string          `toml:"volumes"`
 	ParsedVolumes []VolumeMount     `toml:"-"`
+	Files         []string          `toml:"files"`
+	ParsedFiles   []FileMount       `toml:"-"`
 }
 
 type IngressConfig struct {
@@ -213,6 +221,9 @@ func (m *Manifest) applyDefaultsAndValidate() error {
 	}
 	if err := m.validateVolumeConflicts(); err != nil {
 		return err
+	}
+	if n := len(m.AllUniqueFileSources()); n > MaxFilesPerRelease {
+		return fmt.Errorf("files: at most %d distinct source files allowed per release (got %d)", MaxFilesPerRelease, n)
 	}
 	if err := m.validateTelemetry(); err != nil {
 		return err
@@ -332,6 +343,11 @@ func (m *Manifest) validateWeb() error {
 		return fmt.Errorf("web.volumes: %w", err)
 	}
 	m.Web.ParsedVolumes = vols
+	files, err := parseRoleFiles(m.Web.Files, vols)
+	if err != nil {
+		return fmt.Errorf("web.files: %w", err)
+	}
+	m.Web.ParsedFiles = files
 	return nil
 }
 
@@ -349,6 +365,11 @@ func (m *Manifest) validateWorkers() error {
 			return fmt.Errorf("workers.%s.volumes: %w", name, err)
 		}
 		w.ParsedVolumes = vols
+		files, err := parseRoleFiles(w.Files, vols)
+		if err != nil {
+			return fmt.Errorf("workers.%s.files: %w", name, err)
+		}
+		w.ParsedFiles = files
 		m.Workers[name] = w
 	}
 	return nil
@@ -388,6 +409,11 @@ func (m *Manifest) validateCron() error {
 			return fmt.Errorf("cron.%s.volumes: %w", name, err)
 		}
 		c.ParsedVolumes = vols
+		files, err := parseRoleFiles(c.Files, vols)
+		if err != nil {
+			return fmt.Errorf("cron.%s.files: %w", name, err)
+		}
+		c.ParsedFiles = files
 		m.Cron[name] = c
 	}
 	return nil
@@ -416,6 +442,11 @@ func (m *Manifest) validateAddons() error {
 			return fmt.Errorf("addons.%s.volumes: %w", name, err)
 		}
 		a.ParsedVolumes = vols
+		files, err := parseRoleFiles(a.Files, vols)
+		if err != nil {
+			return fmt.Errorf("addons.%s.files: %w", name, err)
+		}
+		a.ParsedFiles = files
 		m.Addons[name] = a
 	}
 	return nil
@@ -493,7 +524,7 @@ func ParseVolume(spec string) (VolumeMount, error) {
 		return VolumeMount{}, fmt.Errorf("invalid volume %q: expected <name>:<container_path>[:options]", spec)
 	}
 	if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "~") || strings.Contains(name, "/") {
-		return VolumeMount{}, fmt.Errorf("host bind mounts are not supported (%q); use a named volume (<name>:<container_path>[:uid=U,gid=G])", spec)
+		return VolumeMount{}, fmt.Errorf("host bind mounts are not supported (%q); use a named volume (<name>:<container_path>[:uid=U,gid=G]) or files (<rel_path>:<container_path>) for read-only config files", spec)
 	}
 	if err := validate.VolumeName(name); err != nil {
 		return VolumeMount{}, err

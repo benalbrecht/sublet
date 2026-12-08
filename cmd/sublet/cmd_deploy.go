@@ -73,12 +73,18 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 		return fail(fmt.Errorf("manifest app %q does not match requested app %q", m.App, cmd.App))
 	}
 
+	files, err := manifest.LoadFiles(manifestRoot, m)
+	if err != nil {
+		return fail(err)
+	}
+
 	if c.remoteTarget.Remote {
 		return c.runRemoteDeploy(ctx, remoteDeployOptions{
 			Target:      c.remoteTarget,
 			SrcDir:      srcDir,
 			Manifest:    m,
 			ManifestRaw: raw,
+			Files:       files,
 			Image:       cmd.Image,
 			Tag:         cmd.Tag,
 			Force:       cmd.Force,
@@ -107,6 +113,7 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 	res, err := eng.Deploy(ctx, deploy.Request{
 		ManifestRaw:    raw,
 		Manifest:       m,
+		Files:          files,
 		Image:          img,
 		LocalImage:     cmd.Local,
 		ImageUID:       uid,
@@ -168,10 +175,16 @@ type remoteDeployOptions struct {
 	SrcDir      string
 	Manifest    *manifest.Manifest
 	ManifestRaw []byte
+	Files       map[string][]byte
 	Image       string
 	Tag         string
 	Force       bool
 	JSON        bool
+}
+
+type deployBundle struct {
+	Manifest []byte            `json:"manifest"`
+	Files    map[string][]byte `json:"files,omitempty"`
 }
 
 type remoteBuildResult struct {
@@ -323,7 +336,20 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 		serverArgs = append(serverArgs, "--force")
 	}
 
-	srvOut, err := client.Run(ctx, runtimeTarget, bytes.NewReader(opts.ManifestRaw), serverArgs...)
+	stdinPayload := opts.ManifestRaw
+	if opts.Manifest.HasFiles() {
+		serverArgs = append(serverArgs, "--bundle-stdin")
+		var bErr error
+		stdinPayload, bErr = json.Marshal(deployBundle{
+			Manifest: opts.ManifestRaw,
+			Files:    opts.Files,
+		})
+		if bErr != nil {
+			return fail(fmt.Errorf("encode deploy bundle: %w", bErr))
+		}
+	}
+
+	srvOut, err := client.Run(ctx, runtimeTarget, bytes.NewReader(stdinPayload), serverArgs...)
 	return c.finishRemoteDeploy(opts, runtimeTarget, srvOut, err)
 }
 
@@ -337,6 +363,9 @@ func (c *cli) finishRemoteDeploy(opts remoteDeployOptions, runtimeTarget string,
 	if err != nil {
 		if code, ok := sshclient.ExitCode(err); ok && code == 255 {
 			return fail(formatSSHReachError(opts.Target, runtimeTarget))
+		}
+		if opts.Manifest.HasFiles() && isUnknownBundleFlagStderr(srvOut.Stderr) {
+			return fail(errors.New("server too old for files; upgrade sublet on host"))
 		}
 		var dres deploy.Result
 		decoded := false
@@ -370,6 +399,16 @@ func (c *cli) finishRemoteDeploy(opts remoteDeployOptions, runtimeTarget string,
 	}
 	c.printRemoteDeploySummary(&dres)
 	return nil
+}
+
+func isUnknownBundleFlagStderr(stderr string) bool {
+	if !strings.Contains(stderr, "--bundle-stdin") {
+		return false
+	}
+	lower := strings.ToLower(stderr)
+	return strings.Contains(lower, "unknown flag") ||
+		strings.Contains(lower, "unexpected flag") ||
+		strings.Contains(lower, "flag provided but not defined")
 }
 
 func extractRemoteDeployError(stderr string, dres deploy.Result, decoded bool, fallback error) error {
@@ -480,32 +519,71 @@ func (c *cli) inspectOrPullImageUser(ctx context.Context, b backend.Backend, img
 }
 
 type serverDeployCmd struct {
-	App       string `name:"app" help:"Expected app name (must match manifest app)."`
-	StageRoot string `name:"stage-root" default:"${default_stage_root}" help:"Ephemeral oci-stage directory."`
-	Stage     string `name:"stage" help:"Staged OCI directory name under stage-root."`
-	Image     string `name:"image" help:"Image tag to deploy."`
-	Local     bool   `name:"local" help:"Emit Pull=never."`
-	Force     bool   `name:"force" help:"Allow overwriting an image tag already used by a retained release."`
-	GitSHA    string `name:"git-sha" help:"Git sha / release tag."`
-	RsyncMS   int64  `name:"rsync-ms" default:"0" help:"Client rsync duration in ms."`
-	BuildMS   int64  `name:"build-ms" default:"0" help:"Builder build duration in ms."`
+	App         string `name:"app" help:"Expected app name (must match manifest app)."`
+	StageRoot   string `name:"stage-root" default:"${default_stage_root}" help:"Ephemeral oci-stage directory."`
+	Stage       string `name:"stage" help:"Staged OCI directory name under stage-root."`
+	Image       string `name:"image" help:"Image tag to deploy."`
+	Local       bool   `name:"local" help:"Emit Pull=never."`
+	Force       bool   `name:"force" help:"Allow overwriting an image tag already used by a retained release."`
+	BundleStdin bool   `name:"bundle-stdin" help:"Read JSON deploy bundle (manifest + files) from stdin."`
+	GitSHA      string `name:"git-sha" help:"Git sha / release tag."`
+	RsyncMS     int64  `name:"rsync-ms" default:"0" help:"Client rsync duration in ms."`
+	BuildMS     int64  `name:"build-ms" default:"0" help:"Builder build duration in ms."`
 }
 
-const maxManifestStdinBytes = 1 << 20 // 1 MiB
+const (
+	maxManifestStdinBytes = 1 << 20                         // 1 MiB
+	maxBundleStdinBytes   = maxManifestStdinBytes + 512<<10 // 1 MiB + 512 KiB for base64 file payloads & framing
+)
+
+func readServerDeployStdin(r io.Reader, bundleStdin bool) ([]byte, *manifest.Manifest, map[string][]byte, error) {
+	if !bundleStdin {
+		raw, err := io.ReadAll(io.LimitReader(r, maxManifestStdinBytes+1))
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("read manifest from stdin: %w", err)
+		}
+		if len(raw) > maxManifestStdinBytes {
+			return nil, nil, nil, fmt.Errorf("manifest exceeds maximum size (%d bytes)", maxManifestStdinBytes)
+		}
+		m, err := manifest.Parse(raw)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if m.HasFiles() {
+			return nil, nil, nil, fmt.Errorf("manifest declares files; --bundle-stdin is required")
+		}
+		return raw, m, nil, nil
+	}
+	wire, err := io.ReadAll(io.LimitReader(r, maxBundleStdinBytes+1))
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("read deploy bundle from stdin: %w", err)
+	}
+	if len(wire) > maxBundleStdinBytes {
+		return nil, nil, nil, fmt.Errorf("deploy bundle exceeds maximum size (%d bytes)", maxBundleStdinBytes)
+	}
+	var bundle deployBundle
+	if err := json.Unmarshal(wire, &bundle); err != nil {
+		return nil, nil, nil, fmt.Errorf("decode deploy bundle: %w", err)
+	}
+	if len(bundle.Manifest) > maxManifestStdinBytes {
+		return nil, nil, nil, fmt.Errorf("manifest exceeds maximum size (%d bytes)", maxManifestStdinBytes)
+	}
+	m, err := manifest.Parse(bundle.Manifest)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := manifest.ValidateFilePayloads(m, bundle.Files); err != nil {
+		return nil, nil, nil, err
+	}
+	return bundle.Manifest, m, bundle.Files, nil
+}
 
 func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
 	if err := validate.AppName(cmd.App); err != nil {
 		return fmt.Errorf("_server deploy requires valid --app: %w", err)
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(c.stdin, maxManifestStdinBytes+1))
-	if err != nil {
-		return fmt.Errorf("read manifest from stdin: %w", err)
-	}
-	if len(raw) > maxManifestStdinBytes {
-		return fmt.Errorf("manifest exceeds maximum size (%d bytes)", maxManifestStdinBytes)
-	}
-	m, err := manifest.Parse(raw)
+	raw, m, files, err := readServerDeployStdin(c.stdin, cmd.BundleStdin)
 	if err != nil {
 		return err
 	}
@@ -553,6 +631,7 @@ func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
 	res, err := eng.Deploy(ctx, deploy.Request{
 		ManifestRaw:     raw,
 		Manifest:        m,
+		Files:           files,
 		Image:           img,
 		LocalImage:      isLocal,
 		ImageUID:        uid,
@@ -563,26 +642,29 @@ func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
 		BuildMS:         cmd.BuildMS,
 		StageTransferMS: transferMS,
 	})
+	return writeServerDeployResponse(c.stdout, res, err)
+}
+
+func writeServerDeployResponse(w io.Writer, res *deploy.Result, err error) error {
 	if err != nil {
 		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
 			if out, mErr := json.Marshal(wErr.Result); mErr == nil {
-				fmt.Fprintln(c.stdout, string(out))
+				fmt.Fprintln(w, string(out))
 			}
 			return wErr
 		}
 		if res != nil {
 			if out, mErr := json.Marshal(res); mErr == nil {
-				fmt.Fprintln(c.stdout, string(out))
+				fmt.Fprintln(w, string(out))
 			}
 		}
 		return err
 	}
-
 	out, err := json.Marshal(res)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(c.stdout, string(out))
+	fmt.Fprintln(w, string(out))
 	return nil
 }
 

@@ -424,7 +424,11 @@ func (r *Rootless) OneOffRunCmd(spec OneOffRunSpec) Cmd {
 		podmanArgs = append(podmanArgs, "--secret", fmt.Sprintf("%s,type=env,target=%s", spec.Secrets[k], k))
 	}
 	for _, v := range spec.Volumes {
-		podmanArgs = append(podmanArgs, "-v", v.HostPath+":"+v.ContainerPath)
+		bind := v.HostPath + ":" + v.ContainerPath
+		if v.ReadOnly {
+			bind += ":ro"
+		}
+		podmanArgs = append(podmanArgs, "-v", bind)
 	}
 	podmanArgs = append(podmanArgs, spec.Image)
 	podmanArgs = append(podmanArgs, spec.CmdArgs...)

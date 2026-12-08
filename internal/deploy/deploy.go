@@ -26,6 +26,8 @@ import (
 type Request struct {
 	ManifestRaw     []byte
 	Manifest        *manifest.Manifest
+	Files           map[string][]byte // raw config file payloads from sublet deploy (rel_path -> bytes)
+	DeployedFiles   map[string]string // pre-hashed rel_path -> 64-hex sha256 (for rollback/redeploy)
 	Image           string
 	LocalImage      bool
 	ImageUID        int  // auto-detected from image Config.User (default 0)
@@ -149,6 +151,8 @@ type deployPlan struct {
 	targetSlot              state.Slot
 	targetPort              int
 	volDir                  string
+	configDir               string
+	deployedFiles           map[string]string // normalized rel_path -> 64-hex sha256 to persist in ReleaseSnapshot
 	volumeOwners            map[string]string // target VolumeOwners to persist on SaveMeta commit
 	pendingChowns           []pendingVolChown // existing-volume re-chowns deferred until recreate stops live writers
 	appliedChowns           []pendingVolChown // subset of pendingChowns actually applied (restored on auto-rollback)
@@ -632,8 +636,8 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 		return fail(stage, err)
 	}
 
-	// Phase 4: Best-effort post-commit convergence (drain old slot, sync workers/cron, stop removed units, prune secrets).
-	warnStage, warnErr := e.convergePostCommit(ctx, plan, &ev)
+	// Phase 4: Best-effort post-commit convergence (drain old slot, sync workers/cron, stop removed units, prune secrets & configs).
+	warnStage, warnErr := e.convergePostCommit(ctx, tx, plan, &ev)
 
 	out := &Result{
 		App:        m.App,

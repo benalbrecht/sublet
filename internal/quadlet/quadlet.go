@@ -139,6 +139,8 @@ type RenderOptions struct {
 	Slot             state.Slot             // SlotBlue or SlotGreen
 	HostPort         int                    // 127.0.0.1:<HostPort> -> web.port
 	VolumeDir        string                 // host directory containing <volName>/ dirs (e.g. /var/lib/sublet/apps/<app>/volumes)
+	ConfigDir        string                 // host directory containing <64-hex-sha256> config files (e.g. /var/lib/sublet/apps/<app>/configs)
+	DeployedFiles    map[string]string      // normalized rel source path -> 64-hex sha256 digest
 	LogDir           string                 // optional host directory for k8s-file logs (e.g. /var/lib/sublet/telemetry/apps/<app>)
 	LogMaxSize       string                 // optional max-size for k8s-file logs (defaults to "10mb")
 	EgressSpec       *egress.AppSidecarSpec // optional host-authorized egress sidecar spec
@@ -624,7 +626,7 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 	w.kv("PublishPort", fmt.Sprintf("127.0.0.1:%d:%d", opts.HostPort, m.Web.Port))
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("web-%s.log", opts.Slot))
 	webEnv := webEnvWithPort(appEnvWithTelemetry(opts), m.Web.Port, opts.Meta.ActiveSecrets)
-	writeHardeningAndCommon(&w, webEnv, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, opts.VolumeDir)
+	writeHardeningAndCommon(&w, webEnv, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, opts.VolumeDir, m.Web.ParsedFiles, opts.ConfigDir, opts.DeployedFiles)
 	writeEntrypointAndCommand(&w, m.Web.Entrypoint, m.Web.Command)
 
 	w.section("Service")
@@ -685,7 +687,7 @@ func renderAddon(opts RenderOptions, name string, addon manifest.AddonConfig, ui
 	}
 	w.kv("NetworkAlias", name)
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("addon-%s.log", name))
-	writeHardeningAndCommon(&w, addon.Env, addonSecrets, addon.ParsedVolumes, opts.VolumeDir)
+	writeHardeningAndCommon(&w, addon.Env, addonSecrets, addon.ParsedVolumes, opts.VolumeDir, addon.ParsedFiles, opts.ConfigDir, opts.DeployedFiles)
 	writeEntrypointAndCommand(&w, addon.Entrypoint, addon.Command)
 
 	w.section("Service")
@@ -742,7 +744,7 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 		w.raw(nl)
 	}
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("worker-%s.log", name))
-	writeHardeningAndCommon(&w, appEnvWithTelemetry(opts), opts.Meta.ActiveSecrets, wk.ParsedVolumes, opts.VolumeDir)
+	writeHardeningAndCommon(&w, appEnvWithTelemetry(opts), opts.Meta.ActiveSecrets, wk.ParsedVolumes, opts.VolumeDir, wk.ParsedFiles, opts.ConfigDir, opts.DeployedFiles)
 	writeEntrypointAndCommand(&w, wk.Entrypoint, wk.Command)
 
 	w.section("Service")
@@ -799,7 +801,7 @@ func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig,
 		w.raw(nl)
 	}
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("cron-%s.log", name))
-	writeHardeningAndCommon(&w, appEnvWithTelemetry(opts), opts.Meta.ActiveSecrets, c.ParsedVolumes, opts.VolumeDir)
+	writeHardeningAndCommon(&w, appEnvWithTelemetry(opts), opts.Meta.ActiveSecrets, c.ParsedVolumes, opts.VolumeDir, c.ParsedFiles, opts.ConfigDir, opts.DeployedFiles)
 	writeEntrypointAndCommand(&w, c.Entrypoint, c.Command)
 
 	w.section("Service")
@@ -835,7 +837,7 @@ func renderCronTimer(app, name string, c manifest.CronConfig) (string, error) {
 	return w.result()
 }
 
-func writeHardeningAndCommon(w *systemdWriter, env, secrets map[string]string, vols []manifest.VolumeMount, volumeDir string) {
+func writeHardeningAndCommon(w *systemdWriter, env, secrets map[string]string, vols []manifest.VolumeMount, volumeDir string, files []manifest.FileMount, configDir string, deployedFiles map[string]string) {
 	w.kv("NoNewPrivileges", "true")
 	w.kv("Tmpfs", "/tmp:rw,noexec,nosuid")
 	w.kv("Tmpfs", "/run:rw,noexec,nosuid")
@@ -853,6 +855,39 @@ func writeHardeningAndCommon(w *systemdWriter, env, secrets map[string]string, v
 			continue
 		}
 		w.kv("Volume", fmt.Sprintf("%s:%s", filepath.Join(volumeDir, v.Name), v.Target))
+	}
+	writeConfigFileMounts(w, files, configDir, deployedFiles)
+}
+
+func writeConfigFileMounts(w *systemdWriter, files []manifest.FileMount, configDir string, deployedFiles map[string]string) {
+	if len(files) == 0 {
+		return
+	}
+	if !filepath.IsAbs(configDir) {
+		if w.err == nil {
+			w.err = fmt.Errorf("ConfigDir must be an absolute path when files are declared")
+		}
+		return
+	}
+	sorted := slices.Clone(files)
+	slices.SortFunc(sorted, func(a, b manifest.FileMount) int {
+		return cmp.Compare(a.Target, b.Target)
+	})
+	for _, fm := range sorted {
+		if err := validate.MountFileTarget(fm.Target); err != nil {
+			if w.err == nil {
+				w.err = err
+			}
+			continue
+		}
+		hash, ok := deployedFiles[fm.Source]
+		if !ok || !validate.IsSHA256Hex(hash) {
+			if w.err == nil {
+				w.err = fmt.Errorf("file mount %q: missing or invalid deployed file hash", fm.Source)
+			}
+			continue
+		}
+		w.kv("Volume", fmt.Sprintf("%s:%s:ro", filepath.Join(configDir, hash), fm.Target))
 	}
 }
 
@@ -1153,6 +1188,48 @@ func ReferencedSecrets(unitDir, app string) ([]string, error) {
 	}
 	out := slices.Sorted(maps.Keys(seen))
 	return out, nil
+}
+
+// ReferencedConfigs returns all unique 64-hex SHA-256 config file hashes referenced by
+// `Volume=<configDir>/<64-hex>:<target>:ro` directives in on-disk `.container` Quadlet
+// units belonging to app. Used by config GC so an unreconciled unit never loses its file.
+func ReferencedConfigs(unitDir, app, configDir string) ([]string, error) {
+	if !filepath.IsAbs(configDir) {
+		return nil, fmt.Errorf("configDir %q must be an absolute path", configDir)
+	}
+	names, err := listAppUnits(unitDir, app)
+	if err != nil {
+		return nil, err
+	}
+	prefix := filepath.Clean(configDir) + string(filepath.Separator)
+	seen := make(map[string]struct{})
+	for _, name := range names {
+		if !strings.HasSuffix(name, ".container") {
+			continue
+		}
+		raw, err := readUnit(unitDir, name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("read unit %q: %w", name, err)
+		}
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			val, ok := strings.CutPrefix(strings.TrimSpace(line), "Volume=")
+			if !ok {
+				continue
+			}
+			parts := strings.Split(strings.TrimSpace(val), ":")
+			if len(parts) != 3 || parts[2] != "ro" {
+				continue
+			}
+			hash, ok := strings.CutPrefix(filepath.Clean(parts[0]), prefix)
+			if ok && validate.IsSHA256Hex(hash) {
+				seen[hash] = struct{}{}
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(seen)), nil
 }
 
 // readUnit reads a single unit file inside unitDir via *os.Root.

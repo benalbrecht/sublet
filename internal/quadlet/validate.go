@@ -499,7 +499,7 @@ func validateAppContainer(opts RenderOptions, phase RenderPhase, multi bool, fil
 		return fmt.Errorf("%s (%s): [Container] AddCapability= is forbidden on app role", filename, exp.role)
 	}
 
-	wantImage, wantPull, wantSecrets, vols, ep, cmd, err := appRoleSpec(opts, exp)
+	wantImage, wantPull, wantSecrets, vols, files, ep, cmd, err := appRoleSpec(opts, exp)
 	if err != nil {
 		return fmt.Errorf("%s (%s): %w", filename, exp.role, err)
 	}
@@ -518,7 +518,7 @@ func validateAppContainer(opts RenderOptions, phase RenderPhase, multi bool, fil
 	if err := validateAppSecrets(filename, exp.role, u, wantSecrets); err != nil {
 		return err
 	}
-	if err := validateAppVolumes(filename, exp.role, u, vols, opts.VolumeDir); err != nil {
+	if err := validateAppVolumes(filename, exp.role, u, vols, opts.VolumeDir, files, opts.ConfigDir, opts.DeployedFiles); err != nil {
 		return err
 	}
 	if err := validateAppPublishPort(opts, filename, exp.role, u); err != nil {
@@ -535,27 +535,27 @@ func validateAppContainer(opts RenderOptions, phase RenderPhase, multi bool, fil
 
 func appRoleSpec(opts RenderOptions, exp expectedUnit) (
 	image string, pullNever bool, secrets map[string]string,
-	vols []manifest.VolumeMount, ep manifest.Entrypoint, cmd manifest.Command, err error,
+	vols []manifest.VolumeMount, files []manifest.FileMount, ep manifest.Entrypoint, cmd manifest.Command, err error,
 ) {
 	m := opts.Manifest
 	switch exp.role {
 	case "web":
-		return opts.Image, opts.LocalImage, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, m.Web.Entrypoint, m.Web.Command, nil
+		return opts.Image, opts.LocalImage, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, m.Web.ParsedFiles, m.Web.Entrypoint, m.Web.Command, nil
 	case "worker":
 		wk := m.Workers[exp.name]
-		return opts.Image, opts.LocalImage, opts.Meta.ActiveSecrets, wk.ParsedVolumes, wk.Entrypoint, wk.Command, nil
+		return opts.Image, opts.LocalImage, opts.Meta.ActiveSecrets, wk.ParsedVolumes, wk.ParsedFiles, wk.Entrypoint, wk.Command, nil
 	case "cron":
 		c := m.Cron[exp.name]
-		return opts.Image, opts.LocalImage, opts.Meta.ActiveSecrets, c.ParsedVolumes, c.Entrypoint, c.Command, nil
+		return opts.Image, opts.LocalImage, opts.Meta.ActiveSecrets, c.ParsedVolumes, c.ParsedFiles, c.Entrypoint, c.Command, nil
 	case "addon":
 		a := m.Addons[exp.name]
 		addonSecrets, resolveErr := ResolveAddonSecrets(exp.name, a.SecretEnv, opts.Meta.ActiveSecrets)
 		if resolveErr != nil {
-			return "", false, nil, nil, manifest.Entrypoint{}, manifest.Command{}, resolveErr
+			return "", false, nil, nil, nil, manifest.Entrypoint{}, manifest.Command{}, resolveErr
 		}
-		return a.Image, false, addonSecrets, a.ParsedVolumes, a.Entrypoint, a.Command, nil
+		return a.Image, false, addonSecrets, a.ParsedVolumes, a.ParsedFiles, a.Entrypoint, a.Command, nil
 	default:
-		return "", false, nil, nil, manifest.Entrypoint{}, manifest.Command{}, nil
+		return "", false, nil, nil, nil, manifest.Entrypoint{}, manifest.Command{}, nil
 	}
 }
 
@@ -679,28 +679,100 @@ func validateAppSecrets(filename, role string, u *parsedUnit, activeSecrets map[
 	return nil
 }
 
-func validateAppVolumes(filename, role string, u *parsedUnit, vols []manifest.VolumeMount, volumeDir string) error {
+func validateAppVolumes(filename, role string, u *parsedUnit, vols []manifest.VolumeMount, volumeDir string, files []manifest.FileMount, configDir string, deployedFiles map[string]string) error {
 	got, err := u.containerSpecifierValues(filename, role, "Volume")
 	if err != nil {
 		return err
 	}
-	if len(vols) == 0 {
+	if len(vols) == 0 && len(files) == 0 {
 		if len(got) > 0 {
 			return fmt.Errorf("%s (%s): [Container] unexpected Volume= directive", filename, role)
 		}
 		return nil
 	}
+	gotVols, gotFiles, err := splitValidatedVolumeDirectives(filename, role, got, configDir)
+	if err != nil {
+		return err
+	}
+	wantVols, err := expectedVolumeDirectives(filename, role, vols, volumeDir)
+	if err != nil {
+		return err
+	}
+	wantFiles, err := expectedConfigFileDirectives(filename, role, files, configDir, deployedFiles)
+	if err != nil {
+		return err
+	}
+	if !equalMultiset(gotVols, wantVols) {
+		return fmt.Errorf("%s (%s): [Container] Volume= entries do not match declared volumes", filename, role)
+	}
+	if !equalMultiset(gotFiles, wantFiles) {
+		return fmt.Errorf("%s (%s): [Container] Volume= config file entries do not match declared files", filename, role)
+	}
+	return nil
+}
+
+func splitValidatedVolumeDirectives(filename, role string, got []string, configDir string) (gotVols, gotFiles []string, err error) {
+	var configPrefix string
+	if filepath.IsAbs(configDir) {
+		configPrefix = filepath.Clean(configDir) + string(filepath.Separator)
+	}
+	for _, entry := range got {
+		parts := strings.Split(entry, ":")
+		switch len(parts) {
+		case 2:
+			gotVols = append(gotVols, entry)
+		case 3:
+			if parts[2] != "ro" {
+				return nil, nil, fmt.Errorf("%s (%s): [Container] Volume= config mount %q has disallowed mount option %q (only :ro is allowed)", filename, role, entry, parts[2])
+			}
+			if configPrefix == "" {
+				return nil, nil, fmt.Errorf("%s (%s): ConfigDir must be an absolute path when config file mounts are present", filename, role)
+			}
+			if filepath.Clean(parts[0]) != parts[0] {
+				return nil, nil, fmt.Errorf("%s (%s): [Container] Volume= config mount %q must use a clean host path", filename, role, entry)
+			}
+			hash, ok := strings.CutPrefix(parts[0], configPrefix)
+			if !ok || !validate.IsSHA256Hex(hash) {
+				return nil, nil, fmt.Errorf("%s (%s): [Container] Volume= config mount %q must reference a 64-hex sha256 file under app config dir", filename, role, entry)
+			}
+			gotFiles = append(gotFiles, entry)
+		default:
+			return nil, nil, fmt.Errorf("%s (%s): [Container] Volume= entry %q has invalid syntax", filename, role, entry)
+		}
+	}
+	return gotVols, gotFiles, nil
+}
+
+func expectedVolumeDirectives(filename, role string, vols []manifest.VolumeMount, volumeDir string) ([]string, error) {
+	if len(vols) == 0 {
+		return nil, nil
+	}
 	if !filepath.IsAbs(volumeDir) {
-		return fmt.Errorf("%s (%s): VolumeDir must be an absolute path when volumes are declared", filename, role)
+		return nil, fmt.Errorf("%s (%s): VolumeDir must be an absolute path when volumes are declared", filename, role)
 	}
 	want := make([]string, 0, len(vols))
 	for _, v := range vols {
 		want = append(want, fmt.Sprintf("%s:%s", filepath.Join(volumeDir, v.Name), v.Target))
 	}
-	if !equalMultiset(got, want) {
-		return fmt.Errorf("%s (%s): [Container] Volume= entries do not match declared volumes", filename, role)
+	return want, nil
+}
+
+func expectedConfigFileDirectives(filename, role string, files []manifest.FileMount, configDir string, deployedFiles map[string]string) ([]string, error) {
+	if len(files) == 0 {
+		return nil, nil
 	}
-	return nil
+	if !filepath.IsAbs(configDir) {
+		return nil, fmt.Errorf("%s (%s): ConfigDir must be an absolute path when files are declared", filename, role)
+	}
+	want := make([]string, 0, len(files))
+	for _, fm := range files {
+		hash, ok := deployedFiles[fm.Source]
+		if !ok || !validate.IsSHA256Hex(hash) {
+			return nil, fmt.Errorf("%s (%s): file mount %q missing or invalid deployed file hash", filename, role, fm.Source)
+		}
+		want = append(want, fmt.Sprintf("%s:%s:ro", filepath.Join(configDir, hash), fm.Target))
+	}
+	return want, nil
 }
 
 func validateAppPublishPort(opts RenderOptions, filename, role string, u *parsedUnit) error {

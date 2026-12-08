@@ -681,6 +681,7 @@ func (e *Engine) loadCommittedRenderPlanWithEgress(tx *state.AppTx, egressSpec *
 	}
 
 	volDir := filepath.Join(e.Store.BaseDir(), "apps", meta.App, "volumes")
+	configDir := filepath.Join(e.Store.BaseDir(), "apps", meta.App, "configs")
 	renderOpts := quadlet.RenderOptions{
 		Manifest:        m,
 		Meta:            renderMeta,
@@ -690,6 +691,8 @@ func (e *Engine) loadCommittedRenderPlanWithEgress(tx *state.AppTx, egressSpec *
 		Slot:            meta.ActiveSlot,
 		HostPort:        meta.ActivePort(),
 		VolumeDir:       volDir,
+		ConfigDir:       configDir,
+		DeployedFiles:   maps.Clone(snap.DeployedFiles),
 		LogDir:          logDir,
 		EgressSpec:      egressSpec,
 		EgressSocketDir: e.EgressSocketDir,

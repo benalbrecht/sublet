@@ -346,6 +346,7 @@ func (e *Engine) CheckAppEgressStatus(app string, egCfg *egress.Config) (AppEgre
 		renderMeta.ActiveSecrets = map[string]string{}
 	}
 	volDir := filepath.Join(e.Store.BaseDir(), "apps", app, "volumes")
+	configDir := filepath.Join(e.Store.BaseDir(), "apps", app, "configs")
 	fullUnits, err := quadlet.RenderApp(quadlet.RenderOptions{
 		Manifest:        m,
 		Meta:            renderMeta,
@@ -355,6 +356,8 @@ func (e *Engine) CheckAppEgressStatus(app string, egCfg *egress.Config) (AppEgre
 		Slot:            meta.ActiveSlot,
 		HostPort:        meta.ActivePort(),
 		VolumeDir:       volDir,
+		ConfigDir:       configDir,
+		DeployedFiles:   maps.Clone(snap.DeployedFiles),
 		LogDir:          logDir,
 		EgressSpec:      spec,
 		EgressSocketDir: e.EgressSocketDir,
