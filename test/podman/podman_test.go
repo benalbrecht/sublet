@@ -1771,3 +1771,55 @@ healthcheck = ["sh", "-c", "echo probe-boom >&2; exit 1"]
 		t.Fatalf("prior live slot broken after failed addon deploy: %d %q", resp2.StatusCode, string(body2))
 	}
 }
+
+func TestRunServiceCronVolumeAndDefaultCommand(t *testing.T) {
+	subletBin := buildSubletBinary(t)
+	const app = "t2runcron"
+	const host = "t2runcron.sublet.test"
+	cleanupApp(subletBin, app)
+	t.Cleanup(func() { cleanupApp(subletBin, app) })
+
+	manifest := fmt.Sprintf(`app = %q
+domains = [%q]
+[build]
+image = "docker.io/library/caddy:2-alpine"
+[web]
+port = 8080
+healthcheck = "/healthz"
+files = ["Caddyfile:/etc/caddy/Caddyfile"]
+[cron.backup]
+schedule = "0 3 * * *"
+entrypoint = []
+command = ["sh", "-c", "echo cron-ran-ok > /backups/marker.txt && cat /backups/marker.txt"]
+volumes = ["backups:/backups"]
+`, app, host)
+
+	caddyfile := []byte("{\n\tauto_https off\n\tadmin off\n}\n:8080 {\n\thandle /healthz {\n\t\trespond \"ok\" 200\n\t}\n\thandle / {\n\t\trespond \"ok\" 200\n\t}\n}\n")
+	bundleBytes, err := json.Marshal(struct {
+		Manifest []byte            `json:"manifest"`
+		Files    map[string][]byte `json:"files"`
+	}{
+		Manifest: []byte(manifest),
+		Files:    map[string][]byte{"Caddyfile": caddyfile},
+	})
+	if err != nil {
+		t.Fatalf("marshal bundle: %v", err)
+	}
+
+	runAs(t, "sublet-runtime", string(bundleBytes),
+		subletBin, "_server", "deploy", "--app", app, "--bundle-stdin", "--git-sha", "v1")
+
+	// 1. Run cron:backup on demand using its configured entrypoint/command and cron-only volume.
+	out1 := strings.TrimSpace(runAs(t, "sublet-runtime", "",
+		subletBin, "run", "-a", app, "--service", "cron:backup"))
+	if out1 != "cron-ran-ok" {
+		t.Fatalf("sublet run --service cron:backup = %q, want %q", out1, "cron-ran-ok")
+	}
+
+	// 2. Inspect the written file in the cron-only volume with an explicit override command.
+	out2 := strings.TrimSpace(runAs(t, "sublet-runtime", "",
+		subletBin, "run", "-a", app, "--service", "cron:backup", "--", "cat", "/backups/marker.txt"))
+	if out2 != "cron-ran-ok" {
+		t.Fatalf("sublet run --service cron:backup -- cat /backups/marker.txt = %q, want %q", out2, "cron-ran-ok")
+	}
+}

@@ -219,7 +219,11 @@ image = "docker.io/library/redis:7-alpine"
 volumes = ["redis-data:/data:uid=999,gid=1000"]
 ```
 
-To verify `[cron.*]` jobs, check timer registration with `sublet diagnose` and test the command on demand in the app's environment with `sublet run -- node cleanup.js`.
+To verify `[cron.*]` jobs, check timer registration with `sublet diagnose`, run the configured cron job on demand with `sublet run --service cron:cleanup`, or inspect its volumes interactively with `sublet run --service cron:cleanup -- ls -la /app/data`.
+
+> **On-demand `sublet run --service` caveats:**
+> - **No deduplication:** `sublet run --service cron:<name>` launches a separate one-off container and can overlap a scheduled timer run already in progress.
+> - **Not a full copy of the systemd unit:** It reproduces `[env]`, secrets, and the selected service's `volumes`, `files`, `entrypoint`, and `command`, but runs outside systemd (it does not apply cgroup `[resources]` limits, does not run unit `ExecStartPre`/`ExecStartPost` hooks, and does not update systemd timer state).
 
 > **Outbound network isolation:** Containers cannot reach private/RFC1918 networks, link-local addresses, or `host.containers.internal` (`169.254.1.2`) by default (`inet sublet_egress` rejects them). To reach an internal database or private service, allowlist it in host `egress.toml` (see [`HOST_SETUP.md`](./HOST_SETUP.md)).
 

@@ -383,7 +383,7 @@ func (c *cli) applyExecForwardDetails(typed *execCmd, spec *remoteForwardSpec) e
 }
 
 func (c *cli) applyRunForwardDetails(typed *runCmd, spec *remoteForwardSpec) error {
-	if _, _, err := parseRunArgs(typed.Entrypoint, typed.Args); err != nil {
+	if _, _, err := parseRunArgs(typed.Service, typed.Entrypoint, typed.Args); err != nil {
 		return err
 	}
 	if err := c.appendResolvedApp(typed.App, spec, false); err != nil {

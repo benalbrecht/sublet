@@ -950,36 +950,43 @@ func (cmd *execCmd) Execute(ctx context.Context, c *cli) error {
 
 type runCmd struct {
 	App         string   `name:"app" short:"a" help:"App name (inferred from sublet.toml when omitted)."`
+	Service     string   `name:"service" help:"Target service role (web, worker:<name>, or cron:<name>; defaults to web)."`
 	Interactive bool     `name:"it" help:"Allocate interactive TTY (-it)."`
 	Entrypoint  *string  `name:"entrypoint" help:"Override container ENTRYPOINT (pass --entrypoint \"\" to clear)."`
 	Args        []string `arg:"" optional:"" passthrough:"" name:"args" help:"-- <cmd...>"`
 }
 
-func parseRunArgs(rawEntrypoint *string, args []string) (manifest.Entrypoint, []string, error) {
+func parseRunArgs(service string, rawEntrypoint *string, args []string) (manifest.Entrypoint, []string, error) {
+	role, _, err := deploy.ParseRunService(service)
+	if err != nil {
+		return manifest.Entrypoint{}, nil, err
+	}
 	var ep manifest.Entrypoint
 	if rawEntrypoint != nil {
-		var err error
 		ep, err = manifest.ParseEntrypointString(*rawEntrypoint)
 		if err != nil {
 			return manifest.Entrypoint{}, nil, err
 		}
 	}
-	hasEntrypoint := ep.IsSet() && !ep.IsCleared()
+	hasNonEmptyEP := ep.IsSet() && !ep.IsCleared()
 	var cmdArgs []string
 	if len(args) > 0 {
 		if args[0] != "--" {
-			return manifest.Entrypoint{}, nil, fmt.Errorf("usage: sublet run [-a <app>] [--it] [--entrypoint <cmd>] -- <cmd...>")
+			return manifest.Entrypoint{}, nil, fmt.Errorf("usage: sublet run [-a <app>] [--service <role>] [--it] [--entrypoint <cmd>] [-- <cmd...>]")
 		}
 		cmdArgs = args[1:]
 	}
-	if len(cmdArgs) == 0 && !hasEntrypoint {
-		return manifest.Entrypoint{}, nil, fmt.Errorf("usage: sublet run [-a <app>] [--it] [--entrypoint <cmd>] -- <cmd...>")
+	if ep.IsCleared() && len(cmdArgs) == 0 {
+		return manifest.Entrypoint{}, nil, fmt.Errorf("usage: sublet run [-a <app>] [--service <role>] [--it] [--entrypoint <cmd>] -- <cmd...>")
+	}
+	if role == "web" && len(cmdArgs) == 0 && !hasNonEmptyEP {
+		return manifest.Entrypoint{}, nil, fmt.Errorf("usage: sublet run [-a <app>] [--service <role>] [--it] [--entrypoint <cmd>] -- <cmd...>")
 	}
 	return ep, cmdArgs, nil
 }
 
 func (cmd *runCmd) Execute(ctx context.Context, c *cli) error {
-	ep, cmdArgs, err := parseRunArgs(cmd.Entrypoint, cmd.Args)
+	ep, cmdArgs, err := parseRunArgs(cmd.Service, cmd.Entrypoint, cmd.Args)
 	if err != nil {
 		return err
 	}
@@ -996,6 +1003,7 @@ func (cmd *runCmd) Execute(ctx context.Context, c *cli) error {
 	defer cleanup()
 
 	cmdSpec, err := eng.RunCommand(app, deploy.RunOptions{
+		Service:     cmd.Service,
 		Interactive: cmd.Interactive,
 		Entrypoint:  ep,
 	}, cmdArgs)
