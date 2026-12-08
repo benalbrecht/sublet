@@ -199,7 +199,10 @@
         file: 'sublet.toml',
         meta: 'app manifest',
         html: `<span class="tok-c"># Committed alongside your application code</span>
-app     = <span class="tok-s">"billing"</span>
+app = <span class="tok-s">"billing"</span>
+
+<span class="tok-k">[[routes]]</span>
+port    = 3000
 domains = [<span class="tok-s">"billing.example.com"</span>]
 
 <span class="tok-k">[deploy]</span>
@@ -207,7 +210,6 @@ strategy = <span class="tok-s">"blue-green"</span>   <span class="tok-c"># or "r
 release  = <span class="tok-s">"./bin/migrate up"</span>
 
 <span class="tok-k">[web]</span>
-port        = 3000
 healthcheck = <span class="tok-s">"/healthz"</span>
 volumes     = [<span class="tok-s">"invoices:/var/data/invoices"</span>]
 
@@ -281,7 +283,7 @@ LEGACY_TOKEN       <span class="tok-c">staged (removed)</span>   <span class="to
     <span class="tok-k">"status"</span>: <span class="tok-s">"running"</span>,
     <span class="tok-k">"live_state"</span>: <span class="tok-s">"active"</span>,
     <span class="tok-k">"active_slot"</span>: <span class="tok-s">"blue"</span>,
-    <span class="tok-k">"active_port"</span>: 18002,
+    <span class="tok-k">"active_ports"</span>: { <span class="tok-k">"3000"</span>: 18002 },
     <span class="tok-k">"maintenance"</span>: false,
     <span class="tok-k">"secret_keys"</span>: [<span class="tok-s">"DATABASE_URL"</span>, <span class="tok-s">"STRIPE_SECRET_KEY"</span>],
     <span class="tok-k">"pending_secrets"</span>: 1
