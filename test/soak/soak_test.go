@@ -1035,7 +1035,7 @@ func killAndRecoverRedeploy(ctx context.Context, env *soakEnv, prober *liveProbe
 	if err := cmd.Start(); err == nil {
 		time.Sleep(delay)
 		_, _, _ = env.runAs(ctx, "root", "", "kill", "-9", strconv.Itoa(cmd.Process.Pid))
-		_, _, _ = env.runAs(ctx, "sublet-runtime", "", "pkill", "-9", "-f", "redeploy "+target)
+		_, _, _ = env.runAs(ctx, "sublet-runtime", "", "pkill", "-9", "-f", "redeploy -a "+target+"$")
 		_ = cmd.Wait()
 	}
 
@@ -1045,6 +1045,7 @@ func killAndRecoverRedeploy(ctx context.Context, env *soakEnv, prober *liveProbe
 	if _, stderr, err := env.runAs(recCtx, "sublet-runtime", "", env.subletBin, "redeploy", "-a", target); err != nil {
 		env.recordFailure(batch, "nemesis_redeploy_recover",
 			"recovery redeploy on %s after SIGKILL failed: %v (%s)", target, err, stderr)
+		reconcileAppTracker(ctx, env, target, targetSt, "")
 		return
 	}
 	reconcileAppTracker(ctx, env, target, targetSt, "")

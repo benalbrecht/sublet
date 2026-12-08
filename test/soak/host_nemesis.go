@@ -368,7 +368,7 @@ func nemesisKillRollback(ctx context.Context, env *soakEnv, prober *liveProber, 
 	if err := cmd.Start(); err == nil {
 		time.Sleep(delay)
 		_, _, _ = env.runAs(ctx, "root", "", "kill", "-9", strconv.Itoa(cmd.Process.Pid))
-		_, _, _ = env.runAs(ctx, "sublet-runtime", "", "pkill", "-9", "-f", "sublet rollback "+app)
+		_, _, _ = env.runAs(ctx, "sublet-runtime", "", "pkill", "-9", "-f", "rollback -a "+app+"$")
 		_ = cmd.Wait()
 	}
 
@@ -384,6 +384,7 @@ func nemesisKillRollback(ctx context.Context, env *soakEnv, prober *liveProber, 
 				env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV1, "--git-sha", recVer); dErr != nil {
 				env.recordFailure(batch, "nemesis_rollback_recover",
 					"recovery after SIGKILL rollback on %s failed: rollback=%v (%s); deploy=%v (%s)", app, err, stderr, dErr, dErrOut)
+				reconcileAppTracker(ctx, env, app, st, "")
 				return true
 			}
 		}
@@ -514,7 +515,7 @@ func nemesisKillSecret(ctx context.Context, env *soakEnv, rng *rand.Rand, batch,
 	if err := cmd.Start(); err == nil {
 		time.Sleep(delay)
 		_, _, _ = env.runAs(ctx, "root", "", "kill", "-9", strconv.Itoa(cmd.Process.Pid))
-		_, _, _ = env.runAs(ctx, "sublet-runtime", "", "pkill", "-9", "-f", "secret set --stdin "+app)
+		_, _, _ = env.runAs(ctx, "sublet-runtime", "", "pkill", "-9", "-f", "secret set --stdin -a "+app+" API_KEY$")
 		_ = cmd.Wait()
 	}
 
