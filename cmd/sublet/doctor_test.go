@@ -47,7 +47,7 @@ func TestDoctorRemoteHostAndFixCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const proto = "env SUBLET_NO_REMOTE=1 SUBLET_CLI_PROTOCOL=1 "
+	const proto = "env SUBLET_NO_REMOTE=1 SUBLET_CLI_PROTOCOL=2 "
 	c.sshFactory = func(_ int) sshRunner {
 		return &doctorFakeSSH{
 			responses: map[string]backend.Result{

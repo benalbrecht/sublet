@@ -199,30 +199,38 @@ func (tx *AppTx) PreviousRelease() (*ReleaseSnapshot, []byte, error) {
 
 // ListReleases returns all committed release snapshots for app in meta.Releases order (newest first).
 func (s *Store) ListReleases(app string) ([]ReleaseSnapshot, error) {
+	_, rels, err := s.ListReleasesWithMeta(app)
+	return rels, err
+}
+
+// ListReleasesWithMeta loads app metadata once and returns it alongside all committed
+// release snapshots in meta.Releases order (newest first) so callers observe a consistent
+// ActiveReleaseID and release list.
+func (s *Store) ListReleasesWithMeta(app string) (*Meta, []ReleaseSnapshot, error) {
 	meta, err := s.LoadMeta(app)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(meta.Releases) == 0 {
-		return nil, nil
+		return meta, nil, nil
 	}
 	relRoot := filepath.Join("apps", app, "releases")
 	out := make([]ReleaseSnapshot, 0, len(meta.Releases))
 	for _, id := range meta.Releases {
 		if err := validate.ReleaseID(id); err != nil {
-			return nil, fmt.Errorf("invalid release id %q in meta for %q", id, app)
+			return nil, nil, fmt.Errorf("invalid release id %q in meta for %q", id, app)
 		}
 		raw, err := s.root.ReadFile(filepath.Join(relRoot, id, "release.json"))
 		if err != nil {
-			return nil, fmt.Errorf("read release %q for %q: %w", id, app, err)
+			return nil, nil, fmt.Errorf("read release %q for %q: %w", id, app, err)
 		}
 		var snap ReleaseSnapshot
 		if err := json.Unmarshal(raw, &snap); err != nil {
-			return nil, fmt.Errorf("decode release %q for %q: %w", id, app, err)
+			return nil, nil, fmt.Errorf("decode release %q for %q: %w", id, app, err)
 		}
 		out = append(out, snap)
 	}
-	return slices.Clip(out), nil
+	return meta, slices.Clip(out), nil
 }
 
 // LoadRelease loads a specific release snapshot and its manifest bytes.

@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	cliProtocol        = 1
+	cliProtocol        = 2
 	defaultBuilderUser = "sublet-builder"
 	defaultRuntimeUser = "sublet-runtime"
 )

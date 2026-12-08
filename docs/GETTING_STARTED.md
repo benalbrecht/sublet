@@ -92,7 +92,7 @@ Sublet syncs your source over `rsync`, builds the OCI image natively on the host
 
 ## 4. Manage Secrets
 
-Secrets are stored as versioned `podman secret` objects and injected as environment variables into your containers. Values are never echoed in CLI output, logs, or `--json`.
+Secrets are stored as versioned `podman secret` objects and injected **only as environment variables** (`type=env` — there are no `/run/secrets` files). Values are never echoed in CLI output, logs, or `--json`.
 
 ```sh
 # Stage a single secret from stdin (avoids shell history)
@@ -107,6 +107,8 @@ sublet secret ls
 # Apply staged secrets without rebuilding your image
 sublet redeploy
 ```
+
+`sublet secret ls` classifies each key as `staged` (newly staged, not yet live), `deployed` (active in running containers), `staged (updated)` (new value staged over a deployed key), or `staged (removed)` (unset and waiting for the next `sublet redeploy` or `sublet deploy`). Note that `sublet redeploy` re-runs the active release snapshot on the host without rebuilding or uploading local `sublet.toml` edits.
 
 ---
 
@@ -147,11 +149,24 @@ sublet diagnose
 # Stop, start, or remove an app
 sublet stop
 sublet start
-sublet rm --yes myapp              # keeps volume data
-sublet rm --purge-data --yes myapp # removes app and volume data
+sublet rm myapp                    # keeps volume data (no confirmation prompt)
+sublet rm --purge-data --yes myapp # removes app and volume data (--yes skips the --purge-data prompt)
 ```
 
-All operational commands support `--json` for scripts and AI agents. Sublet also ships a built-in stdio MCP server (`sublet mcp`, forwardable via `-H <host>`).
+`sublet rm --purge-data` permanently deletes `/var/lib/sublet/apps/<app>` (volumes, releases, and state) and per-app container logs, while shared `sublet history` audit logs (`deploys.jsonl`) are preserved.
+
+All operational commands support `--json` for scripts and AI agents. Sublet also ships a built-in stdio MCP server (`sublet mcp`, forwardable via `-H <host>`) with 9 secret-safe tools (`sublet_status`, `sublet_history`, `sublet_logs`, `sublet_releases`, `sublet_secret_ls`, `sublet_diagnose`, `sublet_doctor`, `sublet_rollback`, `sublet_maintenance`):
+
+```json
+{
+  "mcpServers": {
+    "sublet": {
+      "command": "sublet",
+      "args": ["mcp", "-H", "prod"]
+    }
+  }
+}
+```
 
 ---
 
@@ -203,6 +218,10 @@ image = "docker.io/library/redis:7-alpine"
 # redis:7-alpine starts as root and drops to uid 999 / gid 1000 at runtime
 volumes = ["redis-data:/data:uid=999,gid=1000"]
 ```
+
+To verify `[cron.*]` jobs, check timer registration with `sublet diagnose` and test the command on demand in the app's environment with `sublet run -- node cleanup.js`.
+
+> **Outbound network isolation:** Containers cannot reach private/RFC1918 networks, link-local addresses, or `host.containers.internal` (`169.254.1.2`) by default (`inet sublet_egress` rejects them). To reach an internal database or private service, allowlist it in host `egress.toml` (see [`HOST_SETUP.md`](./HOST_SETUP.md)).
 
 ### Deploying a Prebuilt OCI Image (No Build Step)
 

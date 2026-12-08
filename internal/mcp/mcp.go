@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -59,7 +60,7 @@ func (s *Server) sdkServer() *sdkmcp.Server {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "sublet_status",
-		Description: "List deployed Sublet apps, active blue/green slots, ports, images, status, and maintenance flags.",
+		Description: "List deployed Sublet apps (or pass app for a single app's detail), including active blue/green slots, ports, images, status, and maintenance flags.",
 		Annotations: readOnly,
 	}, s.handleStatus)
 
@@ -68,6 +69,12 @@ func (s *Server) sdkServer() *sdkmcp.Server {
 		Description: "Read canonical deploy/rollback/rm wide events with phase timings (newest first).",
 		Annotations: readOnly,
 	}, s.handleHistory)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "sublet_releases",
+		Description: "List retained release snapshots for an app newest-first with sorted deployed secret key names only (never secret values or versioned refs).",
+		Annotations: readOnly,
+	}, s.handleReleases)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "sublet_logs",
@@ -115,7 +122,13 @@ func (s *Server) sdkServer() *sdkmcp.Server {
 	return srv
 }
 
-type emptyInput struct{}
+type statusInput struct {
+	App string `json:"app,omitempty" jsonschema:"Optional app name for single-app status detail; omit for host-wide list"`
+}
+
+type releasesInput struct {
+	App string `json:"app" jsonschema:"App name"`
+}
 
 type doctorInput struct {
 	Probe bool `json:"probe,omitempty" jsonschema:"Run live synthetic probes (linger bus, podman unshare, quadlet dry-run, Traefik API, egress block)"`
@@ -153,7 +166,7 @@ type rollbackInput struct {
 
 type maintenanceInput struct {
 	App string `json:"app" jsonschema:"App name"`
-	On  *bool  `json:"on" jsonschema:"true to enable 503 maintenance, false to restore"`
+	On  bool   `json:"on" jsonschema:"true to enable 503 maintenance, false to restore"`
 }
 
 func jsonTextResult(v any) (*sdkmcp.CallToolResult, any, error) {
@@ -215,15 +228,40 @@ func (s *Server) handleDiagnose(ctx context.Context, _ *sdkmcp.CallToolRequest, 
 	return jsonTextResult(rep)
 }
 
-func (s *Server) handleStatus(ctx context.Context, _ *sdkmcp.CallToolRequest, _ emptyInput) (*sdkmcp.CallToolResult, any, error) {
+func (s *Server) handleStatus(ctx context.Context, _ *sdkmcp.CallToolRequest, in statusInput) (*sdkmcp.CallToolResult, any, error) {
 	if err := s.requireEngine(); err != nil {
 		return nil, nil, err
+	}
+	if in.App != "" {
+		if err := validate.AppName(in.App); err != nil {
+			return nil, nil, err
+		}
+		meta, err := s.Engine.Store.LoadMeta(in.App)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil, fmt.Errorf("app %q not found", in.App)
+			}
+			return nil, nil, err
+		}
+		statuses := s.Engine.CollectAppStatuses(ctx, []*state.Meta{meta})
+		return jsonTextResult(statuses[0])
 	}
 	apps, err := s.Engine.Store.ListApps()
 	if err != nil {
 		return nil, nil, err
 	}
 	return jsonTextResult(s.Engine.CollectAppStatuses(ctx, apps))
+}
+
+func (s *Server) handleReleases(_ context.Context, _ *sdkmcp.CallToolRequest, in releasesInput) (*sdkmcp.CallToolResult, any, error) {
+	if err := s.requireEngine(); err != nil {
+		return nil, nil, err
+	}
+	entries, err := deploy.ListReleaseSummaries(s.Engine.Store, in.App)
+	if err != nil {
+		return nil, nil, err
+	}
+	return jsonTextResult(entries)
 }
 
 func (s *Server) handleHistory(_ context.Context, _ *sdkmcp.CallToolRequest, args historyInput) (*sdkmcp.CallToolResult, any, error) {
@@ -350,11 +388,8 @@ func (s *Server) handleMaintenance(ctx context.Context, _ *sdkmcp.CallToolReques
 	if err := s.requireEngine(); err != nil {
 		return nil, nil, err
 	}
-	if args.On == nil {
-		return nil, nil, fmt.Errorf("required boolean field \"on\" is missing")
-	}
-	if err := s.Engine.SetMaintenance(ctx, args.App, *args.On); err != nil {
+	if err := s.Engine.SetMaintenance(ctx, args.App, args.On); err != nil {
 		return nil, nil, err
 	}
-	return jsonTextResult(map[string]any{"app": args.App, "maintenance": *args.On})
+	return jsonTextResult(map[string]any{"app": args.App, "maintenance": args.On})
 }

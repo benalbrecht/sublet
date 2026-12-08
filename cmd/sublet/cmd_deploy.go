@@ -340,7 +340,9 @@ func (c *cli) finishRemoteDeploy(opts remoteDeployOptions, runtimeTarget string,
 			return fail(formatSSHReachError(opts.Target, runtimeTarget))
 		}
 		var dres deploy.Result
+		decoded := false
 		if trimmed := strings.TrimSpace(srvOut.Stdout); trimmed != "" && json.Unmarshal([]byte(trimmed), &dres) == nil && dres.App != "" {
+			decoded = true
 			if dres.Warning != "" {
 				wErr := &deploy.PostCommitWarningError{
 					Result: &dres,
@@ -353,11 +355,12 @@ func (c *cli) finishRemoteDeploy(opts remoteDeployOptions, runtimeTarget string,
 				c.printRemoteDeploySummary(&dres)
 				return wErr
 			}
-			if opts.JSON {
-				return writeDeployResultJSON(c, &dres, fmt.Errorf("remote _server deploy failed: %w", err))
-			}
 		}
-		return fail(fmt.Errorf("remote _server deploy failed: %w", err))
+		cleanErr := extractRemoteDeployError(srvOut.Stderr, dres, decoded, err)
+		if decoded && opts.JSON {
+			return writeDeployResultJSON(c, &dres, cleanErr)
+		}
+		return fail(cleanErr)
 	}
 	var dres deploy.Result
 	if err := json.Unmarshal([]byte(strings.TrimSpace(srvOut.Stdout)), &dres); err != nil {
@@ -368,6 +371,44 @@ func (c *cli) finishRemoteDeploy(opts remoteDeployOptions, runtimeTarget string,
 	}
 	c.printRemoteDeploySummary(&dres)
 	return nil
+}
+
+func extractRemoteDeployError(stderr string, dres deploy.Result, decoded bool, fallback error) error {
+	if msg := extractSubletStderrError(stderr); msg != "" {
+		return errors.New(msg)
+	}
+	if decoded {
+		if msg := cmp.Or(dres.Error, dres.Event.Error); msg != "" {
+			return errors.New(msg)
+		}
+	}
+	return fallback
+}
+
+func extractSubletStderrError(stderr string) string {
+	const (
+		errPrefix  = "sublet: "
+		warnPrefix = "sublet: warning:"
+	)
+	rest := strings.ReplaceAll(stderr, "\r\n", "\n")
+	for rest != "" {
+		line, after, hasNL := strings.Cut(rest, "\n")
+		if trimmed, ok := strings.CutPrefix(line, errPrefix); ok && !strings.HasPrefix(line, warnPrefix) {
+			block := trimmed
+			if hasNL && after != "" {
+				block += "\n" + after
+			}
+			block = strings.TrimRight(block, "\r\n \t")
+			if block != "" {
+				return block
+			}
+		}
+		if !hasNL {
+			break
+		}
+		rest = after
+	}
+	return ""
 }
 
 func rejectRetainedTagOverwrite(store *state.Store, app, img string) error {
@@ -389,9 +430,19 @@ func rejectRetainedTagOverwrite(store *state.Store, app, img string) error {
 
 func (c *cli) printRemoteDeploySummary(dres *deploy.Result) {
 	c.printWarnings(dres.Warnings)
-	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, total=%dms rsync=%dms build=%dms transfer=%dms)\n",
+	var extra strings.Builder
+	if dres.Event.ReleaseHookMS > 0 {
+		fmt.Fprintf(&extra, " release=%dms", dres.Event.ReleaseHookMS)
+	}
+	if dres.Event.HealthcheckMS > 0 {
+		fmt.Fprintf(&extra, " healthcheck=%dms", dres.Event.HealthcheckMS)
+	}
+	if dres.Event.DrainMS > 0 {
+		fmt.Fprintf(&extra, " drain=%dms", dres.Event.DrainMS)
+	}
+	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s port=%d, total=%dms rsync=%dms build=%dms transfer=%dms%s)\n",
 		dres.App, dres.Strategy, dres.ActiveSlot, dres.ActivePort,
-		dres.Event.DurationMS, dres.Event.RsyncMS, dres.Event.BuildMS, dres.Event.StageTransferMS)
+		dres.Event.DurationMS, dres.Event.RsyncMS, dres.Event.BuildMS, dres.Event.StageTransferMS, extra.String())
 }
 
 func manifestNeedsAppImageUser(m *manifest.Manifest) bool {

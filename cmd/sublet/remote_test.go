@@ -64,7 +64,7 @@ func TestRemoteFlagSetOnlyAndAppResolutionForwarding(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"'env' 'SUBLET_NO_REMOTE=1' 'SUBLET_CLI_PROTOCOL=1' 'sublet' '--exit-on-stdin-eof' 'logs'",
+		"'env' 'SUBLET_NO_REMOTE=1' 'SUBLET_CLI_PROTOCOL=2' 'sublet' '--exit-on-stdin-eof' 'logs'",
 		"'--follow'",
 		"'-a' 'myapp'",
 	} {

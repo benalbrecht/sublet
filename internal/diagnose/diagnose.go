@@ -157,6 +157,9 @@ func (d *Diagnoser) Run(ctx context.Context, app string) (*Report, error) {
 	}
 	meta, err := d.Store.LoadMeta(app)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("app %q not found", app)
+		}
 		return nil, fmt.Errorf("load app %q: %w", app, err)
 	}
 

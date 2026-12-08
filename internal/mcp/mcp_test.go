@@ -2,10 +2,12 @@ package mcp
 
 import (
 	"context"
+	"encoding/json/v2"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -140,16 +142,45 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 		<-srvDone
 	})
 
-	// Verify tool discovery.
+	// Verify tool discovery and strict non-null boolean schema for sublet_maintenance.on.
 	listRes, err := session.ListTools(t.Context(), nil)
 	if err != nil {
 		t.Fatalf("ListTools failed: %v", err)
 	}
-	if len(listRes.Tools) != 8 {
-		t.Fatalf("got %d tools, want 8", len(listRes.Tools))
+	if len(listRes.Tools) != 9 {
+		t.Fatalf("got %d tools, want 9", len(listRes.Tools))
+	}
+	var maintTool *sdkmcp.Tool
+	for _, tool := range listRes.Tools {
+		if tool.Name == "sublet_maintenance" {
+			maintTool = tool
+			break
+		}
+	}
+	if maintTool == nil {
+		t.Fatal("sublet_maintenance tool missing from ListTools")
+	}
+	schemaBytes, err := json.Marshal(maintTool.InputSchema)
+	if err != nil {
+		t.Fatalf("marshal sublet_maintenance schema: %v", err)
+	}
+	var maintSchema struct {
+		Required   []string `json:"required"`
+		Properties map[string]struct {
+			Type any `json:"type"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(schemaBytes, &maintSchema); err != nil {
+		t.Fatalf("unmarshal sublet_maintenance schema: %v (%s)", err, string(schemaBytes))
+	}
+	if !slices.Contains(maintSchema.Required, "on") {
+		t.Fatalf("expected 'on' in sublet_maintenance required fields, got %v (schema: %s)", maintSchema.Required, string(schemaBytes))
+	}
+	if gotType, ok := maintSchema.Properties["on"].Type.(string); !ok || gotType != "boolean" {
+		t.Fatalf("expected sublet_maintenance.on schema type \"boolean\", got %#v (schema: %s)", maintSchema.Properties["on"].Type, string(schemaBytes))
 	}
 
-	// sublet_status returns both desired status and live state fields.
+	// sublet_status returns both desired status and live state fields (host-wide array).
 	statusRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_status", Arguments: map[string]any{}})
 	if err != nil || statusRes.IsError {
 		t.Fatalf("sublet_status failed: err=%v res=%+v", err, statusRes)
@@ -157,6 +188,51 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 	statusText := firstText(t, statusRes)
 	if !strings.Contains(statusText, `"status":"running"`) || !strings.Contains(statusText, `"live_state"`) || !strings.Contains(statusText, `"drifted"`) {
 		t.Fatalf("sublet_status missing desired/live fields: %s", statusText)
+	}
+
+	// sublet_status with app returns a single AppStatus object (not an array), and clean not-found error.
+	singleStatusRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_status", Arguments: map[string]any{"app": "demo"}})
+	if err != nil || singleStatusRes.IsError {
+		t.Fatalf("sublet_status(app=demo) failed: err=%v res=%+v", err, singleStatusRes)
+	}
+	singleStatusText := strings.TrimSpace(firstText(t, singleStatusRes))
+	if !strings.HasPrefix(singleStatusText, "{") {
+		t.Fatalf("sublet_status(app=demo) should return single object, got: %s", singleStatusText)
+	}
+	var singleStatus deploy.AppStatus
+	if err := json.Unmarshal([]byte(singleStatusText), &singleStatus); err != nil {
+		t.Fatalf("unmarshal single AppStatus: %v (%s)", err, singleStatusText)
+	}
+	if singleStatus.App != "demo" || singleStatus.ActiveReleaseID != "000002" {
+		t.Fatalf("unexpected single AppStatus: %+v", singleStatus)
+	}
+	missingStatusRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_status", Arguments: map[string]any{"app": "missing"}})
+	if err == nil && (missingStatusRes == nil || !missingStatusRes.IsError || !strings.Contains(firstText(t, missingStatusRes), `app "missing" not found`)) {
+		t.Fatalf("expected clean not-found error for sublet_status(missing), got err=%v res=%+v", err, missingStatusRes)
+	}
+
+	// sublet_releases returns newest-first redacted summaries with secret keys only (never versioned refs).
+	relRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_releases", Arguments: map[string]any{"app": "demo"}})
+	if err != nil || relRes.IsError {
+		t.Fatalf("sublet_releases failed: err=%v res=%+v", err, relRes)
+	}
+	relText := firstText(t, relRes)
+	if strings.Contains(relText, "aabbccdd") || strings.Contains(relText, "demo_API_KEY_") {
+		t.Fatalf("sublet_releases leaked internal versioned secret name: %s", relText)
+	}
+	var relEntries []deploy.ReleaseSummary
+	if err := json.Unmarshal([]byte(relText), &relEntries); err != nil {
+		t.Fatalf("unmarshal sublet_releases: %v (%s)", err, relText)
+	}
+	if len(relEntries) != 2 || relEntries[0].ID != "000002" || !relEntries[0].Active || relEntries[1].ID != "000001" || relEntries[1].Active {
+		t.Fatalf("unexpected sublet_releases entries: %+v", relEntries)
+	}
+	if !slices.Equal(relEntries[0].SecretKeys, []string{"API_KEY"}) {
+		t.Fatalf("sublet_releases secret_keys = %v, want [API_KEY]", relEntries[0].SecretKeys)
+	}
+	missingRelRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_releases", Arguments: map[string]any{"app": "missing"}})
+	if err == nil && (missingRelRes == nil || !missingRelRes.IsError || !strings.Contains(firstText(t, missingRelRes), `app "missing" not found`)) {
+		t.Fatalf("expected clean not-found error for sublet_releases(missing), got err=%v res=%+v", err, missingRelRes)
 	}
 
 	// sublet_secret_ls returns key name ONLY (never internal versioned secret name or values).
@@ -178,15 +254,18 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 		t.Fatalf("sublet_logs = %q, want %q", got, "line2")
 	}
 
-	// Missing required "on" in sublet_maintenance must be rejected.
-	if badMaintRes, badMaintErr := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_maintenance", Arguments: map[string]any{"app": "demo"}}); badMaintErr == nil && !badMaintRes.IsError {
-		t.Fatalf("expected error for missing 'on' in sublet_maintenance, got %+v", badMaintRes)
-	}
-
-	// Enable maintenance, read history, roll back, run doctor.
+	// Enable maintenance first, then verify omitting required "on" is rejected by go-sdk rather than defaulting to false.
 	if res, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_maintenance", Arguments: map[string]any{"app": "demo", "on": true}}); err != nil || res.IsError {
 		t.Fatalf("sublet_maintenance failed: err=%v res=%+v", err, res)
 	}
+	if badMaintRes, badMaintErr := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_maintenance", Arguments: map[string]any{"app": "demo"}}); badMaintErr == nil && !badMaintRes.IsError {
+		t.Fatalf("expected error for missing 'on' in sublet_maintenance, got %+v", badMaintRes)
+	}
+	if metaCheck, _ := store.LoadMeta("demo"); !metaCheck.Maintenance {
+		t.Fatal("missing 'on' in sublet_maintenance silently flipped maintenance to false")
+	}
+
+	// Read history, roll back, run doctor, diagnose.
 	if res, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_history", Arguments: map[string]any{"app": "demo", "limit": 5}}); err != nil || res.IsError {
 		t.Fatalf("sublet_history failed: err=%v res=%+v", err, res)
 	}
@@ -200,6 +279,9 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 		t.Fatalf("sublet_diagnose failed: err=%v res=%+v", err, res)
 	} else if !strings.Contains(firstText(t, res), `"app":"demo"`) {
 		t.Fatalf("unexpected sublet_diagnose output: %s", firstText(t, res))
+	}
+	if missingDiagRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_diagnose", Arguments: map[string]any{"app": "missing"}}); err == nil && (missingDiagRes == nil || !missingDiagRes.IsError || !strings.Contains(firstText(t, missingDiagRes), `app "missing" not found`)) {
+		t.Fatalf("expected clean not-found error for sublet_diagnose(missing), got err=%v res=%+v", err, missingDiagRes)
 	}
 
 	metaAfter, _ := store.LoadMeta("demo")
@@ -327,7 +409,7 @@ func TestMCPRollbackRunReleaseHookAndPostCommitWarning(t *testing.T) {
 		t.Fatalf("expected IsError=true on PostCommitWarningError, got %+v", resWarn)
 	}
 	body := firstText(t, resWarn)
-	if !strings.Contains(body, `"WarningStage":"drain"`) || !strings.Contains(body, `"ActiveSlot"`) {
+	if !strings.Contains(body, `"warning_stage":"drain"`) || !strings.Contains(body, `"active_slot"`) {
 		t.Fatalf("expected JSON Result with warning_stage in MCP error body, got:\n%s", body)
 	}
 }
@@ -441,6 +523,8 @@ func TestMCPRejectsHostileAppNamesAndReleaseIDs(t *testing.T) {
 			name string
 			args map[string]any
 		}{
+			{"sublet_status", map[string]any{"app": bad}},
+			{"sublet_releases", map[string]any{"app": bad}},
 			{"sublet_secret_ls", map[string]any{"app": bad}},
 			{"sublet_diagnose", map[string]any{"app": bad}},
 			{"sublet_rollback", map[string]any{"app": bad}},

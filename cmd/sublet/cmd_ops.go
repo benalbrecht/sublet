@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -644,7 +643,7 @@ func (cmd *logsCmd) followLogs(ctx context.Context, c *cli, app string) error {
 	if err != nil {
 		return err
 	}
-	meta, err := store.LoadMeta(app)
+	meta, err := loadAppMetaForLogs(store, app)
 	if err != nil {
 		_ = store.Close()
 		return err
@@ -716,6 +715,17 @@ func watchActiveSlot(store *state.Store, app string) func() (string, error) {
 	}
 }
 
+func loadAppMetaForLogs(store *state.Store, app string) (*state.Meta, error) {
+	meta, err := store.LoadMeta(app)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("app %q not found", app)
+		}
+		return nil, err
+	}
+	return meta, nil
+}
+
 func resolveLogTarget(c *cli, baseDir, app, service string) (string, error) {
 	service = strings.TrimSpace(service)
 	if service == "" || service == "web" {
@@ -723,7 +733,7 @@ func resolveLogTarget(c *cli, baseDir, app, service string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		meta, err := store.LoadMeta(app)
+		meta, err := loadAppMetaForLogs(store, app)
 		_ = store.Close()
 		if err != nil {
 			return "", err
@@ -842,15 +852,6 @@ type releasesCmd struct {
 	JSON bool   `name:"json" help:"Emit retained release snapshots as JSON."`
 }
 
-type releaseListEntry struct {
-	ID         string   `json:"id"`
-	Active     bool     `json:"active"`
-	CreatedAt  string   `json:"created_at"`
-	Image      string   `json:"image"`
-	GitSHA     string   `json:"git_sha,omitempty"`
-	SecretKeys []string `json:"secret_keys"`
-}
-
 func (cmd *releasesCmd) Execute(_ context.Context, c *cli) error {
 	fail := func(err error) error {
 		if cmd.JSON {
@@ -868,42 +869,13 @@ func (cmd *releasesCmd) Execute(_ context.Context, c *cli) error {
 	}
 	defer store.Close()
 
-	meta, err := store.LoadMeta(app)
+	entries, err := deploy.ListReleaseSummaries(store, app)
 	if err != nil {
 		return fail(err)
-	}
-	rels, err := store.ListReleases(app)
-	if err != nil {
-		return fail(err)
-	}
-
-	entries := make([]releaseListEntry, 0, len(rels))
-	for _, r := range rels {
-		keys := slices.Sorted(maps.Keys(r.DeployedSecrets))
-		if keys == nil {
-			keys = []string{}
-		}
-		created := "-"
-		if !r.CreatedAt.IsZero() {
-			created = r.CreatedAt.UTC().Format(time.RFC3339)
-		}
-		entries = append(entries, releaseListEntry{
-			ID:         r.ID,
-			Active:     r.ID == meta.ActiveReleaseID,
-			CreatedAt:  created,
-			Image:      cmp.Or(r.Image, "-"),
-			GitSHA:     r.GitSHA,
-			SecretKeys: keys,
-		})
 	}
 
 	if cmd.JSON {
-		out, err := json.Marshal(entries)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintln(c.stdout, string(out))
-		return nil
+		return writeJSONValue(c, entries)
 	}
 	if len(entries) == 0 {
 		fmt.Fprintf(c.stdout, "No releases retained for %s.\n", app)

@@ -524,7 +524,7 @@ func TestReleasesTableAndJSON(t *testing.T) {
 	if err := c.run(ctx, []string{"releases", "--dir", baseDir, "--json", "-a", "demo"}); err != nil {
 		t.Fatalf("releases --json: %v", err)
 	}
-	var entries []releaseListEntry
+	var entries []deploy.ReleaseSummary
 	if err := json.Unmarshal(stdout.Bytes(), &entries); err != nil {
 		t.Fatalf("unmarshal releases json: %v\n%s", err, stdout.String())
 	}

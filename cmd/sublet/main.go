@@ -62,7 +62,7 @@ type rootCLI struct {
 
 	Init        initCmd        `cmd:"" group:"Lifecycle" help:"Create a starter sublet.toml in the current directory."`
 	Deploy      deployCmd      `cmd:"" group:"Lifecycle" help:"Build and deploy an app from sublet.toml."`
-	Redeploy    redeployCmd    `cmd:"" group:"Lifecycle" help:"Re-apply the active release without rebuilding."`
+	Redeploy    redeployCmd    `cmd:"" group:"Lifecycle" help:"Re-run the active release snapshot (applying staged secrets or egress changes) without rebuilding or uploading local sublet.toml edits."`
 	Rollback    rollbackCmd    `cmd:"" group:"Lifecycle" help:"Roll back an app to a previous release."`
 	Stop        stopCmd        `cmd:"" group:"Lifecycle" help:"Stop an app and remove its route."`
 	Start       startCmd       `cmd:"" group:"Lifecycle" help:"Start a stopped app and restore its route."`
@@ -272,6 +272,9 @@ func (c *cli) run(ctx context.Context, args []string) (retErr error) {
 
 	kctx, err := parser.Parse(args)
 	if err != nil {
+		if wantJSONOnParseError(args) {
+			return writeJSONError(c, err)
+		}
 		return err
 	}
 	selected := kctx.Selected()
@@ -329,6 +332,22 @@ func (c *cli) run(ctx context.Context, args []string) (retErr error) {
 	}
 	err = cmd.Execute(ctx, c)
 	return c.maybeAppendWorkstationHint(err, kctx)
+}
+
+func wantJSONOnParseError(args []string) bool {
+	want := false
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		switch arg {
+		case "--json", "--json=true":
+			want = true
+		case "--json=false":
+			want = false
+		}
+	}
+	return want
 }
 
 func resolveCommand(target reflect.Value) (command, bool) {

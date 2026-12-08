@@ -65,23 +65,23 @@ const (
 
 // Result reports the settled state and machine-readable write-site dispositions of a deploy or rollback.
 type Result struct {
-	App                       string            `json:"App,omitempty"`
-	ActiveSlot                state.Slot        `json:"ActiveSlot,omitempty"`
-	ActivePort                int               `json:"ActivePort,omitzero"`
-	ReleaseID                 string            `json:"ReleaseID,omitempty"`
-	Strategy                  manifest.Strategy `json:"Strategy,omitempty"`
-	Event                     telemetry.DeployEvent
-	Warning                   string            `json:"Warning,omitempty"`
-	WarningStage              string            `json:"WarningStage,omitempty"`
-	Warnings                  []string          `json:"Warnings,omitempty"`
-	MetaEffect                MetaEffect        `json:"MetaEffect,omitempty"`
-	MetaDurabilityUncertain   bool              `json:"MetaDurabilityUncertain,omitzero"`
-	MetaAllocations           int               `json:"MetaAllocations,omitzero"`
-	DomainDisposition         DomainDisposition `json:"DomainDisposition,omitempty"`
-	DomainDurabilityUncertain bool              `json:"DomainDurabilityUncertain,omitzero"`
-	ClaimID                   string            `json:"ClaimID,omitempty"`
-	AuthoritativeDomains      []string          `json:"AuthoritativeDomains,omitempty"`
-	Error                     string            `json:"error,omitempty"`
+	App                       string                `json:"app,omitempty"`
+	ActiveSlot                state.Slot            `json:"active_slot,omitempty"`
+	ActivePort                int                   `json:"active_port,omitzero"`
+	ReleaseID                 string                `json:"release_id,omitempty"`
+	Strategy                  manifest.Strategy     `json:"strategy,omitempty"`
+	Event                     telemetry.DeployEvent `json:"event"`
+	Warning                   string                `json:"warning,omitempty"`
+	WarningStage              string                `json:"warning_stage,omitempty"`
+	Warnings                  []string              `json:"warnings,omitempty"`
+	MetaEffect                MetaEffect            `json:"meta_effect,omitempty"`
+	MetaDurabilityUncertain   bool                  `json:"meta_durability_uncertain,omitzero"`
+	MetaAllocations           int                   `json:"meta_allocations,omitzero"`
+	DomainDisposition         DomainDisposition     `json:"domain_disposition,omitempty"`
+	DomainDurabilityUncertain bool                  `json:"domain_durability_uncertain,omitzero"`
+	ClaimID                   string                `json:"claim_id,omitempty"`
+	AuthoritativeDomains      []string              `json:"authoritative_domains,omitempty"`
+	Error                     string                `json:"error,omitempty"`
 }
 
 // Engine reconciles Quadlets, Traefik routes, secrets, and systemd lifecycle for deploys.

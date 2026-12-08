@@ -371,7 +371,7 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 				return backend.Result{Stdout: `{"image":"localhost/sublet-demo:` + tag + `","stage_name":"demo_` + tag + `","build_ms":42}` + "\n"}, nil
 			}
 			if strings.Contains(joined, "sublet _server deploy") {
-				return backend.Result{Stdout: `{"App":"demo","ActiveSlot":"blue","ActivePort":18002,"ReleaseID":"000003","Strategy":"blue-green"}` + "\n"}, nil
+				return backend.Result{Stdout: `{"app":"demo","active_slot":"blue","active_port":18002,"release_id":"000003","strategy":"blue-green"}` + "\n"}, nil
 			}
 			return backend.Result{}, nil
 		},
@@ -695,12 +695,18 @@ func TestLogsJSONSnapshotAndFollow(t *testing.T) {
 		t.Fatalf("rec1 = %+v", rec1)
 	}
 
-	// Early error with --json emits JSON error envelope on stdout.
+	// Early error with --json emits clean not-found JSON error envelope on stdout (snapshot & follow).
 	stdout.Reset()
 	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "-a", "missing", "--json"}); err == nil {
 		t.Fatal("expected error for unknown app in logs --json")
 	}
-	assertJSONErrorStdout(t, stdout.String(), "")
+	assertJSONErrorStdout(t, stdout.String(), `app "missing" not found`)
+
+	stdout.Reset()
+	if err := c.run(ctx, []string{"logs", "--dir", baseDir, "-a", "missing", "-f", "--json"}); err == nil {
+		t.Fatal("expected error for unknown app in logs -f --json")
+	}
+	assertJSONErrorStdout(t, stdout.String(), `app "missing" not found`)
 
 	// Streaming `-f --json` emits JSONL records and exits cleanly on cancel.
 	var (
@@ -765,7 +771,13 @@ func TestDiagnoseDoctorLifecycleRemoveHistoryJSONErrors(t *testing.T) {
 	if err := c.run(ctx, []string{"diagnose", "--dir", baseDir, "-a", "missing", "--json"}); err == nil {
 		t.Fatal("expected diagnose --json for unknown app to fail")
 	}
-	assertJSONErrorStdout(t, stdout.String(), "")
+	assertJSONErrorStdout(t, stdout.String(), `app "missing" not found`)
+
+	stdout.Reset()
+	if err := c.run(ctx, []string{"releases", "--dir", baseDir, "-a", "missing", "--json"}); err == nil {
+		t.Fatal("expected releases --json for unknown app to fail")
+	}
+	assertJSONErrorStdout(t, stdout.String(), `app "missing" not found`)
 
 	// 2. doctor --json early failures: invalid --scope, --fix --host, doctorFixer error.
 	stdout.Reset()
@@ -829,6 +841,50 @@ func TestDiagnoseDoctorLifecycleRemoveHistoryJSONErrors(t *testing.T) {
 		t.Fatal("expected history -a --json with invalid app name to fail")
 	}
 	assertJSONErrorStdout(t, stdout.String(), "")
+}
+
+func TestParseErrorJSONOutput(t *testing.T) {
+	ctx := t.Context()
+	c, _, _, stdout, _ := newTestCLI(t)
+
+	// Unknown flag with --json emits {"error":"..."} on stdout.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"status", "--bogus-flag", "--json"}); err == nil {
+		t.Fatal("expected parse error for unknown flag")
+	}
+	assertJSONErrorStdout(t, stdout.String(), "--bogus-flag")
+
+	// Unknown flag with --json=true emits {"error":"..."} on stdout.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"status", "--bogus-flag", "--json=true"}); err == nil {
+		t.Fatal("expected parse error for unknown flag with --json=true")
+	}
+	assertJSONErrorStdout(t, stdout.String(), "--bogus-flag")
+
+	// Missing required positional argument with --json emits {"error":"..."} on stdout.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"rm", "--json"}); err == nil {
+		t.Fatal("expected parse error for missing required app arg")
+	}
+	assertJSONErrorStdout(t, stdout.String(), "")
+
+	// --json=false must stay stderr-only (nothing on stdout).
+	stdout.Reset()
+	if err := c.run(ctx, []string{"status", "--bogus-flag", "--json=false"}); err == nil {
+		t.Fatal("expected parse error for unknown flag with --json=false")
+	}
+	if strings.TrimSpace(stdout.String()) != "" {
+		t.Fatalf("expected empty stdout for --json=false parse error, got %q", stdout.String())
+	}
+
+	// --json after -- separator must be ignored.
+	stdout.Reset()
+	if err := c.run(ctx, []string{"status", "--bogus-flag", "--", "--json"}); err == nil {
+		t.Fatal("expected parse error when --json follows --")
+	}
+	if strings.TrimSpace(stdout.String()) != "" {
+		t.Fatalf("expected empty stdout when --json appears after --, got %q", stdout.String())
+	}
 }
 
 type writerFunc func([]byte) (int, error)

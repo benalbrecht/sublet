@@ -299,7 +299,7 @@ volumes = ["vault:/vault"]
 	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageName)
 
 	var dres struct {
-		ActivePort int `json:"ActivePort"`
+		ActivePort int `json:"active_port"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(deployOut)), &dres); err != nil {
 		t.Fatalf("parse deploy result: %v (%s)", err, deployOut)

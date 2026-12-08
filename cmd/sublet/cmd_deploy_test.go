@@ -14,6 +14,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/build"
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/telemetry"
 )
 
 func TestRemoteDeployAndBadServerJSON(t *testing.T) {
@@ -322,5 +323,197 @@ image = "ghcr.io/org/warn:v1"
 	}
 	if !strings.Contains(rOut.String(), "Deployed warnapp (blue-green -> slot=green port=18003") {
 		t.Fatalf("expected remote deploy to decode and print committed cutover, got stdout=%q stderr=%q", rOut.String(), rErr.String())
+	}
+}
+
+func TestFinishRemoteDeployCleanErrors(t *testing.T) {
+	ctx := t.Context()
+	manifestDir := t.TempDir()
+	manifestFile := filepath.Join(manifestDir, "sublet.toml")
+	if err := os.WriteFile(manifestFile, []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 8080\n[build]\nimage = \"ghcr.io/org/web:v1\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const multiLineStderr = "sublet: warning: inspect image user for ghcr.io/org/web:v1 failed: missing (defaulting to uid=0 gid=0)\n" +
+		"time=2026-12-08T07:00:00Z level=WARN msg=\"reconcile note\"\n" +
+		"sublet: candidate healthcheck failed: timed out after 30s [unit=active/running]\n" +
+		"hint: volume \"data\" ownership mismatch\n" +
+		"recent logs (app_web_web-blue.service):\n" +
+		"  2026-12-08T07:00:01Z stdout starting server\n" +
+		"  2026-12-08T07:00:02Z stderr fatal: EACCES /data/db.sqlite\n"
+	sshWrappedErr := errors.New("ssh [-o ControlMaster=auto -- sublet-runtime@prod.example.com sublet _server deploy] failed: exit status 1")
+
+	decodedResBytes, err := json.Marshal(deploy.Result{
+		App:        "web",
+		Strategy:   "blue-green",
+		MetaEffect: deploy.MetaEffectRejected,
+		Event: telemetry.DeployEvent{
+			App:        "web",
+			Result:     "error",
+			ErrorStage: "healthcheck",
+			Error:      "candidate healthcheck failed: timed out after 30s [unit=active/running]",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Human mode with decoded result + leading warning + multi-line CandidateFailureError:
+	//    skips warning & slog lines, strips "sublet: " prefix, preserves volume hint & container logs, never leaks ssh argv.
+	c1, _, _, _, _ := newTestCLI(t)
+	c1.sshFactory = func(int) sshRunner {
+		return &fakeSSH{
+			onRun: func(string, string, []string) (backend.Result, error) {
+				return backend.Result{Stdout: string(decodedResBytes) + "\n", Stderr: multiLineStderr}, sshWrappedErr
+			},
+		}
+	}
+	err = c1.run(ctx, []string{"deploy", "--host", "prod.example.com", "--file", manifestFile})
+	if err == nil {
+		t.Fatal("expected human-mode remote deploy failure")
+	}
+	gotMsg := err.Error()
+	for _, want := range []string{
+		"candidate healthcheck failed: timed out after 30s",
+		`hint: volume "data" ownership mismatch`,
+		"recent logs (app_web_web-blue.service):",
+		"fatal: EACCES /data/db.sqlite",
+	} {
+		if !strings.Contains(gotMsg, want) {
+			t.Fatalf("human remote deploy error missing %q:\n%s", want, gotMsg)
+		}
+	}
+	for _, forbidden := range []string{"sublet: warning:", "ControlMaster=auto", "remote _server deploy failed"} {
+		if strings.Contains(gotMsg, forbidden) {
+			t.Fatalf("human remote deploy error leaked %q:\n%s", forbidden, gotMsg)
+		}
+	}
+
+	// 2. JSON mode with decoded result (empty Result.Error, populated Event.Error) + multi-line stderr:
+	//    emits deploy.Result JSON with clean "error" preserving container logs and no ssh argv leak.
+	c2, _, _, out2, _ := newTestCLI(t)
+	c2.sshFactory = func(int) sshRunner {
+		return &fakeSSH{
+			onRun: func(string, string, []string) (backend.Result, error) {
+				return backend.Result{Stdout: string(decodedResBytes) + "\n", Stderr: multiLineStderr}, sshWrappedErr
+			},
+		}
+	}
+	err = c2.run(ctx, []string{"deploy", "--host", "prod.example.com", "--file", manifestFile, "--json"})
+	if err == nil {
+		t.Fatal("expected JSON-mode remote deploy failure")
+	}
+	var jsonRes deploy.Result
+	if jErr := json.Unmarshal(out2.Bytes(), &jsonRes); jErr != nil {
+		t.Fatalf("invalid deploy.Result JSON: %v\nstdout:\n%s", jErr, out2.String())
+	}
+	if jsonRes.App != "web" || jsonRes.MetaEffect != deploy.MetaEffectRejected {
+		t.Fatalf("unexpected decoded JSON result: %+v", jsonRes)
+	}
+	if !strings.Contains(jsonRes.Error, "fatal: EACCES /data/db.sqlite") || strings.Contains(jsonRes.Error, "ControlMaster=auto") || strings.Contains(jsonRes.Error, "sublet: warning:") {
+		t.Fatalf("unexpected JSON result.error:\n%s", jsonRes.Error)
+	}
+
+	// 3. Decoded result with warning-only stderr falls back to Event.Error in both human and JSON modes.
+	c3, _, _, out3, _ := newTestCLI(t)
+	c3.sshFactory = func(int) sshRunner {
+		return &fakeSSH{
+			onRun: func(string, string, []string) (backend.Result, error) {
+				return backend.Result{
+					Stdout: string(decodedResBytes) + "\n",
+					Stderr: "sublet: warning: non-fatal note\n",
+				}, sshWrappedErr
+			},
+		}
+	}
+	err = c3.run(ctx, []string{"deploy", "--host", "prod.example.com", "--file", manifestFile})
+	if err == nil || err.Error() != "candidate healthcheck failed: timed out after 30s [unit=active/running]" {
+		t.Fatalf("expected Event.Error fallback in human mode, got %v", err)
+	}
+	out3.Reset()
+	err = c3.run(ctx, []string{"deploy", "--host", "prod.example.com", "--file", manifestFile, "--json"})
+	if err == nil {
+		t.Fatal("expected JSON fallback error")
+	}
+	var jsonRes3 deploy.Result
+	if jErr := json.Unmarshal(out3.Bytes(), &jsonRes3); jErr != nil {
+		t.Fatalf("invalid fallback JSON: %v\n%s", jErr, out3.String())
+	}
+	if jsonRes3.Error != "candidate healthcheck failed: timed out after 30s [unit=active/running]" {
+		t.Fatalf("expected Event.Error in JSON fallback, got %q", jsonRes3.Error)
+	}
+
+	// 4. Undecoded / empty-App stdout uses stderr sublet: error when present, else falls back to raw err.
+	c4, _, _, out4, _ := newTestCLI(t)
+	c4.sshFactory = func(int) sshRunner {
+		return &fakeSSH{
+			onRun: func(string, string, []string) (backend.Result, error) {
+				return backend.Result{
+					Stdout: `{"app":""}` + "\n",
+					Stderr: "sublet: warning: early note\nsublet: CLI protocol mismatch: upgrade both\n",
+				}, sshWrappedErr
+			},
+		}
+	}
+	err = c4.run(ctx, []string{"deploy", "--host", "prod.example.com", "--file", manifestFile})
+	if err == nil || err.Error() != "CLI protocol mismatch: upgrade both" {
+		t.Fatalf("expected undecoded stderr extraction, got %v", err)
+	}
+	out4.Reset()
+	c4.sshFactory = func(int) sshRunner {
+		return &fakeSSH{
+			onRun: func(string, string, []string) (backend.Result, error) {
+				return backend.Result{Stdout: "", Stderr: "bash: sublet: command not found\n"}, errors.New("exit status 127")
+			},
+		}
+	}
+	err = c4.run(ctx, []string{"deploy", "--host", "prod.example.com", "--file", manifestFile, "--json"})
+	if err == nil || err.Error() != "exit status 127" {
+		t.Fatalf("expected raw err fallback, got %v", err)
+	}
+	assertJSONErrorStdout(t, out4.String(), "exit status 127")
+}
+
+func TestPrintRemoteDeploySummaryTimingBreakdown(t *testing.T) {
+	c, _, _, stdout, _ := newTestCLI(t)
+
+	// Zero optional timings are omitted.
+	c.printRemoteDeploySummary(&deploy.Result{
+		App:        "web",
+		Strategy:   "blue-green",
+		ActiveSlot: state.SlotBlue,
+		ActivePort: 18002,
+		Event: telemetry.DeployEvent{
+			DurationMS:      1200,
+			RsyncMS:         50,
+			BuildMS:         900,
+			StageTransferMS: 100,
+		},
+	})
+	wantBase := "Deployed web (blue-green -> slot=blue port=18002, total=1200ms rsync=50ms build=900ms transfer=100ms)\n"
+	if got := stdout.String(); got != wantBase {
+		t.Fatalf("base summary = %q, want %q", got, wantBase)
+	}
+
+	// Non-zero release, healthcheck, and drain timings are appended.
+	stdout.Reset()
+	c.printRemoteDeploySummary(&deploy.Result{
+		App:        "web",
+		Strategy:   "blue-green",
+		ActiveSlot: state.SlotGreen,
+		ActivePort: 18003,
+		Event: telemetry.DeployEvent{
+			DurationMS:      2500,
+			RsyncMS:         40,
+			BuildMS:         1000,
+			StageTransferMS: 110,
+			ReleaseHookMS:   320,
+			HealthcheckMS:   640,
+			DrainMS:         180,
+		},
+	})
+	wantFull := "Deployed web (blue-green -> slot=green port=18003, total=2500ms rsync=40ms build=1000ms transfer=110ms release=320ms healthcheck=640ms drain=180ms)\n"
+	if got := stdout.String(); got != wantFull {
+		t.Fatalf("full summary = %q, want %q", got, wantFull)
 	}
 }
