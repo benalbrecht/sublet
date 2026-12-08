@@ -289,9 +289,10 @@ func TestCrossAppVolumeLoopbackAndLANEgressIsolation(t *testing.T) {
 	builtImg, stageName := buildProbeImage(t, subletBin, appA, tag)
 	manifestA := `
 app = "iso-a"
+[[routes]]
+port = 3000
 domains = ["iso-a.sublet.test"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 volumes = ["vault:/vault"]
 `
@@ -299,13 +300,14 @@ volumes = ["vault:/vault"]
 	runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageName)
 
 	var dres struct {
-		ActivePort int `json:"active_port"`
+		ActivePorts map[int]int `json:"active_ports"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(deployOut)), &dres); err != nil {
 		t.Fatalf("parse deploy result: %v (%s)", err, deployOut)
 	}
-	if dres.ActivePort < state.MinAppPort {
-		t.Fatalf("unexpected active port %d", dres.ActivePort)
+	isoAPort := dres.ActivePorts[3000]
+	if isoAPort < state.MinAppPort {
+		t.Fatalf("unexpected active port %d (active_ports=%v)", isoAPort, dres.ActivePorts)
 	}
 
 	// Tag the probe fixture outside localhost/sublet-* so iso-b/c/d can deploy it without
@@ -315,18 +317,20 @@ volumes = ["vault:/vault"]
 	// Deploy a real second single-container app (iso-b) and a multi-container isolate=strict pair (iso-c, iso-d).
 	manifestB := `
 app = "iso-b"
+[[routes]]
+port = 3000
 domains = ["iso-b.sublet.test"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 `
 	_ = runAs(t, "sublet-runtime", manifestB, subletBin, "_server", "deploy", "--app", appB, "--local", "--image", sharedProbeImg)
 
 	manifestC := `
 app = "iso-c"
+[[routes]]
+port = 3000
 domains = ["iso-c.sublet.test"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 [workers.bg]
 command = ["worker"]
@@ -335,9 +339,10 @@ command = ["worker"]
 
 	manifestD := `
 app = "iso-d"
+[[routes]]
+port = 3000
 domains = ["iso-d.sublet.test"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 [workers.bg]
 command = ["worker"]
@@ -387,10 +392,10 @@ command = ["worker"]
 		t.Fatalf("%s volume file owner = %q, want %q", appA, strings.TrimSpace(string(statOut)), wantOwner)
 	}
 
-	// Positive control: host can reach iso-a's published 127.0.0.1:<ActivePort>/healthz.
-	resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(fmt.Sprintf("http://127.0.0.1:%d/healthz", dres.ActivePort))
+	// Positive control: host can reach iso-a's published 127.0.0.1:<isoAPort>/healthz.
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(fmt.Sprintf("http://127.0.0.1:%d/healthz", isoAPort))
 	if err != nil {
-		t.Fatalf("positive control failed: host could not reach iso-a on 127.0.0.1:%d: %v", dres.ActivePort, err)
+		t.Fatalf("positive control failed: host could not reach iso-a on 127.0.0.1:%d: %v", isoAPort, err)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -431,7 +436,7 @@ command = ["worker"]
 		}
 	}
 
-	isoAPortAddr := fmt.Sprintf("127.0.0.1:%d", dres.ActivePort)
+	isoAPortAddr := fmt.Sprintf("127.0.0.1:%d", isoAPort)
 	for _, ctr := range []string{"systemd-app_iso-b_web-blue", "systemd-app_iso-d_web-blue"} {
 		execBlocked(ctr, isoAPortAddr, "loopback SSRF to iso-a")
 		execBlocked(ctr, "127.0.0.1:18000", "Traefik loopback API :18000")

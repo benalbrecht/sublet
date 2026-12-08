@@ -123,15 +123,15 @@ func (e *soakEnv) checkAppAllocDisjoint(
 		}
 	}
 
-	if meta.PortA > 0 || meta.PortB > 0 {
-		if meta.PortA == meta.PortB {
+	for cpKey, pair := range meta.Ports {
+		if pair.PortA == pair.PortB {
 			e.recordFailure(batch, "cross_app_port_collision",
-				"app %s has identical port_a and port_b (%d)", app, meta.PortA)
+				"app %s container port %s has identical port_a and port_b (%d)", app, cpKey, pair.PortA)
 		}
-		for _, port := range []int{meta.PortA, meta.PortB} {
+		for _, port := range []int{pair.PortA, pair.PortB} {
 			if port < state.MinAppPort || port > state.MaxAppPort {
 				e.recordFailure(batch, "cross_app_port_range",
-					"app %s port %d outside [%d..%d]", app, port, state.MinAppPort, state.MaxAppPort)
+					"app %s container port %s host port %d outside [%d..%d]", app, cpKey, port, state.MinAppPort, state.MaxAppPort)
 				continue
 			}
 			if prev, dup := portOwner[port]; dup {
@@ -174,7 +174,7 @@ func (e *soakEnv) checkAppRouteMatchesBackend(ctx context.Context, batch int, ap
 		return
 	}
 
-	wantURL := fmt.Sprintf("http://127.0.0.1:%d", meta.ActivePort())
+	wantURL := fmt.Sprintf("http://127.0.0.1:%d", soakActivePort(meta))
 	if !strings.Contains(routeRaw, wantURL) {
 		e.recordFailure(batch, "cross_app_route_port",
 			"app %s Traefik route does not point to active port URL %s", app, wantURL)
@@ -305,7 +305,7 @@ func (e *soakEnv) checkAppConsistency(ctx context.Context, batch int, app string
 			"app %s active_slot=%s wants unit %s, found %v", app, meta.ActiveSlot, wantUnit, webUnits)
 	}
 	if !meta.Maintenance {
-		wantURL := fmt.Sprintf("http://127.0.0.1:%d", meta.ActivePort())
+		wantURL := fmt.Sprintf("http://127.0.0.1:%d", soakActivePort(meta))
 		if !strings.Contains(routeRaw, wantURL) {
 			e.recordFailure(batch, "traefik_port_mismatch",
 				"app %s route does not contain active port URL %s", app, wantURL)
@@ -480,16 +480,17 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 
 	// Verify live private-network DNS, addon connectivity, secret_env isolation, and config file parity.
 	snap, snapErr := e.readReleaseSnapshot(ctx, app, meta.ActiveReleaseID)
-	if len(m.Addons) > 0 && meta.ActivePort() >= state.MinAppPort {
-		e.checkAppAddonLiveParity(ctx, batch, app, meta.ActivePort(), m, snap, snapErr == nil)
+	activePort := soakActivePort(meta)
+	if len(m.Addons) > 0 && activePort >= state.MinAppPort {
+		e.checkAppAddonLiveParity(ctx, batch, app, activePort, m, snap, snapErr == nil)
 	}
-	if m.HasFiles() && meta.ActivePort() >= state.MinAppPort && snapErr == nil {
-		e.checkAppConfigFilesParity(ctx, batch, app, meta.ActivePort(), m, snap)
+	if m.HasFiles() && activePort >= state.MinAppPort && snapErr == nil {
+		e.checkAppConfigFilesParity(ctx, batch, app, activePort, m, snap)
 	}
 
 	// Verify live OTLP sidecar forwarding via GET /otlp-emit -> 200 OTLP_OK when OTLP is enabled.
-	if m.Telemetry.OTLP && meta.ActivePort() >= state.MinAppPort && e.hasO11y {
-		e.checkAppO11yEmit(ctx, batch, app, meta.ActivePort())
+	if m.Telemetry.OTLP && activePort >= state.MinAppPort && e.hasO11y {
+		e.checkAppO11yEmit(ctx, batch, app, activePort)
 	}
 
 	// Independently verify intra-app rootless-netns bridge parity across all required
@@ -741,4 +742,16 @@ func (e *soakEnv) describeInactiveUnit(ctx context.Context, unit string) string 
 		trimmed = trimmed[:600] + "..."
 	}
 	return " (" + strings.ReplaceAll(trimmed, "\n", " | ") + ")"
+}
+
+func soakActivePort(meta state.Meta) int {
+	if p, ok := meta.PortFor(meta.ActiveSlot, 3000); ok && p > 0 {
+		return p
+	}
+	for _, pair := range meta.Ports {
+		if p := pair.PortFor(meta.ActiveSlot); p > 0 {
+			return p
+		}
+	}
+	return 0
 }

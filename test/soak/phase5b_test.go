@@ -94,12 +94,14 @@ func TestSoakDiskFullENOSPC(t *testing.T) {
 	}
 	defer func() { _ = tw.Close() }()
 	baseRoute := traefik.RouteConfig{
-		App:          app,
-		Domains:      []string{app + ".sublet.test"},
-		Slot:         state.SlotBlue,
-		UpstreamPort: 18500,
-		EntryPoints:  []string{"websecure"},
-		TLS:          true,
+		App:  app,
+		Slot: state.SlotBlue,
+		Routes: []traefik.Route{{
+			Domains:      []string{app + ".sublet.test"},
+			UpstreamPort: 18500,
+			EntryPoints:  []string{"websecure"},
+		}},
+		TLS: true,
 	}
 	if err := tw.WriteApp(baseRoute); err != nil {
 		t.Fatalf("seed traefik route: %v", err)
@@ -131,7 +133,11 @@ func TestSoakDiskFullENOSPC(t *testing.T) {
 	// 2. Traefik atomic route write MUST also fail closed with ENOSPC.
 	updatedRoute := baseRoute
 	updatedRoute.Slot = state.SlotGreen
-	updatedRoute.UpstreamPort = 18501
+	updatedRoute.Routes = []traefik.Route{{
+		Domains:      []string{app + ".sublet.test"},
+		UpstreamPort: 18501,
+		EntryPoints:  []string{"websecure"},
+	}}
 	if rErr := tw.WriteApp(updatedRoute); rErr == nil {
 		t.Fatal("expected traefik WriteApp to fail under ENOSPC, but it succeeded")
 	} else if !strings.Contains(strings.ToLower(rErr.Error()), "no space left on device") {

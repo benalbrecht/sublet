@@ -148,12 +148,13 @@ EOF
   STAGE_NAME=\"\$(printf '%s' \"\$BUILD_JSON\" | sed -n 's/.*\"stage_name\":\"\\([^\"]*\\)\".*/\\1/p')\"
   MANIFEST=\"\$(cat <<'EOF'
 app = \"${APP_NAME}\"
+[[routes]]
+port = 3000
 domains = [\"${APP_DOMAIN}\"]
 [env]
 RELEASE_TAG = \"v1\"
 BOOT_MARKER = \"persisted-ok\"
 [web]
-port = 3000
 healthcheck = \"/\"
 volumes = [\"data:/data\"]
 [workers.bg]
@@ -230,12 +231,13 @@ ssh "$SUBLET_VM" "set -eu
   # and keep worker + egress sidecar healthy.
   MANIFEST_V2=\"\$(cat <<'EOF'
 app = \"${APP_NAME}\"
+[[routes]]
+port = 3000
 domains = [\"${APP_DOMAIN}\"]
 [env]
 RELEASE_TAG = \"v2\"
 BOOT_MARKER = \"should-not-overwrite\"
 [web]
-port = 3000
 healthcheck = \"/\"
 volumes = [\"data:/data\"]
 [workers.bg]

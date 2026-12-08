@@ -50,10 +50,12 @@ ENTRYPOINT ["/app"]
 
 	img, stageName := buildAndStage(t, subletBin, app, "v1", srcDir)
 	manifest := fmt.Sprintf(`app = %q
+
+[[routes]]
+port = 8080
 domains = [%q]
 
 [web]
-port = 8080
 healthcheck = "/healthz"
 
 [deploy]

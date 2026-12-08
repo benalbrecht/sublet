@@ -224,16 +224,18 @@ func TestCrossModuleNamingContract(t *testing.T) {
 
 	// Verify Traefik YAML router/service names match stats Traefik parser contract.
 	yml, err := traefik.RenderYAML(traefik.RouteConfig{
-		App:          "my-web-app",
-		Domains:      []string{"my-web-app.example.com"},
-		Slot:         state.SlotGreen,
-		UpstreamPort: 18002,
+		App:  "my-web-app",
+		Slot: state.SlotGreen,
+		Routes: []traefik.Route{{
+			Domains:      []string{"my-web-app.example.com"},
+			UpstreamPort: 18002,
+		}},
 	})
 	if err != nil {
 		t.Fatalf("RenderYAML: %v", err)
 	}
 	text := string(yml)
-	if !strings.Contains(text, "app-my-web-app:") || !strings.Contains(text, "app-my-web-app-green:") {
+	if !strings.Contains(text, "app-my-web-app_0:") || !strings.Contains(text, "app-my-web-app_0-green:") {
 		t.Fatalf("Traefik YAML broke stats router/service contract:\n%s", text)
 	}
 }

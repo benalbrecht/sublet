@@ -528,8 +528,8 @@ func (m *liveHegelSM) RuleNemesis(tc hegel.TestCase) {
 			if m.prober != nil {
 				m.prober.SetStrictHTTPBodies(app, wantBody)
 			}
-		} else if meta, pres, err := m.env.readMeta(m.ctx, app); err == nil && pres == PresencePresent && meta.ActivePort() >= 18000 {
-			if err := waitDirectHealth(m.ctx, meta.ActivePort(), 10*time.Second); err != nil {
+		} else if meta, pres, err := m.env.readMeta(m.ctx, app); err == nil && pres == PresencePresent && soakActivePort(meta) >= state.MinAppPort {
+			if err := waitDirectHealth(m.ctx, soakActivePort(meta), 10*time.Second); err != nil {
 				m.failRule(tc, "hegel_nemesis_kill_ctr", "hegel nemesis kill-ctr: maintenance-mode %s did not revive: %v", app, err)
 			}
 		}
@@ -565,8 +565,8 @@ func (m *liveHegelSM) RuleNemesis(tc hegel.TestCase) {
 		if sErr != nil || !statusRowHasToken(statusOut, app, wantToken) {
 			m.failRule(tc, "hegel_nemesis_ext_stop", "hegel nemesis ext-stop: sublet status did not flag %q drift for %s:\n%s", wantToken, svc, statusOut)
 		}
-		if targetRole == "addon:cache" && meta.ActivePort() >= state.MinAppPort {
-			if err := checkAddonEndpointDown(m.ctx, meta.ActivePort()); err != nil {
+		if targetRole == "addon:cache" && soakActivePort(meta) >= state.MinAppPort {
+			if err := checkAddonEndpointDown(m.ctx, soakActivePort(meta)); err != nil {
 				m.failRule(tc, "hegel_nemesis_ext_stop", "hegel nemesis ext-stop: GET /addon on %s unexpectedly succeeded while %s was stopped: %v", app, svc, err)
 			}
 		}
@@ -582,8 +582,8 @@ func (m *liveHegelSM) RuleNemesis(tc hegel.TestCase) {
 			}
 			return
 		}
-		if targetRole == "addon:cache" && meta.ActivePort() >= state.MinAppPort {
-			if _, err := pollAddonEndpoint(m.ctx, meta.ActivePort(), 5*time.Second); err != nil {
+		if targetRole == "addon:cache" && soakActivePort(meta) >= state.MinAppPort {
+			if _, err := pollAddonEndpoint(m.ctx, soakActivePort(meta), 5*time.Second); err != nil {
 				m.failRule(tc, "hegel_nemesis_ext_stop", "hegel nemesis ext-stop: GET /addon on %s did not recover after start: %v", app, err)
 				return
 			}

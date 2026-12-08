@@ -63,10 +63,12 @@ Edit `sublet.toml` with your domain and container port:
 
 ```toml
 app = "myapp"
+
+[[routes]]
+port = 8080
 domains = ["app.example.com"]
 
 [web]
-port = 8080
 healthcheck = "/healthz"
 
 [build]
@@ -178,10 +180,12 @@ Blue-green runs two web containers briefly during cutover. For SQLite or any app
 
 ```toml
 app = "notes"
+
+[[routes]]
+port = 8080
 domains = ["notes.example.com"]
 
 [web]
-port = 8080
 healthcheck = "/healthz"
 volumes = ["data:/app/data"]
 
@@ -197,10 +201,12 @@ Adding a worker, cron job, or addon automatically creates an isolated per-app Po
 
 ```toml
 app = "shop"
+
+[[routes]]
+port = 3000
 domains = ["shop.example.com"]
 
 [web]
-port = 3000
 healthcheck = "/healthz"
 
 [env]
@@ -246,14 +252,14 @@ Sublet covers the same day-1 workflows as a single-host `docker-compose.yml` sta
 
 | Docker Compose | Sublet (`sublet.toml`) | Notes |
 | :--- | :--- | :--- |
-| Primary HTTP `services.<app>` | `[web]` | One public HTTP service per app behind Traefik. |
+| Primary HTTP `services.<app>` | `[[routes]]` + `[web]` | One `[web]` container exposing one or more HTTP `[[routes]]` behind Traefik. |
 | Companion `services.<db>` (Postgres, Redis, PgBouncer) | `[addons.<name>]` | Runs on the app's private `isolate=strict` network; reachable as `<name>:<port>`. Use `secret_env`, `files`, and `healthcheck`. |
 | `depends_on` + `healthcheck:` | `[addons.<name>].healthcheck` | Polled before `[deploy].release` and `[web]` start. For Postgres, always pass `-h 127.0.0.1` (`["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]`) so it waits past `initdb`'s Unix-socket phase. |
 | `.env` (non-secret vs secret) | `[env]` + `sublet secret set` | Commit non-secrets in `[env]`; stage passwords/tokens via `sublet secret set --stdin <KEY>` (or `sublet secret import`), including before the first `sublet deploy`. |
 | Named `volumes:` | `volumes = ["<name>:<path>[:uid=U,gid=G]"]` | Persisted under `/var/lib/sublet/apps/<app>/volumes/<name>` inside the app's UID slice. |
 | Config file bind mounts (`./Caddyfile:/etc/caddy/Caddyfile:ro`) | `files = ["Caddyfile:/etc/caddy/Caddyfile"]` | Read-only (`0444`) files read relative to the `sublet.toml` directory (no `git` required), uploaded on `sublet deploy`, and rewound atomically on `sublet rollback`. |
 | `deploy.resources.limits` (`cpus: "1.0"`, `memory: "512M"`) | `[resources]` (`cpu = "100%"`, `memory = "512M"`) | Cgroup v2 `CPUQuota` (`1.0` CPU = `"100%"`) and `MemoryMax`. |
-| Nginx `client_max_body_size` | `[ingress].max_body_size` | Traefik buffering limit (e.g. `"50M"` or `"50MiB"`). |
+| Nginx `client_max_body_size` | `[[routes]].max_body_size` | Per-route Traefik buffering limit (e.g. `"50M"` or `"50MiB"`). |
 | One-off migration container | `[deploy].release` | Runs after addons are healthy and before cutover; inherits `[web].volumes` unless [`release_volumes`](./MANIFEST.md#deploy) is set. |
 | Background worker service | `[workers.<name>]` | Shares app image, `[env]`, secrets, and private network. |
 | Cron sidecar / `while sleep` loop | `[cron.<name>]` | Native systemd user timers (`schedule = "0 3 * * *"` or `on_calendar`). |
@@ -283,14 +289,14 @@ Sublet builds one app image per `sublet.toml`:
 1. **Multi-stage `Dockerfile` (recommended for SPA + API):** Build the frontend assets in stage 1 and serve them alongside the API in stage 2, giving you one image, one atomic release, and one hitless blue/green `[web]` cutover.
 2. **Two independent apps (`api/sublet.toml` and `frontend/sublet.toml`):** Deploy each with `sublet deploy -m api/sublet.toml` and `sublet deploy -m frontend/sublet.toml`.
    - **Browser-side SPA fetches** from `https://app.example.com` to `https://api.example.com` work directly over public domains with no egress configuration.
-   - **SSR server-to-server fetches** (e.g., Next.js/Remix calling `api` over private/LAN/internal-CA hosts) are blocked by `nftables` by default; enable `[ingress] internal_egress = true` on `api` and authorize the route in root-owned `/etc/sublet/egress.toml` (see [`HOST_SETUP.md`](./HOST_SETUP.md)).
+   - **SSR server-to-server fetches** (e.g., Next.js/Remix calling `api` over private/LAN/internal-CA hosts) are blocked by `nftables` by default; enable `internal_egress = true` on `api`'s `[[routes]]` entry and authorize the route in root-owned `/etc/sublet/egress.toml` (see [`HOST_SETUP.md`](./HOST_SETUP.md)).
 
 ### Intentional Divergences & Non-Goals
 
 - **No arbitrary host bind mounts:** Use named `volumes` for persistent writable data and `files` for read-only config files from the `sublet.toml` directory.
 - **Clearing `ENTRYPOINT`:** Use `entrypoint = []` or `entrypoint = ""` (not Compose's `entrypoint: [""]`).
 - **No multiline env values or commands:** Newlines (`\n`/`\r`) are rejected in `[env]` and `command` to prevent Quadlet INI injection; use `files` for structured config.
-- **Single public HTTP service per app:** Multiple public HTTP endpoints should be separate apps or routed behind one `[web]` reverse proxy.
+- **One `[web]` container per app:** A single `[web]` container can expose multiple HTTP ports via `[[routes]]` (with optional dedicated `healthcheck_port` / `metrics_port`), while independent web services should be separate apps.
 - **No `privileged`, `network_mode: host`, or arbitrary host `ports:`:** All public ingress terminates at Traefik and all app containers run unprivileged inside isolated UID slices.
 
 ---

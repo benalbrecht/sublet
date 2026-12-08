@@ -9,23 +9,54 @@
 | Field | Type | Required | Description |
 | :--- | :--- | :---: | :--- |
 | `app` | `string` | Yes | Unique app identifier (lowercase alphanumeric and hyphens, e.g. `"myapp"`). |
-| `domains` | `[]string` | Yes | One or more hostnames routed by Traefik (must be unique across all apps on the host). |
 
 ```toml
 app = "myapp"
+
+[[routes]]
+port = 8080
 domains = ["app.example.com", "www.example.com"]
+```
+
+---
+
+## `[[routes]]`
+
+Declares one or more HTTP ingress routes (`1`–`8`) served by Traefik into the `[web]` container. Domains must be unique across all routes in the app and across all apps on the host.
+
+| Field | Type | Required / Default | Description |
+| :--- | :--- | :---: | :--- |
+| `port` | `int` | *(required)* | Container port (`1`–`65535`) this route forwards to. Multiple `[[routes]]` entries may target the same container port (e.g. different `max_body_size` or `internal_egress` settings). |
+| `domains` | `[]string` | *(required)* | One or more hostnames routed by Traefik to `port`. |
+| `max_body_size` | `string` | *(Traefik default)* | Maximum HTTP request body size for this route. `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, and `G`/`GB`/`GiB` are powers of 1024 (e.g. `"10M"`, `"50MiB"`). |
+| `internal_egress` | `bool` | `false` | Also exposes this route on Traefik's loopback `sublet-internal` entrypoint (`127.0.0.1:17443`) with per-app `tls.options`; callers still require a root-managed `/etc/sublet/egress.toml` rule + `systemctl reload sublet-egress` + `sublet egress apply`. |
+
+> **Single-port vs. multi-port defaults:** When all `[[routes]]` entries target a single unique container port, Sublet automatically injects `PORT=<port>` (unless `PORT` is already set in `[env]` or secrets) and defaults `[web].healthcheck_port` and `[telemetry].metrics_port` to that port. When `[[routes]]` spans 2 or more distinct container ports, `PORT=` is not auto-injected, `[web].healthcheck_port` is required, and `[telemetry].metrics_port` is required if `metrics_path` is set.
+
+```toml
+app = "myapp"
+
+[[routes]]
+port = 8080
+domains = ["app.example.com"]
+
+[[routes]]
+port = 9001
+domains = ["admin.example.com"]
+max_body_size = "50MiB"
+internal_egress = true
 ```
 
 ---
 
 ## `[web]`
 
-Configures the primary HTTP service served behind Traefik.
+Configures the primary container served behind `[[routes]]`.
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `port` | `int` | *(required)* | Container port (`1`–`65535`) your HTTP server listens on. Sublet also injects `PORT=<port>`. |
 | `healthcheck` | `string` | `"/"` | HTTP path (must start with `/`) probed on loopback before cutover. `2xx`/`3xx` counts as healthy. |
+| `healthcheck_port` | `int` | *(sole route port)* | Container port (`1`–`65535`) probed for `healthcheck`. Defaults to the sole container port when `[[routes]]` uses one unique port; required when `[[routes]]` spans 2+ container ports. May be a dedicated non-routed port (e.g. `9000`). |
 | `healthcheck_allow_redirect` | `bool` | `true` | Set to `false` to require `2xx` only (reject `3xx` redirects during readiness checks). |
 | `strategy` | `string` | `"blue-green"` | Alias for `[deploy].strategy` (`"blue-green"` or `"recreate"`). Must not conflict with `[deploy].strategy`. |
 | `entrypoint` | `string` or `[]string` | *(image default)* | Override container `ENTRYPOINT`. Pass `""` or `[]` to clear the image's entrypoint. |
@@ -162,15 +193,6 @@ healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
 
 ---
 
-## `[ingress]`
-
-| Field | Type | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `max_body_size` | `string` | *(Traefik default)* | Maximum HTTP request body size. `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, and `G`/`GB`/`GiB` are powers of 1024 (e.g. `"10M"`, `"50MiB"`). |
-| `internal_egress` | `bool` | `false` | Exposes this app on Traefik's loopback `sublet-internal` entrypoint (`127.0.0.1:17443`); the app's public `domains` remain routed, and callers still require a root-managed `/etc/sublet/egress.toml` rule + `systemctl reload sublet-egress` + `sublet egress apply`. |
-
----
-
 ## `[telemetry]`
 
 Enables the managed per-app O11y sidecar bridging OTLP/Prometheus data to `sublet-stats` over a Unix domain socket.
@@ -179,6 +201,7 @@ Enables the managed per-app O11y sidecar bridging OTLP/Prometheus data to `suble
 | :--- | :--- | :--- | :--- |
 | `otlp` | `bool` | `false` | Enables the `otel` sidecar (`OTEL_EXPORTER_OTLP_ENDPOINT=http://otel:4318` injected into app containers). |
 | `metrics_path` | `string` | `""` | Optional Prometheus scrape path on your web app (e.g. `"/metrics"`). |
+| `metrics_port` | `int` | *(sole route port)* | Container port (`1`–`65535`) scraped for `metrics_path` on the private `app_<app>_net` bridge (never published to the host unless also routed or used as `healthcheck_port`). Defaults to the sole route port when `[[routes]]` has one unique port; required if `metrics_path` is set and `[[routes]]` spans 2+ container ports. |
 | `metrics_interval` | `string` | `"30s"` | Scrape interval (`"10s"`–`"5m"`). |
 
 ---
@@ -209,8 +232,11 @@ Any service role (`[web]`, `[workers.<name>]`, `[cron.<name>]`, `[addons.<name>]
 ```
 
 ```toml
-[web]
+[[routes]]
 port = 8080
+domains = ["app.example.com"]
+
+[web]
 files = ["./Caddyfile:/etc/caddy/Caddyfile"]
 
 [addons.pgbouncer]

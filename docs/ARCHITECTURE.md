@@ -67,7 +67,12 @@ flowchart LR
 
 ```toml
 app = "myapp"
+
+[[routes]]
+port = 3000
 domains = ["myapp.app.example.com"]
+max_body_size = "100MB"
+internal_egress = true               # optional: also expose on Traefik `sublet-internal` (127.0.0.1:17443) with per-app tls.options
 
 [build]
 dockerfile = "Dockerfile"
@@ -88,7 +93,6 @@ memory = "1G"
 cpu = "200%"
 
 [web]
-port = 3000
 healthcheck = "/healthz"
 volumes = ["uploads:/app/uploads"]   # optional ":uid=1000,gid=1000" override
 
@@ -103,10 +107,6 @@ command = "npm run cleanup"
 [addons.redis]
 image = "docker.io/library/redis:7-alpine"
 volumes = ["redis-data:/data"]
-
-[ingress]
-max_body_size = "100MB"
-internal_egress = true               # optional: also expose on Traefik `sublet-internal` (127.0.0.1:17443) with per-app tls.options
 ```
 
 ---
@@ -138,7 +138,7 @@ internal_egress = true               # optional: also expose on Traefik `sublet-
     .alloc.state                    # monotonic ID/port wraparound cursors + domain leases + uidmap generation
     .locks/<app>.lock               # per-app flock serializing deploy/secret/rm (outside apps/<app> for purge safety)
     <app>/
-      meta.toml                     # id, uid_offset, port_a, port_b, active_slot, active_release_id, releases ring, active_secrets
+      meta.toml                     # id, uid_offset, ports (per-container-port port_a/port_b), active_slot, active_release_id, releases ring, active_secrets
       releases/<id>/
         release.json                # committed release metadata (image, git_sha, slot, secrets)
         sublet.toml                 # immutable manifest snapshot for this release
@@ -182,7 +182,7 @@ telemetry/deploys.jsonl               ──┤
 - **PII & secret hygiene:** `sublet-stats` hashes client IPs with a daily rotating salt (never persisting raw IPs), strips query strings from request paths so tokens/OAuth codes are never archived, and deploy wide events never include raw secret values or env dumps (container stdout/stderr itself is not scrubbed if an app logs its own secrets).
 
 ### Data Sources & DuckDB Guardrails
-1. **Traefik v3 JSON access logs** (`telemetry/traefik/access.log`, rotated by `logrotate` + `kill -USR1`, configured with `fields.headers.defaultMode: drop` and explicit `User-Agent`/`Referer` retention): Per-app request counts, bot/human filtering, top paths, referrers, user agents, status codes, p50/p95/p99 latency, and blue/green slot breakdown (via `app-<app>-<slot>` service name or deterministic `PortA`/`PortB` parity) — zero JS, zero app middleware.
+1. **Traefik v3 JSON access logs** (`telemetry/traefik/access.log`, rotated by `logrotate` + `kill -USR1`, configured with `fields.headers.defaultMode: drop` and explicit `User-Agent`/`Referer` retention): Per-app request counts, bot/human filtering, top paths, referrers, user agents, status codes, p50/p95/p99 latency, and blue/green slot breakdown (via `app-<app>_<i>-<slot>` service name or deterministic `port_a`/`port_b` parity) — zero JS, zero app middleware.
 2. **Canonical deploy wide events** (`telemetry/deploys.jsonl`): One JSON line per deploy/rollback/rm with phase timings (`rsync_ms`, `build_ms`, `stage_transfer_ms`, `release_hook_ms`, `daemon_reload_ms`, `healthcheck_ms`, `drain_ms`, `slot_from`→`slot_to`, `result`, `error_stage`). Powers both `sublet history --json` for AI agents and vertical deploy markers on latency/error charts.
 3. **App JSON wide events** (`telemetry/apps/<app>/<role>-<slot_or_svc>.log`): Apps emit 1 JSON line per request/job to `stdout` (correlating via Traefik's injected W3C `traceparent`). Non-JSON lines (startup banners, crash traces) fall back cleanly to plain log entries. The tailer persists `(path, inode, offset)` atomically in the same DuckDB transaction as ingested rows to handle `k8s-file` in-place truncation cleanly.
 4. **Cgroup v2 resource metrics:** Polls `memory.current`, `memory.events` (`oom` / `oom_kill`), and `cpu.stat` for `app_<app>_*.service` every 15–30s (zero privileges, aggregates child `libpod-*.scope` automatically).
@@ -258,7 +258,7 @@ test/
 - [x] `internal/traefik` — `*os.Root` atomic `apps.d/<app>.yml` writer (`0640`), `retry` middleware, `max_body_size` buffering, maintenance `503` route, route removal
 - [x] `internal/deploy` — blue/green & recreate orchestrator, `deploy.release` runner, `250ms` HTTP healthcheck poller, cutover settle window + `reset-failed`, abort-on-failure cleanup, `Remove [--purge-data]`, phase timings & `deploys.jsonl` emission
 - [x] `internal/build` + `internal/sshclient` — `sublet-builder` native-`overlayfs` `systemd-run` build → uncompressed `dir:` `/var/lib/sublet/oci-stage` handoff → `sublet-runtime` pull & `Config.User` inspection + SSH `ControlMaster`/`rsync` transport
-- [x] `internal/telemetry` + telemetry handoff primitives — `LogDriver=k8s-file` (`max-size=10mb`) in `internal/quadlet`, Traefik slot service naming (`app-<app>-<slot>`), canonical deploy wide events (`/var/lib/sublet/telemetry/deploys.jsonl`), and `sublet history [--json]`
+- [x] `internal/telemetry` + telemetry handoff primitives — `LogDriver=k8s-file` (`max-size=10mb`) in `internal/quadlet`, Traefik slot service naming (`app-<app>_<i>-<slot>`), canonical deploy wide events (`/var/lib/sublet/telemetry/deploys.jsonl`), and `sublet history [--json]`
 - [x] Tier 1 Hegel property & stateful model tests (`hegel.dev/go/hegel` in `internal/validate`, `internal/state`, `internal/deploy`)
 - [x] Debian packaging (`packaging/nfpm-cli.yaml`, `packaging/nfpm-host.yaml`, and companion `packaging/nfpm-traefik.yaml`, `make debs`, live end-to-end blue/green deploy verified on Debian 13 VM)
 - [x] `internal/doctor` — host preflight validator (`sublet doctor [--json]`: binaries, disjoint contiguous `subuid`/`subgid`, per-UID cgroup v2 delegation, linger, SGID dirs, zero-FUSE builder / `fuse-overlayfs` runtime storage, `nftables`, Traefik)

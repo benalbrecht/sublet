@@ -78,7 +78,7 @@ func renderManifest(o manifestOpts) string {
 			doms = append(doms, fmt.Sprintf("%q", d))
 		}
 	}
-	fmt.Fprintf(&b, "domains = [%s]\n\n", strings.Join(doms, ", "))
+	fmt.Fprintf(&b, "\n[[routes]]\nport = 3000\ndomains = [%s]\n\n", strings.Join(doms, ", "))
 	fmt.Fprintf(&b, "[env]\nAPP_VER = %q\n", o.Version)
 	if o.FailHealth {
 		fmt.Fprintf(&b, "FAIL_HEALTH = \"1\"\n")
@@ -121,7 +121,7 @@ func renderManifest(o manifestOpts) string {
 	if o.ResourcesMemory != "" {
 		fmt.Fprintf(&b, "\n[resources]\nmemory = %q\n", o.ResourcesMemory)
 	}
-	fmt.Fprintf(&b, "\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n")
+	fmt.Fprintf(&b, "\n[web]\nhealthcheck = \"/healthz\"\n")
 	if o.WithVolume {
 		fmt.Fprintf(&b, "volumes = [\"data:/data\"]\n")
 	}

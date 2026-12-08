@@ -258,8 +258,8 @@ func reconcileAppTracker(ctx context.Context, env *soakEnv, app string, st *appT
 		st.withCron = cur.withCron
 		st.withAddon = cur.withAddon
 		st.withO11y = cur.withO11y
-		if (meta.Status == state.StatusRunning || meta.Status == state.StatusMaintenance) && meta.ActivePort() >= state.MinAppPort {
-			if body, err := fetchDirectBody(ctx, meta.ActivePort()); err == nil {
+		if (meta.Status == state.StatusRunning || meta.Status == state.StatusMaintenance) && soakActivePort(meta) >= state.MinAppPort {
+			if body, err := fetchDirectBody(ctx, soakActivePort(meta)); err == nil {
 				if ver, hash, ok := strings.Cut(body, ":"); ok && ver != "" && hash != "" {
 					cur.ver = ver
 					cur.secretHash = hash

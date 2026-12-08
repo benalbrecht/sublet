@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/benalbrecht/sublet/internal/state"
 )
 
 // TestSoakScale deploys N live apps (gated on SOAK_SCALE_APPS, default 0; 25-50 in scale soak)
@@ -282,17 +284,18 @@ func verifyAllScaleBodies(ctx context.Context, env *soakEnv, batch int, apps []s
 func verifyScaleAddons(ctx context.Context, env *soakEnv, batch int, addonApps map[string]bool, hasO11y bool) {
 	for app := range addonApps {
 		meta, pres, err := env.readMeta(ctx, app)
-		if err != nil || pres != PresencePresent || meta.ActivePort() < 18000 {
+		activePort := soakActivePort(meta)
+		if err != nil || pres != PresencePresent || activePort < state.MinAppPort {
 			env.recordFailure(batch, "scale_addon_meta", "cannot read active port for addon app %s: presence=%s err=%v", app, pres, err)
 			continue
 		}
-		if _, err := pollAddonEndpoint(ctx, meta.ActivePort(), 15*time.Second); err != nil {
+		if _, err := pollAddonEndpoint(ctx, activePort, 15*time.Second); err != nil {
 			env.recordFailure(batch, "scale_addon_dns", "addon check failed for %s: %v", app, err)
 		} else {
 			env.metrics.AddonChecks.Add(1)
 		}
 		if hasO11y {
-			if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/otlp-emit", "OTLP_OK", 15*time.Second); err != nil {
+			if err := pollLocalEndpoint(ctx, activePort, "/otlp-emit", "OTLP_OK", 15*time.Second); err != nil {
 				env.recordFailure(batch, "scale_o11y_emit", "o11y /otlp-emit failed for %s: %v", app, err)
 			} else {
 				env.metrics.O11yChecks.Add(1)

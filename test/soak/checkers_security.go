@@ -45,18 +45,19 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 	}()
 	e.metrics.IsolationChecks.Add(1)
 	meta, pres, err := e.readMeta(ctx, appA)
-	if err != nil || pres != PresencePresent || meta.UIDOffset <= 0 || meta.ActivePort() < 18000 {
+	activePort := soakActivePort(meta)
+	if err != nil || pres != PresencePresent || meta.UIDOffset <= 0 || activePort < state.MinAppPort {
 		e.recordFailure(batch, "isolation_setup", "cannot read active meta for isolation target %s (presence=%s): %v", appA, pres, err)
 		return
 	}
 
 	healthClient := &http.Client{Timeout: 3 * time.Second}
-	if !e.checkIsolationPositiveControl(batch, appA, meta.ActivePort(), healthClient) {
+	if !e.checkIsolationPositiveControl(batch, appA, activePort, healthClient) {
 		return
 	}
 
 	// 1. Live container hardening check: NoNewPrivs=1 and CapEff=0 inside the deployed web container.
-	e.checkContainerHardeningCaps(ctx, batch, appA, meta.ActivePort(), healthClient)
+	e.checkContainerHardeningCaps(ctx, batch, appA, activePort, healthClient)
 
 	// Pick a genuinely unallocated UID slice within [1, state.MaxAppID] (disjoint from
 	// appA and every app currently listed in /var/lib/sublet/egress/uidmap.json) so the
@@ -74,7 +75,7 @@ func (e *soakEnv) checkIsolationUnderChurn(ctx context.Context, batch int, appA 
 	}
 
 	// 3 & 4. Blocked network targets + positive UDP/TCP port-53 DNS control.
-	e.checkBlockedNetAndDNS(ctx, batch, meta.ActivePort(), otherOffset, img)
+	e.checkBlockedNetAndDNS(ctx, batch, activePort, otherOffset, img)
 
 	// 5. Egress UDS SO_PEERCRED check.
 	e.checkEgressUDSSOPeercred(ctx, batch, otherOffset, img)
@@ -309,16 +310,16 @@ func (e *soakEnv) checkSecurityBoundaries(ctx context.Context, batch int, appA s
 	client := &http.Client{Timeout: 2 * time.Second}
 	meta, pres, _ := e.readMeta(ctx, appA)
 	if pres == PresencePresent && meta.ActiveSlot != "" && (meta.Status == state.StatusRunning || meta.Status == state.StatusMaintenance) {
-		apiReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:18000/api/http/routers/app-%s@file", appA), nil)
+		apiReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:18000/api/http/routers/app-%s_0@file", appA), nil)
 		resp, err := client.Do(apiReq)
 		if err != nil {
 			return // loopback API not enabled on this host
 		}
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		wantSvc := fmt.Sprintf(`"service":%q`, traefik.ServiceName(appA, meta.ActiveSlot, meta.Maintenance))
+		wantSvc := fmt.Sprintf(`"service":%q`, traefik.ServiceName(appA, 0, meta.ActiveSlot, meta.Maintenance))
 		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), wantSvc) {
-			e.recordFailure(batch, "traefik_api_slot", "GET /api/http/routers/app-%s@file status=%d body=%q want %s", appA, resp.StatusCode, string(body), wantSvc)
+			e.recordFailure(batch, "traefik_api_slot", "GET /api/http/routers/app-%s_0@file status=%d body=%q want %s", appA, resp.StatusCode, string(body), wantSvc)
 		}
 		// Disallowed endpoints and methods must all return 404.
 		blockedPaths := []struct {
@@ -331,7 +332,7 @@ func (e *soakEnv) checkSecurityBoundaries(ctx context.Context, batch int, appA s
 			{http.MethodGet, "/api/http/services"},
 			{http.MethodGet, "/dashboard/"},
 			{http.MethodGet, "/debug/pprof/"},
-			{http.MethodPost, fmt.Sprintf("/api/http/routers/app-%s@file", appA)},
+			{http.MethodPost, fmt.Sprintf("/api/http/routers/app-%s_0@file", appA)},
 		}
 		for _, bp := range blockedPaths {
 			req, _ := http.NewRequestWithContext(ctx, bp.method, "http://127.0.0.1:18000"+bp.path, nil)
@@ -358,23 +359,23 @@ func (e *soakEnv) checkAdversarialInputs(ctx context.Context, batch int, liveApp
 	}{
 		{
 			"app_traversal",
-			"app = \"../evil\"\ndomains = [\"evil.sublet.test\"]\n[web]\nport = 3000\n",
+			"app = \"../evil\"\n[[routes]]\nport = 3000\ndomains = [\"evil.sublet.test\"]\n[web]\n",
 		},
 		{
 			"app_reserved_prefix",
-			"app = \"_internal\"\ndomains = [\"int.sublet.test\"]\n[web]\nport = 3000\n",
+			"app = \"_internal\"\n[[routes]]\nport = 3000\ndomains = [\"int.sublet.test\"]\n[web]\n",
 		},
 		{
 			"volume_traversal",
-			fmt.Sprintf("app = %q\ndomains = [\"%s.sublet.test\"]\n[web]\nport = 3000\nvolumes = [\"../../etc:/stolen\"]\n", liveApp, liveApp),
+			fmt.Sprintf("app = %q\n[[routes]]\nport = 3000\ndomains = [\"%s.sublet.test\"]\n[web]\nvolumes = [\"../../etc:/stolen\"]\n", liveApp, liveApp),
 		},
 		{
 			"domain_rule_injection",
-			fmt.Sprintf("app = %q\ndomains = [\"a.sublet.test`) || PathPrefix(`/\"]\n[web]\nport = 3000\n", liveApp),
+			fmt.Sprintf("app = %q\n[[routes]]\nport = 3000\ndomains = [\"a.sublet.test`) || PathPrefix(`/\"]\n[web]\n", liveApp),
 		},
 		{
 			"env_directive_injection",
-			fmt.Sprintf("app = %q\ndomains = [\"%s.sublet.test\"]\n[env]\n\"FOO\\nExecStart\" = \"/bin/sh\"\n[web]\nport = 3000\n", liveApp, liveApp),
+			fmt.Sprintf("app = %q\n[[routes]]\nport = 3000\ndomains = [\"%s.sublet.test\"]\n[env]\n\"FOO\\nExecStart\" = \"/bin/sh\"\n[web]\n", liveApp, liveApp),
 		},
 	}
 	for _, tc := range hostileManifests {

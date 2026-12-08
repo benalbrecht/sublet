@@ -145,13 +145,13 @@ func verifyO11yReconnectAfterStatsRestart(ctx context.Context, env *soakEnv, bat
 			continue
 		}
 		meta, pres, mErr := env.readMeta(ctx, app)
-		if mErr != nil || pres != PresencePresent || meta.ActivePort() < state.MinAppPort {
+		if mErr != nil || pres != PresencePresent || soakActivePort(meta) < state.MinAppPort {
 			env.recordFailure(batch, "nemesis_stats_o11y_meta",
 				"cannot read active port for o11y app %s after sublet-stats.service restart: presence=%s err=%v", app, pres, mErr)
 			allOK = false
 			continue
 		}
-		if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/otlp-emit", "OTLP_OK", 5*time.Second); err != nil {
+		if err := pollLocalEndpoint(ctx, soakActivePort(meta), "/otlp-emit", "OTLP_OK", 5*time.Second); err != nil {
 			env.recordFailure(batch, "nemesis_stats_o11y_emit",
 				"o11y /otlp-emit for %s did not reconnect after sublet-stats.service restart: %v", app, err)
 			allOK = false
@@ -326,12 +326,12 @@ func nemesisRestartRuntimeUserManager(ctx context.Context, env *soakEnv, prober 
 			continue
 		}
 		meta, pres, mErr := env.readMeta(ctx, app)
-		if mErr != nil || pres != PresencePresent || meta.ActivePort() < 18000 {
+		if mErr != nil || pres != PresencePresent || soakActivePort(meta) < state.MinAppPort {
 			spanResult, spanErr = "error", fmt.Sprintf("readMeta %s failed", app)
 			env.recordFailure(batch, "nemesis_usermgr_addon", "cannot read active port for addon app %s after %s restart: presence=%s err=%v", app, svc, pres, mErr)
 			continue
 		}
-		if _, err := pollAddonEndpoint(ctx, meta.ActivePort(), 15*time.Second); err != nil {
+		if _, err := pollAddonEndpoint(ctx, soakActivePort(meta), 15*time.Second); err != nil {
 			spanResult, spanErr = "error", err.Error()
 			env.recordFailure(batch, "nemesis_usermgr_addon", "addon endpoint for %s did not recover after %s restart: %v", app, svc, err)
 		}

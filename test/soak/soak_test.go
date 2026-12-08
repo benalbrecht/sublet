@@ -819,8 +819,8 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 			} else {
 				prober.SetStrictHTTPBodies(app, wantBody)
 			}
-		} else if meta, pres, err := env.readMeta(ctx, app); err == nil && pres == PresencePresent && meta.ActivePort() >= 18000 {
-			if err := waitDirectHealth(ctx, meta.ActivePort(), 10*time.Second); err != nil {
+		} else if meta, pres, err := env.readMeta(ctx, app); err == nil && pres == PresencePresent && soakActivePort(meta) >= state.MinAppPort {
+			if err := waitDirectHealth(ctx, soakActivePort(meta), 10*time.Second); err != nil {
 				env.recordFailure(batch, "nemesis_ctr_revive", "maintenance-mode container for %s did not revive after podman kill: %v", app, err)
 			}
 		}
@@ -927,8 +927,8 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		if sErr != nil || !statusRowHasToken(statusOut, app, wantToken) {
 			env.recordFailure(batch, "nemesis_drift_undetected", "sublet status did not flag %q drift after external stop of %s:\n%s", wantToken, svc, statusOut)
 		}
-		if targetRole == "addon:cache" && meta.ActivePort() >= state.MinAppPort {
-			if err := checkAddonEndpointDown(ctx, meta.ActivePort()); err != nil {
+		if targetRole == "addon:cache" && soakActivePort(meta) >= state.MinAppPort {
+			if err := checkAddonEndpointDown(ctx, soakActivePort(meta)); err != nil {
 				env.recordFailure(batch, "nemesis_addon_drift_probe", "GET /addon on %s unexpectedly succeeded while %s was stopped: %v", app, svc, err)
 			}
 		}
@@ -937,8 +937,8 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 			return
 		}
 		env.checkStatusNoDrift(ctx, batch, []string{app})
-		if targetRole == "addon:cache" && meta.ActivePort() >= state.MinAppPort {
-			if _, err := pollAddonEndpoint(ctx, meta.ActivePort(), 5*time.Second); err != nil {
+		if targetRole == "addon:cache" && soakActivePort(meta) >= state.MinAppPort {
+			if _, err := pollAddonEndpoint(ctx, soakActivePort(meta), 5*time.Second); err != nil {
 				env.recordFailure(batch, "nemesis_addon_drift_recover", "GET /addon on %s did not recover after sublet start: %v", app, err)
 			}
 		}
@@ -1052,8 +1052,8 @@ func killAndVerifyO11ySidecar(ctx context.Context, env *soakEnv, batch int, targ
 		env.recordFailure(batch, "nemesis_o11y_revive", "o11y sidecar %s for %s did not revive after podman kill%s", o11ySvc, target, diag)
 		return
 	}
-	if m.Telemetry.OTLP && env.hasO11y && meta.ActivePort() >= state.MinAppPort {
-		if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/otlp-emit", "OTLP_OK", 10*time.Second); err != nil {
+	if m.Telemetry.OTLP && env.hasO11y && soakActivePort(meta) >= state.MinAppPort {
+		if err := pollLocalEndpoint(ctx, soakActivePort(meta), "/otlp-emit", "OTLP_OK", 10*time.Second); err != nil {
 			env.recordFailure(batch, "nemesis_o11y_emit", "o11y /otlp-emit for %s failed after sidecar podman kill: %v", target, err)
 		} else {
 			env.metrics.O11yChecks.Add(1)

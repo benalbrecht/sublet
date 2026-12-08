@@ -167,13 +167,14 @@ func main() {
 	manifestFor := func(ver string) string {
 		return fmt.Sprintf(`
 app = %q
+[[routes]]
+port = 3000
 domains = [%q]
 [env]
 APP_VER = %q
 [deploy]
 strategy = "blue-green"
 [web]
-port = 3000
 healthcheck = "/healthz"
 `, app, host, ver)
 	}
@@ -311,11 +312,12 @@ func main() {
 	manifestFor := func(ver string) string {
 		return fmt.Sprintf(`
 app = %q
+[[routes]]
+port = 3000
 domains = [%q]
 [env]
 APP_VER = %q
 [web]
-port = 3000
 healthcheck = "/healthz"
 volumes = ["data:/data"]
 `, app, host, ver)
@@ -401,9 +403,10 @@ func main() {
 
 	manifestRaw := fmt.Sprintf(`
 app = %q
+[[routes]]
+port = 3000
 domains = [%q]
 [web]
-port = 3000
 healthcheck = "/healthz"
 `, app, host)
 
@@ -477,7 +480,7 @@ func main() {
 `, "FROM scratch\nCOPY app /app\nENTRYPOINT [\"/app\"]\n")
 
 	manifestFor := func(ver string) string {
-		return fmt.Sprintf("app = %q\ndomains = [%q]\n[env]\nAPP_VER = %q\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n", app, host, ver)
+		return fmt.Sprintf("app = %q\n[[routes]]\nport = 3000\ndomains = [%q]\n[env]\nAPP_VER = %q\n[web]\nhealthcheck = \"/healthz\"\n", app, host, ver)
 	}
 
 	imgV1, stageV1 := buildAndStage(t, subletBin, app, "v1", srcDir)
@@ -592,7 +595,7 @@ func main() {
 
 	deployCase := func(name, webBlock, wantArgv string, pullStage bool) {
 		t.Helper()
-		manifest := fmt.Sprintf("app = %q\ndomains = [%q]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n%s\n", app, host, webBlock)
+		manifest := fmt.Sprintf("app = %q\n[[routes]]\nport = 3000\ndomains = [%q]\n[web]\nhealthcheck = \"/healthz\"\n%s\n", app, host, webBlock)
 		args := []string{subletBin, "_server", "deploy", "--app", app, "--image", img, "--local", "--git-sha", "v1"}
 		if pullStage {
 			args = []string{subletBin, "_server", "deploy", "--app", app, "--stage", stage, "--image", img, "--git-sha", "v1"}
@@ -633,9 +636,10 @@ func main() {
 `, "FROM scratch\nCOPY app /app\nENTRYPOINT [\"/app\"]\n")
 
 	manifest := fmt.Sprintf(`app = %q
+[[routes]]
+port = 3000
 domains = [%q]
 [web]
-port = 3000
 healthcheck = "/healthz"
 entrypoint = ["/app", "--ep-flag"]
 command = ["--cmd-arg", "hello world"]
@@ -895,10 +899,11 @@ func main() {
 		t.Helper()
 		img, stage := buildAndStage(t, subletBin, app, ver, srcDir)
 		var b strings.Builder
-		fmt.Fprintf(&b, "app = %q\ndomains = [%q]\n[env]\nAPP_VER = %q\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n", app, host, ver)
+		fmt.Fprintf(&b, "app = %q\n[[routes]]\nport = 3000\ndomains = [%q]\n", app, host)
 		if internalEgress {
-			b.WriteString("[ingress]\ninternal_egress = true\n")
+			b.WriteString("internal_egress = true\n")
 		}
+		fmt.Fprintf(&b, "[env]\nAPP_VER = %q\n[web]\nhealthcheck = \"/healthz\"\n", ver)
 		runAs(t, "sublet-runtime", b.String(), subletBin, "_server", "deploy", "--app", app, "--stage", stage, "--image", img, "--git-sha", ver)
 		runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stage)
 	}
@@ -1318,10 +1323,11 @@ func main() {
 
 	manifestFor := func(ver string) string {
 		return fmt.Sprintf(`app = "%s"
+[[routes]]
+port = 8080
 domains = ["%s"]
 
 [web]
-port = 8080
 healthcheck = "/health"
 
 [workers.bg]
@@ -1480,9 +1486,10 @@ func main() {
 	runAs(t, "sublet-runtime", "web-only-secret-value", subletBin, "secret", "set", "-a", app, "--stdin", "WEB_ONLY_TOKEN")
 
 	manifest := fmt.Sprintf(`app = %q
+[[routes]]
+port = 3000
 domains = [%q]
 [web]
-port = 3000
 healthcheck = "/healthz"
 [addons.helper]
 image = "docker.io/library/alpine:3.21"
@@ -1510,11 +1517,12 @@ func TestConfigFilesLifecycle(t *testing.T) {
 	t.Cleanup(func() { cleanupApp(subletBin, app) })
 
 	manifest := fmt.Sprintf(`app = %q
+[[routes]]
+port = 8080
 domains = [%q]
 [build]
 image = "docker.io/library/caddy:2-alpine"
 [web]
-port = 8080
 healthcheck = "/healthz"
 files = ["./Caddyfile:/etc/caddy/Caddyfile"]
 [addons.helper]
@@ -1696,12 +1704,13 @@ func main() {
 	// 1. Cold-start postgres:16-alpine with fresh volume + secret_env + TCP pg_isready healthcheck.
 	// deploy.release executes a single zero-retry TCP Postgres StartupMessage to db:5432.
 	manifestOK := fmt.Sprintf(`app = %q
+[[routes]]
+port = 3000
 domains = [%q]
 [deploy]
 deploy_timeout = "60s"
 release = ["--probe-pg"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 [addons.db]
 image = "docker.io/library/postgres:16-alpine"
@@ -1726,11 +1735,12 @@ healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
 
 	// 2. Permanently failing addon probe fails cleanly within deploy_timeout and restores prior state.
 	manifestBad := fmt.Sprintf(`app = %q
+[[routes]]
+port = 3000
 domains = [%q]
 [deploy]
 deploy_timeout = "4s"
 [web]
-port = 3000
 healthcheck = "/healthz"
 [addons.db]
 image = "docker.io/library/postgres:16-alpine"
@@ -1780,11 +1790,12 @@ func TestRunServiceCronVolumeAndDefaultCommand(t *testing.T) {
 	t.Cleanup(func() { cleanupApp(subletBin, app) })
 
 	manifest := fmt.Sprintf(`app = %q
+[[routes]]
+port = 8080
 domains = [%q]
 [build]
 image = "docker.io/library/caddy:2-alpine"
 [web]
-port = 8080
 healthcheck = "/healthz"
 files = ["Caddyfile:/etc/caddy/Caddyfile"]
 [cron.backup]

@@ -345,13 +345,15 @@ func TestClientDeployBuildCutoverAndDiagnose(t *testing.T) {
 	manifestPath := filepath.Join(projDir, "sublet.toml")
 	manifestTmpl := `
 app = "` + testAppName + `"
+
+[[routes]]
+port = 3000
 domains = ["` + testAppDomain + `"]
 
 [env]
 APP_VER = "%s"
 
 [web]
-port = 3000
 healthcheck = "/healthz"
 `
 	writeFile("sublet.toml", fmt.Sprintf(manifestTmpl, "v1"))
@@ -411,7 +413,7 @@ echo "sync-ok"
 	if err := json.Unmarshal([]byte(diagJSON), &diagRep); err != nil {
 		t.Fatalf("unmarshal diagnose JSON: %v\nstdout:\n%s", err, diagJSON)
 	}
-	if !diagRep.OK || diagRep.State.ActiveSlot != state.SlotBlue || !diagRep.Loopback.OK || !diagRep.Traefik.OK || !diagRep.QuadletCheck.OK {
+	if !diagRep.OK || diagRep.State.ActiveSlot != state.SlotBlue || len(diagRep.Loopback) == 0 || !diagRep.Loopback[0].OK || !diagRep.Traefik.OK || !diagRep.QuadletCheck.OK {
 		t.Fatalf("unexpected v1 diagnose report: %+v", diagRep)
 	}
 

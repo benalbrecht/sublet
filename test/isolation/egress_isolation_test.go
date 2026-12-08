@@ -393,9 +393,10 @@ allow_apps = [%q]
 	builtImg, stageName := buildEgressProbeImage(t, subletBin, appOK, tag, caPEM, "OK_APP")
 	manifestOK := `
 app = "eg-ok"
+[[routes]]
+port = 3000
 domains = ["eg-ok.sublet.test"]
 [web]
-port = 3000
 healthcheck = "/healthz"
 `
 	_ = runAs(t, "sublet-runtime", manifestOK, subletBin, "_server", "deploy", "--app", appOK, "--stage", stageName, "--image", builtImg)
@@ -450,12 +451,12 @@ healthcheck = "/healthz"
 	// 8. Cross-app Traefik 421 Misdirected Request anti-domain-fronting check on 127.0.0.1:17443.
 	if hasLocalInternal {
 		imgKC, stageKC := buildEgressProbeImage(t, subletBin, appKC, tag, caPEM, "KC_BODY")
-		manifestKC := "app = \"eg-kc\"\ndomains = [\"eg-kc.sublet.test\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[ingress]\ninternal_egress = true\n"
+		manifestKC := "app = \"eg-kc\"\n[[routes]]\nport = 3000\ndomains = [\"eg-kc.sublet.test\"]\ninternal_egress = true\n[web]\nhealthcheck = \"/healthz\"\n"
 		_ = runAs(t, "sublet-runtime", manifestKC, subletBin, "_server", "deploy", "--app", appKC, "--stage", stageKC, "--image", imgKC)
 		runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageKC)
 
 		imgVault, stageVault := buildEgressProbeImage(t, subletBin, appVault, tag, caPEM, "VAULT_SECRET")
-		manifestVault := "app = \"eg-vault\"\ndomains = [\"eg-vault.sublet.test\"]\n[web]\nport = 3000\nhealthcheck = \"/healthz\"\n[ingress]\ninternal_egress = true\n"
+		manifestVault := "app = \"eg-vault\"\n[[routes]]\nport = 3000\ndomains = [\"eg-vault.sublet.test\"]\ninternal_egress = true\n[web]\nhealthcheck = \"/healthz\"\n"
 		_ = runAs(t, "sublet-runtime", manifestVault, subletBin, "_server", "deploy", "--app", appVault, "--stage", stageVault, "--image", imgVault)
 		runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageVault)
 

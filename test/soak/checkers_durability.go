@@ -22,14 +22,15 @@ func (e *soakEnv) checkVolLogDurability(ctx context.Context, batch int, app stri
 		return
 	}
 	meta, pres, err := e.readMeta(ctx, app)
-	if err != nil || pres != PresencePresent || meta.ActivePort() < state.MinAppPort || (meta.Status != state.StatusRunning && meta.Status != state.StatusMaintenance) {
+	activePort := soakActivePort(meta)
+	if err != nil || pres != PresencePresent || activePort < state.MinAppPort || (meta.Status != state.StatusRunning && meta.Status != state.StatusMaintenance) {
 		e.recordFailure(batch, "vol_log_state",
 			"expected %s running/maintenance with active port for vol log durability check, got presence=%s status=%q port=%d err=%v",
-			app, pres, meta.Status, meta.ActivePort(), err)
+			app, pres, meta.Status, activePort, err)
 		return
 	}
 	client := &http.Client{Timeout: 4 * time.Second}
-	url := fmt.Sprintf("http://127.0.0.1:%d/vol/log", meta.ActivePort())
+	url := fmt.Sprintf("http://127.0.0.1:%d/vol/log", activePort)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	resp, err := client.Do(req)
 	if err != nil {
@@ -117,14 +118,15 @@ func (e *soakEnv) checkStatusNoDrift(ctx context.Context, batch int, apps []stri
 // batch-init marker after all deploy/rollback/recreate/nemesis churn in the batch.
 func (e *soakEnv) checkVolumeDurability(ctx context.Context, batch int, appA, wantMarker string) {
 	meta, pres, err := e.readMeta(ctx, appA)
-	if err != nil || pres != PresencePresent || meta.ActivePort() < state.MinAppPort || (meta.Status != state.StatusRunning && meta.Status != state.StatusMaintenance) {
+	activePort := soakActivePort(meta)
+	if err != nil || pres != PresencePresent || activePort < state.MinAppPort || (meta.Status != state.StatusRunning && meta.Status != state.StatusMaintenance) {
 		e.recordFailure(batch, "volume_durability_state",
 			"expected %s to be running/maintenance with active port for volume durability check, got presence=%s status=%q port=%d err=%v",
-			appA, pres, meta.Status, meta.ActivePort(), err)
+			appA, pres, meta.Status, activePort, err)
 		return
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/vol", meta.ActivePort()), nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/vol", activePort), nil)
 	resp, err := client.Do(req)
 	if err != nil {
 		e.recordFailure(batch, "volume_durability_err", "GET /vol on %s failed: %v", appA, err)
