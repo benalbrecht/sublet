@@ -16,6 +16,8 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| [`REL-028`](#rel-028--systemd---user-daemon-reexec-drops-systemctl-d-bus-wait-during-deployredeploy) | `verifying` | `deploy` | `systemd --user` `daemon-reexec` drops `systemctl` D-Bus wait during deploy/redeploy | `dcfaeab` | `4180d79` |
+| [`REL-027`](#rel-027--upstream-pasta-netlink-sequence-mismatch-exit126-under-concurrent-scale-deploys) | `verifying` | `deploy` | Upstream `pasta` netlink sequence mismatch (`exit=126`) under concurrent scale deploys | `dcfaeab` | `4180d79` |
 | [`REL-026`](#rel-026--soak-nemesis-pkill--f-patterns-missed--a-flag-migration-leaving-in-flight-redeployrollbacksecret-running-concurrently) | `verifying` | `test/soak` | Soak nemesis `pkill -f` patterns missed `-a` flag migration, leaving in-flight `redeploy`/`rollback`/`secret` running concurrently | `baa7f09` | `9dd00ec` |
 | [`REL-025`](#rel-025--podman-54-rootless-netns-creator-crash-teardown-triggers-_rejoin-net-evacuation-and-http-502s-on-o11y-sidecar-kill) | `verifying` | `packaging/quadlet` | Podman 5.4 `rootless-netns` creator-crash teardown (`UIDMap=`) triggers `_rejoin-net` evacuation and HTTP 502s on `o11y` sidecar kill | `ac2107f` | `568c6b5`, `baa7f09` |
 | [`REL-024`](#rel-024--soakctl-after-drain-deadlock-on-user-restart--hegel-drain-replay-short-circuit) | `verified` | `test/soak` | `soakctl` `After=` drain deadlock on `user@` restart & Hegel drain replay short-circuit | `ade5178` | `0501221` (verified on `ac2107f`–`baa7f09`) |
@@ -51,6 +53,8 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 | Bundle Category | Related Incident(s) | Notes |
 | :--- | :--- | :--- |
+| `hegel_redeploy` (`D-Bus connection terminated`) | `REL-028` | `systemd --user` `daemon-reexec` (`SIGRTMIN+25` from `unattended-upgrades`) drops `systemctl`'s waiting D-Bus connection mid-job while the unit is still `activating/start`. |
+| `scale_deploy_v2` (`pasta failed` / `exit=126`) | `REL-027` | Upstream `pasta` (`0.0~git20260120.386b5f5-1`) aborts with `netlink: Unexpected sequence number (0 != 42)` (`ExecMainStatus=126`) under 25-app concurrent scale deploys. |
 | `nemesis_redeploy_recover`, `rollback_body_settle`, `http_body_mismatch` | `REL-026` | `pkill -9 -f "redeploy <app>"` failed to match `sublet redeploy -a <app>`, leaving the SIGKILLed redeploy running concurrently so recovery hit `active release changed concurrently` and skipped `reconcileAppTracker`. |
 | `nemesis_stats_recover` | `REL-018` | `sublet-stats.service /api/stats` (default 24h window) exceeding 2s per-request HTTP timeout after ~3M accumulated `http_requests` rows in `stats.duckdb`. |
 | `nemesis_usermgr_converge`, `scale_boot_converge` | `REL-019` | `sublet-boot-converge.service` failing after `user@<uid>.service` restart when Ubuntu 26.04's 5s `TimeoutStopSec` `SIGKILL`s Podman mid-teardown and `convergeOneUnit` fails on the joined first boot `start` job (`netavark: setns EINVAL` or sidecar start race) instead of falling through to `restart`. |
@@ -258,6 +262,29 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ### Deploy Lifecycle, Purge, State Locking & Reconciliation
 
+#### `REL-028` — `systemd --user` `daemon-reexec` drops `systemctl` D-Bus wait during deploy/redeploy
+- **Status:** `verifying` · **Subsystem:** `deploy`
+- **Observed Symptoms:** `hegel_redeploy` (1x / 1 `hegel` run on Ubuntu 26.04; 0/10 Hegel replays).
+  - `redeploy soak-h (recreate) failed: exit status 1 (sublet: start app_soak-h_web-blue.service: systemctl [--user restart app_soak-h_web-blue.service] failed: exit status 1 (stderr: D-Bus connection terminated while waiting for jobs. Failed to wait for response: Connection reset by peer) [unit=activating/start result=success exit=0 restarts=0]`
+- **Representative Evidence:**
+  - `20261208-055604-sublet-soak-3-hegel` (`sublet-soak-3`, `ubuntu-26.04`, `dcfaeab`, seed `1796709362784240350`, batch `2`, `06:08:56Z–06:08:58Z`) — `/var/log/dpkg.log` and system journal confirmed `unattended-upgrades` finished installing `open-iscsi`, `libc-bin`, and `dracut` at `06:08:00–06:08:55Z` and sent `SIGRTMIN+25` (`Reexecuting.`) to `sublet-runtime`'s `systemd --user` (`PID 2030274`) at `06:08:56Z` while `app_soak-h_web-blue.service` was starting. The unit itself remained `activating/start` (`result=success`), but `sublet redeploy` treated the dropped D-Bus wait as a fatal start error and marked the `auto_rollback=false` recreate app `failed`.
+- **Root Cause:** `Engine.resetAndStart` (`internal/deploy/deploy.go`) and `daemon-reload` calls did not recover when `systemd --user` re-executed mid-operation and closed `systemctl`'s D-Bus connection (`ECONNRESET`).
+- **Fix:**
+  - `internal/deploy/deploy.go`: in `resetAndStart`, treat a structured `ActiveState=activating` (`SubState!=auto-restart`) state after a non-zero `systemctl` exit — or a `D-Bus connection terminated` / `Connection reset by peer` stderr — as a transient `daemon-reexec` disconnect (up to 2 bounded backoffs). When the unit was confirmed `activating`, either return `nil` if it reached `active` during backoff or join the in-flight job with `systemctl --user start`; otherwise re-issue the requested `action` (`restart` stays `restart` so a stale container is never silently certified).
+  - Add a shared `Engine.daemonReload` helper across `internal/deploy` (`cutover.go`, `stage.go`, `lifecycle.go`, `egress_apply.go`, `reconcile.go`, `converge.go`) that retries `daemon-reload` on `daemon-reexec` D-Bus disconnects.
+- **Regression Guards:** `TestResetAndStart_ReexecDisconnectJoinsActivatingUnit`, `TestResetAndStart_ReexecDisconnectActivatingCompletesDuringBackoff`, `TestResetAndStart_ReexecDisconnectActiveReissuesRestart`, `TestResetAndStart_ReexecDisconnectActivatingFailsDuringBackoff`, `TestResetAndStart_StructuredActivatingJoinsWithoutDisconnectString`, `TestDaemonReload_RetriesOnReexecDisconnect`, and Tier 2 real-systemd `TestSystemdDaemonReexecDuringRedeploy` (`test/podman/systemd_reexec_test.go`).
+
+#### `REL-027` — Upstream `pasta` netlink sequence mismatch (`exit=126`) under concurrent scale deploys
+- **Status:** `verifying` · **Subsystem:** `deploy`
+- **Observed Symptoms:** `scale_deploy_v2` + 2× downstream `scale_route_body` (1x / 1 `scale` run on Ubuntu 26.04; 0 `http_5xx`, app remained safely on `blue`/`v1`).
+  - `Error: pasta failed with exit code 1: netlink: Unexpected sequence number (0 != 42)` (`[unit=activating/auto-restart result=exit-code exit=126 restarts=0]`)
+- **Representative Evidence:**
+  - `20261208-014550-sublet-soak-4-scale` (`sublet-soak-4`, `ubuntu-26.04`, `dcfaeab`, seed `1796694348983002371`, batch `26`, `02:15:58Z`) — during 25-app concurrent `v2` deploys, single-container (`pasta:--no-map-gw`) app `soak-sc-07` failed to start its `green` candidate when `pasta` (`0.0~git20260120.386b5f5-1`) aborted on an interleaved kernel netlink notification (`0 != 42`).
+- **Root Cause:** Upstream `passt`/`pasta` netlink sequence-number race under heavy concurrent container networking churn; `Engine.resetAndStart` failed immediately on the first `ExecMainStatus=126` without retrying.
+- **Fix:**
+  - `internal/deploy/deploy.go`: in `resetAndStart`, retry `reset-failed` + `<action>` **once** on the structured `systemctl show` signal `Result == "exit-code" && ExecMainStatus == 126` (avoiding brittle `journalctl` log scraping and journald flush races).
+- **Regression Guards:** `TestResetAndStart_Exit126RetriesOnce`, `TestResetAndStart_Exit126CapsAtOneRetry`, `TestResetAndStart_Non126ExitDoesNotRetry`.
+
 #### `REL-019` — Ubuntu 26.04 `user@` 5s stop timeout `SIGKILL`s Podman mid-teardown & `convergeOneUnit` lacks `restart` fallback
 - **Status:** `verified` (fixed in `dd2952d`; rolled on `dafe39a`; all 16 Ubuntu 26.04 `chaos` (9/9, 16.09h) and `scale` (7/7, 14.09h) runs — 30.18h total — passed with zero recurrences) · **Subsystem:** `packaging/deploy`
 - **Symptoms:** `nemesis_usermgr_converge` (1x / 1 `chaos` run on Ubuntu 26.04), `scale_boot_converge` (1x / 1 `scale` run on Ubuntu 26.04); plus `14,666` silent AppArmor `fusermount3` `umount` denials/24h on Ubuntu 26.04.
@@ -455,7 +482,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ## 4. Fleet Verification Milestones
 
-Summary of cumulative soak history from `.soak/history.jsonl` (**486 runs · 654.59 h · 920,681 ops · 33,900,096 live HTTP probes · 8 body errors · 154 WS drops** — 5 body errors were `REL-026` harness tracker drift on `baa7f09` — as of `2026-12-08`):
+Summary of cumulative soak history from `.soak/history.jsonl` (**504 runs · 691.01 h · 961,288 ops · 35,894,334 live HTTP probes · 8 body errors · 154 WS drops** — 5 body errors were `REL-026` harness tracker drift on `baa7f09` — as of `2026-12-08`):
 
 | SHA | Window (UTC) | Hours | Runs (P/F) | Key Reliability Changes / Findings |
 | :--- | :--- | ---: | :--- | :--- |
@@ -484,6 +511,7 @@ Summary of cumulative soak history from `.soak/history.jsonl` (**486 runs · 654
 | `ade5178` | `2026-12-06 19:20–2026-12-07 09:40` | 85.07 h | 51 (48p / 3f) | 85h 6-host fleet soak (`39/39` non-drained steady-state runs green; `4.80M` HTTP probes, `0` 5xx, `0` body mismatches, `0` WS drops, `20,966` NetNS parity checks / `0` split-brains, `1,944` linearizability checks / `0` inconclusive); all 3 failures occurred only on `drained=true` slices during `fleet-roll` (`REL-024`: 2× `scale_usermgr_restart` `After=` stop-job deadlock, 1× Hegel `round_19` drain replay short-circuit). Also exposed `fleet-roll` missing `sublet-egress.service` restart (fixed in `724671e`). |
 | `ac2107f` | `2026-12-07 09:35–20:34` | 65.28 h | 36 (29p / 7f) | 65h 6-host fleet soak with O11y sidecar + `sublet-stats` ingestion/SSE coverage: `scale` 12/12 and `hegel` 12/12 100% green (`0` NetNS split-brains verifying `REL-023`; `0` O11y/stats ingestion failures); all 7 `chaos` failures (`sublet-soak-2` 4×, `sublet-soak-5` 3×) were `REL-025` (Podman 5.4 `rootless-netns` creator-crash teardown on `o11y` sidecar kill, mitigated by `sublet-netns-anchor.service`). |
 | `baa7f09` | `2026-12-07 21:57–23:39` | 9.87 h | 6 (4p / 2f) | First fleet soak with `sublet-netns-anchor.service` (`568c6b5`/`baa7f09`): `scale` 2/2 and `hegel` 2/2 100% green, **0** `REL-025` `o11y`-kill 502s / creator-crash teardowns, and clean `SIGUSR1` drains across all 6 hosts (verifying `REL-024`); both `chaos` failures (`sublet-soak-2`, `sublet-soak-5`) were harness-only `REL-026` (stale `pkill -f` missing `-a` flag after CLI UX migration). |
+| `dcfaeab` | `2026-12-07 23:43–2026-12-08 05:56` | 36.42 h | 18 (11p / 7f) | `1.99M` live HTTP probes with **0** `http_5xx`, **0** `body_errs`, **0** `ws_drops` across all 6 hosts (46.29h combined `REL-025` clean). All 6 `chaos` runs failed solely on pre-`9dd00ec` `REL-026` (`20×` `nemesis_redeploy_recover`). Uncovered two new Ubuntu 26.04 host transients: `REL-027` (`pasta` netlink sequence mismatch `exit=126` on `sublet-soak-4` `scale`) and `REL-028` (`systemd --user` `daemon-reexec` D-Bus disconnect during `unattended-upgrades` in slice #4 `sublet-soak-3` `hegel`). |
 
 ---
 
