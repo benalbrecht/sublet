@@ -44,14 +44,32 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 		autoRollback = hegel.Draw(tc, hegel.Booleans())
 	}
 	withVol := hegel.Draw(tc, hegel.Booleans())
+	withFiles := hegel.Draw(tc, hegel.Booleans())
 	withWorker := hegel.Draw(tc, hegel.Booleans())
 	withCron := hegel.Draw(tc, hegel.Booleans())
+	withCronVol := withCron && hegel.Draw(tc, hegel.Booleans())
 	withAddon := hegel.Draw(tc, hegel.Booleans())
+	withAddonHealth := withAddon && hegel.Draw(tc, hegel.Booleans())
+	withAddonSecretEnv := withAddon && st.pendingHasAPIKey && hegel.Draw(tc, hegel.Booleans())
+	addonBootDelay := ""
+	if withAddonHealth && hegel.Draw(tc, hegel.Booleans()) {
+		addonBootDelay = "300ms"
+	}
 	withO11y := false
 	if m.env.hasO11y {
 		withO11y = hegel.Draw(tc, hegel.Booleans())
 	}
-	fault := hegel.Draw(tc, hegel.SampledFrom([]string{"none", "none", "none", "healthcheck", "release"}))
+	faultChoices := []string{"none", "none", "none", "none", "healthcheck", "release"}
+	if withAddon {
+		faultChoices = append(faultChoices, "addon-health")
+		if !st.pendingHasAPIKey {
+			faultChoices = append(faultChoices, "missing-addon-secret")
+		}
+	}
+	fault := hegel.Draw(tc, hegel.SampledFrom(faultChoices))
+	if fault == "missing-addon-secret" {
+		withAddonSecretEnv = true
+	}
 
 	m.seq++
 	img := m.env.fixtures.imageV1
@@ -80,28 +98,40 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 	if withAddon {
 		addonImg = m.env.fixtures.imageV1
 	}
-	raw := renderManifest(manifestOpts{
-		App:          app,
-		Version:      ver,
-		Strategy:     strat,
-		AutoRollback: autoRollback,
-		WithVolume:   withVol,
-		WithWorker:   withWorker,
-		WithCron:     withCron,
-		WithO11y:     withO11y,
-		WithAddonImg: addonImg,
-		FailHealth:   fault == "healthcheck",
-		ReleaseHook:  rel,
-	})
+	mOpts := manifestOpts{
+		App:                  app,
+		Version:              ver,
+		Strategy:             strat,
+		AutoRollback:         autoRollback,
+		WithVolume:           withVol,
+		WithFiles:            withFiles,
+		WithWorker:           withWorker,
+		WithCron:             withCron,
+		WithCronVolume:       withCronVol,
+		WithO11y:             withO11y,
+		WithAddonImg:         addonImg,
+		WithAddonSecretEnv:   withAddonSecretEnv,
+		WithAddonHealthcheck: withAddonHealth,
+		FailAddonHealth:      fault == "addon-health",
+		AddonBootDelay:       addonBootDelay,
+		FailHealth:           fault == "healthcheck",
+		ReleaseHook:          rel,
+	}
+	raw := renderManifest(mOpts)
+	stdinPayload, bundleFlags, encErr := encodeDeployStdin(raw, soakFilesFor(mOpts))
+	if encErr != nil {
+		m.failRule(tc, "hegel_deploy_encode", "encode bundle for %s: %v", app, encErr)
+		return
+	}
 
-	m.env.logAction("hegel[r%d]: deploy %s ver=%s strat=%s auto_rb=%v vol=%v worker=%v cron=%v addon=%v o11y=%v fault=%s",
-		m.round, app, ver, strat, autoRollback, withVol, withWorker, withCron, withAddon, withO11y, fault)
+	m.env.logAction("hegel[r%d]: deploy %s ver=%s strat=%s auto_rb=%v vol=%v files=%v worker=%v cron=%v addon=%v addon_sec=%v addon_hc=%v o11y=%v fault=%s",
+		m.round, app, ver, strat, autoRollback, withVol, withFiles, withWorker, withCron, withAddon, withAddonSecretEnv, withAddonHealth, withO11y, fault)
 	deploySpan := m.env.events.Begin(soakEvent{
 		Actor: "client", Op: "deploy", App: app, Batch: m.round,
 		Strategy: strat, Version: ver, Detail: "fault=" + fault,
 	})
-	_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", raw,
-		m.env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", img, "--git-sha", ver)
+	deployArgs := append([]string{m.env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", img, "--git-sha", ver}, bundleFlags...)
+	_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", stdinPayload, deployArgs...)
 	finishBlueGreenDeployGate(m.ctx, m.env, m.prober, deploySpan, app, ver, err, bgGateTok)
 	if fault == "none" {
 		if err != nil {
@@ -112,13 +142,17 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 			return
 		}
 		st.recordDeployOK(releaseExpectation{
-			ver:        ver,
-			strategy:   strat,
-			withVolume: withVol,
-			withWorker: withWorker,
-			withCron:   withCron,
-			withAddon:  withAddon,
-			withO11y:   withO11y,
+			ver:                ver,
+			strategy:           strat,
+			withVolume:         withVol,
+			withFiles:          withFiles,
+			withWorker:         withWorker,
+			withCron:           withCron,
+			withCronVol:        withCronVol,
+			withAddon:          withAddon,
+			withAddonSecretEnv: withAddonSecretEnv,
+			withAddonHealth:    withAddonHealth,
+			withO11y:           withO11y,
 		})
 		if !st.maintenance {
 			wantBody := st.expectedBody()
@@ -234,6 +268,18 @@ func (m *liveHegelSM) RuleRedeploy(tc hegel.TestCase) {
 	})
 	_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "redeploy", "-a", app)
 	finishBlueGreenDeployGate(m.ctx, m.env, m.prober, redeploySpan, app, gitSHA, err, bgGateTok)
+	expectMissingAddonSec := hasCur && curRel.withAddonSecretEnv && !st.pendingHasAPIKey
+	if expectMissingAddonSec {
+		if err == nil {
+			m.failRule(tc, "hegel_redeploy_missing_sec", "redeploy %s unexpectedly succeeded with unset addon secret_env", app)
+		} else if !strings.Contains(stderr, "sublet secret set --stdin API_KEY") {
+			m.failRule(tc, "hegel_redeploy_missing_sec", "redeploy %s missing actionable secret hint: %v (%s)", app, err, stderr)
+		}
+		if wasLiveBG && m.prober != nil {
+			m.prober.SetStrictHTTPBodies(app, oldBody)
+		}
+		return
+	}
 	if err != nil {
 		if m.prober != nil {
 			m.prober.SetStrictHTTP(app, false)
@@ -284,7 +330,22 @@ func (m *liveHegelSM) RuleRollback(tc hegel.TestCase) {
 		}
 	}
 	m.env.logAction("hegel[r%d]: rollback %s", m.round, app)
-	if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "rollback", "-a", app); err != nil {
+	oldBody := st.expectedBody()
+	wasLiveBG := st.isLive() && hasPrev && prevRel.strategy == "blue-green"
+	_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "rollback", "-a", app)
+	expectMissingAddonSec := hasPrev && prevRel.withAddonSecretEnv && !st.pendingHasAPIKey
+	if expectMissingAddonSec {
+		if err == nil {
+			m.failRule(tc, "hegel_rollback_missing_sec", "rollback %s unexpectedly succeeded with unset addon secret_env", app)
+		} else if !strings.Contains(stderr, "sublet secret set --stdin API_KEY") {
+			m.failRule(tc, "hegel_rollback_missing_sec", "rollback %s missing actionable secret hint: %v (%s)", app, err, stderr)
+		}
+		if wasLiveBG && m.prober != nil {
+			m.prober.SetStrictHTTPBodies(app, oldBody)
+		}
+		return
+	}
+	if err != nil {
 		if m.prober != nil {
 			m.prober.SetStrictHTTP(app, false)
 		}
@@ -315,7 +376,7 @@ func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
 	if !st.deployed {
 		return
 	}
-	op := hegel.Draw(tc, hegel.SampledFrom([]string{"maint-on", "maint-off", "stop", "start", "prune"}))
+	op := hegel.Draw(tc, hegel.SampledFrom([]string{"maint-on", "maint-off", "stop", "start", "prune", "run-cron"}))
 	switch op {
 	case "maint-on":
 		m.env.metrics.Maintenance.Add(1)
@@ -412,6 +473,27 @@ func (m *liveHegelSM) RuleLifecycle(tc hegel.TestCase) {
 		m.env.logAction("hegel[r%d]: _prune --role runtime", m.round)
 		if _, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "_prune", "--role", "runtime"); err != nil {
 			m.failRule(tc, "hegel_prune", "_prune runtime failed: %v (%s)", err, stderr)
+		}
+	case "run-cron":
+		m.runHegelCronService(tc, app, st)
+	}
+}
+
+func (m *liveHegelSM) runHegelCronService(tc hegel.TestCase, app string, st *appTracker) {
+	curRel, hasCur := st.activeRelease()
+	if !st.isLive() || !hasCur || !curRel.withCron {
+		return
+	}
+	m.env.logAction("hegel[r%d]: run --service cron:tick %s (vol=%v files=%v)", m.round, app, curRel.withCronVol, curRel.withFiles)
+	out, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "run", "-a", app, "--service", "cron:tick")
+	if err != nil || !strings.HasPrefix(strings.TrimSpace(out), "CRON_OK:") {
+		m.failRule(tc, "hegel_run_cron", "sublet run --service cron:tick %s failed: out=%q err=%v (%s)", app, out, err, stderr)
+		return
+	}
+	if curRel.withCronVol {
+		readOut, readErrStr, readErr := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "run", "-a", app, "--service", "cron:tick", "--", "read", "/cron-data/marker.txt")
+		if readErr != nil || !strings.Contains(readOut, "READ: cron-ok") {
+			m.failRule(tc, "hegel_run_cron_vol", "sublet run --service cron:tick volume read %s failed: out=%q err=%v (%s)", app, readOut, readErr, readErrStr)
 		}
 	}
 }

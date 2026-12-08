@@ -4,6 +4,8 @@ package soak_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -476,16 +478,13 @@ func (e *soakEnv) checkAppUnitAndAddonParity(ctx context.Context, batch int, app
 	// transitional activating states from async _rejoin-net restarts settle first.
 	e.checkLiveUnitsActive(ctx, batch, app, liveUnits, liveRoles)
 
-	// Verify live private-network DNS and addon connectivity via GET /addon -> 200 ADDON_OK.
+	// Verify live private-network DNS, addon connectivity, secret_env isolation, and config file parity.
+	snap, snapErr := e.readReleaseSnapshot(ctx, app, meta.ActiveReleaseID)
 	if len(m.Addons) > 0 && meta.ActivePort() >= state.MinAppPort {
-		e.metrics.AddonChecks.Add(1)
-		span := e.events.Begin(soakEvent{Actor: "checker", Op: "addon_recovery", App: app, Batch: batch})
-		if err := pollLocalEndpoint(ctx, meta.ActivePort(), "/addon", "ADDON_OK", 5*time.Second); err != nil {
-			span.End("error", err.Error())
-			e.recordFailure(batch, "addon_dns_err", "addon check for %s: %v", app, err)
-		} else {
-			span.End("ok", "")
-		}
+		e.checkAppAddonLiveParity(ctx, batch, app, meta.ActivePort(), m, snap, snapErr == nil)
+	}
+	if m.HasFiles() && meta.ActivePort() >= state.MinAppPort && snapErr == nil {
+		e.checkAppConfigFilesParity(ctx, batch, app, meta.ActivePort(), m, snap)
 	}
 
 	// Verify live OTLP sidecar forwarding via GET /otlp-emit -> 200 OTLP_OK when OTLP is enabled.
@@ -510,6 +509,146 @@ func (e *soakEnv) checkAppO11yEmit(ctx context.Context, batch int, app string, p
 	}
 	e.metrics.O11yChecks.Add(1)
 	span.End("ok", "")
+}
+
+func (e *soakEnv) readReleaseSnapshot(ctx context.Context, app, relID string) (state.ReleaseSnapshot, error) {
+	if relID == "" {
+		return state.ReleaseSnapshot{}, fmt.Errorf("empty release id")
+	}
+	raw, _, err := e.runAs(ctx, "sublet-runtime", "", "cat", fmt.Sprintf("/var/lib/sublet/apps/%s/releases/%s/release.json", app, relID))
+	if err != nil {
+		return state.ReleaseSnapshot{}, err
+	}
+	var snap state.ReleaseSnapshot
+	if err := json.Unmarshal([]byte(raw), &snap); err != nil {
+		return state.ReleaseSnapshot{}, err
+	}
+	return snap, nil
+}
+
+func (e *soakEnv) checkAppAddonLiveParity(ctx context.Context, batch int, app string, port int, m *manifest.Manifest, snap state.ReleaseSnapshot, hasSnap bool) {
+	e.metrics.AddonChecks.Add(1)
+	span := e.events.Begin(soakEvent{Actor: "checker", Op: "addon_recovery", App: app, Batch: batch})
+	body, err := pollLocalEndpointMatch(ctx, port, "/addon", 5*time.Second, func(got string) bool {
+		return strings.HasPrefix(got, "ADDON_OK:")
+	})
+	if err != nil {
+		span.End("error", err.Error())
+		e.recordFailure(batch, "addon_dns_err", "addon check for %s: %v", app, err)
+		return
+	}
+	span.End("ok", "")
+
+	parts := strings.Split(body, ":")
+	if len(parts) != 3 {
+		e.recordFailure(batch, "addon_payload_err", "addon /addon response for %s has unexpected format %q", app, body)
+		return
+	}
+	gotSecHash, gotCfgHash := parts[1], parts[2]
+	cacheAddon := m.Addons["cache"]
+	emptyHash := secretHash("")
+	if len(cacheAddon.SecretEnv) == 0 && gotSecHash != emptyHash {
+		e.recordFailure(batch, "addon_secret_leak", "addon cache for %s saw unexpected ADDON_TOKEN hash %q when secret_env is empty", app, gotSecHash)
+	}
+	if len(cacheAddon.SecretEnv) > 0 && gotSecHash == emptyHash {
+		e.recordFailure(batch, "addon_secret_missing", "addon cache for %s saw empty ADDON_TOKEN despite declared secret_env", app)
+	}
+	if hasSnap {
+		wantCfg := snap.DeployedFiles["addon.conf"]
+		if wantCfg == "" {
+			wantCfg = "none"
+		}
+		if gotCfgHash != wantCfg {
+			e.recordFailure(batch, "addon_config_mismatch", "addon cache for %s /etc/soak/addon.conf hash=%q, want %q", app, gotCfgHash, wantCfg)
+		}
+	}
+}
+
+func (e *soakEnv) checkAppConfigFilesParity(ctx context.Context, batch int, app string, port int, m *manifest.Manifest, snap state.ReleaseSnapshot) {
+	// 1. Verify configs dir mode (0750) and every deployed hash exists on disk with mode 0444.
+	cfgDir := fmt.Sprintf("/var/lib/sublet/apps/%s/configs", app)
+	dirMode, _, err := e.runAs(ctx, "sublet-runtime", "", "stat", "-c", "%a", cfgDir)
+	if err != nil || strings.TrimSpace(dirMode) != "750" {
+		e.recordFailure(batch, "config_dir_mode", "app %s configs dir mode = %q (err=%v), want 750", app, strings.TrimSpace(dirMode), err)
+	}
+	for src, hash := range snap.DeployedFiles {
+		fMode, _, fErr := e.runAs(ctx, "sublet-runtime", "", "stat", "-c", "%a", filepath.Join(cfgDir, hash))
+		if fErr != nil || strings.TrimSpace(fMode) != "444" {
+			e.recordFailure(batch, "config_file_mode", "app %s config file %q (%s) mode = %q (err=%v), want 444", app, src, hash, strings.TrimSpace(fMode), fErr)
+		}
+	}
+	// 2. Verify live /config returns exact sha256 matching release.json DeployedFiles["web.conf"] (and enforces :ro).
+	if wantWebHash := snap.DeployedFiles["web.conf"]; wantWebHash != "" && len(m.Web.ParsedFiles) > 0 {
+		rawBody, err := pollLocalEndpointRaw(ctx, port, "/config", 5*time.Second)
+		if err != nil {
+			e.recordFailure(batch, "config_live_err", "app %s GET /config failed: %v", app, err)
+			return
+		}
+		sum := sha256.Sum256(rawBody)
+		gotHash := hex.EncodeToString(sum[:])
+		if gotHash != wantWebHash {
+			e.recordFailure(batch, "config_live_mismatch", "app %s live /config sha256=%q, want %q", app, gotHash, wantWebHash)
+		}
+	}
+}
+
+func pollLocalEndpointMatch(ctx context.Context, port int, path string, timeout time.Duration, match func(string) bool) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, path)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	client := &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var lastErr error
+	for ctx.Err() == nil {
+		resp, err := client.Do(req)
+		if err == nil {
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4097))
+			_ = resp.Body.Close()
+			got := strings.TrimSpace(string(body))
+			if readErr == nil && len(body) <= 4096 && resp.StatusCode == http.StatusOK && match(got) {
+				return got, nil
+			}
+			err = fmt.Errorf("status=%d body=%q (read error: %v)", resp.StatusCode, got, readErr)
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return "", fmt.Errorf("GET %s timed out: %v", url, lastErr)
+}
+
+func pollLocalEndpointRaw(ctx context.Context, port int, path string, timeout time.Duration) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, path)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var lastErr error
+	for ctx.Err() == nil {
+		resp, err := client.Do(req)
+		if err == nil {
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4097))
+			_ = resp.Body.Close()
+			if readErr == nil && len(body) <= 4096 && resp.StatusCode == http.StatusOK {
+				return body, nil
+			}
+			err = fmt.Errorf("status=%d body=%q (read error: %v)", resp.StatusCode, strings.TrimSpace(string(body)), readErr)
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return nil, fmt.Errorf("GET %s timed out: %v", url, lastErr)
 }
 
 func pollLocalEndpoint(ctx context.Context, port int, path, wantBody string, timeout time.Duration) error {

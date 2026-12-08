@@ -4,6 +4,7 @@ package soak_test
 
 import (
 	"context"
+	"encoding/json/v2"
 	"fmt"
 	"io"
 	"net/http"
@@ -46,14 +47,20 @@ type manifestOpts struct {
 	Version         string
 	Strategy        string // "blue-green" or "recreate"
 	AutoRollback    bool
-	WithVolume      bool
-	WithWorker      bool
-	WithCron        bool
-	WithO11y        bool
-	WithAddonImg    string // non-empty adds [addons.cache] running `/app addon`
-	FailHealth      bool
-	ReleaseHook     string // "", "release-ok", "release-fail"
-	DeployTimeout   string // overrides default deploy_timeout ("20s" or "3s" when FailHealth)
+	WithVolume           bool
+	WithFiles            bool
+	WithWorker           bool
+	WithCron             bool
+	WithCronVolume       bool
+	WithO11y             bool
+	WithAddonImg         string // non-empty adds [addons.cache] running `/app addon`
+	WithAddonSecretEnv   bool   // adds secret_env = { ADDON_TOKEN = "API_KEY" } to [addons.cache]
+	WithAddonHealthcheck bool   // adds healthcheck = ["addon-ready"] to [addons.cache]
+	FailAddonHealth      bool   // overrides addon healthcheck to ["addon-fail"]
+	AddonBootDelay       string // optional ADDON_BOOT_DELAY env var on [addons.cache]
+	FailHealth           bool
+	ReleaseHook          string // "", "release-ok", "release-fail"
+	DeployTimeout        string // overrides default deploy_timeout ("20s" or "3s" when FailHealth/FailAddonHealth)
 	ResourcesMemory string // non-empty renders [resources] memory = ...
 	BootDelay       string // non-empty sets BOOT_DELAY env var
 	ExitOnBoot      bool   // sets EXIT_ON_BOOT = "1"
@@ -95,7 +102,7 @@ func renderManifest(o manifestOpts) string {
 	switch {
 	case o.DeployTimeout != "":
 		fmt.Fprintf(&b, "deploy_timeout = %q\n", o.DeployTimeout)
-	case o.FailHealth:
+	case o.FailHealth || o.FailAddonHealth:
 		// Short timeout so intentional healthcheck failure steps finish quickly.
 		fmt.Fprintf(&b, "deploy_timeout = \"3s\"\n")
 	default:
@@ -118,19 +125,76 @@ func renderManifest(o manifestOpts) string {
 	if o.WithVolume {
 		fmt.Fprintf(&b, "volumes = [\"data:/data\"]\n")
 	}
+	if o.WithFiles {
+		fmt.Fprintf(&b, "files = [\"./web.conf:/etc/soak/web.conf\"]\n")
+	}
 	if o.WithWorker {
 		fmt.Fprintf(&b, "\n[workers.bg]\ncommand = [\"worker\"]\n")
 	}
 	if o.WithCron {
-		fmt.Fprintf(&b, "\n[cron.tick]\nschedule = \"0 0 * * *\"\ncommand = [\"release-ok\"]\n")
+		fmt.Fprintf(&b, "\n[cron.tick]\nschedule = \"0 0 * * *\"\ncommand = [\"cron-check\"]\n")
+		if o.WithCronVolume {
+			fmt.Fprintf(&b, "volumes = [\"crondata:/cron-data\"]\n")
+		}
+		if o.WithFiles {
+			fmt.Fprintf(&b, "files = [\"cron.conf:/etc/soak/cron.conf\"]\n")
+		}
 	}
 	if o.WithAddonImg != "" {
 		fmt.Fprintf(&b, "\n[addons.cache]\nimage = %q\ncommand = \"addon\"\n", o.WithAddonImg)
+		if o.AddonBootDelay != "" {
+			fmt.Fprintf(&b, "env = { ADDON_BOOT_DELAY = %q }\n", o.AddonBootDelay)
+		}
+		if o.WithAddonSecretEnv {
+			fmt.Fprintf(&b, "secret_env = { ADDON_TOKEN = \"API_KEY\" }\n")
+		}
+		if o.WithFiles {
+			fmt.Fprintf(&b, "files = [\"addon.conf:/etc/soak/addon.conf\"]\n")
+		}
+		switch {
+		case o.FailAddonHealth:
+			fmt.Fprintf(&b, "healthcheck = [\"/app\", \"addon-fail\"]\n")
+		case o.WithAddonHealthcheck:
+			fmt.Fprintf(&b, "healthcheck = [\"/app\", \"addon-ready\"]\n")
+		}
 	}
 	if o.WithO11y {
 		fmt.Fprintf(&b, "\n[telemetry]\notlp = true\nmetrics_path = \"/metrics\"\nmetrics_interval = \"10s\"\n")
 	}
 	return b.String()
+}
+
+func soakFilesFor(o manifestOpts) map[string][]byte {
+	if !o.WithFiles {
+		return nil
+	}
+	files := map[string][]byte{
+		"web.conf": []byte(fmt.Sprintf("web-%s-%s\n", o.App, o.Version)),
+	}
+	if o.WithAddonImg != "" {
+		files["addon.conf"] = []byte(fmt.Sprintf("addon-%s-%s\n", o.App, o.Version))
+	}
+	if o.WithCron {
+		files["cron.conf"] = []byte(fmt.Sprintf("cron-%s-%s\n", o.App, o.Version))
+	}
+	return files
+}
+
+func encodeDeployStdin(rawManifest string, files map[string][]byte) (string, []string, error) {
+	if len(files) == 0 {
+		return rawManifest, nil, nil
+	}
+	b, err := json.Marshal(struct {
+		Manifest []byte            `json:"manifest"`
+		Files    map[string][]byte `json:"files"`
+	}{
+		Manifest: []byte(rawManifest),
+		Files:    files,
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	return string(b), []string{"--bundle-stdin"}, nil
 }
 
 func checkTraefikStatus(ctx context.Context, host string, wantStatus int) error {

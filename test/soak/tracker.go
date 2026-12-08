@@ -14,16 +14,20 @@ import (
 )
 
 type releaseExpectation struct {
-	ver        string
-	gitSHA     string
-	secretHash string
-	hasAPIKey  bool
-	strategy   string
-	withVolume bool
-	withWorker bool
-	withCron   bool
-	withAddon  bool
-	withO11y   bool
+	ver                string
+	gitSHA             string
+	secretHash         string
+	hasAPIKey          bool
+	strategy           string
+	withVolume         bool
+	withFiles          bool
+	withWorker         bool
+	withCron           bool
+	withCronVol        bool
+	withAddon          bool
+	withAddonSecretEnv bool
+	withAddonHealth    bool
+	withO11y           bool
 }
 
 func secretHash(val string) string {
@@ -146,16 +150,20 @@ func (a *appTracker) recordRollbackOK() {
 		a.withAddon = prev.withAddon
 		a.withO11y = prev.withO11y
 		a.releases = append(a.releases, releaseExpectation{
-			ver:        prev.ver,
-			gitSHA:     prev.gitSHA,
-			secretHash: a.liveSecretHash,
-			hasAPIKey:  a.pendingHasAPIKey,
-			strategy:   prev.strategy,
-			withVolume: prev.withVolume,
-			withWorker: prev.withWorker,
-			withCron:   prev.withCron,
-			withAddon:  prev.withAddon,
-			withO11y:   prev.withO11y,
+			ver:                prev.ver,
+			gitSHA:             prev.gitSHA,
+			secretHash:         a.liveSecretHash,
+			hasAPIKey:          a.pendingHasAPIKey,
+			strategy:           prev.strategy,
+			withVolume:         prev.withVolume,
+			withFiles:          prev.withFiles,
+			withWorker:         prev.withWorker,
+			withCron:           prev.withCron,
+			withCronVol:        prev.withCronVol,
+			withAddon:          prev.withAddon,
+			withAddonSecretEnv: prev.withAddonSecretEnv,
+			withAddonHealth:    prev.withAddonHealth,
+			withO11y:           prev.withO11y,
 		})
 	}
 }
@@ -225,16 +233,22 @@ func reconcileAppTracker(ctx context.Context, env *soakEnv, app string, st *appT
 		if strat == "" {
 			strat = "blue-green"
 		}
+		addon, hasAddon := m.Addons["cache"]
+		cronJob, hasCron := m.Cron["tick"]
 		rebuilt = append(rebuilt, releaseExpectation{
-			ver:        m.Env["APP_VER"],
-			gitSHA:     cmp.Or(env.readReleaseGitSHA(ctx, app, relID), m.Env["APP_VER"]),
-			secretHash: st.liveSecretHash,
-			strategy:   strat,
-			withVolume: len(m.Web.Volumes) > 0,
-			withWorker: len(m.Workers) > 0,
-			withCron:   len(m.Cron) > 0,
-			withAddon:  len(m.Addons) > 0,
-			withO11y:   m.HasTelemetry(),
+			ver:                m.Env["APP_VER"],
+			gitSHA:             cmp.Or(env.readReleaseGitSHA(ctx, app, relID), m.Env["APP_VER"]),
+			secretHash:         st.liveSecretHash,
+			strategy:           strat,
+			withVolume:         len(m.Web.Volumes) > 0,
+			withFiles:          m.HasFiles(),
+			withWorker:         len(m.Workers) > 0,
+			withCron:           hasCron,
+			withCronVol:        hasCron && len(cronJob.Volumes) > 0,
+			withAddon:          hasAddon,
+			withAddonSecretEnv: hasAddon && len(addon.SecretEnv) > 0,
+			withAddonHealth:    hasAddon && !addon.Healthcheck.IsZero(),
+			withO11y:           m.HasTelemetry(),
 		})
 	}
 	if len(rebuilt) > 0 {

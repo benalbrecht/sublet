@@ -55,6 +55,11 @@ func main() {
 			<-sig
 			os.Exit(0)
 		case "addon":
+			if rawDelay := strings.TrimSpace(os.Getenv("ADDON_BOOT_DELAY")); rawDelay != "" {
+				if d, err := time.ParseDuration(rawDelay); err == nil && d > 0 {
+					time.Sleep(d)
+				}
+			}
 			ln, err := net.Listen("tcp", ":5432")
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "addon listen:", err)
@@ -66,14 +71,53 @@ func main() {
 				<-sig
 				_ = ln.Close()
 			}()
+			secSum := sha256.Sum256([]byte(os.Getenv("ADDON_TOKEN")))
+			secHex := hex.EncodeToString(secSum[:8])
+			cfgHex := "none"
+			if b, err := os.ReadFile("/etc/soak/addon.conf"); err == nil {
+				sum := sha256.Sum256(b)
+				cfgHex = hex.EncodeToString(sum[:])
+			}
+			respLine := fmt.Sprintf("ADDON_OK:%s:%s\n", secHex, cfgHex)
 			for {
 				c, err := ln.Accept()
 				if err != nil {
 					os.Exit(0)
 				}
-				_, _ = io.WriteString(c, "ADDON_OK\n")
+				_, _ = io.WriteString(c, respLine)
 				_ = c.Close()
 			}
+		case "addon-ready":
+			c, err := net.DialTimeout("tcp", "127.0.0.1:5432", 2*time.Second)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "addon-ready dial:", err)
+				os.Exit(1)
+			}
+			_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			b, err := io.ReadAll(c)
+			_ = c.Close()
+			if err != nil || !strings.HasPrefix(string(b), "ADDON_OK") {
+				fmt.Fprintf(os.Stderr, "addon-ready unexpected response: %q err=%v\n", string(b), err)
+				os.Exit(1)
+			}
+			os.Exit(0)
+		case "addon-fail":
+			fmt.Fprintln(os.Stderr, "injected addon health failure")
+			os.Exit(1)
+		case "cron-check":
+			if info, err := os.Stat("/cron-data"); err == nil && info.IsDir() {
+				if err := os.WriteFile("/cron-data/marker.txt", []byte("cron-ok"), 0o600); err != nil {
+					fmt.Fprintln(os.Stderr, "cron-check write:", err)
+					os.Exit(1)
+				}
+			}
+			cfgHex := "none"
+			if b, err := os.ReadFile("/etc/soak/cron.conf"); err == nil {
+				sum := sha256.Sum256(b)
+				cfgHex = hex.EncodeToString(sum[:])
+			}
+			fmt.Printf("CRON_OK:%s\n", cfgHex)
+			os.Exit(0)
 		case "uds-dial":
 			if len(os.Args) < 3 {
 				os.Exit(2)
@@ -344,6 +388,23 @@ func main() {
 		b, err := io.ReadAll(c)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("/config", func(w http.ResponseWriter, r *http.Request) {
+		b, err := os.ReadFile("/etc/soak/web.conf")
+		if err != nil {
+			if os.IsNotExist(err) {
+				http.NotFound(w, r)
+				return
+			}
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if wf, wErr := os.OpenFile("/etc/soak/web.conf", os.O_WRONLY|os.O_APPEND, 0); wErr == nil {
+			_ = wf.Close()
+			http.Error(w, "config file unexpectedly writable", http.StatusInternalServerError)
 			return
 		}
 		_, _ = w.Write(b)

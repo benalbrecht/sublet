@@ -382,27 +382,46 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 		rel = "release-ok"
 	}
 	withVol := app == "soak-a" || rng.IntN(2) == 0
+	withFiles := rng.IntN(3) == 0
 	withWorker := rng.IntN(3) == 0
 	withCron := rng.IntN(4) == 0
+	withCronVol := withCron && rng.IntN(2) == 0
 	withAddon := rng.IntN(5) == 0
+	withAddonHealth := withAddon && rng.IntN(2) == 0
+	withAddonSecretEnv := withAddon && st.pendingHasAPIKey && rng.IntN(2) == 0
+	addonBootDelay := ""
+	if withAddonHealth && rng.IntN(2) == 0 {
+		addonBootDelay = "300ms"
+	}
 	withO11y := env.hasO11y && rng.IntN(100) < 35
 	addonImg := ""
 	if withAddon {
 		addonImg = env.fixtures.imageV1
 	}
-	raw := renderManifest(manifestOpts{
-		App:          app,
-		Version:      ver,
-		Strategy:     strat,
-		AutoRollback: autoRollback,
-		WithVolume:   withVol,
-		WithWorker:   withWorker,
-		WithCron:     withCron,
-		WithO11y:     withO11y,
-		WithAddonImg: addonImg,
-		FailHealth:   fault == "healthcheck",
-		ReleaseHook:  rel,
-	})
+	mOpts := manifestOpts{
+		App:                  app,
+		Version:              ver,
+		Strategy:             strat,
+		AutoRollback:         autoRollback,
+		WithVolume:           withVol,
+		WithFiles:            withFiles,
+		WithWorker:           withWorker,
+		WithCron:             withCron,
+		WithCronVolume:       withCronVol,
+		WithO11y:             withO11y,
+		WithAddonImg:         addonImg,
+		WithAddonSecretEnv:   withAddonSecretEnv,
+		WithAddonHealthcheck: withAddonHealth,
+		AddonBootDelay:       addonBootDelay,
+		FailHealth:           fault == "healthcheck",
+		ReleaseHook:          rel,
+	}
+	raw := renderManifest(mOpts)
+	stdinPayload, bundleFlags, encErr := encodeDeployStdin(raw, soakFilesFor(mOpts))
+	if encErr != nil {
+		env.recordFailure(batch, "deploy_encode", "encode bundle %s: %v", app, encErr)
+		return
+	}
 
 	// Only keep strict HTTP 5xx + body assertions enabled during hitless blue-green cutovers on already-live apps.
 	oldBody := st.expectedBody()
@@ -422,13 +441,14 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 	} else {
 		args = append(args, "--local")
 	}
+	args = append(args, bundleFlags...)
 
-	env.logAction("op: deploy %s strat=%s auto_rb=%v o11y=%v fault=%s stage=%s", app, strat, autoRollback, withO11y, fault, stageName)
+	env.logAction("op: deploy %s strat=%s auto_rb=%v files=%v addon_sec=%v addon_hc=%v o11y=%v fault=%s stage=%s", app, strat, autoRollback, withFiles, withAddonSecretEnv, withAddonHealth, withO11y, fault, stageName)
 	deploySpan := env.events.Begin(soakEvent{
 		Actor: "client", Op: "deploy", App: app, Batch: batch,
 		Strategy: strat, Version: ver, Detail: "fault=" + fault,
 	})
-	_, stderr, err := env.runAs(ctx, "sublet-runtime", raw, args...)
+	_, stderr, err := env.runAs(ctx, "sublet-runtime", stdinPayload, args...)
 	finishBlueGreenDeployGate(ctx, env, prober, deploySpan, app, ver, err, bgGateTok)
 	if fault == "none" {
 		if err != nil {
@@ -437,13 +457,17 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 			return
 		}
 		st.recordDeployOK(releaseExpectation{
-			ver:        ver,
-			strategy:   strat,
-			withVolume: withVol,
-			withWorker: withWorker,
-			withCron:   withCron,
-			withAddon:  withAddon,
-			withO11y:   withO11y,
+			ver:                ver,
+			strategy:           strat,
+			withVolume:         withVol,
+			withFiles:          withFiles,
+			withWorker:         withWorker,
+			withCron:           withCron,
+			withCronVol:        withCronVol,
+			withAddon:          withAddon,
+			withAddonSecretEnv: withAddonSecretEnv,
+			withAddonHealth:    withAddonHealth,
+			withO11y:           withO11y,
 		})
 		if !st.maintenance {
 			wantBody := st.expectedBody()
@@ -528,6 +552,16 @@ func runChaosRedeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng
 	})
 	_, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "redeploy", "-a", target)
 	finishBlueGreenDeployGate(ctx, env, prober, redeploySpan, target, gitSHA, err, bgGateTok)
+	if hasCur && curRel.withAddonSecretEnv && !targetSt.pendingHasAPIKey {
+		if err == nil {
+			env.recordFailure(batch, "redeploy_missing_addon_sec", "redeploy %s unexpectedly succeeded with unset addon secret_env", target)
+		}
+		if wasLiveBG {
+			prober.SetStrictHTTPBodies(target, oldBody)
+		}
+		env.checkAppConsistency(ctx, batch, target)
+		return
+	}
 	if err != nil {
 		env.recordFailure(batch, "redeploy_err", "redeploy %s (%s) failed: %v (%s)", target, curRel.strategy, err, stderr)
 		prober.SetStrictHTTP(target, false)
@@ -597,9 +631,10 @@ func runChaosRollback(ctx context.Context, env *soakEnv, prober *liveProber, bat
 	}
 	env.logAction("op: rollback %s", app)
 	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "rollback", "-a", app); err != nil {
-		// Rollback can legitimately fail if the previous release used a pruned builder tag or failed release;
-		// only flag unexpected errors on pre-baked images.
-		if !strings.Contains(stderr, "no previous release") {
+		// Rollback can legitimately fail if the previous release used a pruned builder tag, failed release,
+		// or requires an unset addon secret_env key.
+		expectMissingAddonSec := hasPrev && prevRel.withAddonSecretEnv && !st.pendingHasAPIKey
+		if !strings.Contains(stderr, "no previous release") && !(expectMissingAddonSec && strings.Contains(stderr, "sublet secret set --stdin API_KEY")) {
 			env.recordFailure(batch, "rollback_err", "rollback %s failed: %v (%s)", app, err, stderr)
 		}
 		if wasLiveBG {
@@ -717,11 +752,14 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		delay := time.Duration(150+rng.IntN(900)) * time.Millisecond
 		env.logAction("nemesis: SIGKILL _server deploy on %s after %s", app, delay)
 
-		raw := renderManifest(manifestOpts{App: app, Version: fmt.Sprintf("kill%d", seq), Strategy: "blue-green", WithVolume: app == "soak-a"})
-		cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--",
-			env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV2, "--git-sha", fmt.Sprintf("k%d", seq))
+		killOpts := manifestOpts{App: app, Version: fmt.Sprintf("kill%d", seq), Strategy: "blue-green", WithVolume: app == "soak-a", WithFiles: seq%2 == 0}
+		killRaw := renderManifest(killOpts)
+		killStdin, killFlags, _ := encodeDeployStdin(killRaw, soakFilesFor(killOpts))
+		killArgs := append([]string{"-n", "-H", "-u", "sublet-runtime", "--",
+			env.subletBin, "_server", "deploy", "--app", app, "--local", "--image", env.fixtures.imageV2, "--git-sha", fmt.Sprintf("k%d", seq)}, killFlags...)
+		cmd := exec.CommandContext(ctx, "sudo", killArgs...)
 		cmd.Dir = "/tmp"
-		cmd.Stdin = strings.NewReader(raw)
+		cmd.Stdin = strings.NewReader(killStdin)
 		if err := cmd.Start(); err == nil {
 			time.Sleep(delay)
 			// Kill the child sublet process owned by sublet-runtime via pkill/sudo kill.
