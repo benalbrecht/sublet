@@ -16,3 +16,9 @@ Open work only. Shipped phases are recorded in [`ARCHITECTURE.md`](./ARCHITECTUR
 
 - **`arm64` packages and an `apt` repository:** publish `arm64` `.deb` artifacts alongside `amd64` and host a signed `apt` repository so upgrades don't need manual `.deb` downloads.
 - **Root-owned host-mount allowlist (optional, if media/homelab workloads come into scope):** keep arbitrary host paths forbidden in `sublet.toml`. If shared host directories are ever supported, declare them in a root-owned host config (analogous to `egress.toml`) with explicit UID-slice and ACL boundaries.
+
+## Features under consideration
+
+- **Bilateral manifest app-to-app links (host opt-in):** allow two sibling apps on the same host to authorize internal HTTPS calls via bilateral `sublet.toml` declarations (`[ingress].allow_from` + `[egress].apps`) when host root enables `allow_manifest_app_links = true` in `/etc/sublet/egress.toml`, keeping LAN/host egress strictly root-only and preserving `SO_PEERCRED` + SNI enforcement; see [`APP_LINKS_PLAN.md`](./APP_LINKS_PLAN.md).
+- **Per-route path & IP access policies (Traefik 3.8+ Multi-Layer Routing):** extend `[[routes]]` with optional `paths` (e.g. `paths = ["/admin", "/metrics"]`) and `allow_cidrs` (e.g. `allow_cidrs = ["198.51.100.0/24"]`) compiled directly to Traefik 3.8.0 native Multi-Layer Routing (`parentRefs` sharing a parent `Host(...)` router) and native v3 rule matchers (`PathPrefix(...)`, `ClientIP(...)`), avoiding a custom matcher DSL while keeping Traefik YAML fail-closed validation simple.
+- **Non-HTTP TCP/TLS routes (multi-port Part 3):** extend `[[routes]]` with optional `protocol = "tcp"` / `"tls"` (SNI passthrough or host-terminated TLS on dedicated host-configured Traefik TCP entrypoints, e.g. MQTT/PostgreSQL/custom protocols) using the same `Meta.Ports` per-container-port allocator (`[18002..28001]`) and blue/green slot cutover machinery.
