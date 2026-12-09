@@ -1,141 +1,153 @@
-import { getPath, mergePatch } from './datastar.js';
+import { action, mergePatch } from './datastar.js';
+
+let copyTimer = null;
+
+action({
+  name: 'copyText',
+  async apply(_ctx, text) {
+    clearTimeout(copyTimer);
+    try {
+      await navigator.clipboard.writeText(text);
+      mergePatch({ _copyState: 'copied' });
+      copyTimer = setTimeout(() => mergePatch({ _copyState: 'idle' }), 1600);
+    } catch {
+      mergePatch({ _copyState: 'failed' });
+    }
+  }
+});
 
 const cfgEl = document.getElementById('stage-config');
 if (cfgEl) {
   const cfg = JSON.parse(cfgEl.textContent);
-  let timers = [];
+  const el = (id) => document.getElementById(id);
+  const btnDeploy = el('btn-deploy');
+  const btnRollback = el('btn-rollback');
+  const stageDot = el('stage-dot');
+  const stageCmd = el('stage-cmd');
+  const colBuilder = el('col-builder');
+  const colRuntime = el('col-runtime');
+  const colIngress = el('col-ingress');
+  const builderState = el('builder-state');
+  const routeLine = el('route-line');
+  const stageTerm = el('stage-term');
 
-  const clearTimers = () => {
-    timers.forEach(clearTimeout);
-    timers = [];
+  const slots = {
+    blue: { row: el('row-blue'), ver: el('ver-blue'), port: cfg.blue_port },
+    green: { row: el('row-green'), ver: el('ver-green'), port: cfg.green_port }
   };
 
-  const format = (tpl, vars) =>
-    tpl.replace(/\{(\w+)\}/g, (_, k) => (k in vars ? vars[k] : ''));
+  const state = { slot: cfg.initial_slot, version: cfg.initial_version, busy: false, timers: [] };
 
-  const patchStage = (patch) => mergePatch({ stage: patch });
+  const format = (tpl, vars) => tpl.replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? '');
 
-  window.__subletStage = (kind) => {
-    if (getPath('stage.busy')) return;
-    clearTimers();
+  const setSlot = (name, mode, label) => {
+    const { row, ver, port } = slots[name];
+    const glyph = mode === 'live' ? '●' : mode === 'staging' ? '◐' : '○';
+    row.className = 'slot-row' + (mode === 'live' ? ` is-${name}` : mode === 'staging' ? ' is-staging' : '');
+    row.firstElementChild.textContent = `${glyph} ${name} :${port}`;
+    ver.textContent = label;
+  };
 
-    const prevSlot = getPath('stage.liveSlot');
-    const version = getPath('stage.version');
+  const setRoute = (name) => {
+    const port = slots[name].port;
+    routeLine.className = 'route-line' + (name === 'green' ? ' is-green' : '');
+    routeLine.textContent = `→ :${port} (${name})`;
+    stageDot.className = 'run-dot' + (name === 'green' ? ' is-green' : '');
+  };
+
+  const runStage = (kind) => {
+    if (state.busy) return;
+    state.timers.forEach(clearTimeout);
+    state.timers = [];
+    state.busy = true;
+    btnDeploy.disabled = true;
+    btnRollback.disabled = true;
+
+    const prevSlot = state.slot;
     const nextSlot = prevSlot === 'blue' ? 'green' : 'blue';
-    const nextPort = nextSlot === 'blue' ? cfg.blue_port : cfg.green_port;
-    const prevPort = prevSlot === 'blue' ? cfg.blue_port : cfg.green_port;
-    const nextVersion = kind === 'rollback' ? Math.max(1, version - 1) : version + 1;
+    const nextVersion = kind === 'rollback' ? Math.max(1, state.version - 1) : state.version + 1;
     const nextSha = cfg.shas[nextVersion % cfg.shas.length];
     const nextLabel = `v${nextVersion} · ${nextSha}`;
-    const nextVerKey = `${nextSlot}Ver`;
-    const prevVerKey = `${prevSlot}Ver`;
-
     const vars = {
       version: nextVersion,
       sha: nextSha,
       slot: nextSlot,
-      port: nextPort,
-      prevPort,
+      port: slots[nextSlot].port,
+      prevPort: slots[prevSlot].port,
       slotClass: nextSlot === 'blue' ? 't-blue' : 't-ok'
     };
 
     const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
     const stepMs = reduced ? 0 : 380;
     const lines = [];
-
     const pushLine = (tpl) => {
       lines.push(`<div>${format(tpl, vars)}</div>`);
-      return lines.join('');
+      stageTerm.innerHTML = lines.join('');
     };
+    const at = (n, fn) => (reduced ? fn() : state.timers.push(setTimeout(fn, n * stepMs)));
 
-    const at = (n, fn) => {
-      if (reduced) {
-        fn();
-        return;
-      }
-      timers.push(setTimeout(fn, n * stepMs));
+    stageCmd.textContent = kind === 'rollback' ? cfg.rollback_cmd : cfg.deploy_cmd;
+    stageDot.className = 'run-dot is-busy';
+
+    const finish = (prevLabel) => {
+      state.slot = nextSlot;
+      state.version = nextVersion;
+      state.busy = false;
+      setSlot(nextSlot, 'live', nextLabel);
+      setSlot(prevSlot, 'idle', prevLabel);
+      setRoute(nextSlot);
+      colRuntime.className = 'host-col';
+      colIngress.className = 'host-col';
+      builderState.textContent = cfg.builder_idle;
+      btnDeploy.textContent = `Deploy v${state.version + 1}`;
+      btnDeploy.disabled = false;
+      btnRollback.disabled = false;
     };
 
     if (kind === 'rollback') {
-      patchStage({
-        busy: true,
-        stageCmd: cfg.rollback_cmd,
-        litCol: 'runtime',
-        builderState: cfg.builder_skipped,
-        builderWarn: false,
-        stagingSlot: nextSlot,
-        [nextVerKey]: nextLabel,
-        termHtml: pushLine(cfg.rollback_lines[0])
+      colRuntime.className = 'host-col is-lit';
+      builderState.className = 'col-state';
+      builderState.textContent = cfg.builder_skipped;
+      setSlot(nextSlot, 'staging', nextLabel);
+      pushLine(cfg.rollback_lines[0]);
+      at(1, () => pushLine(cfg.rollback_lines[1]));
+      at(2, () => {
+        colIngress.className = 'host-col is-lit-green';
+        pushLine(cfg.rollback_lines[2]);
       });
-
-      at(1, () => patchStage({ termHtml: pushLine(cfg.rollback_lines[1]) }));
-
-      at(2, () =>
-        patchStage({
-          litCol: 'ingress',
-          termHtml: pushLine(cfg.rollback_lines[2])
-        })
-      );
-
-      at(3, () =>
-        patchStage({
-          liveSlot: nextSlot,
-          version: nextVersion,
-          stagingSlot: '',
-          [prevVerKey]: cfg.drained_label,
-          routeSlot: nextSlot,
-          litCol: '',
-          builderState: cfg.builder_idle,
-          busy: false,
-          termHtml: pushLine(cfg.rollback_lines[3])
-        })
-      );
+      at(3, () => {
+        finish(cfg.drained_label);
+        pushLine(cfg.rollback_lines[3]);
+      });
       return;
     }
 
-    patchStage({
-      busy: true,
-      stageCmd: cfg.deploy_cmd,
-      litCol: 'builder',
-      builderState: format(cfg.builder_building, vars),
-      builderWarn: true,
-      termHtml: pushLine(cfg.deploy_lines[0])
+    colBuilder.className = 'host-col is-lit';
+    builderState.className = 'col-state is-warn';
+    builderState.textContent = format(cfg.builder_building, vars);
+    pushLine(cfg.deploy_lines[0]);
+    at(1, () => pushLine(cfg.deploy_lines[1]));
+    at(2, () => {
+      colBuilder.className = 'host-col';
+      colRuntime.className = 'host-col is-lit';
+      builderState.className = 'col-state';
+      builderState.textContent = cfg.builder_cleaned;
+      setSlot(nextSlot, 'staging', nextLabel);
+      pushLine(cfg.deploy_lines[2]);
     });
-
-    at(1, () => patchStage({ termHtml: pushLine(cfg.deploy_lines[1]) }));
-
-    at(2, () =>
-      patchStage({
-        litCol: 'runtime',
-        builderState: cfg.builder_cleaned,
-        builderWarn: false,
-        stagingSlot: nextSlot,
-        [nextVerKey]: nextLabel,
-        termHtml: pushLine(cfg.deploy_lines[2])
-      })
-    );
-
-    at(3, () => patchStage({ termHtml: pushLine(cfg.deploy_lines[3]) }));
-
-    at(4, () =>
-      patchStage({
-        litCol: 'ingress',
-        routeSlot: nextSlot,
-        termHtml: pushLine(cfg.deploy_lines[4])
-      })
-    );
-
-    at(5, () =>
-      patchStage({
-        liveSlot: nextSlot,
-        version: nextVersion,
-        stagingSlot: '',
-        [prevVerKey]: cfg.standby_label,
-        litCol: '',
-        builderState: cfg.builder_idle,
-        busy: false,
-        termHtml: pushLine(cfg.deploy_lines[5])
-      })
-    );
+    at(3, () => pushLine(cfg.deploy_lines[3]));
+    at(4, () => {
+      colRuntime.className = 'host-col';
+      colIngress.className = 'host-col is-lit-green';
+      setRoute(nextSlot);
+      pushLine(cfg.deploy_lines[4]);
+    });
+    at(5, () => {
+      finish(cfg.standby_label);
+      pushLine(cfg.deploy_lines[5]);
+    });
   };
+
+  btnDeploy.addEventListener('click', () => runStage('deploy'));
+  btnRollback.addEventListener('click', () => runStage('rollback'));
 }
