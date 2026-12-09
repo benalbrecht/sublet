@@ -8,6 +8,42 @@
   secondary_href = "#isolation"
   target = "Debian 13 · Ubuntu 26.04 · Podman, systemd & Traefik"
 
+[hero.stage]
+  shas = ["d4e902", "3c7b51", "9f10a8", "61e2bc", "a7c409", "8a3f1c", "e2b940"]
+  initial_slot = "blue"
+  initial_version = 41
+  blue_port = 18002
+  green_port = 18003
+  deploy_cmd = "$ sublet deploy --host paas.example.com"
+  rollback_cmd = "$ sublet rollback -a billing --host paas.example.com"
+  builder_idle = "staging: empty"
+  builder_building = "building v{version}"
+  builder_cleaned = "staging: cleaned"
+  builder_skipped = "skipped · saved build"
+  standby_label = "standby"
+  drained_label = "drained"
+  initial_lines = [
+    '<span class="t-dim">01</span> <span class="t-hi">sync</span>    uploaded 1 changed file over SSH (65ms)',
+    '<span class="t-dim">02</span> <span class="t-hi">build</span>   rebuilt image on host with cached layers (590ms)',
+    '<span class="t-dim">03</span> <span class="t-hi">load</span>    imported new layer into app runtime, cleaned stage (171ms)',
+    '<span class="t-dim">04</span> <span class="t-hi">health</span>  GET :18002/healthz → 200 OK (254ms)',
+    '<span class="t-ok">✓</span>  <span class="t-hi">Deployed billing</span> (<span class="t-blue">slot=blue port=18002</span>, total=1.36s)'
+  ]
+  deploy_lines = [
+    '<span class="t-dim">01</span> <span class="t-hi">sync</span>    uploaded 2 changed files over SSH (65ms)',
+    '<span class="t-dim">02</span> <span class="t-hi">build</span>   rebuilt image on host with cached layers (590ms)',
+    '<span class="t-dim">03</span> <span class="t-hi">load</span>    imported new layer into app runtime, cleaned stage (171ms)',
+    '<span class="t-dim">04</span> <span class="t-hi">health</span>  GET :{port}/healthz → 200 OK (254ms)',
+    '<span class="t-dim">05</span> <span class="t-hi">cutover</span> switched HTTPS route to :{port}, stopped old :{prevPort} (282ms)',
+    '<span class="t-ok">✓</span>  <span class="t-hi">Deployed billing</span> (<span class="{slotClass}">slot={slot} port={port}</span>, total=1.36s)'
+  ]
+  rollback_lines = [
+    '<span class="t-dim">01</span> <span class="t-hi">restore</span> loaded saved release v{version} (sha {sha}, current secrets)',
+    '<span class="t-dim">02</span> <span class="t-hi">start</span>   started {slot} slot on :{port}',
+    '<span class="t-dim">03</span> <span class="t-hi">health</span>  GET :{port}/healthz → 200 OK (188ms)',
+    '<span class="t-ok">✓</span>  <span class="t-hi">Rolled back billing</span> (<span class="{slotClass}">slot={slot} port={port}</span>, old :{prevPort} stopped, 0.51s)'
+  ]
+
 [why]
   title = "Why Sublet"
   intro = "Dokku's SSH workflow and Kamal's zero-downtime deploys, without a shared root Docker daemon or a web dashboard."
@@ -37,6 +73,32 @@
     title = "Define web, workers, cron jobs, and addons in one file"
     commands = ["sublet deploy --host paas.example.com"]
     note = "Lives in your app repository. Covers web services, background workers, scheduled jobs, persistent volumes, and private databases like Redis."
+    artifact_file = "sublet.toml"
+    artifact_meta = "app manifest"
+    artifact_html = '''<span class="tok-c"># Committed alongside your application code</span>
+app = <span class="tok-s">"billing"</span>
+
+<span class="tok-k">[[routes]]</span>
+port    = 3000
+domains = [<span class="tok-s">"billing.example.com"</span>]
+
+<span class="tok-k">[deploy]</span>
+strategy = <span class="tok-s">"blue-green"</span>   <span class="tok-c"># or "recreate" for SQLite</span>
+release  = <span class="tok-s">"./bin/migrate up"</span>
+
+<span class="tok-k">[web]</span>
+healthcheck = <span class="tok-s">"/healthz"</span>
+volumes     = [<span class="tok-s">"invoices:/var/data/invoices"</span>]
+
+<span class="tok-k">[workers.webhooks]</span>
+command = <span class="tok-s">"./bin/billing-worker"</span>
+
+<span class="tok-k">[cron.reconcile]</span>
+schedule = <span class="tok-s">"0 3 * * *"</span>
+command  = <span class="tok-s">"./bin/reconcile-ledger"</span>
+
+<span class="tok-k">[addons.redis]</span>
+image = <span class="tok-s">"docker.io/library/redis:7-alpine"</span>'''
 
   [[cli.steps]]
     id = "secrets"
@@ -46,30 +108,104 @@
       "sublet secret ls -a billing --host paas.example.com",
     ]
     note = "New secrets wait safely until your next deploy so running apps are never surprised mid-request. Secret values are never echoed in terminal or MCP output."
+    artifact_file = "sublet secret ls -a billing"
+    artifact_meta = "versioned · non-echoing"
+    artifact_html = '''<span class="tok-c">KEY                STATE              PODMAN SECRET</span>
+DATABASE_URL       <span class="tok-s">deployed</span>           billing_DATABASE_URL_9a4c1e0b
+STRIPE_SECRET_KEY  <span class="tok-w">staged (updated)</span>   billing_STRIPE_SECRET_KEY_2f81d0a3
+WEBHOOK_SIGNING    <span class="tok-s">deployed</span>           billing_WEBHOOK_SIGNING_7c09b4e1
+LEGACY_TOKEN       <span class="tok-c">staged (removed)</span>   <span class="tok-c">pruned after next deploy</span>
+
+<span class="tok-c"># Staged secrets stay untouched on running units until cutover.</span>
+<span class="tok-c"># Values are verified by SHA-256 digest and never printed in CLI or MCP.</span>'''
 
   [[cli.steps]]
     id = "rollback"
     title = "Roll back to the previous release in one command"
     commands = ["sublet rollback -a billing --host paas.example.com"]
     note = "Switches traffic back to the prior build immediately while keeping current secrets and skipping release migrations unless you opt in."
+    artifact_file = "/var/lib/sublet/apps/billing/releases/rel_041/release.json"
+    artifact_meta = "immutable snapshot"
+    artifact_html = '''{
+  <span class="tok-k">"id"</span>: <span class="tok-s">"rel_041"</span>,
+  <span class="tok-k">"created_at"</span>: <span class="tok-s">"2026-12-06T14:22:09Z"</span>,
+  <span class="tok-k">"slot"</span>: <span class="tok-s">"blue"</span>,
+  <span class="tok-k">"image"</span>: <span class="tok-s">"localhost/sublet-billing:8a3f1c"</span>,
+  <span class="tok-k">"strategy"</span>: <span class="tok-s">"blue-green"</span>,
+  <span class="tok-k">"deployed_secrets"</span>: {
+    <span class="tok-k">"DATABASE_URL"</span>: <span class="tok-s">"billing_DATABASE_URL_9a4c1e0b"</span>,
+    <span class="tok-k">"WEBHOOK_SIGNING"</span>: <span class="tok-s">"billing_WEBHOOK_SIGNING_7c09b4e1"</span>
+  },
+  <span class="tok-k">"release_hook_skipped"</span>: <span class="tok-s">true</span>
+}'''
 
   [[cli.steps]]
     id = "history"
     title = "Read structured deploy history as JSON"
     commands = ["sublet history -a billing --json | jq '.[0]'"]
     note = "Every deploy, rollback, and removal writes a wide JSON event with per-phase timings and slot changes."
+    artifact_file = "sublet history -a billing --json"
+    artifact_meta = "wide event"
+    artifact_html = '''{
+  <span class="tok-k">"op"</span>: <span class="tok-s">"deploy"</span>,
+  <span class="tok-k">"app"</span>: <span class="tok-s">"billing"</span>,
+  <span class="tok-k">"strategy"</span>: <span class="tok-s">"blue-green"</span>,
+  <span class="tok-k">"from_slot"</span>: <span class="tok-s">"green"</span>,
+  <span class="tok-k">"to_slot"</span>: <span class="tok-s">"blue"</span>,
+  <span class="tok-k">"port"</span>: 18002,
+  <span class="tok-k">"duration_ms"</span>: 1357,
+  <span class="tok-k">"phases_ms"</span>: {
+    <span class="tok-k">"rsync"</span>: 65,
+    <span class="tok-k">"build"</span>: 590,
+    <span class="tok-k">"stage_transfer"</span>: 171,
+    <span class="tok-k">"daemon_reload"</span>: 76,
+    <span class="tok-k">"healthcheck"</span>: 254,
+    <span class="tok-k">"drain"</span>: 282
+  },
+  <span class="tok-k">"durability"</span>: <span class="tok-s">"fsynced"</span>
+}'''
 
   [[cli.steps]]
     id = "mcp"
     title = "Connect a coding agent over MCP"
     commands = ["sublet mcp --host paas.example.com"]
     note = "Exposes secret-free inspection and recovery tools (`sublet_status`, `sublet_logs`, `sublet_diagnose`, `sublet_rollback`) over stdio without ever returning secret values."
+    artifact_file = "sublet mcp · tool call: sublet_status"
+    artifact_meta = "stdio JSON-RPC · secret-free"
+    artifact_html = '''<span class="tok-c">// Agent calls read-only MCP tool: sublet_status({})</span>
+[
+  {
+    <span class="tok-k">"app"</span>: <span class="tok-s">"billing"</span>,
+    <span class="tok-k">"status"</span>: <span class="tok-s">"running"</span>,
+    <span class="tok-k">"live_state"</span>: <span class="tok-s">"active"</span>,
+    <span class="tok-k">"active_slot"</span>: <span class="tok-s">"blue"</span>,
+    <span class="tok-k">"active_ports"</span>: { <span class="tok-k">"3000"</span>: 18002 },
+    <span class="tok-k">"maintenance"</span>: false,
+    <span class="tok-k">"secret_keys"</span>: [<span class="tok-s">"DATABASE_URL"</span>, <span class="tok-s">"STRIPE_SECRET_KEY"</span>],
+    <span class="tok-k">"pending_secrets"</span>: 1
+  }
+]
+
+<span class="tok-c">// Other MCP tools: sublet_diagnose, sublet_logs, sublet_history,</span>
+<span class="tok-c">// sublet_secret_ls, sublet_rollback, sublet_maintenance, sublet_doctor</span>'''
 
   [[cli.steps]]
     id = "doctor"
     title = "Check host isolation, firewall, and HTTPS live"
     commands = ["sudo sublet doctor --probe"]
     note = "Runs active checks on your server to verify app isolation, firewall egress rules, Traefik routing, and permissions."
+    artifact_file = "sudo sublet doctor --probe"
+    artifact_meta = "live host probes"
+    artifact_html = '''<span class="tok-s">PASS</span>  users        5 accounts present; linger enabled for builder &amp; runtime
+<span class="tok-s">PASS</span>  subuid       sublet-runtime pool 65,536,000 IDs (1,000 slices)
+<span class="tok-s">PASS</span>  cgroup-v2    Delegate=cpu cpuset io memory pids active
+<span class="tok-s">PASS</span>  overlayfs    sublet-builder native kernel overlayfs verified
+<span class="tok-s">PASS</span>  nftables     table inet sublet_egress blocks RFC1918, CGNAT, 169.254.1.2
+<span class="tok-s">PASS</span>  apparmor     userns active + sublet-podman-signal drop-in loaded
+<span class="tok-s">PASS</span>  traefik      sublet-api :18000 healthy · sublet-internal :17443 active
+<span class="tok-s">PASS</span>  egress       sublet-egress.service active · uidmap.json inode valid
+
+<span class="tok-c">8 passed, 0 warnings, 0 failures</span>'''
 
 [isolation]
   title = "Isolation by default"
@@ -185,6 +321,38 @@
   lead = "Apps stay blocked from your private network by default."
   soft = "When a specific app needs to reach Keycloak, an internal API, or a Postgres database on your LAN or Tailscale, allowlist just that connection in `/etc/sublet/egress.toml` on the host — without opening firewall holes for anything else."
 
+  [[egress.tabs]]
+    id = "tls"
+    label = "Internal HTTPS app"
+
+    [[egress.tabs.traces]]
+      verdict = "ALLOW"
+      verdict_class = "allow"
+      target = "billing → auth.example.com:443"
+      detail = "Forwarded via host-managed socket. Sublet verifies the calling app's Linux UID and checks the TLS hostname without decrypting traffic."
+
+    [[egress.tabs.traces]]
+      verdict = "BLOCKED"
+      verdict_class = "reject"
+      target = "billing → 192.168.10.20:22 or host SSH"
+      detail = "Rejected by host firewall rules for all running apps."
+
+  [[egress.tabs]]
+    id = "tcp"
+    label = "LAN or Tailscale database"
+
+    [[egress.tabs.traces]]
+      verdict = "ALLOW"
+      verdict_class = "allow"
+      target = "billing → shared-pg:5432"
+      detail = "Forwarded over a dedicated Unix socket mounted only into billing and verified by caller UID."
+
+    [[egress.tabs.traces]]
+      verdict = "BLOCKED"
+      verdict_class = "reject"
+      target = "other-app → shared-pg:5432"
+      detail = "No socket mounted and not in allow_apps. Direct LAN packets stay blocked."
+
 [limits]
   title = "Honest limits"
   lead = "Designed for one Linux server, not a cluster."
@@ -230,3 +398,10 @@
 [install]
   title = "Install on a fresh server"
   body = "Installing the `.deb` packages sets up the isolated Linux accounts, firewall rules, Traefik HTTPS routing, and automatic image cleanup for you."
+  copy_label = "Copy commands"
+  copied_label = "Copied"
+  copy_failed_label = "Copy failed"
+  copy_snippet = """
+sudo apt-get update
+curl -fsSL https://sublet.dev/install.sh | sudo sh
+sudo sublet doctor --probe"""

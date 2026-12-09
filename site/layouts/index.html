@@ -20,55 +20,56 @@
           <div class="hero-target">{{ $d.hero.target }}</div>
         </div>
 
-        <div class="stage" aria-label="Interactive zero-downtime deploy demonstration">
+        {{- $s := $d.hero.stage -}}
+        {{- $stageInit := dict "liveSlot" $s.initial_slot "version" $s.initial_version "busy" false "litCol" "" "builderState" $s.builder_idle "builderWarn" false "stagingSlot" "" "blueVer" (printf "v%d · 8a3f1c" $s.initial_version) "greenVer" $s.standby_label "routeSlot" $s.initial_slot "stageCmd" $s.deploy_cmd "termHtml" "" -}}
+        <div class="stage" aria-label="Interactive zero-downtime deploy demonstration" data-signals:stage="{{ $stageInit | jsonify }}">
           <div class="stage-bar">
             <div class="stage-cmd-wrap">
-              <i class="run-dot" id="stage-dot" aria-hidden="true"></i>
-              <span class="stage-cmd" id="stage-cmd">$ sublet deploy --host paas.example.com</span>
+              <i class="run-dot" id="stage-dot" aria-hidden="true" data-class:is-busy="$stage.busy" data-class:is-green="!$stage.busy && $stage.liveSlot === 'green'"></i>
+              <span class="stage-cmd" id="stage-cmd" data-text="$stage.stageCmd">{{ $s.deploy_cmd }}</span>
             </div>
             <div class="stage-actions">
-              <button class="btn-dark" type="button" id="btn-deploy">Deploy v42</button>
-              <button class="btn-dark" type="button" id="btn-rollback">Rollback</button>
+              <button class="btn-dark" type="button" id="btn-deploy" data-attr:disabled="$stage.busy" data-text="'Deploy v' + ($stage.version + 1)" data-on:click="window.__subletStage?.('deploy')">Deploy v{{ add $s.initial_version 1 }}</button>
+              <button class="btn-dark" type="button" id="btn-rollback" data-attr:disabled="$stage.busy" data-on:click="window.__subletStage?.('rollback')">Rollback</button>
             </div>
           </div>
 
           <div class="host-columns">
-            <div class="host-col" id="col-builder">
+            <div class="host-col" id="col-builder" data-class:is-lit="$stage.litCol === 'builder'">
               <div class="col-user">Builder</div>
               <div class="col-meta">sublet-builder<br>no access to secrets</div>
-              <div class="col-state" id="builder-state">staging: empty</div>
+              <div class="col-state" id="builder-state" data-class:is-warn="$stage.builderWarn" data-text="$stage.builderState">{{ $s.builder_idle }}</div>
             </div>
 
-            <div class="host-col" id="col-runtime">
+            <div class="host-col" id="col-runtime" data-class:is-lit="$stage.litCol === 'runtime'">
               <div class="col-user">App runtime</div>
               <div class="slot-rows">
-                <div class="slot-row is-blue" id="row-blue">
-                  <span>● blue :18002</span>
-                  <span class="slot-ver" id="ver-blue">v41 · 8a3f1c</span>
+                <div class="slot-row is-blue" id="row-blue" data-class:is-blue="$stage.liveSlot === 'blue' && $stage.stagingSlot !== 'blue'" data-class:is-staging="$stage.stagingSlot === 'blue'">
+                  <span data-text="($stage.stagingSlot === 'blue' ? '◐' : ($stage.liveSlot === 'blue' ? '●' : '○')) + ' blue :{{ $s.blue_port }}'">● blue :{{ $s.blue_port }}</span>
+                  <span class="slot-ver" id="ver-blue" data-text="$stage.blueVer">v{{ $s.initial_version }} · 8a3f1c</span>
                 </div>
-                <div class="slot-row" id="row-green">
-                  <span>○ green :18003</span>
-                  <span class="slot-ver" id="ver-green">standby</span>
+                <div class="slot-row" id="row-green" data-class:is-green="$stage.liveSlot === 'green' && $stage.stagingSlot !== 'green'" data-class:is-staging="$stage.stagingSlot === 'green'">
+                  <span data-text="($stage.stagingSlot === 'green' ? '◐' : ($stage.liveSlot === 'green' ? '●' : '○')) + ' green :{{ $s.green_port }}'">○ green :{{ $s.green_port }}</span>
+                  <span class="slot-ver" id="ver-green" data-text="$stage.greenVer">{{ $s.standby_label }}</span>
                 </div>
               </div>
               <div class="col-state">isolated UID slice · private net</div>
             </div>
 
-            <div class="host-col" id="col-ingress">
+            <div class="host-col" id="col-ingress" data-class:is-lit-green="$stage.litCol === 'ingress'">
               <div class="col-user">HTTPS router</div>
               <div class="col-meta">Traefik · read-only<br>no container socket</div>
-              <div class="route-line" id="route-line">→ :18002 (blue)</div>
+              <div class="route-line" id="route-line" data-class:is-green="$stage.routeSlot === 'green'" data-text="'→ :' + ($stage.routeSlot === 'green' ? {{ $s.green_port }} : {{ $s.blue_port }}) + ' (' + $stage.routeSlot + ')'">→ :{{ $s.blue_port }} ({{ $s.initial_slot }})</div>
             </div>
           </div>
 
-          <div class="stage-term" id="stage-term" aria-live="polite">
-            <div><span class="t-dim">01</span> <span class="t-hi">sync</span>    uploaded 1 changed file over SSH (65ms)</div>
-            <div><span class="t-dim">02</span> <span class="t-hi">build</span>   rebuilt image on host with cached layers (590ms)</div>
-            <div><span class="t-dim">03</span> <span class="t-hi">load</span>    imported new layer into app runtime, cleaned stage (171ms)</div>
-            <div><span class="t-dim">04</span> <span class="t-hi">health</span>  GET :18002/healthz → 200 OK (254ms)</div>
-            <div><span class="t-ok">✓</span>  <span class="t-hi">Deployed billing</span> (<span class="t-blue">slot=blue port=18002</span>, total=1.36s)</div>
+          <div class="stage-term" id="stage-term" aria-live="polite" data-effect="$stage.termHtml && (el.innerHTML = $stage.termHtml)">
+            {{- range $s.initial_lines }}
+            <div>{{ . | safeHTML }}</div>
+            {{- end }}
           </div>
         </div>
+        <script type="application/json" id="stage-config">{{ $s | jsonify | safeJS }}</script>
       </div>
     </div>
   </section>
@@ -97,7 +98,7 @@
   <!-- ── Section 3: Dark CLI & On-Disk Artifacts ──────────────── -->
   <section class="dark pad" id="cli">
     <div class="container">
-      <div class="cli-layout">
+      <div class="cli-layout" data-signals="{{ dict "cliStep" (index $d.cli.steps 0).id | jsonify }}">
         <div>
           <div class="cli-intro">
             <h2 class="h2">{{ $d.cli.title }}</h2>
@@ -106,9 +107,9 @@
 
           <div class="steps" id="cli-steps">
             {{- range $i, $s := $d.cli.steps }}
-            <div class="step{{ if eq $i 0 }} is-open{{ end }}" data-step="{{ $s.id }}">
-              <button class="step-btn" type="button" aria-expanded="{{ if eq $i 0 }}true{{ else }}false{{ end }}">
-                <span class="step-caret">{{ if eq $i 0 }}⌄{{ else }}›{{ end }}</span>
+            <div class="step{{ if eq $i 0 }} is-open{{ end }}" data-step="{{ $s.id }}" data-class:is-open="$cliStep === '{{ $s.id }}'">
+              <button class="step-btn" type="button" aria-expanded="{{ if eq $i 0 }}true{{ else }}false{{ end }}" data-on:click="$cliStep = '{{ $s.id }}'" data-attr:aria-expanded="$cliStep === '{{ $s.id }}' ? 'true' : 'false'">
+                <span class="step-caret" data-text="$cliStep === '{{ $s.id }}' ? '⌄' : '›'">{{ if eq $i 0 }}⌄{{ else }}›{{ end }}</span>
                 <span>{{ $s.title }}</span>
               </button>
               <div class="step-body">
@@ -123,10 +124,16 @@
 
         <div class="artifact" aria-live="polite">
           <div class="artifact-bar">
-            <span class="file" id="artifact-file">sublet.toml</span>
-            <span id="artifact-meta">app manifest</span>
+            {{- range $i, $s := $d.cli.steps }}
+            <span class="file" data-show="$cliStep === '{{ $s.id }}'"{{ if gt $i 0 }} style="display:none"{{ end }}>{{ $s.artifact_file }}</span>
+            {{- end }}
+            {{- range $i, $s := $d.cli.steps }}
+            <span data-show="$cliStep === '{{ $s.id }}'"{{ if gt $i 0 }} style="display:none"{{ end }}>{{ $s.artifact_meta }}</span>
+            {{- end }}
           </div>
-          <pre class="artifact-pre" id="artifact-pre"></pre>
+          {{- range $i, $s := $d.cli.steps }}
+          <pre class="artifact-pre" data-show="$cliStep === '{{ $s.id }}'"{{ if gt $i 0 }} style="display:none"{{ end }}>{{ $s.artifact_html | safeHTML }}</pre>
+          {{- end }}
         </div>
       </div>
     </div>
@@ -195,7 +202,7 @@
   <section class="dark pad" id="egress">
     <div class="container">
       <div class="egress-layout">
-        <div>
+        <div data-signals="{{ dict "egressMode" (index $d.egress.tabs 0).id | jsonify }}">
           <h2 class="h2">{{ $d.egress.title }}</h2>
           <p class="lead" style="margin-top:16px;font-size:17px;line-height:26px;">
             {{ $d.egress.lead }}
@@ -203,25 +210,23 @@
           </p>
 
           <div class="egress-tabs" role="tablist" aria-label="Internal service example">
-            <button class="egress-tab is-active" type="button" role="tab" aria-selected="true" data-egress="tls">Internal HTTPS app</button>
-            <button class="egress-tab" type="button" role="tab" aria-selected="false" data-egress="tcp">LAN or Tailscale database</button>
+            {{- range $i, $t := $d.egress.tabs }}
+            <button class="egress-tab{{ if eq $i 0 }} is-active{{ end }}" type="button" role="tab" aria-selected="{{ if eq $i 0 }}true{{ else }}false{{ end }}" data-class:is-active="$egressMode === '{{ $t.id }}'" data-attr:aria-selected="$egressMode === '{{ $t.id }}' ? 'true' : 'false'" data-on:click="$egressMode = '{{ $t.id }}'">{{ $t.label }}</button>
+            {{- end }}
           </div>
 
           <div class="trace-list" id="egress-trace" aria-live="polite">
-            <div class="trace-row">
-              <span class="trace-verdict allow">ALLOW</span>
-              <div>
-                <span class="trace-target">billing → auth.example.com:443</span>
-                <span class="trace-detail">Forwarded via host-managed socket. Sublet verifies the calling app's Linux UID and checks the TLS hostname without decrypting traffic.</span>
+            {{- range $i, $t := $d.egress.tabs }}
+              {{- range $t.traces }}
+              <div class="trace-row" data-show="$egressMode === '{{ $t.id }}'"{{ if gt $i 0 }} style="display:none"{{ end }}>
+                <span class="trace-verdict {{ .verdict_class }}">{{ .verdict }}</span>
+                <div>
+                  <span class="trace-target">{{ .target }}</span>
+                  <span class="trace-detail">{{ .detail }}</span>
+                </div>
               </div>
-            </div>
-            <div class="trace-row">
-              <span class="trace-verdict reject">BLOCKED</span>
-              <div>
-                <span class="trace-target">billing → 192.168.10.20:22 or host SSH</span>
-                <span class="trace-detail">Rejected by host firewall rules for all running apps.</span>
-              </div>
-            </div>
+              {{- end }}
+            {{- end }}
           </div>
         </div>
 
@@ -292,10 +297,10 @@ allow_apps = [<span class="tok-s">"billing"</span>]
       </div>
 
       <div class="install-row" id="install">
-        <div class="install-left">
+        <div class="install-left" data-signals="{{ dict "copyState" "idle" | jsonify }}">
           <h2 class="h2">{{ $d.install.title }}</h2>
           <p>{{ $d.install.body | markdownify }}</p>
-          <button class="btn-quiet" type="button" id="copy-install">Copy commands</button>
+          <button class="btn-quiet" type="button" id="copy-install" data-copy="{{ $d.install.copy_snippet }}" data-on:click="navigator.clipboard.writeText(el.dataset.copy).then(() => { $copyState = 'copied'; setTimeout(() => { $copyState = 'idle'; }, 1600); }).catch(() => { $copyState = 'failed'; })" data-text="$copyState === 'copied' ? '{{ $d.install.copied_label }}' : ($copyState === 'failed' ? '{{ $d.install.copy_failed_label }}' : '{{ $d.install.copy_label }}')">{{ $d.install.copy_label }}</button>
         </div>
         <pre class="install-pre"><span class="tok-c"># 1. Install Sublet and Traefik HTTPS routing (optional: sublet-stats)</span>
 sudo apt-get update
@@ -316,6 +321,6 @@ sublet deploy --host paas.example.com</pre>
 {{ end }}
 
 {{ define "scripts" }}
-  {{- $js := resources.Get "js/landing.js" | minify | fingerprint -}}
-  <script src="{{ $js.RelPermalink }}" integrity="{{ $js.Data.Integrity }}" defer></script>
+  {{- $js := resources.Get "js/landing.js" | js.Build (dict "format" "esm" "minify" true) | fingerprint -}}
+  <script type="module" src="{{ $js.RelPermalink }}" integrity="{{ $js.Data.Integrity }}"></script>
 {{ end }}
