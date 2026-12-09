@@ -29,14 +29,46 @@ type jsonErrorEnvelope struct {
 	Error string `json:"error"`
 }
 
+// reportedError wraps an error whose machine-readable representation has already been
+// written to stdout (e.g. under --json) so runMain exits non-zero without printing a
+// duplicate `sublet: <err>` line to stderr.
+type reportedError struct {
+	err error
+}
+
+func (e reportedError) Error() string {
+	if e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e reportedError) Unwrap() error {
+	return e.err
+}
+
+func markReportedError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, already := errors.AsType[reportedError](err); already {
+		return err
+	}
+	return reportedError{err: err}
+}
+
+func writeJSONErrorValue(c *cli, v any, err error) error {
+	if out, mErr := json.Marshal(v); mErr == nil {
+		fmt.Fprintln(c.stdout, string(out))
+	}
+	return markReportedError(err)
+}
+
 func writeJSONError(c *cli, err error) error {
 	if err == nil {
 		return nil
 	}
-	if out, mErr := json.Marshal(jsonErrorEnvelope{Error: err.Error()}); mErr == nil {
-		fmt.Fprintln(c.stdout, string(out))
-	}
-	return err
+	return writeJSONErrorValue(c, jsonErrorEnvelope{Error: err.Error()}, err)
 }
 
 func writeJSONValue(c *cli, v any) error {
@@ -486,10 +518,7 @@ func classifyLifecycleResult(app, op string, err error) lifecycleResult {
 }
 
 func writeLifecycleJSON(c *cli, app, op string, err error) error {
-	if out, mErr := json.Marshal(classifyLifecycleResult(app, op, err)); mErr == nil {
-		fmt.Fprintln(c.stdout, string(out))
-	}
-	return err
+	return writeJSONErrorValue(c, classifyLifecycleResult(app, op, err), err)
 }
 
 type maintenanceCmd struct {
@@ -644,10 +673,7 @@ func (cmd *rmCmd) Execute(ctx context.Context, c *cli) error {
 		if err != nil && res.Error == "" {
 			res.Error = err.Error()
 		}
-		if out, mErr := json.Marshal(res); mErr == nil {
-			fmt.Fprintln(c.stdout, string(out))
-		}
-		return err
+		return writeJSONErrorValue(c, res, err)
 	}
 	if err != nil {
 		return err
@@ -1335,7 +1361,7 @@ func (cmd *egressApplyCmd) Execute(ctx context.Context, c *cli) error {
 		if err := writeJSONValue(c, results); err != nil {
 			return err
 		}
-		return errors.Join(errs...)
+		return markReportedError(errors.Join(errs...))
 	}
 	if len(results) == 0 {
 		fmt.Fprintln(c.stdout, "No apps deployed.")

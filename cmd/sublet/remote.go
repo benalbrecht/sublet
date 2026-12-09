@@ -73,9 +73,9 @@ func kongCommandPath(kctx *kong.Context) string {
 	return strings.Join(parts, " ")
 }
 
-func kongBoolFlagTrue(kctx *kong.Context, name string) bool {
+func kongJSONFlagTrue(kctx *kong.Context) bool {
 	for _, p := range kctx.Path {
-		if p.Flag != nil && p.Flag.Name == name && p.Flag.Set && p.Flag.Target.Kind() == reflect.Bool {
+		if p.Flag != nil && p.Flag.Name == "json" && p.Flag.Set && p.Flag.Target.Kind() == reflect.Bool {
 			return p.Flag.Target.Bool()
 		}
 	}
@@ -106,7 +106,7 @@ func (c *cli) printTargetBanner(cmdPath string, target clientcfg.ResolvedTarget)
 }
 
 func (c *cli) forwardRemote(ctx context.Context, kctx *kong.Context, cmdPath string, target clientcfg.ResolvedTarget) error {
-	jsonMode := kongBoolFlagTrue(kctx, "json")
+	jsonMode := kongJSONFlagTrue(kctx)
 	fail := func(err error) error {
 		if jsonMode {
 			return writeJSONError(c, err)

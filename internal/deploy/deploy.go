@@ -85,6 +85,8 @@ type Result struct {
 	ClaimID                   string                `json:"claim_id,omitempty"`
 	AuthoritativeDomains      []string              `json:"authoritative_domains,omitempty"`
 	Error                     string                `json:"error,omitempty"`
+	Hint                      string                `json:"hint,omitempty"`
+	RecentLogs                []string              `json:"recent_logs,omitempty"`
 }
 
 // Engine reconciles Quadlets, Traefik routes, secrets, and systemd lifecycle for deploys.
@@ -588,15 +590,25 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 	fail := func(stage string, err error) (*Result, error) {
 		ev.Result = "error"
 		ev.ErrorStage = stage
-		if ce, ok := errors.AsType[*CandidateFailureError](err); ok {
-			ev.Error = ce.TelemetrySummary()
-		} else {
-			ev.Error = err.Error()
-		}
 		failRes := &Result{
 			App:        m.App,
 			Strategy:   m.EffectiveStrategy(),
 			MetaEffect: MetaEffectRejected,
+		}
+		if ce, ok := errors.AsType[*CandidateFailureError](err); ok {
+			ev.Error = ce.TelemetrySummary()
+			failRes.Error = ce.Summary
+			if full := err.Error(); full != ce.Error() {
+				if suffix, hasSuffix := strings.CutPrefix(full, ce.Error()); hasSuffix {
+					if trimmed := strings.TrimSpace(suffix); trimmed != "" {
+						failRes.Error = ce.Summary + " " + trimmed
+					}
+				}
+			}
+			failRes.Hint = ce.Hint
+			failRes.RecentLogs = ce.RecentLogs
+		} else {
+			ev.Error = err.Error()
 		}
 		if plan != nil {
 			failRes.Strategy = plan.strat

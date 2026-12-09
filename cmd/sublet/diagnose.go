@@ -55,7 +55,11 @@ func (cmd *diagnoseCmd) Execute(ctx context.Context, c *cli) error {
 		c.printDiagnoseReport(rep)
 	}
 	if !rep.OK {
-		return fmt.Errorf("diagnostics detected unhealthy hop(s) for %q", app)
+		diagErr := fmt.Errorf("diagnostics detected unhealthy hop(s) for %q", app)
+		if cmd.JSON {
+			return markReportedError(diagErr)
+		}
+		return diagErr
 	}
 	return nil
 }

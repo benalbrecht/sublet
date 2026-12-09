@@ -3,7 +3,6 @@ package main
 import (
 	"cmp"
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -76,10 +75,7 @@ func (cmd *secretSetCmd) Execute(ctx context.Context, c *cli) error {
 		if err != nil && res.Error == "" {
 			res.Error = err.Error()
 		}
-		if out, mErr := json.Marshal(res); mErr == nil {
-			fmt.Fprintln(c.stdout, string(out))
-		}
-		return err
+		return writeJSONErrorValue(c, res, err)
 	}
 	return err
 }
@@ -142,10 +138,7 @@ func (cmd *secretUnsetCmd) Execute(_ context.Context, c *cli) error {
 				res.PurgingRejected = true
 			}
 		}
-		if out, mErr := json.Marshal(res); mErr == nil {
-			fmt.Fprintln(c.stdout, string(out))
-		}
-		return err
+		return writeJSONErrorValue(c, res, err)
 	}
 	if err != nil {
 		return err
@@ -270,10 +263,7 @@ func (cmd *secretImportCmd) Execute(ctx context.Context, c *cli) error {
 		if err != nil && res.Error == "" {
 			res.Error = err.Error()
 		}
-		if out, mErr := json.Marshal(res); mErr == nil {
-			fmt.Fprintln(c.stdout, string(out))
-		}
-		return err
+		return writeJSONErrorValue(c, res, err)
 	}
 	return err
 }

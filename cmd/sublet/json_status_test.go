@@ -178,7 +178,10 @@ volumes = ["redis:/var/lib/redis"]
 		t.Fatalf("expected *TextContent, got %T", mcpRes.Content[0])
 	}
 	mcpText := tc.Text
-	mcpStatuses := decodeJSONStrict[[]deploy.AppStatus](t, mcpText)
+	mcpWrapped := decodeJSONStrict[struct {
+		Apps []deploy.AppStatus `json:"apps"`
+	}](t, mcpText)
+	mcpStatuses := mcpWrapped.Apps
 
 	if !reflect.DeepEqual(cliStatuses, mcpStatuses) {
 		t.Fatalf("CLI status --json and MCP sublet_status diverged!\nCLI: %+v\nMCP: %+v", cliStatuses, mcpStatuses)
@@ -384,12 +387,46 @@ func TestPerCommandJSONSuccessAndFailure(t *testing.T) {
 	if err := c.run(ctx, []string{"deploy", "-H", "paas.example.com", "--manifest", mPath, "--json"}); err != nil {
 		t.Fatalf("remote deploy --json: %v", err)
 	}
-	if !strings.Contains(stderr.String(), "sublet: target paas.example.com") {
-		t.Fatalf("expected stderr target banner, got %q", stderr.String())
+	if stderr.String() != "" {
+		t.Fatalf("expected empty stderr under --json (target banner suppressed), got %q", stderr.String())
 	}
 	rd := decodeJSONStrict[deploy.Result](t, stdout.String())
 	if rd.App != "demo" || rd.ReleaseID != "000003" {
 		t.Fatalf("unexpected remote deploy JSON: %+v", rd)
+	}
+
+	// Remote `deploy --json` candidate healthcheck failure preserves structured hint and recent_logs.
+	fake.onRun = func(_, _ string, remoteArgs []string) (backend.Result, error) {
+		joined := strings.Join(remoteArgs, " ")
+		if strings.Contains(joined, "sublet _build --app demo") {
+			tag := ""
+			for i := range len(remoteArgs) - 1 {
+				if remoteArgs[i] == "--tag" {
+					tag = remoteArgs[i+1]
+				}
+			}
+			return backend.Result{Stdout: `{"image":"localhost/sublet-demo:` + tag + `","stage_name":"demo_` + tag + `","build_ms":42}` + "\n"}, nil
+		}
+		if strings.Contains(joined, "sublet _server deploy") {
+			return backend.Result{
+				Stdout: `{"app":"demo","strategy":"blue-green","meta_effect":"rejected","error":"candidate healthcheck failed","hint":"check volume uid","recent_logs":["panic: boom"]}` + "\n",
+				Stderr: "sublet: candidate healthcheck failed\nrecent logs (app_demo_web-green.service):\n  panic: boom\n",
+			}, errors.New("exit status 1")
+		}
+		return backend.Result{}, nil
+	}
+	stdout.Reset()
+	stderr.Reset()
+	err := c.run(ctx, []string{"deploy", "-H", "paas.example.com", "--manifest", mPath, "--json"})
+	if err == nil {
+		t.Fatal("expected remote deploy healthcheck failure")
+	}
+	if _, isRep := errors.AsType[reportedError](err); !isRep {
+		t.Fatalf("expected reportedError for --json deploy failure, got %T: %v", err, err)
+	}
+	failRes := decodeJSONStrict[deploy.Result](t, stdout.String())
+	if failRes.Error != "candidate healthcheck failed" || failRes.Hint != "check volume uid" || len(failRes.RecentLogs) != 1 || failRes.RecentLogs[0] != "panic: boom" {
+		t.Fatalf("unexpected structured deploy --json failure: %+v", failRes)
 	}
 
 	// Remote `deploy --json` failure during `_build` emits `{"error":...}` on stdout.

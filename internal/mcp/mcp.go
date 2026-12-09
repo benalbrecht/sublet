@@ -9,7 +9,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/benalbrecht/sublet/internal/deploy"
@@ -45,6 +47,21 @@ func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 	})
 }
 
+func mustOutputSchema[T any]() *jsonschema.Schema {
+	s, err := jsonschema.For[T](&jsonschema.ForOptions{
+		TypeSchemas: map[reflect.Type]*jsonschema.Schema{
+			reflect.TypeFor[map[int]int](): {
+				Type:                 "object",
+				AdditionalProperties: &jsonschema.Schema{Type: "integer"},
+			},
+		},
+	})
+	if err != nil {
+		panic(fmt.Sprintf("mcp output schema for %T: %v", *new(T), err))
+	}
+	return s
+}
+
 // sdkServer constructs a configured official MCP SDK server with all Sublet tools.
 func (s *Server) sdkServer() *sdkmcp.Server {
 	srv := sdkmcp.NewServer(&sdkmcp.Implementation{
@@ -58,33 +75,38 @@ func (s *Server) sdkServer() *sdkmcp.Server {
 	}
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "sublet_status",
-		Description: "List deployed Sublet apps (or pass app for a single app's detail), including active blue/green slots, ports, images, status, and maintenance flags.",
-		Annotations: readOnly,
+		Name:         "sublet_status",
+		Description:  "List deployed Sublet apps (or pass app for a single app's detail), including active blue/green slots, ports, images, routes, status, and maintenance flags.",
+		Annotations:  readOnly,
+		OutputSchema: mustOutputSchema[statusOutput](),
 	}, s.handleStatus)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "sublet_history",
-		Description: "Read canonical deploy/rollback/rm wide events with phase timings (newest first).",
-		Annotations: readOnly,
+		Name:         "sublet_history",
+		Description:  "Read canonical deploy/rollback/rm wide events with phase timings (newest first).",
+		Annotations:  readOnly,
+		OutputSchema: mustOutputSchema[historyOutput](),
 	}, s.handleHistory)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "sublet_releases",
-		Description: "List retained release snapshots for an app newest-first with sorted deployed secret key names only (never secret values or versioned refs).",
-		Annotations: readOnly,
+		Name:         "sublet_releases",
+		Description:  "List retained release snapshots for an app newest-first with sorted deployed secret key names only (never secret values or versioned refs).",
+		Annotations:  readOnly,
+		OutputSchema: mustOutputSchema[releasesOutput](),
 	}, s.handleReleases)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "sublet_logs",
-		Description: "Read trailing container k8s-file log records for an app as structured JSON (defaults to active web slot).",
-		Annotations: readOnly,
+		Name:         "sublet_logs",
+		Description:  "Read trailing container k8s-file log records for an app as structured JSON (defaults to active web slot).",
+		Annotations:  readOnly,
+		OutputSchema: mustOutputSchema[logsResult](),
 	}, s.handleLogs)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "sublet_secret_ls",
-		Description: "List configured secret key names and update timestamps for an app (never returns secret values).",
-		Annotations: readOnly,
+		Name:         "sublet_secret_ls",
+		Description:  "List configured secret key names and update timestamps for an app (never returns secret values).",
+		Annotations:  readOnly,
+		OutputSchema: mustOutputSchema[secretLsOutput](),
 	}, s.handleSecretLs)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
@@ -94,6 +116,7 @@ func (s *Server) sdkServer() *sdkmcp.Server {
 			DestructiveHint: new(true),
 			OpenWorldHint:   new(false),
 		},
+		OutputSchema: mustOutputSchema[deploy.Result](),
 	}, s.handleRollback)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
@@ -104,18 +127,21 @@ func (s *Server) sdkServer() *sdkmcp.Server {
 			IdempotentHint:  true,
 			OpenWorldHint:   new(false),
 		},
+		OutputSchema: mustOutputSchema[maintenanceOutput](),
 	}, s.handleMaintenance)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "sublet_doctor",
-		Description: "Run Sublet host preflight checks (optionally with live probes) and return a structured health report.",
-		Annotations: readOnly,
+		Name:         "sublet_doctor",
+		Description:  "Run Sublet host preflight checks (optionally with live probes) and return a structured health report.",
+		Annotations:  readOnly,
+		OutputSchema: mustOutputSchema[doctor.Report](),
 	}, s.handleDoctor)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "sublet_diagnose",
-		Description: "Run secret-free hop-by-hop diagnostics for an app across state, Quadlets, volume ownership, loopback, Traefik, egress, and recent logs.",
-		Annotations: readOnly,
+		Name:         "sublet_diagnose",
+		Description:  "Run secret-free hop-by-hop diagnostics for an app across state, Quadlets, volume ownership, loopback, Traefik, egress, and recent logs.",
+		Annotations:  readOnly,
+		OutputSchema: mustOutputSchema[diagnose.Report](),
 	}, s.handleDiagnose)
 
 	return srv
@@ -168,14 +194,31 @@ type maintenanceInput struct {
 	On  bool   `json:"on" jsonschema:"true to enable 503 maintenance, false to restore"`
 }
 
-func jsonTextResult(v any) (*sdkmcp.CallToolResult, any, error) {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil, nil, err
-	}
-	return &sdkmcp.CallToolResult{
-		Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: string(b)}},
-	}, nil, nil
+type statusOutput struct {
+	Apps []deploy.AppStatus `json:"apps"`
+}
+
+type historyOutput struct {
+	Events []telemetry.DeployEvent `json:"events"`
+}
+
+type releasesOutput struct {
+	Releases []deploy.ReleaseSummary `json:"releases"`
+}
+
+type safeSecret struct {
+	Key       string           `json:"key"`
+	State     secrets.KeyState `json:"state"`
+	UpdatedAt string           `json:"updated_at,omitempty"`
+}
+
+type secretLsOutput struct {
+	Secrets []safeSecret `json:"secrets"`
+}
+
+type maintenanceOutput struct {
+	App         string `json:"app"`
+	Maintenance bool   `json:"maintenance"`
 }
 
 func (s *Server) requireEngine() error {
@@ -185,7 +228,7 @@ func (s *Server) requireEngine() error {
 	return nil
 }
 
-func (s *Server) handleDoctor(ctx context.Context, _ *sdkmcp.CallToolRequest, in doctorInput) (*sdkmcp.CallToolResult, any, error) {
+func (s *Server) handleDoctor(ctx context.Context, _ *sdkmcp.CallToolRequest, in doctorInput) (*sdkmcp.CallToolResult, doctor.Report, error) {
 	var doc doctor.Doctor
 	if s.Doctor != nil {
 		doc = *s.Doctor
@@ -199,15 +242,19 @@ func (s *Server) handleDoctor(ctx context.Context, _ *sdkmcp.CallToolRequest, in
 	if in.Probe {
 		doc.Probe = true
 	}
-	return jsonTextResult(doc.Run(ctx))
+	rep := doc.Run(ctx)
+	if rep.Checks == nil {
+		rep.Checks = []doctor.CheckResult{}
+	}
+	return nil, rep, nil
 }
 
-func (s *Server) handleDiagnose(ctx context.Context, _ *sdkmcp.CallToolRequest, in diagnoseInput) (*sdkmcp.CallToolResult, any, error) {
+func (s *Server) handleDiagnose(ctx context.Context, _ *sdkmcp.CallToolRequest, in diagnoseInput) (*sdkmcp.CallToolResult, diagnose.Report, error) {
 	if err := s.requireEngine(); err != nil {
-		return nil, nil, err
+		return nil, diagnose.Report{}, err
 	}
 	if err := validate.AppName(in.App); err != nil {
-		return nil, nil, err
+		return nil, diagnose.Report{}, err
 	}
 	diag := &diagnose.Diagnoser{
 		Store:            s.Engine.Store,
@@ -222,63 +269,73 @@ func (s *Server) handleDiagnose(ctx context.Context, _ *sdkmcp.CallToolRequest, 
 	}
 	rep, err := diag.Run(ctx, in.App)
 	if err != nil {
-		return nil, nil, err
+		return nil, diagnose.Report{}, err
 	}
-	return jsonTextResult(rep)
+	if rep == nil {
+		return nil, diagnose.Report{}, nil
+	}
+	return nil, *rep, nil
 }
 
-func (s *Server) handleStatus(ctx context.Context, _ *sdkmcp.CallToolRequest, in statusInput) (*sdkmcp.CallToolResult, any, error) {
+func (s *Server) handleStatus(ctx context.Context, _ *sdkmcp.CallToolRequest, in statusInput) (*sdkmcp.CallToolResult, statusOutput, error) {
 	if err := s.requireEngine(); err != nil {
-		return nil, nil, err
+		return nil, statusOutput{}, err
 	}
 	if in.App != "" {
 		if err := validate.AppName(in.App); err != nil {
-			return nil, nil, err
+			return nil, statusOutput{}, err
 		}
 		meta, err := s.Engine.Store.LoadMeta(in.App)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return nil, nil, fmt.Errorf("app %q not found", in.App)
+				return nil, statusOutput{}, fmt.Errorf("app %q not found", in.App)
 			}
-			return nil, nil, err
+			return nil, statusOutput{}, err
 		}
 		statuses := s.Engine.CollectAppStatuses(ctx, []*state.Meta{meta})
-		return jsonTextResult(statuses[0])
+		return nil, statusOutput{Apps: statuses}, nil
 	}
 	apps, err := s.Engine.Store.ListApps()
 	if err != nil {
-		return nil, nil, err
+		return nil, statusOutput{}, err
 	}
-	return jsonTextResult(s.Engine.CollectAppStatuses(ctx, apps))
+	statuses := s.Engine.CollectAppStatuses(ctx, apps)
+	if statuses == nil {
+		statuses = []deploy.AppStatus{}
+	}
+	return nil, statusOutput{Apps: statuses}, nil
 }
 
-func (s *Server) handleReleases(_ context.Context, _ *sdkmcp.CallToolRequest, in releasesInput) (*sdkmcp.CallToolResult, any, error) {
+func (s *Server) handleReleases(_ context.Context, _ *sdkmcp.CallToolRequest, in releasesInput) (*sdkmcp.CallToolResult, releasesOutput, error) {
 	if err := s.requireEngine(); err != nil {
-		return nil, nil, err
+		return nil, releasesOutput{}, err
 	}
 	entries, err := deploy.ListReleaseSummaries(s.Engine.Store, in.App)
 	if err != nil {
-		return nil, nil, err
+		return nil, releasesOutput{}, err
 	}
-	return jsonTextResult(entries)
+	if entries == nil {
+		entries = []deploy.ReleaseSummary{}
+	}
+	return nil, releasesOutput{Releases: entries}, nil
 }
 
-func (s *Server) handleHistory(_ context.Context, _ *sdkmcp.CallToolRequest, args historyInput) (*sdkmcp.CallToolResult, any, error) {
+func (s *Server) handleHistory(_ context.Context, _ *sdkmcp.CallToolRequest, args historyInput) (*sdkmcp.CallToolResult, historyOutput, error) {
 	if err := s.requireEngine(); err != nil {
-		return nil, nil, err
+		return nil, historyOutput{}, err
 	}
 	limit := min(max(cmp.Or(args.Limit, 20), 1), maxHistoryLimit)
 	if s.Engine.Telemetry == nil {
-		return jsonTextResult([]telemetry.DeployEvent{})
+		return nil, historyOutput{Events: []telemetry.DeployEvent{}}, nil
 	}
 	events, err := s.Engine.Telemetry.ReadDeploys(args.App, limit)
 	if err != nil {
-		return nil, nil, err
+		return nil, historyOutput{}, err
 	}
 	if events == nil {
 		events = []telemetry.DeployEvent{}
 	}
-	return jsonTextResult(events)
+	return nil, historyOutput{Events: events}, nil
 }
 
 type logsResult struct {
@@ -317,18 +374,18 @@ func capLogRecordsBytes(records []telemetry.LogRecord) ([]telemetry.LogRecord, b
 	return []telemetry.LogRecord{last}, true
 }
 
-func (s *Server) handleLogs(_ context.Context, _ *sdkmcp.CallToolRequest, args logsInput) (*sdkmcp.CallToolResult, any, error) {
+func (s *Server) handleLogs(_ context.Context, _ *sdkmcp.CallToolRequest, args logsInput) (*sdkmcp.CallToolResult, logsResult, error) {
 	if err := s.requireEngine(); err != nil {
-		return nil, nil, err
+		return nil, logsResult{}, err
 	}
 	if err := validate.AppName(args.App); err != nil {
-		return nil, nil, err
+		return nil, logsResult{}, err
 	}
 	svc := args.Service
 	if svc == "" {
 		meta, err := s.Engine.Store.LoadMeta(args.App)
 		if err != nil {
-			return nil, nil, err
+			return nil, logsResult{}, err
 		}
 		svc = "web-" + string(cmp.Or(meta.ActiveSlot, state.SlotBlue))
 	}
@@ -339,54 +396,49 @@ func (s *Server) handleLogs(_ context.Context, _ *sdkmcp.CallToolRequest, args l
 		baseDir := cmp.Or(s.BaseDir, s.Engine.Store.BaseDir())
 		opened, err := telemetry.Open(filepath.Join(baseDir, "telemetry"))
 		if err != nil {
-			return nil, nil, err
+			return nil, logsResult{}, err
 		}
 		defer func() { _ = opened.Close() }()
 		tel = opened
 	}
 	records, err := tel.ReadAppLogsJSON(args.App, svc, lines)
 	if err != nil {
-		return nil, nil, err
+		return nil, logsResult{}, err
 	}
 	capped, truncated := capLogRecordsBytes(records)
-	return jsonTextResult(logsResult{
+	return nil, logsResult{
 		Lines:     capped,
 		Truncated: truncated,
-	})
+	}, nil
 }
 
-func (s *Server) handleSecretLs(_ context.Context, _ *sdkmcp.CallToolRequest, args secretLsInput) (*sdkmcp.CallToolResult, any, error) {
+func (s *Server) handleSecretLs(_ context.Context, _ *sdkmcp.CallToolRequest, args secretLsInput) (*sdkmcp.CallToolResult, secretLsOutput, error) {
 	if err := s.requireEngine(); err != nil {
-		return nil, nil, err
+		return nil, secretLsOutput{}, err
 	}
 	meta, err := s.Engine.Store.LoadMeta(args.App)
 	if err != nil {
-		return nil, nil, err
+		return nil, secretLsOutput{}, err
 	}
 	var deployed map[string]string
 	if meta.ActiveReleaseID != "" {
 		snap, _, relErr := s.Engine.Store.LoadRelease(args.App, meta.ActiveReleaseID)
 		if relErr != nil {
-			return nil, nil, fmt.Errorf("load active release %q: %w", meta.ActiveReleaseID, relErr)
+			return nil, secretLsOutput{}, fmt.Errorf("load active release %q: %w", meta.ActiveReleaseID, relErr)
 		}
 		deployed = snap.DeployedSecrets
-	}
-	type safeSecret struct {
-		Key       string           `json:"key"`
-		State     secrets.KeyState `json:"state"`
-		UpdatedAt string           `json:"updated_at,omitempty"`
 	}
 	items := secrets.StatusList(meta, deployed)
 	out := make([]safeSecret, 0, len(items))
 	for _, item := range items {
 		out = append(out, safeSecret{Key: item.Key, State: item.State, UpdatedAt: item.UpdatedAt})
 	}
-	return jsonTextResult(out)
+	return nil, secretLsOutput{Secrets: out}, nil
 }
 
-func (s *Server) handleRollback(ctx context.Context, _ *sdkmcp.CallToolRequest, args rollbackInput) (*sdkmcp.CallToolResult, any, error) {
+func (s *Server) handleRollback(ctx context.Context, _ *sdkmcp.CallToolRequest, args rollbackInput) (*sdkmcp.CallToolResult, deploy.Result, error) {
 	if err := s.requireEngine(); err != nil {
-		return nil, nil, err
+		return nil, deploy.Result{}, err
 	}
 	res, err := s.Engine.Rollback(ctx, args.App, args.Release, deploy.RollbackOptions{
 		RunReleaseHook: args.RunReleaseHook,
@@ -395,24 +447,27 @@ func (s *Server) handleRollback(ctx context.Context, _ *sdkmcp.CallToolRequest, 
 		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
 			b, mErr := json.Marshal(wErr.Result)
 			if mErr != nil {
-				return nil, nil, err
+				return nil, deploy.Result{}, err
 			}
 			return &sdkmcp.CallToolResult{
 				IsError: true,
 				Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: string(b)}},
-			}, nil, nil
+			}, deploy.Result{}, nil
 		}
-		return nil, nil, err
+		return nil, deploy.Result{}, err
 	}
-	return jsonTextResult(res)
+	if res == nil {
+		return nil, deploy.Result{}, nil
+	}
+	return nil, *res, nil
 }
 
-func (s *Server) handleMaintenance(ctx context.Context, _ *sdkmcp.CallToolRequest, args maintenanceInput) (*sdkmcp.CallToolResult, any, error) {
+func (s *Server) handleMaintenance(ctx context.Context, _ *sdkmcp.CallToolRequest, args maintenanceInput) (*sdkmcp.CallToolResult, maintenanceOutput, error) {
 	if err := s.requireEngine(); err != nil {
-		return nil, nil, err
+		return nil, maintenanceOutput{}, err
 	}
 	if err := s.Engine.SetMaintenance(ctx, args.App, args.On); err != nil {
-		return nil, nil, err
+		return nil, maintenanceOutput{}, err
 	}
-	return jsonTextResult(map[string]any{"app": args.App, "maintenance": args.On})
+	return nil, maintenanceOutput{App: args.App, Maintenance: args.On}, nil
 }

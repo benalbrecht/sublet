@@ -143,20 +143,24 @@ func writeDeployResultJSON(c *cli, res *deploy.Result, err error) error {
 		if r.Error == "" {
 			r.Error = wErr.Error()
 		}
-		if out, mErr := json.Marshal(r); mErr == nil {
-			fmt.Fprintln(c.stdout, string(out))
-		}
-		return wErr
+		return writeJSONErrorValue(c, r, wErr)
 	}
 	if res != nil {
 		r := *res
-		if err != nil && r.Error == "" {
+		if ce, ok := errors.AsType[*deploy.CandidateFailureError](err); ok {
+			if r.Error == "" {
+				r.Error = ce.Summary
+			}
+			if r.Hint == "" {
+				r.Hint = ce.Hint
+			}
+			if len(r.RecentLogs) == 0 {
+				r.RecentLogs = ce.RecentLogs
+			}
+		} else if err != nil && r.Error == "" {
 			r.Error = err.Error()
 		}
-		if out, mErr := json.Marshal(r); mErr == nil {
-			fmt.Fprintln(c.stdout, string(out))
-		}
-		return err
+		return writeJSONErrorValue(c, r, err)
 	}
 	if err != nil {
 		return writeJSONError(c, err)
@@ -395,10 +399,14 @@ func (c *cli) finishRemoteDeploy(opts remoteDeployOptions, runtimeTarget string,
 				return wErr
 			}
 		}
-		cleanErr := extractRemoteDeployError(srvOut.Stderr, dres, decoded, err)
 		if decoded && opts.JSON {
+			if dres.Error != "" {
+				return writeDeployResultJSON(c, &dres, errors.New(dres.Error))
+			}
+			cleanErr := extractRemoteDeployError(srvOut.Stderr, dres, decoded, err)
 			return writeDeployResultJSON(c, &dres, cleanErr)
 		}
+		cleanErr := extractRemoteDeployError(srvOut.Stderr, dres, decoded, err)
 		return fail(cleanErr)
 	}
 	var dres deploy.Result

@@ -192,6 +192,9 @@ func runMain() int {
 		if ec, ok := errors.AsType[exitCodeError](err); ok {
 			return ec.code
 		}
+		if _, ok := errors.AsType[reportedError](err); ok {
+			return 1
+		}
 		fmt.Fprintf(os.Stderr, "sublet: %v\n", err)
 		return 1
 	}
@@ -306,13 +309,15 @@ func (c *cli) run(ctx context.Context, args []string) (retErr error) {
 
 	target, err := clientcfg.Resolve(c.getenv, c.homeDir, root.Host, root.SSHPort)
 	if err != nil {
-		if kongBoolFlagTrue(kctx, "json") {
+		if kongJSONFlagTrue(kctx) {
 			return writeJSONError(c, err)
 		}
 		return err
 	}
 	if target.Remote {
-		c.printTargetBanner(cmdPath, target)
+		if !kongJSONFlagTrue(kctx) {
+			c.printTargetBanner(cmdPath, target)
+		}
 		if specializedRemoteCommands[cmdPath] {
 			c.remoteTarget = target
 			return cmd.Execute(ctx, c)
@@ -322,12 +327,15 @@ func (c *cli) run(ctx context.Context, args []string) (retErr error) {
 
 	if c.effectiveGOOS() != "linux" {
 		err := fmt.Errorf("local server commands require Linux; pass --host <host>, set SUBLET_HOST, or set default_host in ~/.config/sublet/config.toml")
-		if kongBoolFlagTrue(kctx, "json") {
+		if kongJSONFlagTrue(kctx) {
 			return writeJSONError(c, err)
 		}
 		return err
 	}
 	err = cmd.Execute(ctx, c)
+	if _, ok := errors.AsType[reportedError](err); ok {
+		return err
+	}
 	return c.maybeAppendWorkstationHint(err)
 }
 

@@ -27,9 +27,11 @@ const (
 // deploys.jsonl / sublet-stats) from verbose CLI diagnostics (volume hints and
 // trailing container logs).
 type CandidateFailureError struct {
-	Summary string
-	Detail  string
-	Cause   error
+	Summary    string
+	Detail     string
+	Hint       string
+	RecentLogs []string
+	Cause      error
 }
 
 func (e *CandidateFailureError) Error() string {
@@ -294,6 +296,8 @@ type candidateFailureDiag struct {
 	unitSummary string
 	oomDetected bool
 	details     string
+	hint        string
+	recentLogs  []string
 }
 
 func (d candidateFailureDiag) errorWithPrefix(prefix string) error {
@@ -305,9 +309,11 @@ func (d candidateFailureDiag) errorWithPrefix(prefix string) error {
 		summary = fmt.Sprintf("%s (OOM-killed; increase [resources] memory)", summary)
 	}
 	return &CandidateFailureError{
-		Summary: summary,
-		Detail:  d.details,
-		Cause:   d.cause,
+		Summary:    summary,
+		Detail:     d.details,
+		Hint:       d.hint,
+		RecentLogs: d.recentLogs,
+		Cause:      d.cause,
 	}
 }
 
@@ -325,7 +331,8 @@ func (e *Engine) captureCandidateFailure(ctx context.Context, p *deployPlan, tar
 	}
 
 	var details []string
-	if volHint := e.volumeOwnerHint(p); volHint != "" {
+	volHint := e.volumeOwnerHint(p)
+	if volHint != "" {
 		details = append(details, "hint: "+volHint)
 	}
 	lines, fromJournal := e.readCandidateLogTail(diagCtx, p, targetSvc)
@@ -344,6 +351,8 @@ func (e *Engine) captureCandidateFailure(ctx context.Context, p *deployPlan, tar
 		unitSummary: unitSummary,
 		oomDetected: oomDetected,
 		details:     strings.Join(details, "\n"),
+		hint:        volHint,
+		recentLogs:  lines,
 	}
 }
 

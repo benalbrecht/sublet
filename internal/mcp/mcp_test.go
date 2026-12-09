@@ -152,9 +152,11 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 	}
 	var maintTool *sdkmcp.Tool
 	for _, tool := range listRes.Tools {
+		if tool.OutputSchema == nil {
+			t.Fatalf("tool %q missing OutputSchema in ListTools", tool.Name)
+		}
 		if tool.Name == "sublet_maintenance" {
 			maintTool = tool
-			break
 		}
 	}
 	if maintTool == nil {
@@ -180,31 +182,31 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 		t.Fatalf("expected sublet_maintenance.on schema type \"boolean\", got %#v (schema: %s)", maintSchema.Properties["on"].Type, string(schemaBytes))
 	}
 
-	// sublet_status returns both desired status and live state fields (host-wide array).
+	// sublet_status returns both desired status and live state fields wrapped in {apps: [...]}.
 	statusRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_status", Arguments: map[string]any{}})
 	if err != nil || statusRes.IsError {
 		t.Fatalf("sublet_status failed: err=%v res=%+v", err, statusRes)
+	}
+	if statusRes.StructuredContent == nil {
+		t.Fatalf("sublet_status missing structuredContent")
 	}
 	statusText := firstText(t, statusRes)
 	if !strings.Contains(statusText, `"status":"running"`) || !strings.Contains(statusText, `"live_state"`) || !strings.Contains(statusText, `"drifted"`) {
 		t.Fatalf("sublet_status missing desired/live fields: %s", statusText)
 	}
 
-	// sublet_status with app returns a single AppStatus object (not an array), and clean not-found error.
+	// sublet_status with app returns {apps: [AppStatus]} (unified object schema), and clean not-found error.
 	singleStatusRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_status", Arguments: map[string]any{"app": "demo"}})
 	if err != nil || singleStatusRes.IsError {
 		t.Fatalf("sublet_status(app=demo) failed: err=%v res=%+v", err, singleStatusRes)
 	}
 	singleStatusText := strings.TrimSpace(firstText(t, singleStatusRes))
-	if !strings.HasPrefix(singleStatusText, "{") {
-		t.Fatalf("sublet_status(app=demo) should return single object, got: %s", singleStatusText)
-	}
-	var singleStatus deploy.AppStatus
+	var singleStatus statusOutput
 	if err := json.Unmarshal([]byte(singleStatusText), &singleStatus); err != nil {
-		t.Fatalf("unmarshal single AppStatus: %v (%s)", err, singleStatusText)
+		t.Fatalf("unmarshal single statusOutput: %v (%s)", err, singleStatusText)
 	}
-	if singleStatus.App != "demo" || singleStatus.ActiveReleaseID != "000002" {
-		t.Fatalf("unexpected single AppStatus: %+v", singleStatus)
+	if len(singleStatus.Apps) != 1 || singleStatus.Apps[0].App != "demo" || singleStatus.Apps[0].ActiveReleaseID != "000002" {
+		t.Fatalf("unexpected single statusOutput: %+v", singleStatus)
 	}
 	missingStatusRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_status", Arguments: map[string]any{"app": "missing"}})
 	if err == nil && (missingStatusRes == nil || !missingStatusRes.IsError || !strings.Contains(firstText(t, missingStatusRes), `app "missing" not found`)) {
@@ -220,10 +222,11 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 	if strings.Contains(relText, "aabbccdd") || strings.Contains(relText, "demo_API_KEY_") {
 		t.Fatalf("sublet_releases leaked internal versioned secret name: %s", relText)
 	}
-	var relEntries []deploy.ReleaseSummary
-	if err := json.Unmarshal([]byte(relText), &relEntries); err != nil {
+	var relOut releasesOutput
+	if err := json.Unmarshal([]byte(relText), &relOut); err != nil {
 		t.Fatalf("unmarshal sublet_releases: %v (%s)", err, relText)
 	}
+	relEntries := relOut.Releases
 	if len(relEntries) != 2 || relEntries[0].ID != "000002" || !relEntries[0].Active || relEntries[1].ID != "000001" || relEntries[1].Active {
 		t.Fatalf("unexpected sublet_releases entries: %+v", relEntries)
 	}
@@ -482,12 +485,12 @@ func TestTruncateTailBytesAndHistoryClamp(t *testing.T) {
 		BaseDir: baseDir,
 		Engine:  &deploy.Engine{Store: store, Telemetry: tel},
 	}
-	res, _, err := srv.handleHistory(t.Context(), nil, historyInput{App: "demo", Limit: 9999})
+	_, out, err := srv.handleHistory(t.Context(), nil, historyInput{App: "demo", Limit: 9999})
 	if err != nil {
 		t.Fatalf("handleHistory failed: %v", err)
 	}
-	if gotCount := strings.Count(firstText(t, res), `"app":"demo"`); gotCount != maxHistoryLimit {
-		t.Fatalf("history event count = %d, want capped at %d", gotCount, maxHistoryLimit)
+	if len(out.Events) != maxHistoryLimit {
+		t.Fatalf("history event count = %d, want capped at %d", len(out.Events), maxHistoryLimit)
 	}
 }
 

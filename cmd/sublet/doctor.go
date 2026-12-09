@@ -51,7 +51,11 @@ func (cmd *doctorCmd) Execute(ctx context.Context, c *cli) error {
 		return err
 	}
 	if !rep.OK() {
-		return fmt.Errorf("host preflight failed")
+		docErr := fmt.Errorf("host preflight failed")
+		if cmd.JSON {
+			return markReportedError(docErr)
+		}
+		return docErr
 	}
 	return nil
 }
@@ -99,7 +103,11 @@ func (c *cli) runDoctorFix(ctx context.Context, baseDir string, dryRun, asJSON b
 		}
 	}
 	if !rep.OK() {
-		return fmt.Errorf("one or more doctor --fix actions failed")
+		fixErr := fmt.Errorf("one or more doctor --fix actions failed")
+		if asJSON {
+			return markReportedError(fixErr)
+		}
+		return fixErr
 	}
 	return nil
 }
