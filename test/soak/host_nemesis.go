@@ -921,7 +921,7 @@ func reconcilePostPauseApp(ctx context.Context, env *soakEnv, prober *liveProber
 	prober.SetStrictHTTPBodies(app, wantBody)
 }
 
-func waitForLockHolderPID(ctx context.Context, env *soakEnv, sudoPID int, lockPath string, pausedDone <-chan error) (holderPID int, exitedEarly bool, exitErr error) {
+func waitForLockHolderPID(ctx context.Context, env *soakEnv, sudoPID int, lockPath, allocLockPath string, pausedDone <-chan error) (holderPID int, exitedEarly bool, exitErr error) {
 	pollDeadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(pollDeadline) {
 		select {
@@ -931,8 +931,8 @@ func waitForLockHolderPID(ctx context.Context, env *soakEnv, sudoPID int, lockPa
 		}
 		descendants := findDescendantPIDs(ctx, env, sudoPID)
 		if holders, _, lErr := inspectLockInode(ctx, env, lockPath); lErr == nil {
-			for _, h := range holders {
-				if slices.Contains(descendants, h) {
+			if allocHolders, _, aErr := inspectLockInode(ctx, env, allocLockPath); aErr == nil {
+				if h := selectSafeAppLockHolder(descendants, holders, allocHolders); h != 0 {
 					return h, false, nil
 				}
 			}
@@ -1178,8 +1178,9 @@ func nemesisPauseDeployContention(ctx context.Context, env *soakEnv, prober *liv
 	}
 
 	lockPath := fmt.Sprintf("/var/lib/sublet/apps/.locks/%s.lock", app)
+	allocLockPath := "/var/lib/sublet/apps/.alloc.lock"
 	sudoPID := pausedCmd.Process.Pid
-	holderPID, exitedEarly, earlyErr := waitForLockHolderPID(ctx, env, sudoPID, lockPath, pausedDone)
+	holderPID, exitedEarly, earlyErr := waitForLockHolderPID(ctx, env, sudoPID, lockPath, allocLockPath, pausedDone)
 	if exitedEarly {
 		endSpanWithErr(pausedSpan, earlyErr)
 		parentDetail = "missed_lock_window_before_stop"
@@ -1225,10 +1226,12 @@ func nemesisPauseDeployContention(ctx context.Context, env *soakEnv, prober *liv
 		return false
 	}
 
-	// Verify holder PID is genuinely stopped (State: T) AND still holding the target inode.
+	// Verify holder PID is genuinely stopped (State: T), still holding the target inode,
+	// and not holding .alloc.lock (which would block sibling ClaimDomains in mode 2).
 	time.Sleep(50 * time.Millisecond)
 	holdersAfter, _, lErr := inspectLockInode(ctx, env, lockPath)
-	if lErr != nil || !isPIDStopped(holderPID) || !slices.Contains(holdersAfter, holderPID) {
+	allocHoldersAfter, _, aErr := inspectLockInode(ctx, env, allocLockPath)
+	if lErr != nil || aErr != nil || !isPIDStopped(holderPID) || !slices.Contains(holdersAfter, holderPID) || slices.Contains(allocHoldersAfter, holderPID) {
 		resumeNow()
 		endSpanWithErr(pausedSpan, <-pausedDone)
 		parentDetail = "missed_lock_window_after_stop"

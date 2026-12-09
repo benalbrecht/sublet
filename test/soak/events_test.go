@@ -222,6 +222,23 @@ func TestParseProcLocksForInode(t *testing.T) {
 	}
 }
 
+func TestSelectSafeAppLockHolder(t *testing.T) {
+	t.Parallel()
+
+	if got := selectSafeAppLockHolder([]int{100, 101}, []int{101}, nil); got != 101 {
+		t.Fatalf("app.lock only: got %d, want 101", got)
+	}
+	if got := selectSafeAppLockHolder([]int{100, 101}, []int{101}, []int{101}); got != 0 {
+		t.Fatalf("holding both app.lock and .alloc.lock: got %d, want 0", got)
+	}
+	if got := selectSafeAppLockHolder([]int{100, 101}, []int{101}, []int{202}); got != 101 {
+		t.Fatalf("unrelated PID holding .alloc.lock: got %d, want 101", got)
+	}
+	if got := selectSafeAppLockHolder([]int{100, 101}, []int{202}, nil); got != 0 {
+		t.Fatalf("non-descendant holding app.lock: got %d, want 0", got)
+	}
+}
+
 func TestParseProcStatusState(t *testing.T) {
 	t.Parallel()
 	if got := parseProcStatusState("Name:\tsublet\nState:\tT (stopped)\n"); got != pidStateStopped {

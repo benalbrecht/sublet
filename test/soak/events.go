@@ -608,6 +608,18 @@ func parseProcLocksForInode(procLocks string, devMajor, devMinor, targetIno uint
 	return holders, waiters
 }
 
+// selectSafeAppLockHolder returns the first descendant PID holding app.lock that
+// is not simultaneously holding .alloc.lock (e.g. during ensureExistingAppLocked
+// port backfill or post-commit SyncAppDomains).
+func selectSafeAppLockHolder(descendants, appHolders, allocHolders []int) int {
+	for _, h := range appHolders {
+		if slices.Contains(descendants, h) && !slices.Contains(allocHolders, h) {
+			return h
+		}
+	}
+	return 0
+}
+
 type pidState string
 
 const (
