@@ -40,6 +40,7 @@ type Request struct {
 	RsyncMS         int64
 	BuildMS         int64
 	StageTransferMS int64
+	LockWaitMS      int64
 }
 
 // MetaEffect reports what a deploy or rollback operation published to meta.toml.
@@ -430,7 +431,9 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 		depErr    error
 		didCommit bool
 	)
+	lockStart := time.Now()
 	allocations, lockErr := e.Store.WithEnsuredAppPortsTracked(m.App, e.Backend.UIDOffsetForApp, m.ContainerPorts(), func(tx *state.AppTx) error {
+		req.LockWaitMS = time.Since(lockStart).Milliseconds()
 		out, depErr = e.deployLocked(ctx, tx, m, req)
 		if depErr == nil {
 			didCommit = true
@@ -578,6 +581,7 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 		RsyncMS:         req.RsyncMS,
 		BuildMS:         req.BuildMS,
 		StageTransferMS: req.StageTransferMS,
+		LockWaitMS:      req.LockWaitMS,
 		Result:          "ok",
 	}
 	var plan *deployPlan

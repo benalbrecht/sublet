@@ -491,13 +491,13 @@ func TestPrintRemoteDeploySummaryTimingBreakdown(t *testing.T) {
 			BuildMS:         900,
 			StageTransferMS: 100,
 		},
-	})
-	wantBase := "Deployed web (blue-green -> slot=blue ports=8080->18002, total=1200ms rsync=50ms build=900ms transfer=100ms)\n"
+	}, 2300)
+	wantBase := "Deployed web (blue-green -> slot=blue ports=8080->18002, total=2300ms rsync=50ms build=900ms transfer=100ms deploy=1200ms)\n"
 	if got := stdout.String(); got != wantBase {
 		t.Fatalf("base summary = %q, want %q", got, wantBase)
 	}
 
-	// Non-zero release, healthcheck, and drain timings are appended.
+	// Non-zero release, healthcheck, and drain timings are grouped under deploy=[...].
 	stdout.Reset()
 	c.printRemoteDeploySummary(&deploy.Result{
 		App:         "web",
@@ -509,12 +509,13 @@ func TestPrintRemoteDeploySummaryTimingBreakdown(t *testing.T) {
 			RsyncMS:         40,
 			BuildMS:         1000,
 			StageTransferMS: 110,
+			LockWaitMS:      15,
 			ReleaseHookMS:   320,
 			HealthcheckMS:   640,
 			DrainMS:         180,
 		},
-	})
-	wantFull := "Deployed web (blue-green -> slot=green ports=8080->18003, total=2500ms rsync=40ms build=1000ms transfer=110ms release=320ms healthcheck=640ms drain=180ms)\n"
+	}, 3700)
+	wantFull := "Deployed web (blue-green -> slot=green ports=8080->18003, total=3700ms rsync=40ms build=1000ms transfer=110ms lock=15ms deploy=2500ms [release=320ms healthcheck=640ms drain=180ms])\n"
 	if got := stdout.String(); got != wantFull {
 		t.Fatalf("full summary = %q, want %q", got, wantFull)
 	}
@@ -683,4 +684,42 @@ func TestDeployFilesBundleTransportAndErrors(t *testing.T) {
 			t.Fatalf("expected wire cap error, got: %v", err)
 		}
 	})
+}
+
+func TestPrintRemoteDeploySummaryAndProgress(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	c := &cli{stdout: &stdout, stderr: &stderr}
+
+	// Progress writes only to stderr when jsonMode=false, and writes nothing when jsonMode=true.
+	c.emitProgress(false, "syncing source...")
+	c.emitProgress(true, "should not appear")
+	if stdout.Len() != 0 {
+		t.Fatalf("emitProgress polluted stdout: %q", stdout.String())
+	}
+	if got := stderr.String(); got != "sublet: syncing source...\n" {
+		t.Fatalf("emitProgress stderr = %q", got)
+	}
+
+	// Summary formats total >= phase sum and places lock= outside deploy=[...].
+	dres := &deploy.Result{
+		App:         "demo",
+		Strategy:    "blue-green",
+		ActiveSlot:  state.SlotGreen,
+		ActivePorts: map[int]int{8080: 18003},
+		Event: telemetry.DeployEvent{
+			RsyncMS:         80,
+			BuildMS:         1500,
+			StageTransferMS: 200,
+			LockWaitMS:      12,
+			DurationMS:      2350,
+			ReleaseHookMS:   400,
+			HealthcheckMS:   700,
+			DrainMS:         1200,
+		},
+	}
+	c.printRemoteDeploySummary(dres, 4200)
+	want := "Deployed demo (blue-green -> slot=green ports=8080->18003, total=4200ms rsync=80ms build=1500ms transfer=200ms lock=12ms deploy=2350ms [release=400ms healthcheck=700ms drain=1200ms])\n"
+	if stdout.String() != want {
+		t.Fatalf("summary =\n  %q\nwant:\n  %q", stdout.String(), want)
+	}
 }

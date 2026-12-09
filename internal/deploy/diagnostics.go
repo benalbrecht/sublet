@@ -416,6 +416,18 @@ func (e *Engine) readUnitJournalTail(ctx context.Context, sd backend.SystemdTarg
 	return out
 }
 
+func (e *Engine) statVolumeOwner(volDir, volName string) (uint32, uint32, bool) {
+	if e.StatOwner != nil {
+		return e.StatOwner(filepath.Join(volDir, volName))
+	}
+	volRoot, err := os.OpenRoot(volDir)
+	if err != nil {
+		return 0, 0, false
+	}
+	defer func() { _ = volRoot.Close() }()
+	return statRootOwner(volRoot, volName)
+}
+
 func (e *Engine) volumeOwnerHint(p *deployPlan) string {
 	if len(p.m.Web.ParsedVolumes) == 0 || e.Store == nil {
 		return ""
@@ -429,28 +441,13 @@ func (e *Engine) volumeOwnerHint(p *deployPlan) string {
 	if !uok || !gok {
 		return ""
 	}
-	var volRoot *os.Root
-	if e.StatOwner == nil {
-		var openErr error
-		volRoot, openErr = os.OpenRoot(p.volDir)
-		if openErr != nil {
-			return ""
-		}
-		defer func() { _ = volRoot.Close() }()
-	}
 
 	var hints []string
 	for _, vm := range p.m.Web.ParsedVolumes {
 		if vm.UID != nil || vm.GID != nil {
 			continue
 		}
-		var gotUID, gotGID uint32
-		var ok bool
-		if e.StatOwner != nil {
-			gotUID, gotGID, ok = e.StatOwner(filepath.Join(p.volDir, vm.Name))
-		} else {
-			gotUID, gotGID, ok = statRootOwner(volRoot, vm.Name)
-		}
+		gotUID, gotGID, ok := e.statVolumeOwner(p.volDir, vm.Name)
 		if !ok {
 			continue
 		}

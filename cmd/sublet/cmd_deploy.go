@@ -194,7 +194,14 @@ type remoteBuildResult struct {
 	buildMS   int64
 }
 
-func runRemoteBuild(ctx context.Context, client sshRunner, opts remoteDeployOptions, releaseTag string, protoPrefix []string) (remoteBuildResult, func(), error) {
+func (c *cli) emitProgress(jsonMode bool, msg string) {
+	if jsonMode {
+		return
+	}
+	fmt.Fprintf(c.stderr, "sublet: %s\n", msg)
+}
+
+func (c *cli) runRemoteBuild(ctx context.Context, client sshRunner, opts remoteDeployOptions, releaseTag string, protoPrefix []string) (remoteBuildResult, func(), error) {
 	builderTarget, err := sshclient.Target(defaultBuilderUser, opts.Target.Address)
 	if err != nil {
 		return remoteBuildResult{}, nil, err
@@ -204,6 +211,7 @@ func runRemoteBuild(ctx context.Context, client sshRunner, opts remoteDeployOpti
 	}
 	stageSrcBase := ".stage-" + opts.Manifest.App + "-" + releaseTag + "-" + strings.ToLower(rand.Text()[:8])
 	remoteSrc := path.Join("src", stageSrcBase)
+	c.emitProgress(opts.JSON, "syncing source...")
 	rsyncMS, err := client.SyncSourceWithLinkDest(ctx, builderTarget, opts.SrcDir, remoteSrc, "../"+opts.Manifest.App)
 	if err != nil {
 		return remoteBuildResult{}, nil, mapSSHError(err, opts.Target, builderTarget)
@@ -232,6 +240,7 @@ func runRemoteBuild(ctx context.Context, client sshRunner, opts remoteDeployOpti
 	if opts.Manifest.Build.Target != "" {
 		buildArgs = append(buildArgs, "--target", opts.Manifest.Build.Target)
 	}
+	c.emitProgress(opts.JSON, "building image...")
 	buildOut, err := client.Run(ctx, builderTarget, nil, buildArgs...)
 	if err != nil {
 		if code, ok := sshclient.ExitCode(err); ok && code == 255 {
@@ -271,6 +280,7 @@ func runRemoteBuild(ctx context.Context, client sshRunner, opts remoteDeployOpti
 }
 
 func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) error {
+	deployStart := time.Now()
 	fail := func(err error) error {
 		if opts.JSON {
 			return writeJSONError(c, err)
@@ -306,7 +316,7 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 	)
 
 	if image == "" {
-		built, cleanupStage, err := runRemoteBuild(ctx, client, opts, buildTag, protoPrefix)
+		built, cleanupStage, err := c.runRemoteBuild(ctx, client, opts, buildTag, protoPrefix)
 		if err != nil {
 			return fail(err)
 		}
@@ -349,11 +359,12 @@ func (c *cli) runRemoteDeploy(ctx context.Context, opts remoteDeployOptions) err
 		}
 	}
 
+	c.emitProgress(opts.JSON, "deploying...")
 	srvOut, err := client.Run(ctx, runtimeTarget, bytes.NewReader(stdinPayload), serverArgs...)
-	return c.finishRemoteDeploy(opts, runtimeTarget, srvOut, err)
+	return c.finishRemoteDeploy(opts, runtimeTarget, srvOut, err, time.Since(deployStart).Milliseconds())
 }
 
-func (c *cli) finishRemoteDeploy(opts remoteDeployOptions, runtimeTarget string, srvOut backend.Result, err error) error {
+func (c *cli) finishRemoteDeploy(opts remoteDeployOptions, runtimeTarget string, srvOut backend.Result, err error, wallMS int64) error {
 	fail := func(e error) error {
 		if opts.JSON {
 			return writeJSONError(c, e)
@@ -380,7 +391,7 @@ func (c *cli) finishRemoteDeploy(opts remoteDeployOptions, runtimeTarget string,
 				if opts.JSON {
 					return writeDeployResultJSON(c, nil, wErr)
 				}
-				c.printRemoteDeploySummary(&dres)
+				c.printRemoteDeploySummary(&dres, wallMS)
 				return wErr
 			}
 		}
@@ -397,7 +408,7 @@ func (c *cli) finishRemoteDeploy(opts remoteDeployOptions, runtimeTarget string,
 	if opts.JSON {
 		return writeDeployResultJSON(c, &dres, nil)
 	}
-	c.printRemoteDeploySummary(&dres)
+	c.printRemoteDeploySummary(&dres, wallMS)
 	return nil
 }
 
@@ -466,21 +477,33 @@ func rejectRetainedTagOverwrite(store *state.Store, app, img string) error {
 	return nil
 }
 
-func (c *cli) printRemoteDeploySummary(dres *deploy.Result) {
+func (c *cli) printRemoteDeploySummary(dres *deploy.Result, wallMS int64) {
 	c.printWarnings(dres.Warnings)
-	var extra strings.Builder
-	if dres.Event.ReleaseHookMS > 0 {
-		fmt.Fprintf(&extra, " release=%dms", dres.Event.ReleaseHookMS)
+	ev := dres.Event
+	phaseSum := ev.RsyncMS + ev.BuildMS + ev.StageTransferMS + ev.LockWaitMS + ev.DurationMS
+	totalMS := max(wallMS, phaseSum)
+
+	var lockPart string
+	if ev.LockWaitMS > 0 {
+		lockPart = fmt.Sprintf(" lock=%dms", ev.LockWaitMS)
 	}
-	if dres.Event.HealthcheckMS > 0 {
-		fmt.Fprintf(&extra, " healthcheck=%dms", dres.Event.HealthcheckMS)
+	var sub []string
+	if ev.ReleaseHookMS > 0 {
+		sub = append(sub, fmt.Sprintf("release=%dms", ev.ReleaseHookMS))
 	}
-	if dres.Event.DrainMS > 0 {
-		fmt.Fprintf(&extra, " drain=%dms", dres.Event.DrainMS)
+	if ev.HealthcheckMS > 0 {
+		sub = append(sub, fmt.Sprintf("healthcheck=%dms", ev.HealthcheckMS))
 	}
-	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s ports=%s, total=%dms rsync=%dms build=%dms transfer=%dms%s)\n",
+	if ev.DrainMS > 0 {
+		sub = append(sub, fmt.Sprintf("drain=%dms", ev.DrainMS))
+	}
+	subPart := ""
+	if len(sub) > 0 {
+		subPart = " [" + strings.Join(sub, " ") + "]"
+	}
+	fmt.Fprintf(c.stdout, "Deployed %s (%s -> slot=%s ports=%s, total=%dms rsync=%dms build=%dms transfer=%dms%s deploy=%dms%s)\n",
 		dres.App, dres.Strategy, dres.ActiveSlot, deploy.FormatPortMap(dres.ActivePorts),
-		dres.Event.DurationMS, dres.Event.RsyncMS, dres.Event.BuildMS, dres.Event.StageTransferMS, extra.String())
+		totalMS, ev.RsyncMS, ev.BuildMS, ev.StageTransferMS, lockPart, ev.DurationMS, subPart)
 }
 
 func manifestNeedsAppImageUser(m *manifest.Manifest) bool {

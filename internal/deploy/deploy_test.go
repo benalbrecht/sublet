@@ -2660,6 +2660,57 @@ healthcheck_port = 9000
 	}
 }
 
+func TestBlueGreenSkipsRechownWhenOnDiskRootMatches(t *testing.T) {
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, _, _ := newTestEngine(t, fr, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	}))
+	// Configure subuid/subgid starts = 1000000 (app 1 offset = 1 -> container 999:0 = host 1000999:1000000).
+	eng.Store.SubIDProvider = func() (int, int, bool) { return 1000000, 1000000, true }
+
+	v1Raw := []byte("app = \"volbg\"\n[[routes]]\nport = 3000\ndomains = [\"volbg.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data\"]\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v1Raw, Image: "localhost/sublet-volbg:v1", LocalImage: true, ImageUID: 0, ImageGID: 0, ImageUserKnown: true}); err != nil {
+		t.Fatalf("v1 deploy: %v", err)
+	}
+
+	// Count chown calls during v2.
+	var chownCount atomic.Int32
+	origRunner := eng.Runner
+	eng.Runner = runnerFunc(func(ctx context.Context, cmd backend.Cmd) (backend.Result, error) {
+		if cmd.Name == "podman" && slices.Contains(cmd.Args, "chown") {
+			chownCount.Add(1)
+		}
+		return origRunner.Run(ctx, cmd)
+	})
+
+	// When on-disk root does NOT match 999:0 -> blue-green MUST still refuse.
+	eng.StatOwner = func(string) (uint32, uint32, bool) { return 1000000, 1000000, true }
+	v2Raw := []byte("app = \"volbg\"\n[[routes]]\nport = 3000\ndomains = [\"volbg.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=999,gid=0\"]\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v2Raw, Image: "localhost/sublet-volbg:v2", LocalImage: true, ImageUID: 0, ImageGID: 0, ImageUserKnown: true}); err == nil || !strings.Contains(err.Error(), "cannot run during blue-green") {
+		t.Fatalf("expected blue-green refusal when on-disk root differs, got: %v", err)
+	}
+	if chownCount.Load() != 0 {
+		t.Fatalf("expected 0 chown calls on refused deploy, got %d", chownCount.Load())
+	}
+
+	// When on-disk root ALREADY matches 999:0 (host 1000999:1000000) -> blue-green succeeds with warning and 0 chowns!
+	eng.StatOwner = func(string) (uint32, uint32, bool) { return 1000999, 1000000, true }
+	res, err := eng.Deploy(t.Context(), Request{ManifestRaw: v2Raw, Image: "localhost/sublet-volbg:v2", LocalImage: true, ImageUID: 0, ImageGID: 0, ImageUserKnown: true})
+	if err != nil {
+		t.Fatalf("expected blue-green to succeed when on-disk root already matches, got: %v", err)
+	}
+	if chownCount.Load() != 0 {
+		t.Fatalf("expected 0 chown calls when on-disk root already matched, got %d", chownCount.Load())
+	}
+	if !slices.ContainsFunc(res.Warnings, func(w string) bool { return strings.Contains(w, "skipped recursive re-chown") }) {
+		t.Fatalf("expected skip-rechown warning, got warnings=%v", res.Warnings)
+	}
+	meta, err := eng.Store.LoadMeta("volbg")
+	if err != nil || meta.VolumeOwners["data"] != "999:0" {
+		t.Fatalf("meta.VolumeOwners[data] = %q (err=%v), want 999:0", meta.VolumeOwners["data"], err)
+	}
+}
+
 func firstActivePort(ports map[int]int) int {
 	for _, cp := range slices.Sorted(maps.Keys(ports)) {
 		return ports[cp]

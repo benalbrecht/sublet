@@ -50,7 +50,7 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		return nil, "files", err
 	}
 
-	volOwners, pendingChowns, err := e.ensureVolumes(ctx, tx, m, meta, req, strat, prior)
+	volRes, err := e.ensureVolumes(ctx, tx, m, meta, req, strat, prior)
 	if err != nil {
 		return nil, "volumes", err
 	}
@@ -153,8 +153,9 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		volDir:         volDir,
 		configDir:      configDir,
 		deployedFiles:  deployedFiles,
-		volumeOwners:   volOwners,
-		pendingChowns:  pendingChowns,
+		volumeOwners:   volRes.owners,
+		pendingChowns:  volRes.pending,
+		warnings:       volRes.warnings,
 		routeCfg:       routeCfg,
 		egressSpec:     egressSpec,
 		egressChanged:  egChanged,

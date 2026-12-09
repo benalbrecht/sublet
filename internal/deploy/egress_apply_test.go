@@ -561,10 +561,10 @@ func TestRedeployAndRollbackRejectUndeployedAndPurging(t *testing.T) {
 		if pErr != nil {
 			return pErr
 		}
-		if res, rErr := eng.redeployLocked(t.Context(), tx, "demo", meta.ActiveReleaseID, m, RedeployOptions{}); rErr == nil || !strings.Contains(rErr.Error(), "app is undeployed") || res == nil || res.MetaEffect != MetaEffectRejected {
+		if res, rErr := eng.redeployLocked(t.Context(), tx, "demo", meta.ActiveReleaseID, m, RedeployOptions{}, 0); rErr == nil || !strings.Contains(rErr.Error(), "app is undeployed") || res == nil || res.MetaEffect != MetaEffectRejected {
 			t.Fatalf("redeployLocked(undeployed) = (%+v, %v)", res, rErr)
 		}
-		if res, rErr := eng.rollbackLocked(t.Context(), tx, "demo", res1.ReleaseID, meta.ActiveReleaseID, nil, m, RollbackOptions{}); rErr == nil || !strings.Contains(rErr.Error(), "app is undeployed") || res == nil || res.MetaEffect != MetaEffectRejected {
+		if res, rErr := eng.rollbackLocked(t.Context(), tx, "demo", res1.ReleaseID, meta.ActiveReleaseID, nil, m, RollbackOptions{}, 0); rErr == nil || !strings.Contains(rErr.Error(), "app is undeployed") || res == nil || res.MetaEffect != MetaEffectRejected {
 			t.Fatalf("rollbackLocked(undeployed) = (%+v, %v)", res, rErr)
 		}
 		return nil

@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/benalbrecht/sublet/internal/build"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/state"
+	"github.com/benalbrecht/sublet/internal/subid"
 )
 
 type imageUIDGID struct {
@@ -59,7 +61,52 @@ func (e *Engine) resolveVolumeOwner(ctx context.Context, vm manifest.VolumeMount
 	return uid, gid, known, nil
 }
 
-func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, meta *state.Meta, req Request, strat manifest.Strategy, prior priorState) (map[string]string, []pendingVolChown, error) {
+type volumePlanResult struct {
+	owners   map[string]string
+	pending  []pendingVolChown
+	warnings []string
+}
+
+func (e *Engine) volumeRootMatchesOwner(volDir string, meta *state.Meta, volName string, uid, gid int) bool {
+	subUIDStart, subGIDStart, err := e.Store.AllocSubIDStarts()
+	if err != nil {
+		return false
+	}
+	wantUID, uok := subid.HostID(subUIDStart, meta.UIDOffset, uid)
+	wantGID, gok := subid.HostID(subGIDStart, meta.UIDOffset, gid)
+	if !uok || !gok {
+		return false
+	}
+	gotUID, gotGID, ok := e.statVolumeOwner(volDir, volName)
+	return ok && gotUID == wantUID && gotGID == wantGID
+}
+
+func (e *Engine) validateVolumeOwnershipChange(app string, vm manifest.VolumeMount, hostPath string, meta *state.Meta, uid, gid int, known bool, recorded, wantOwner string, strat manifest.Strategy, prior priorState) (skipChown, skipPlan bool, warning string, err error) {
+	if vm.UID == nil && vm.GID == nil {
+		if known {
+			return false, false, "", fmt.Errorf(
+				"volume %q was provisioned for container uid:gid %s, but current image uses %s; add `%s:%s:uid=%d,gid=%d` in sublet.toml to re-chown",
+				vm.Name, recorded, wantOwner, vm.Name, vm.Target, uid, gid,
+			)
+		}
+		return false, true, "", nil
+	}
+	if prior == priorRunning && strat == manifest.StrategyBlueGreen {
+		if e.volumeRootMatchesOwner(filepath.Dir(hostPath), meta, vm.Name, uid, gid) {
+			return true, false, fmt.Sprintf(
+				"volume %q root already matches %s on disk; blue-green skipped recursive re-chown (nested files were not re-chowned)",
+				vm.Name, wantOwner,
+			), nil
+		}
+		return false, false, "", fmt.Errorf(
+			"volume %q ownership change (%s -> %s) cannot run during blue-green deploy while previous slot is live; use strategy = \"recreate\" or run `sublet stop -a %s` first",
+			vm.Name, recorded, wantOwner, app,
+		)
+	}
+	return false, false, "", nil
+}
+
+func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, meta *state.Meta, req Request, strat manifest.Strategy, prior priorState) (volumePlanResult, error) {
 	addonVolImage := m.AddonOnlyVolumeImages()
 	inspectedAddons := make(map[string]imageUIDGID)
 	volOwners := maps.Clone(meta.VolumeOwners)
@@ -75,52 +122,57 @@ func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest
 		recorded  string
 		hasRec    bool
 		created   bool
+		skipChown bool
 	}
 	vols := m.AllUniqueVolumes()
 	plans := make([]volPlan, 0, len(vols))
+	var warnings []string
 
 	// Pass 1: validate every volume BEFORE mutating any filesystem ownership so a late
 	// validation failure never partially mutates earlier volumes.
 	for _, vm := range vols {
 		hostPath, created, err := tx.EnsureVolumeDir(vm.Name)
 		if err != nil {
-			return nil, nil, err
+			return volumePlanResult{}, err
 		}
 		uid, gid, known, err := e.resolveVolumeOwner(ctx, vm, req, addonVolImage, inspectedAddons)
 		if err != nil {
-			return nil, nil, err
+			return volumePlanResult{}, err
 		}
 		wantOwner := fmt.Sprintf("%d:%d", uid, gid)
 		recorded, hasRec := meta.VolumeOwners[vm.Name]
+		skipChown := false
 
 		if !created && hasRec && recorded != wantOwner {
-			if vm.UID == nil && vm.GID == nil {
-				if known {
-					return nil, nil, fmt.Errorf(
-						"volume %q was provisioned for container uid:gid %s, but current image uses %s; add `%s:%s:uid=%d,gid=%d` in sublet.toml to re-chown",
-						vm.Name, recorded, wantOwner, vm.Name, vm.Target, uid, gid,
-					)
-				}
+			var skipPlan bool
+			var warn string
+			skipChown, skipPlan, warn, err = e.validateVolumeOwnershipChange(m.App, vm, hostPath, meta, uid, gid, known, recorded, wantOwner, strat, prior)
+			if err != nil {
+				return volumePlanResult{}, err
+			}
+			if skipPlan {
 				continue
 			}
-			if prior == priorRunning && strat == manifest.StrategyBlueGreen {
-				return nil, nil, fmt.Errorf(
-					"volume %q ownership change (%s -> %s) cannot run during blue-green deploy while previous slot is live; use strategy = \"recreate\" or run `sublet stop -a %s` first",
-					vm.Name, recorded, wantOwner, m.App,
-				)
+			if warn != "" {
+				warnings = append(warnings, warn)
 			}
 		}
 		plans = append(plans, volPlan{
 			name: vm.Name, hostPath: hostPath, uid: uid, gid: gid,
-			wantOwner: wantOwner, recorded: recorded, hasRec: hasRec, created: created,
+			wantOwner: wantOwner, recorded: recorded, hasRec: hasRec, created: created, skipChown: skipChown,
 		})
 	}
 
-	// Pass 2: skip unchanged committed volumes, defer existing-volume re-chowns until
-	// live writers are stopped (or ValidateQuadlets passes for priorStopped), and immediately
-	// chown newly created or previously uncommitted volumes.
+	// Pass 2: skip unchanged committed volumes (and blue-green volumes whose on-disk root
+	// already matches), defer existing-volume re-chowns until live writers are stopped
+	// (or ValidateQuadlets passes for priorStopped), and immediately chown newly created
+	// or previously uncommitted volumes.
 	var pendingChowns []pendingVolChown
 	for _, vp := range plans {
+		if vp.skipChown {
+			volOwners[vp.name] = vp.wantOwner
+			continue
+		}
 		if !vp.created && vp.hasRec {
 			if vp.recorded == vp.wantOwner {
 				continue
@@ -138,11 +190,11 @@ func (e *Engine) ensureVolumes(ctx context.Context, tx *state.AppTx, m *manifest
 			continue
 		}
 		if err := e.Backend.ChownVolume(ctx, vp.hostPath, vp.uid, vp.gid, meta.UIDOffset); err != nil {
-			return nil, nil, err
+			return volumePlanResult{}, err
 		}
 		volOwners[vp.name] = vp.wantOwner
 	}
-	return volOwners, pendingChowns, nil
+	return volumePlanResult{owners: volOwners, pending: pendingChowns, warnings: warnings}, nil
 }
 
 func (e *Engine) applyDeferredChowns(ctx context.Context, p *deployPlan) error {

@@ -120,8 +120,10 @@ func (e *Engine) Redeploy(ctx context.Context, app string, opts RedeployOptions)
 	if err := e.Store.EnsurePorts(app, preManifest.ContainerPorts()); err != nil {
 		return earlyFailureResult(app, preManifest.EffectiveStrategy()), err
 	}
+	lockStart := time.Now()
 	lockErr := e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
-		out, depErr = e.redeployLocked(ctx, tx, app, preActiveID, preManifest, opts)
+		lockWaitMS := time.Since(lockStart).Milliseconds()
+		out, depErr = e.redeployLocked(ctx, tx, app, preActiveID, preManifest, opts, lockWaitMS)
 		if depErr == nil {
 			didCommit = true
 			return nil
@@ -140,7 +142,7 @@ func (e *Engine) Redeploy(ctx context.Context, app string, opts RedeployOptions)
 	return e.settleDomainClaim(ctx, app, claimID, preManifest.AllDomains(), out, depErr, lockErr, didCommit, uncertainCommit, &claimSettled)
 }
 
-func (e *Engine) redeployLocked(ctx context.Context, tx *state.AppTx, app, preActiveID string, preManifest *manifest.Manifest, opts RedeployOptions) (*Result, error) {
+func (e *Engine) redeployLocked(ctx context.Context, tx *state.AppTx, app, preActiveID string, preManifest *manifest.Manifest, opts RedeployOptions, lockWaitMS int64) (*Result, error) {
 	strat := preManifest.EffectiveStrategy()
 	meta := tx.Meta()
 	if err := rejectUndeployedOrPurging(app, "redeploy", meta); err != nil {
@@ -183,6 +185,7 @@ func (e *Engine) redeployLocked(ctx context.Context, tx *state.AppTx, app, preAc
 		SkipReleaseHook: !opts.RunReleaseHook,
 		GitSHA:          snap.GitSHA,
 		EventName:       telemetry.EventRedeploy,
+		LockWaitMS:      lockWaitMS,
 	})
 }
 
@@ -262,8 +265,10 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 	if err := e.Store.EnsurePorts(app, preManifest.ContainerPorts()); err != nil {
 		return earlyFailureResult(app, preManifest.EffectiveStrategy()), err
 	}
+	lockStart := time.Now()
 	lockErr := e.Store.WithExistingApp(app, func(tx *state.AppTx) error {
-		out, depErr = e.rollbackLocked(ctx, tx, app, releaseID, preActiveID, preSnap, preManifest, opts)
+		lockWaitMS := time.Since(lockStart).Milliseconds()
+		out, depErr = e.rollbackLocked(ctx, tx, app, releaseID, preActiveID, preSnap, preManifest, opts, lockWaitMS)
 		if depErr == nil {
 			didCommit = true
 			return nil
@@ -282,7 +287,7 @@ func (e *Engine) Rollback(ctx context.Context, app, releaseID string, opts Rollb
 	return e.settleDomainClaim(ctx, app, claimID, preManifest.AllDomains(), out, depErr, lockErr, didCommit, uncertainCommit, &claimSettled)
 }
 
-func (e *Engine) rollbackLocked(ctx context.Context, tx *state.AppTx, app, releaseID, preActiveID string, preSnap *state.ReleaseSnapshot, preManifest *manifest.Manifest, opts RollbackOptions) (*Result, error) {
+func (e *Engine) rollbackLocked(ctx context.Context, tx *state.AppTx, app, releaseID, preActiveID string, preSnap *state.ReleaseSnapshot, preManifest *manifest.Manifest, opts RollbackOptions, lockWaitMS int64) (*Result, error) {
 	strat := preManifest.EffectiveStrategy()
 	if err := rejectUndeployedOrPurging(app, "rollback", tx.Meta()); err != nil {
 		return lockedRejectionResult(app, strat, err), err
@@ -333,6 +338,7 @@ func (e *Engine) rollbackLocked(ctx context.Context, tx *state.AppTx, app, relea
 		SkipReleaseHook: !opts.RunReleaseHook,
 		GitSHA:          snap.GitSHA,
 		EventName:       telemetry.EventRollback,
+		LockWaitMS:      lockWaitMS,
 	})
 	if secretWarn != "" && out != nil {
 		out.Warnings = append(out.Warnings, secretWarn)
