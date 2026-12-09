@@ -24,10 +24,41 @@ import (
 	"github.com/benalbrecht/sublet/internal/validate"
 )
 
+func (e *Engine) checkImplicitStrategyFlip(tx *state.AppTx, m *manifest.Manifest, req Request, strat manifest.Strategy) error {
+	if req.EventName != "" && req.EventName != telemetry.EventDeploy {
+		return nil
+	}
+	if m.Deploy.StrategyExplicit || strat != manifest.StrategyRecreate {
+		return nil
+	}
+	activeID := tx.Meta().ActiveReleaseID
+	if activeID == "" {
+		return nil
+	}
+	_, prevRaw, err := tx.LoadRelease(activeID)
+	if err != nil {
+		return fmt.Errorf("load active release %q manifest to verify deploy strategy: %w", activeID, err)
+	}
+	prevManifest, err := manifest.Parse(prevRaw)
+	if err != nil {
+		return fmt.Errorf("parse active release %q manifest to verify deploy strategy: %w", activeID, err)
+	}
+	if prevManifest.EffectiveStrategy() == manifest.StrategyBlueGreen {
+		return fmt.Errorf(
+			"app %q was last deployed with strategy=%q, but adding web volumes changes the default strategy to %q; set strategy = %q or strategy = %q explicitly under [deploy] in sublet.toml",
+			m.App, manifest.StrategyBlueGreen, manifest.StrategyRecreate, manifest.StrategyRecreate, manifest.StrategyBlueGreen,
+		)
+	}
+	return nil
+}
+
 func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest.Manifest, req Request, ev *telemetry.DeployEvent) (*deployPlan, string, error) {
 	meta := tx.Meta()
 	strat := m.EffectiveStrategy()
 	ev.Strategy = string(strat)
+	if err := e.checkImplicitStrategyFlip(tx, m, req, strat); err != nil {
+		return nil, "validate", err
+	}
 	firstDeploy := meta.ActiveImage == ""
 	oldSlot := meta.ActiveSlot
 	if !oldSlot.Valid() {

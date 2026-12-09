@@ -229,10 +229,7 @@ func reconcileAppTracker(ctx context.Context, env *soakEnv, app string, st *appT
 		if err != nil {
 			continue
 		}
-		strat := string(m.Deploy.Strategy)
-		if strat == "" {
-			strat = "blue-green"
-		}
+		strat := string(m.EffectiveStrategy())
 		addon, hasAddon := m.Addons["cache"]
 		cronJob, hasCron := m.Cron["tick"]
 		rebuilt = append(rebuilt, releaseExpectation{

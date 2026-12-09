@@ -2679,7 +2679,7 @@ func TestBlueGreenSkipsRechownWhenOnDiskRootMatches(t *testing.T) {
 	// Configure subuid/subgid starts = 1000000 (app 1 offset = 1 -> container 999:0 = host 1000999:1000000).
 	eng.Store.SubIDProvider = func() (int, int, bool) { return 1000000, 1000000, true }
 
-	v1Raw := []byte("app = \"volbg\"\n[[routes]]\nport = 3000\ndomains = [\"volbg.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data\"]\n")
+	v1Raw := []byte("app = \"volbg\"\n[deploy]\nstrategy = \"blue-green\"\n[[routes]]\nport = 3000\ndomains = [\"volbg.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data\"]\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v1Raw, Image: "localhost/sublet-volbg:v1", LocalImage: true, ImageUID: 0, ImageGID: 0, ImageUserKnown: true}); err != nil {
 		t.Fatalf("v1 deploy: %v", err)
 	}
@@ -2696,7 +2696,7 @@ func TestBlueGreenSkipsRechownWhenOnDiskRootMatches(t *testing.T) {
 
 	// When on-disk root does NOT match 999:0 -> blue-green MUST still refuse.
 	eng.StatOwner = func(string) (uint32, uint32, bool) { return 1000000, 1000000, true }
-	v2Raw := []byte("app = \"volbg\"\n[[routes]]\nport = 3000\ndomains = [\"volbg.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=999,gid=0\"]\n")
+	v2Raw := []byte("app = \"volbg\"\n[deploy]\nstrategy = \"blue-green\"\n[[routes]]\nport = 3000\ndomains = [\"volbg.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data:uid=999,gid=0\"]\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: v2Raw, Image: "localhost/sublet-volbg:v2", LocalImage: true, ImageUID: 0, ImageGID: 0, ImageUserKnown: true}); err == nil || !strings.Contains(err.Error(), "cannot run during blue-green") {
 		t.Fatalf("expected blue-green refusal when on-disk root differs, got: %v", err)
 	}
@@ -2719,6 +2719,64 @@ func TestBlueGreenSkipsRechownWhenOnDiskRootMatches(t *testing.T) {
 	meta, err := eng.Store.LoadMeta("volbg")
 	if err != nil || meta.VolumeOwners["data"] != "999:0" {
 		t.Fatalf("meta.VolumeOwners[data] = %q (err=%v), want 999:0", meta.VolumeOwners["data"], err)
+	}
+}
+
+func TestImplicitStrategyFlipGuardAndRollback(t *testing.T) {
+	fr := &fakeRunner{secrets: map[string]struct{}{}}
+	eng, _, _ := newTestEngine(t, fr, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return httpResp(http.StatusOK), nil
+	}))
+
+	// 1. First deploy with web volumes and omitted strategy resolves to recreate automatically.
+	volImplicit := []byte("app = \"flip\"\n[[routes]]\nport = 3000\ndomains = [\"flip.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data\"]\n")
+	res1, err := eng.Deploy(t.Context(), Request{ManifestRaw: volImplicit, Image: "localhost/sublet-flip:v1", LocalImage: true})
+	if err != nil {
+		t.Fatalf("v1 deploy with implicit recreate: %v", err)
+	}
+	if res1.Strategy != manifest.StrategyRecreate {
+		t.Fatalf("v1 strategy = %q, want %q", res1.Strategy, manifest.StrategyRecreate)
+	}
+
+	// 2. Removing web volumes (omitted strategy) cleanly transitions to blue-green.
+	statelessImplicit := []byte("app = \"flip\"\n[[routes]]\nport = 3000\ndomains = [\"flip.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
+	res2, err := eng.Deploy(t.Context(), Request{ManifestRaw: statelessImplicit, Image: "localhost/sublet-flip:v2", LocalImage: true})
+	if err != nil {
+		t.Fatalf("v2 deploy removing volume -> implicit blue-green: %v", err)
+	}
+	if res2.Strategy != manifest.StrategyBlueGreen {
+		t.Fatalf("v2 strategy = %q, want %q", res2.Strategy, manifest.StrategyBlueGreen)
+	}
+
+	// 3. Forward deploy re-adding web volumes without explicit strategy MUST fail fast pre-cutover.
+	rejRes, err := eng.Deploy(t.Context(), Request{ManifestRaw: volImplicit, Image: "localhost/sublet-flip:v3", LocalImage: true})
+	if err == nil || !strings.Contains(err.Error(), `was last deployed with strategy="blue-green"`) {
+		t.Fatalf("expected implicit blue-green->recreate rejection, got err=%v", err)
+	}
+	if rejRes == nil || rejRes.MetaEffect != MetaEffectRejected {
+		t.Fatalf("expected MetaEffectRejected, got %+v", rejRes)
+	}
+
+	// 4. Rollback from blue-green v2 back to implicit-recreate v1 MUST succeed (never blocked by forward-deploy guard).
+	rbRes, err := eng.Rollback(t.Context(), "flip", res1.ReleaseID, RollbackOptions{})
+	if err != nil {
+		t.Fatalf("rollback to prior implicit-recreate release failed: %v", err)
+	}
+	if rbRes.Strategy != manifest.StrategyRecreate {
+		t.Fatalf("rollback strategy = %q, want %q", rbRes.Strategy, manifest.StrategyRecreate)
+	}
+
+	// 5. Transition back to stateless blue-green, then explicitly opt into recreate with volumes.
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: statelessImplicit, Image: "localhost/sublet-flip:v4", LocalImage: true}); err != nil {
+		t.Fatalf("v4 stateless deploy: %v", err)
+	}
+	volExplicit := []byte("app = \"flip\"\n[deploy]\nstrategy = \"recreate\"\n[[routes]]\nport = 3000\ndomains = [\"flip.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nvolumes = [\"data:/data\"]\n")
+	res5, err := eng.Deploy(t.Context(), Request{ManifestRaw: volExplicit, Image: "localhost/sublet-flip:v5", LocalImage: true})
+	if err != nil {
+		t.Fatalf("v5 explicit recreate deploy: %v", err)
+	}
+	if res5.Strategy != manifest.StrategyRecreate {
+		t.Fatalf("v5 strategy = %q, want %q", res5.Strategy, manifest.StrategyRecreate)
 	}
 }
 

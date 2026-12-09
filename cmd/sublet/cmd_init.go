@@ -185,7 +185,7 @@ healthcheck = "/healthz"
 %s
 
 # [deploy]
-# strategy = "blue-green" # or "recreate" (for SQLite / exclusive-lock migrations)
+# strategy = "blue-green" # default without web volumes; "recreate" when web volumes are mounted
 # release = ["migrate", "up"]
 
 # [resources]
