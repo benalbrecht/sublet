@@ -134,6 +134,7 @@ volumes = ["redis-data:/data"]
     deploys.jsonl                   # 0640 (sublet-runtime:sublet-stats), canonical deploy wide events
     stats/                          # owned by sublet-stats (hot .duckdb + closed-day Parquet archive)
   apps/                             # strictly private (0750 sublet-runtime:sublet-runtime)
+    .runtime-store.lock             # 0600 RW flock (LOCK_SH deploys/ops/converge, LOCK_EX runtime image GC; strictly before .alloc.lock)
     .alloc.lock                     # global flock (strictly ordered before apps/.locks/<app>.lock)
     .alloc.state                    # monotonic ID/port wraparound cursors + domain leases + uidmap generation
     .locks/<app>.lock               # per-app flock serializing deploy/secret/rm (outside apps/<app> for purge safety)
@@ -226,7 +227,8 @@ internal/
   diagnose/             # Hop-by-hop app diagnostics (`sublet diagnose [--host] -a <app>` and MCP `sublet_diagnose`)
   mcp/                  # Agent-safe stdio JSON-RPC 2.0 MCP server (`sublet mcp`, local-user privilege boundary)
   registry/             # Password-stdin OCI registry login/logout (`sublet registry`)
-  prune/                # Fail-closed builder & runtime image/stage/secret GC (`sublet _prune`, N=3 rollback tags)
+  flock/                # Context-aware *os.Root readers-writer flock (0o600) for per-store GC serialization
+  prune/                # Fail-closed builder & runtime image/stage/secret GC (`sublet _prune`, N=3 rollback tags + remote/addon pruning)
 stats/                  # Dedicated Go module for optional `sublet-stats` DuckDB + Parquet + Datastar UI service (127.0.0.1:9090)
 test/
   packaging/            # Layer 1 pure-Go .deb/nfpm/shellcheck tests + Layer 2 multi-distro container matrix

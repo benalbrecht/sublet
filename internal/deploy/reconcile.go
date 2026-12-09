@@ -192,6 +192,12 @@ func (e *Engine) reconcilePrestartLocked(ctx context.Context, sd backend.Systemd
 // and verifies each running container's sublet.unit_hash label against the desired unit
 // so only stale or inactive workloads are restarted while healthy siblings stay untouched.
 func (e *Engine) ReconcileConverge(ctx context.Context) error {
+	unlockStore, _, err := e.acquireRuntimeStoreShared(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire runtime store lock: %w", err)
+	}
+	defer unlockStore()
+
 	var errs []error
 	// Heal any meta.toml <-> uidmap.json drift from a SIGKILL mid-allocation (REL-015).
 	// Runs outside any per-app lock to preserve strict .alloc.lock -> app.lock ordering.

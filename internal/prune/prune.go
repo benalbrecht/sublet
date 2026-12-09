@@ -17,6 +17,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/build"
+	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
@@ -58,8 +59,11 @@ type localImage struct {
 }
 
 type podmanImageJSON struct {
-	Names   []string `json:"Names"`
-	Created int64    `json:"Created"`
+	ID          string   `json:"Id"`
+	Names       []string `json:"Names"`
+	Digest      string   `json:"Digest"`
+	RepoDigests []string `json:"RepoDigests"`
+	Created     int64    `json:"Created"`
 }
 
 // podmanTimestamp unmarshals both Unix epoch seconds (int64, emitted by
@@ -160,6 +164,14 @@ func pruneBuilderWithClock(ctx context.Context, b backend.Backend, runner backen
 	}
 
 	env := b.Systemd().Env
+
+	storeLock, lockErr := build.AcquireBuilderStoreExclusive(ctx, stageRoot)
+	if lockErr != nil && !errors.Is(lockErr, os.ErrNotExist) {
+		return nil, errors.Join(stageErr, srcStageErr, fmt.Errorf("acquire builder store lock: %w", lockErr))
+	}
+	if storeLock != nil {
+		defer func() { _ = storeLock.Unlock() }()
+	}
 
 	// Reap orphaned external Buildah working containers left by SIGKILLed `podman build`
 	// processes before pruning images, respecting maxStageAge so active builds are untouched.
@@ -446,67 +458,21 @@ func pruneRuntimeAt(ctx context.Context, b backend.Backend, runner backend.Runne
 		PrunedSecrets: []string{},
 	}
 
-	apps, err := store.ListApps()
+	apps, err := pruneRuntimeImagesLocked(ctx, b, runner, store, keepRollbackN, now, graceWindow, rep)
 	if err != nil {
-		return nil, fmt.Errorf("list apps: %w", err)
+		rep.DurationMS = time.Since(started).Milliseconds()
+		return rep, err
 	}
 
-	protected := map[string]struct{}{}
 	secMgr := secrets.NewManager(b, runner)
-
-	var keepSetErrs []error
 	for _, meta := range apps {
-		pruned, prunedConfigs, sweptTemps, kErr := collectAppRuntimeKeepSet(ctx, b, store, secMgr, meta, keepRollbackN, now, protected)
+		pruned, prunedConfigs, sweptTemps := pruneAppArtifacts(ctx, b, store, secMgr, meta, keepRollbackN, now)
 		rep.PrunedSecrets = append(rep.PrunedSecrets, pruned...)
 		rep.PrunedConfigs = append(rep.PrunedConfigs, prunedConfigs...)
 		rep.RemovedTempFiles = append(rep.RemovedTempFiles, sweptTemps...)
-		if kErr != nil {
-			keepSetErrs = append(keepSetErrs, kErr)
-		}
 	}
 	slices.Sort(rep.PrunedSecrets)
 	slices.Sort(rep.PrunedConfigs)
-
-	if len(keepSetErrs) > 0 {
-		rep.DurationMS = time.Since(started).Milliseconds()
-		return rep, errors.Join(keepSetErrs...)
-	}
-
-	env := b.Systemd().Env
-	// Sweep stale throwaway user-probe containers (e.g. from SIGKILLed InspectImageUser)
-	// before listing/removing images so a leaked probe container never pins an evicted tag.
-	rep.RemovedContainers = sweepStaleUserProbeContainers(ctx, runner, env, graceWindow, now)
-
-	images, err := listSubletImages(ctx, b, runner)
-	if err != nil {
-		return nil, err
-	}
-	graceCutoff := now.Add(-graceWindow).Unix()
-	for _, img := range images {
-		if _, keep := protected[img.Ref]; keep {
-			continue
-		}
-		// Never delete an image created within the grace window in case a deploy just pulled it.
-		if graceWindow > 0 && img.Created > graceCutoff {
-			continue
-		}
-		if _, err := runner.Run(ctx, backend.Cmd{
-			Name: "podman",
-			Args: []string{"rmi", "--", img.Ref},
-			Env:  env,
-		}); err == nil {
-			rep.RemovedImages = append(rep.RemovedImages, img.Ref)
-		}
-	}
-	slices.Sort(rep.RemovedImages)
-
-	if _, err := runner.Run(ctx, backend.Cmd{
-		Name: "podman",
-		Args: []string{"image", "prune", "-f"},
-		Env:  env,
-	}); err != nil {
-		return nil, fmt.Errorf("runtime image prune: %w", err)
-	}
 
 	// Sweep stale atomicfile .tmp orphans (e.g. from SIGKILLed deploys) in Traefik apps.d and Quadlet UnitDir.
 	for _, dir := range []string{
@@ -530,7 +496,134 @@ func pruneRuntimeAt(ctx context.Context, b backend.Backend, runner backend.Runne
 	return rep, nil
 }
 
-func collectAppRuntimeKeepSet(
+// pruneRuntimeImagesLocked holds LOCK_EX on apps/.runtime-store.lock strictly around
+// listing apps, building the fail-closed image keep-set, sweeping stale probe containers,
+// removing unreferenced sublet/remote image refs, and running `podman image prune -f`.
+func pruneRuntimeImagesLocked(
+	ctx context.Context,
+	b backend.Backend,
+	runner backend.Runner,
+	store *state.Store,
+	keepRollbackN int,
+	now time.Time,
+	graceWindow time.Duration,
+	rep *Report,
+) ([]*state.Meta, error) {
+	storeLock, err := store.AcquireRuntimeStoreExclusive(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("acquire runtime store lock: %w", err)
+	}
+	defer func() { _ = storeLock.Unlock() }()
+
+	apps, err := store.ListApps()
+	if err != nil {
+		return nil, fmt.Errorf("list apps: %w", err)
+	}
+
+	keepSet := newImageKeepSet()
+	var keepSetErrs []error
+	for _, meta := range apps {
+		if kErr := collectAppProtectedImages(store, meta, keepRollbackN, keepSet); kErr != nil {
+			keepSetErrs = append(keepSetErrs, kErr)
+		}
+	}
+	if len(keepSetErrs) > 0 {
+		return nil, errors.Join(keepSetErrs...)
+	}
+
+	env := b.Systemd().Env
+	// Sweep stale throwaway user-probe containers (e.g. from SIGKILLed InspectImageUser)
+	// before listing/removing images so a leaked probe container never pins an evicted tag.
+	rep.RemovedContainers = sweepStaleUserProbeContainers(ctx, runner, env, graceWindow, now)
+
+	images, err := listRuntimePruneImages(ctx, b, runner)
+	if err != nil {
+		return nil, err
+	}
+	graceCutoff := now.Add(-graceWindow).Unix()
+	for _, img := range images {
+		if keepSet.Matches(img) {
+			continue
+		}
+		// Retain the grace window as a secondary fallback for sublet-built tags
+		// (e.g. manually pre-loaded `sublet deploy --local` images).
+		if img.Class == runtimeImageSublet && graceWindow > 0 && img.Created > graceCutoff {
+			continue
+		}
+		if _, err := runner.Run(ctx, backend.Cmd{
+			Name: "podman",
+			Args: []string{"rmi", "--", img.Ref},
+			Env:  env,
+		}); err == nil {
+			rep.RemovedImages = append(rep.RemovedImages, img.Ref)
+		}
+	}
+	slices.Sort(rep.RemovedImages)
+
+	if _, err := runner.Run(ctx, backend.Cmd{
+		Name: "podman",
+		Args: []string{"image", "prune", "-f"},
+		Env:  env,
+	}); err != nil {
+		return nil, fmt.Errorf("runtime image prune: %w", err)
+	}
+	return apps, nil
+}
+
+func collectAppProtectedImages(store *state.Store, meta *state.Meta, keepRollbackN int, keepSet *imageKeepSet) error {
+	if meta.Status == state.StatusPurging && meta.ActiveImage != "" {
+		keepSet.Add(meta.ActiveImage)
+	}
+	err := store.WithAppLock(meta.App, func(tx *state.AppTx, metaErr error) error {
+		if metaErr != nil {
+			if errors.Is(metaErr, state.ErrAppNotFound) || errors.Is(metaErr, os.ErrNotExist) {
+				return nil
+			}
+			return metaErr
+		}
+		latest := tx.Meta()
+		if latest.Status != state.StatusPurging {
+			if sErr := tx.SyncAppDir(); sErr != nil {
+				return fmt.Errorf("sync app dir for %q before prune: %w", meta.App, sErr)
+			}
+		}
+		if latest.ActiveImage != "" {
+			keepSet.Add(latest.ActiveImage)
+		}
+		rels, rErr := tx.ListReleases()
+		if rErr != nil {
+			return fmt.Errorf("list releases for %q: %w", meta.App, rErr)
+		}
+		for i, r := range rels {
+			if i >= keepRollbackN && r.ID != latest.ActiveReleaseID {
+				continue
+			}
+			if r.Image != "" {
+				keepSet.Add(r.Image)
+			}
+			_, raw, lErr := tx.LoadRelease(r.ID)
+			if lErr != nil {
+				return fmt.Errorf("load release %q manifest for %q: %w", r.ID, meta.App, lErr)
+			}
+			m, pErr := manifest.Parse(raw)
+			if pErr != nil {
+				return fmt.Errorf("parse release %q manifest for %q: %w", r.ID, meta.App, pErr)
+			}
+			for _, addon := range m.Addons {
+				if addon.Image != "" {
+					keepSet.Add(addon.Image)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("app %q keep-set: %w", meta.App, err)
+	}
+	return nil
+}
+
+func pruneAppArtifacts(
 	ctx context.Context,
 	b backend.Backend,
 	store *state.Store,
@@ -538,29 +631,14 @@ func collectAppRuntimeKeepSet(
 	meta *state.Meta,
 	keepRollbackN int,
 	now time.Time,
-	protected map[string]struct{},
-) ([]string, []string, []string, error) {
-	// Acquire each app's flock to read consistent active/rollback refs and prune orphaned secrets/configs safely.
-	var (
-		prunedSecrets []string
-		prunedConfigs []string
-		sweptTemps    []string
-	)
-	entered := false
-	wErr := store.WithExistingApp(meta.App, func(tx *state.AppTx) error {
-		entered = true
-		if sErr := tx.SyncAppDir(); sErr != nil {
-			return fmt.Errorf("sync app dir for %q before prune: %w", meta.App, sErr)
-		}
+) (prunedSecrets, prunedConfigs, sweptTemps []string) {
+	if err := store.WithExistingApp(meta.App, func(tx *state.AppTx) error {
 		latest := tx.Meta()
-		if latest.ActiveImage != "" {
-			protected[latest.ActiveImage] = struct{}{}
-		}
 		rels, rErr := tx.ListReleases()
 		if rErr != nil {
-			return fmt.Errorf("list releases for %q: %w", meta.App, rErr)
+			return rErr
 		}
-		activeDeployedSecrets, keepConfigs := collectReleaseProtectedRefs(rels, latest.ActiveReleaseID, keepRollbackN, protected)
+		activeDeployedSecrets, keepConfigs := collectReleaseArtifactRefs(rels, latest.ActiveReleaseID, keepRollbackN)
 		if unitSecs, uErr := quadlet.ReferencedSecrets(b.Systemd().UnitDir, latest.App); uErr == nil {
 			keepSecs := slices.Concat(unitSecs, activeDeployedSecrets)
 			if pruned, pErr := secMgr.PruneUnused(ctx, latest, keepSecs...); pErr == nil {
@@ -581,23 +659,14 @@ func collectAppRuntimeKeepSet(
 			sweptTemps = append(sweptTemps, swept...)
 		}
 		return nil
-	})
-	if wErr == nil {
-		return prunedSecrets, prunedConfigs, sweptTemps, nil
+	}); err != nil {
+		// Best-effort post-image-GC artifact sweep: concurrent removal or purging is harmless.
+		return prunedSecrets, prunedConfigs, sweptTemps
 	}
-	if !entered && errors.Is(wErr, os.ErrNotExist) {
-		return nil, nil, nil, nil
-	}
-	if !entered && errors.Is(wErr, state.ErrAppPurging) {
-		if pErr := protectPurgingAppImages(store, meta, keepRollbackN, protected); pErr != nil {
-			return nil, nil, nil, fmt.Errorf("app %q purging keep-set: %w", meta.App, pErr)
-		}
-		return nil, nil, nil, nil
-	}
-	return prunedSecrets, prunedConfigs, sweptTemps, fmt.Errorf("app %q keep-set: %w", meta.App, wErr)
+	return prunedSecrets, prunedConfigs, sweptTemps
 }
 
-func collectReleaseProtectedRefs(rels []state.ReleaseSnapshot, activeReleaseID string, keepRollbackN int, protected map[string]struct{}) ([]string, map[string]struct{}) {
+func collectReleaseArtifactRefs(rels []state.ReleaseSnapshot, activeReleaseID string, keepRollbackN int) ([]string, map[string]struct{}) {
 	var activeDeployedSecrets []string
 	keepConfigs := make(map[string]struct{})
 	for i, r := range rels {
@@ -614,9 +683,6 @@ func collectReleaseProtectedRefs(rels []state.ReleaseSnapshot, activeReleaseID s
 			}
 		}
 		if i < keepRollbackN {
-			if r.Image != "" {
-				protected[r.Image] = struct{}{}
-			}
 			for _, hash := range r.DeployedFiles {
 				if hash != "" {
 					keepConfigs[hash] = struct{}{}
@@ -625,36 +691,6 @@ func collectReleaseProtectedRefs(rels []state.ReleaseSnapshot, activeReleaseID s
 		}
 	}
 	return activeDeployedSecrets, keepConfigs
-}
-
-func protectPurgingAppImages(store *state.Store, meta *state.Meta, keepRollbackN int, protected map[string]struct{}) error {
-	// Protect a purging app's images under its app lock so we neither race with FinalizePurge
-	// nor silently drop rollback images if a retained snapshot is unreadable.
-	if meta.ActiveImage != "" {
-		protected[meta.ActiveImage] = struct{}{}
-	}
-	return store.WithAppLock(meta.App, func(tx *state.AppTx, metaErr error) error {
-		if metaErr != nil {
-			if errors.Is(metaErr, state.ErrAppNotFound) || errors.Is(metaErr, os.ErrNotExist) {
-				return nil
-			}
-			return metaErr
-		}
-		latest := tx.Meta()
-		if latest.ActiveImage != "" {
-			protected[latest.ActiveImage] = struct{}{}
-		}
-		rels, rErr := tx.ListReleases()
-		if rErr != nil {
-			return fmt.Errorf("list releases for purging app %q: %w", meta.App, rErr)
-		}
-		for i, r := range rels {
-			if i < keepRollbackN && r.Image != "" {
-				protected[r.Image] = struct{}{}
-			}
-		}
-		return nil
-	})
 }
 
 func listSubletImages(ctx context.Context, b backend.Backend, runner backend.Runner) ([]localImage, error) {

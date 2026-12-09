@@ -827,14 +827,16 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		}
 
 	case 2:
-		// SIGKILL `sublet _prune --role runtime` mid-flight, then verify active images still deploy cleanly.
+		// SIGKILL our spawned `sublet _prune --role runtime` mid-flight (scoped to this sudo
+		// parent PID so we never kill systemd's daily sublet-prune-runtime.service), then
+		// verify a subsequent clean prune succeeds.
 		env.metrics.NemesisKillPrune.Add(1)
 		env.logAction("nemesis: SIGKILL _prune mid-run")
 		cmd := exec.CommandContext(ctx, "sudo", "-n", "-H", "-u", "sublet-runtime", "--", env.subletBin, "_prune", "--role", "runtime")
 		cmd.Dir = "/tmp"
 		if err := cmd.Start(); err == nil {
 			time.Sleep(time.Duration(50+rng.IntN(200)) * time.Millisecond)
-			_, _, _ = env.runAs(ctx, "sublet-runtime", "", "pkill", "-9", "-f", "_prune --role runtime")
+			_, _, _ = env.runAs(ctx, "sublet-runtime", "", "pkill", "-9", "-P", strconv.Itoa(cmd.Process.Pid))
 			_ = cmd.Wait()
 		}
 		// Subsequent clean prune must succeed.

@@ -106,19 +106,28 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 	}
 	defer cleanup()
 
+	storeLockStart := time.Now()
+	storeLock, err := eng.Store.AcquireRuntimeStoreShared(ctx)
+	if err != nil {
+		return fail(err)
+	}
+	defer func() { _ = storeLock.Unlock() }()
+	storeLockWaitMS := time.Since(storeLockStart).Milliseconds()
+
 	uid, gid, known, err := c.inspectOrPullImageUser(ctx, eng.Backend, img, cmd.Local, manifestNeedsAppImageUser(m))
 	if err != nil {
 		return fail(err)
 	}
 	res, err := eng.Deploy(ctx, deploy.Request{
-		ManifestRaw:    raw,
-		Manifest:       m,
-		Files:          files,
-		Image:          img,
-		LocalImage:     cmd.Local,
-		ImageUID:       uid,
-		ImageGID:       gid,
-		ImageUserKnown: known,
+		ManifestRaw:     raw,
+		Manifest:        m,
+		Files:           files,
+		Image:           img,
+		LocalImage:      cmd.Local,
+		ImageUID:        uid,
+		ImageGID:        gid,
+		ImageUserKnown:  known,
+		StoreLockWaitMS: storeLockWaitMS,
 	})
 	if cmd.JSON {
 		return writeDeployResultJSON(c, res, err)
@@ -641,6 +650,14 @@ func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
 	}
 	defer cleanup()
 
+	storeLockStart := time.Now()
+	storeLock, err := eng.Store.AcquireRuntimeStoreShared(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = storeLock.Unlock() }()
+	storeLockWaitMS := time.Since(storeLockStart).Milliseconds()
+
 	var transferMS int64
 	if cmd.Stage != "" {
 		if !cmd.Force {
@@ -672,6 +689,7 @@ func (cmd *serverDeployCmd) Execute(ctx context.Context, c *cli) error {
 		RsyncMS:         cmd.RsyncMS,
 		BuildMS:         cmd.BuildMS,
 		StageTransferMS: transferMS,
+		StoreLockWaitMS: storeLockWaitMS,
 	})
 	return writeServerDeployResponse(c.stdout, res, err)
 }

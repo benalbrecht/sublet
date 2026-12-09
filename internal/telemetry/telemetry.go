@@ -65,6 +65,7 @@ type DeployEvent struct {
 	RsyncMS              int64     `json:"rsync_ms,omitzero"`
 	BuildMS              int64     `json:"build_ms,omitzero"`
 	StageTransferMS      int64     `json:"stage_transfer_ms,omitzero"`
+	StoreLockWaitMS      int64     `json:"store_lock_wait_ms,omitzero"`
 	LockWaitMS           int64     `json:"lock_wait_ms,omitzero"`
 	ReleaseHookMS        int64     `json:"release_hook_ms,omitzero"`
 	DaemonReloadMS       int64     `json:"daemon_reload_ms,omitzero"`

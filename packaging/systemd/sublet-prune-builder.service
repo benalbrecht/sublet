@@ -4,4 +4,5 @@ ConditionUser=sublet-builder
 
 [Service]
 Type=oneshot
+TimeoutStartSec=20m
 ExecStart=/usr/bin/sublet _prune --role builder

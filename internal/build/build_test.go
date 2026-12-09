@@ -149,8 +149,10 @@ func TestBuildPushFailureCleansUpStageAndRejectsBadRefs(t *testing.T) {
 		t.Fatal("expected BuildAndStage error when push fails")
 	}
 	entries, _ := os.ReadDir(stageRoot)
-	if len(entries) != 0 {
-		t.Fatalf("expected failed stage dir to be cleaned up, found %v", entries)
+	for _, ent := range entries {
+		if ent.Name() != builderStoreLockName {
+			t.Fatalf("expected failed stage dir to be cleaned up, found unexpected entry %q", ent.Name())
+		}
 	}
 
 	if _, err := PullStagedImage(t.Context(), b, fr, stageRoot, "myapp-v1", "--flag-injection"); err == nil {

@@ -40,6 +40,7 @@ type Request struct {
 	RsyncMS         int64
 	BuildMS         int64
 	StageTransferMS int64
+	StoreLockWaitMS int64
 	LockWaitMS      int64
 }
 
@@ -380,6 +381,21 @@ func applyDomainSyncDisposition(res *Result, authDomains []string, syncErr error
 	res.DomainDisposition = DomainDispositionRetained
 }
 
+// acquireRuntimeStoreShared acquires LOCK_SH on apps/.runtime-store.lock so concurrent
+// deploys, rollbacks, redeploys, starts, and boot converges run in parallel while serializing
+// against exclusive runtime image GC. Must be called outside .alloc.lock and app.lock.
+func (e *Engine) acquireRuntimeStoreShared(ctx context.Context) (unlock func(), waitMS int64, err error) {
+	if e.Store == nil {
+		return func() {}, 0, nil
+	}
+	started := time.Now()
+	h, err := e.Store.AcquireRuntimeStoreShared(ctx)
+	if err != nil {
+		return nil, time.Since(started).Milliseconds(), err
+	}
+	return func() { _ = h.Unlock() }, time.Since(started).Milliseconds(), nil
+}
+
 // Deploy executes a locked, phased blue/green or recreate deployment.
 // Domain leases are claimed before acquiring app.lock and committed/notified after app.lock releases.
 func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr error) {
@@ -402,6 +418,14 @@ func (e *Engine) Deploy(ctx context.Context, req Request) (res *Result, retErr e
 		e.recordEarlyFailure(req, m.App, "preflight", err)
 		return earlyFailureResult(m.App, strat), err
 	}
+	unlockStore, storeWaitMS, err := e.acquireRuntimeStoreShared(ctx)
+	if err != nil {
+		req.StoreLockWaitMS += storeWaitMS
+		e.recordEarlyFailure(req, m.App, "store_lock", err)
+		return earlyFailureResult(m.App, strat), err
+	}
+	defer unlockStore()
+	req.StoreLockWaitMS += storeWaitMS
 	if err := e.ensureBootReconciled(ctx, m.App); err != nil {
 		e.recordEarlyFailure(req, m.App, "reconcile", err)
 		return earlyFailureResult(m.App, strat), err
@@ -583,6 +607,7 @@ func (e *Engine) deployLocked(ctx context.Context, tx *state.AppTx, m *manifest.
 		RsyncMS:         req.RsyncMS,
 		BuildMS:         req.BuildMS,
 		StageTransferMS: req.StageTransferMS,
+		StoreLockWaitMS: req.StoreLockWaitMS,
 		LockWaitMS:      req.LockWaitMS,
 		Result:          "ok",
 	}

@@ -375,6 +375,12 @@ func (b *Builder) BuildAndStage(ctx context.Context, req Request) (*Result, erro
 	}
 	defer root.Close()
 
+	storeLock, err := AcquireBuilderStoreShared(ctx, stageRoot)
+	if err != nil {
+		return nil, fmt.Errorf("acquire builder store lock: %w", err)
+	}
+	defer func() { _ = storeLock.Unlock() }()
+
 	// Build inside cgroup-capped systemd --user --scope on native kernel overlayfs.
 	env := b.Backend.Systemd().Env
 	buildArgs := append([]string{}, b.Backend.BuildScopeArgs(req.MemLimit, req.CPUQuota)...)

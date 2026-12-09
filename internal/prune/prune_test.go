@@ -132,7 +132,7 @@ func TestPruneRuntimeKeepsKeepRollbackNUniqueTagsForSharedGitSHA(t *testing.T) {
 				Image:      "localhost/sublet-myapp:" + tag,
 				LocalImage: true,
 				GitSHA:     "de6458c",
-			}, []byte("app = \"myapp\"\ndomains = [\"myapp.example.com\"]\n[web]\nport = 8080\n"))
+			}, []byte("app = \"myapp\"\n[[routes]]\nport = 8080\ndomains = [\"myapp.example.com\"]\n"))
 			if err != nil {
 				return err
 			}
@@ -211,7 +211,7 @@ func TestPruneRuntimeKeepsRollbackTagsGraceWindowAndPrunesOrphanedSecrets(t *tes
 		for _, tag := range []string{"v1", "v2", "v3", "v4"} {
 			snap, err := tx.StageRelease(state.ReleaseSnapshot{
 				Image: "localhost/sublet-myapp:" + tag,
-			}, []byte("app = \"myapp\"\ndomains = [\"myapp.example.com\"]\n[web]\nport = 3000\n"))
+			}, []byte("app = \"myapp\"\n[[routes]]\nport = 3000\ndomains = [\"myapp.example.com\"]\n"))
 			if err != nil {
 				return err
 			}
@@ -534,7 +534,7 @@ func TestPruneRuntimeFailsClosedOnCorruptKeepSet(t *testing.T) {
 		meta.ActiveImage = "localhost/sublet-broken:v1"
 		snap, sErr := tx.StageRelease(state.ReleaseSnapshot{
 			Image: "localhost/sublet-broken:v1",
-		}, []byte("app = \"broken\"\ndomains = [\"broken.example.com\"]\n[web]\nport = 3000\n"))
+		}, []byte("app = \"broken\"\n[[routes]]\nport = 3000\ndomains = [\"broken.example.com\"]\n"))
 		if sErr != nil {
 			return sErr
 		}
@@ -632,7 +632,7 @@ func TestPruneRuntimeFailsClosedOnMissingReleaseSnapshot(t *testing.T) {
 	var firstID string
 	if err := store.WithEnsuredApp("web", func(id int) int { return (id-1)*65536 + 1 }, func(tx *state.AppTx) error {
 		meta := tx.Meta()
-		manifestRaw := []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 3000\n")
+		manifestRaw := []byte("app = \"web\"\n[[routes]]\nport = 3000\ndomains = [\"web.example.com\"]\n")
 		snap1, sErr := tx.StageRelease(state.ReleaseSnapshot{Image: "localhost/sublet-web:v1"}, manifestRaw)
 		if sErr != nil {
 			return sErr
@@ -709,7 +709,7 @@ func TestPruneRuntimeProtectsActiveReleaseDeployedSecrets(t *testing.T) {
 	// (simulating a web-only recreate interrupted before SaveMeta).
 	if err := store.WithEnsuredApp("web", func(id int) int { return (id-1)*65536 + 1 }, func(tx *state.AppTx) error {
 		meta := tx.Meta()
-		manifestRaw := []byte("app = \"web\"\ndomains = [\"web.example.com\"]\n[web]\nport = 3000\n")
+		manifestRaw := []byte("app = \"web\"\n[[routes]]\nport = 3000\ndomains = [\"web.example.com\"]\n")
 		snap, sErr := tx.StageRelease(state.ReleaseSnapshot{
 			Image:           "localhost/sublet-web:v1",
 			DeployedSecrets: map[string]string{"API_KEY": secV1},
@@ -809,7 +809,7 @@ func TestPruneRuntimeFailsClosedOnUnreadablePurgingRelease(t *testing.T) {
 		meta := tx.Meta()
 		snap, sErr := tx.StageRelease(state.ReleaseSnapshot{
 			Image: "localhost/sublet-purgingbad:v1",
-		}, []byte("app = \"purgingbad\"\ndomains = [\"p.example.com\"]\n[web]\nport = 3000\n"))
+		}, []byte("app = \"purgingbad\"\n[[routes]]\nport = 3000\ndomains = [\"p.example.com\"]\n"))
 		if sErr != nil {
 			return sErr
 		}
@@ -872,7 +872,7 @@ func TestPruneRuntimeDurabilityGateTwoAppsAndRebootOutcomes(t *testing.T) {
 		snap, sErr := tx.StageRelease(state.ReleaseSnapshot{
 			Image:           "localhost/sublet-app-a:v1",
 			DeployedSecrets: map[string]string{"KEY": secANew},
-		}, []byte("app = \"app-a\"\ndomains = [\"a.example.com\"]\n[web]\nport = 3000\n"))
+		}, []byte("app = \"app-a\"\n[[routes]]\nport = 3000\ndomains = [\"a.example.com\"]\n"))
 		if sErr != nil {
 			return sErr
 		}
@@ -890,7 +890,7 @@ func TestPruneRuntimeDurabilityGateTwoAppsAndRebootOutcomes(t *testing.T) {
 		snapA, sErr := tx.StageRelease(state.ReleaseSnapshot{
 			Image:           "localhost/sublet-app-b:v1",
 			DeployedSecrets: map[string]string{"API": secBOld},
-		}, []byte("app = \"app-b\"\ndomains = [\"b.example.com\"]\n[web]\nport = 3000\n"))
+		}, []byte("app = \"app-b\"\n[[routes]]\nport = 3000\ndomains = [\"b.example.com\"]\n"))
 		if sErr != nil {
 			return sErr
 		}
@@ -909,7 +909,7 @@ func TestPruneRuntimeDurabilityGateTwoAppsAndRebootOutcomes(t *testing.T) {
 		snapB, sErr := tx.StageRelease(state.ReleaseSnapshot{
 			Image:           "localhost/sublet-app-b:v2",
 			DeployedSecrets: map[string]string{"API": secBNew},
-		}, []byte("app = \"app-b\"\ndomains = [\"b.example.com\"]\n[web]\nport = 3000\n"))
+		}, []byte("app = \"app-b\"\n[[routes]]\nport = 3000\ndomains = [\"b.example.com\"]\n"))
 		if sErr != nil {
 			return sErr
 		}
@@ -1044,7 +1044,7 @@ func TestPruneRuntimeConfigFilesAndStaleTemps(t *testing.T) {
 	uidFn := func(id int) int { return (id-1)*65536 + 1 }
 
 	var hashActive, hashRetained, hashOrphan, hashUnitOnly string
-	manifestRaw := []byte("app = \"cfgprune\"\ndomains = [\"cfgprune.example.com\"]\n[web]\nport = 8080\nfiles = [\"a.conf:/etc/a.conf\"]\n")
+	manifestRaw := []byte("app = \"cfgprune\"\n[[routes]]\nport = 8080\ndomains = [\"cfgprune.example.com\"]\n[web]\nfiles = [\"a.conf:/etc/a.conf\"]\n")
 
 	if err := store.WithEnsuredApp("cfgprune", uidFn, func(tx *state.AppTx) error {
 		d1, err := tx.WriteConfigFiles(map[string][]byte{"a.conf": []byte("v1\n")})

@@ -364,25 +364,28 @@ func TestNoBlankDiscardedStateErrors(t *testing.T) {
 }
 
 var appLockEntrypoints = map[string]bool{
-	"WithAppLock":     true,
-	"TryWithAppLock":  true,
-	"WithExistingApp": true,
-	"WithAppForPurge": true,
-	"WithEnsuredApp":  true,
+	"WithAppLock":                true,
+	"TryWithAppLock":             true,
+	"WithExistingApp":            true,
+	"WithAppForPurge":            true,
+	"WithEnsuredApp":             true,
+	"WithEnsuredAppPortsTracked": true,
 }
 
 var allocLockMethods = map[string]bool{
-	"ClaimDomains":           true,
-	"CommitDomains":          true,
-	"SyncAppDomains":         true,
-	"ReleaseDomainClaim":     true,
-	"ClearAppDomains":        true,
-	"SyncEgressUIDMap":       true,
-	"WithEnsuredApp":         true,
-	"FinalizePurge":          true,
-	"RecoverPurge":           true,
-	"FinalizeOrRecoverPurge": true,
-	"PurgeApp":               true,
+	"AcquireRuntimeStoreShared":    true,
+	"AcquireRuntimeStoreExclusive": true,
+	"ClaimDomains":                 true,
+	"CommitDomains":                true,
+	"SyncAppDomains":               true,
+	"ReleaseDomainClaim":           true,
+	"ClearAppDomains":              true,
+	"SyncEgressUIDMap":             true,
+	"WithEnsuredApp":               true,
+	"FinalizePurge":                true,
+	"RecoverPurge":                 true,
+	"FinalizeOrRecoverPurge":       true,
+	"PurgeApp":                     true,
 }
 
 func findLockOrderViolations(fset *token.FileSet, file *ast.File) []string {
@@ -446,6 +449,12 @@ func badNested(s Store) error {
 		return s.SyncEgressUIDMap()
 	})
 }
+func badStoreLock(s Store) error {
+	return s.WithExistingApp("demo", func(tx *AppTx) error {
+		_, err := s.AcquireRuntimeStoreShared(nil)
+		return err
+	})
+}
 `
 	fset := token.NewFileSet()
 	badFile, err := parser.ParseFile(fset, "forbidden.go", forbiddenSrc, 0)
@@ -453,8 +462,8 @@ func badNested(s Store) error {
 		t.Fatalf("parse forbidden fixture: %v", err)
 	}
 	gotBad := findLockOrderViolations(fset, badFile)
-	if len(gotBad) != 2 {
-		t.Fatalf("forbidden fixture violations = %v, want 2", gotBad)
+	if len(gotBad) != 3 {
+		t.Fatalf("forbidden fixture violations = %v, want 3", gotBad)
 	}
 
 	permittedSrc := `package fixture

@@ -4,4 +4,5 @@ ConditionUser=sublet-runtime
 
 [Service]
 Type=oneshot
+TimeoutStartSec=15m
 ExecStart=/usr/bin/sublet _prune --role runtime --keep 3
