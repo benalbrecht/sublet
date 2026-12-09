@@ -94,7 +94,7 @@ Sublet syncs your source over `rsync`, builds the OCI image natively on the host
 
 ## 4. Manage Secrets
 
-Secrets are stored as versioned `podman secret` objects and injected **only as environment variables** (`type=env` — there are no `/run/secrets` files). You can stage secrets with `sublet secret set --stdin` (or `sublet secret import`) **before the first `sublet deploy`** — required when an initial deploy uses `[addons.<name>].secret_env` or `[deploy].release` hooks that depend on secrets. Values are never echoed in CLI output, logs, `--json`, or MCP responses (note that anyone with `sublet-runtime` SSH access can still inspect a running container's environment via `sublet exec -- env`).
+Secrets are stored as versioned `podman secret` objects and injected **only as environment variables** (`type=env` — there are no `/run/secrets` files) into roles that explicitly reference `"${secret:KEY}"` in `[env]` (or per-role `[web].env`, `[workers.<name>].env`, `[cron.<name>].env`, `[addons.<name>].env`). You can stage secrets with `sublet secret set --stdin` (or `sublet secret import`) **before the first `sublet deploy`** — required when an initial deploy references `"${secret:KEY}"` in `sublet.toml`. Values are never echoed in CLI output, logs, `--json`, or MCP responses (note that anyone with `sublet-runtime` SSH access can still inspect a running container's environment via `sublet exec -- env`).
 
 ```sh
 # Stage a single secret from stdin (avoids shell history)
@@ -110,13 +110,13 @@ sublet secret ls
 sublet redeploy
 ```
 
-`sublet secret ls` classifies each key as `staged` (newly staged, not yet live), `deployed` (active in running containers), `staged (updated)` (new value staged over a deployed key), or `staged (removed)` (unset and waiting for the next `sublet redeploy` or `sublet deploy`). Note that `sublet redeploy` re-runs the active release snapshot on the host without rebuilding or uploading local `sublet.toml` edits.
+`sublet secret ls` classifies each key as `staged` (newly staged, not yet live), `staged (unused)` (staged on the host but not referenced via `"${secret:KEY}"` in the active manifest), `deployed` (active in running containers), `staged (updated)` (new value staged over a deployed key), or `staged (removed)` (unset and waiting for the next `sublet redeploy` or `sublet deploy`). Note that `sublet redeploy` re-runs the active release snapshot on the host without rebuilding or uploading local `sublet.toml` edits.
 
 ---
 
 ## 5. Day-2 Operations
 
-When run inside a directory with `sublet.toml`, app-scoped commands (`deploy`, `redeploy`, `rollback`, `logs`, `exec`, `run`, `secret`, `releases`, `history`, `diagnose`, `maintenance`, `stop`, `start`) infer `-a <app>` automatically. `sublet status` stays host-wide by default (pass `-a <app>` for single-app detail), while `sublet history` scopes to the local `sublet.toml` app (pass `--all` for host-wide history):
+When run inside a directory with `sublet.toml`, app-scoped commands (`deploy`, `redeploy`, `rollback`, `logs`, `exec`, `run`, `secret`, `releases`, `history`, `diagnose`, `maintenance`, `stop`, `start`) infer `-a <app>` automatically (in monorepos, pass global `-C <dir>` to scope any command — including `status` and `manifest` — to that subdirectory's `sublet.toml`). Plain `sublet status` stays host-wide by default (pass `-a <app>` or `-C <dir>` for single-app detail), while `sublet history` scopes to the local `sublet.toml` app (pass `--all` for host-wide history):
 
 ```sh
 # Status (host-wide by default, or detailed single-app view)
@@ -148,6 +148,9 @@ sublet history -n 10             # inferred from sublet.toml (or pass --all for 
 # Hop-by-hop diagnostics (subuid, Quadlet, systemd unit, loopback probe, Traefik, logs)
 sublet diagnose
 
+# Inspect resolved sublet.toml defaults offline (validates & prints TOML or --json)
+sublet manifest
+
 # Stop, start, or remove an app
 sublet stop
 sublet start
@@ -157,7 +160,18 @@ sublet rm --purge-data --yes myapp # removes app and volume data (--yes skips th
 
 `sublet rm --purge-data` permanently deletes `/var/lib/sublet/apps/<app>` (volumes, releases, and state) and per-app container logs, while shared `sublet history` audit logs (`deploys.jsonl`) are preserved.
 
-All operational commands support `--json` for scripts and AI agents (emitting a single valid JSON object/array on stdout on success, or `{"error":"..."}` on failure; `sublet logs --json` emits NDJSON/JSONL records). Sublet also ships a built-in stdio MCP server (`sublet mcp`, forwardable via `-H <host>`) with 9 secret-safe tools (`sublet_status`, `sublet_history`, `sublet_logs`, `sublet_releases`, `sublet_secret_ls`, `sublet_diagnose`, `sublet_doctor`, `sublet_rollback`, `sublet_maintenance`), all returning structured JSON (including `sublet_logs`, which returns `{"lines": [...], "truncated": bool}`):
+All operational commands support `--json` for scripts and AI agents (emitting a single valid JSON object/array on stdout with clean `stderr` on success, or a structured JSON error on stdout with exit `1` on failure; `sublet logs --json` emits NDJSON/JSONL records):
+
+| Command | `--json` stdout shape |
+| :--- | :--- |
+| `sublet status --json` | `[]AppStatus` (or single `AppStatus` with `-a`/`-C`), including `routes: [{port, domains, visibility, max_body_size?}]`, `ports`, `active_slot`, `live_state`, `pending_secrets`, and `last_deploy`. |
+| `sublet deploy --json` | `Result` (`app`, `release_id`, `active_slot`, `image`, `duration_ms`, `lock_wait_ms`, `build_ms`, `deploy_ms`, `warnings`); on healthcheck failure, also includes `error`, `hint`, and `recent_logs: []string`. |
+| `sublet diagnose --json` | `Report` with hop-by-hop `subuid`, `volumes`, `units`, `loopback`, `traefik`, `egress`, and `recent_logs`. |
+| `sublet logs --json` | One JSON object per line (`timestamp`, `unit`, `message`). |
+| `sublet manifest --json` | Resolved local manifest with implicit defaults and `"${secret:KEY}"` references (never secret values). |
+| Other errors (`--json`) | `{"error": "..."}` on stdout (nothing duplicated on `stderr`). |
+
+Sublet also ships a built-in stdio MCP server (`sublet mcp`, forwardable via `-H <host>`) with 9 secret-safe tools (`sublet_status`, `sublet_history`, `sublet_logs`, `sublet_releases`, `sublet_secret_ls`, `sublet_diagnose`, `sublet_doctor`, `sublet_rollback`, `sublet_maintenance`), all returning typed structured JSON (including `sublet_status` returning `{"apps": [...]}` and `sublet_logs` returning `{"lines": [...], "truncated": bool}`):
 
 ```json
 {
@@ -176,7 +190,7 @@ All operational commands support `--json` for scripts and AI agents (emitting a 
 
 ### SQLite / Single-Writer Apps (`recreate` + Persistent Volume)
 
-Blue-green runs two web containers briefly during cutover. For SQLite or any app that holds an exclusive file lock, use `strategy = "recreate"` and mount a named volume:
+Blue-green runs two web containers briefly during cutover. For SQLite or any app that holds an exclusive file lock, use `strategy = "recreate"` and mount a named volume. Make sure your app handles `SIGTERM` and exits promptly — under `recreate`, Sublet stops the old container before starting the new one, so ignoring `SIGTERM` adds the full `[deploy].drain_timeout` (default `30s`) of avoidable downtime to every deploy:
 
 ```toml
 app = "notes"
@@ -253,30 +267,32 @@ Sublet covers the same day-1 workflows as a single-host `docker-compose.yml` sta
 | Docker Compose | Sublet (`sublet.toml`) | Notes |
 | :--- | :--- | :--- |
 | Primary HTTP `services.<app>` | `[[routes]]` + `[web]` | One `[web]` container exposing one or more HTTP `[[routes]]` behind Traefik. |
-| Companion `services.<db>` (Postgres, Redis, PgBouncer) | `[addons.<name>]` | Runs on the app's private `isolate=strict` network; reachable as `<name>:<port>`. Use `secret_env`, `files`, and `healthcheck`. |
+| Companion `services.<db>` (Postgres, Redis, PgBouncer) | `[addons.<name>]` | Runs on the app's private `isolate=strict` network; reachable as `<name>:<port>`. Use `env = { KEY = "${secret:KEY}" }`, `files`, and `healthcheck`. |
 | `depends_on` + `healthcheck:` | `[addons.<name>].healthcheck` | Polled before `[deploy].release` and `[web]` start. For Postgres, always pass `-h 127.0.0.1` (`["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]`) so it waits past `initdb`'s Unix-socket phase. |
-| `.env` (non-secret vs secret) | `[env]` + `sublet secret set` | Commit non-secrets in `[env]`; stage passwords/tokens via `sublet secret set --stdin <KEY>` (or `sublet secret import`), including before the first `sublet deploy`. |
+| `.env` (non-secret vs secret) | `[env]` + `"${secret:KEY}"` | Commit non-secrets in `[env]`; stage passwords/tokens via `sublet secret set --stdin <KEY>` (or `sublet secret import`) and reference them as `"${secret:KEY}"` in `[env]` or per-role `env`. |
 | Named `volumes:` | `volumes = ["<name>:<path>[:uid=U,gid=G]"]` | Persisted under `/var/lib/sublet/apps/<app>/volumes/<name>` inside the app's UID slice. |
 | Config file bind mounts (`./Caddyfile:/etc/caddy/Caddyfile:ro`) | `files = ["Caddyfile:/etc/caddy/Caddyfile"]` | Read-only (`0444`) files read relative to the `sublet.toml` directory (no `git` required), uploaded on `sublet deploy`, and rewound atomically on `sublet rollback`. |
 | `deploy.resources.limits` (`cpus: "1.0"`, `memory: "512M"`) | `[resources]` (`cpu = "100%"`, `memory = "512M"`) | Cgroup v2 `CPUQuota` (`1.0` CPU = `"100%"`) and `MemoryMax`. |
 | Nginx `client_max_body_size` | `[[routes]].max_body_size` | Per-route Traefik buffering limit (e.g. `"50M"` or `"50MiB"`). |
-| One-off migration container | `[deploy].release` | Runs after addons are healthy and before cutover; inherits `[web].volumes` unless [`release_volumes`](./MANIFEST.md#deploy) is set. |
-| Background worker service | `[workers.<name>]` | Shares app image, `[env]`, secrets, and private network. |
+| One-off migration container | `[deploy].release` | Runs after addons are healthy and before cutover; inherits `[web].volumes` unless [`release_volumes`](./MANIFEST.md#deploy) is set (set `release_volumes = []` to mount no volumes). |
+| Background worker service | `[workers.<name>]` | Background job processors sharing app image, `[env]`, secrets, and private network (no DNS aliases — workers are clients, not addressable servers). |
 | Cron sidecar / `while sleep` loop | `[cron.<name>]` | Native systemd user timers (`schedule = "0 3 * * *"` or `on_calendar`). |
+| `docker compose logs <svc>` | `sublet logs --service <sel>` | Selectors: `web` (default), `worker:<name>`, `addon:<name>`, `cron:<name>`, or `all`. |
+| Fast repeated SSH deploys | SSH `ControlMaster` | Sublet multiplexes remote SSH/rsync calls automatically via `ControlMaster`; ensure your `~/.ssh/config` does not disable `ControlMaster` for the host if deploys feel slow. |
 
 ### Config Files for Addons & Prebuilt Images
 
 Use `files = ["<rel_path>:<container_path>"]` on any role (`[web]`, `[workers.*]`, `[cron.*]`, `[addons.*]`) to mount plain configuration files read relative to the `sublet.toml` directory (no `git` required — e.g. `Caddyfile`, `pgbouncer.ini`, `mosquitto.conf`, or `prometheus.yml`):
 
 - Files are uploaded automatically on `sublet deploy`, stored content-addressed as read-only (`0444`), and rewound atomically on `sublet rollback`.
-- **Never put secrets in `files`** (no passwords, API keys, or TLS private keys) — use `sublet secret set` and `[addons.<name>].secret_env` for secrets.
+- **Never put secrets in `files`** (no passwords, API keys, or TLS private keys) — use `sublet secret set` and `"${secret:KEY}"` in `env` for secrets.
 - For simple Postgres or Redis tuning, passing CLI flags via `command` is often even simpler. When mounting a custom `pg_hba.conf` into Postgres, mount it **outside `PGDATA`** (mounting a file inside a volume directory is rejected and breaks `initdb`):
 
 ```toml
 [addons.db]
 image = "docker.io/library/postgres:16-alpine"
 volumes = ["pgdata:/var/lib/postgresql/data:uid=70,gid=0"]
-secret_env = { POSTGRES_PASSWORD = "DB_PASSWORD" }
+env = { POSTGRES_PASSWORD = "${secret:DB_PASSWORD}" }
 files = ["pg_hba.conf:/etc/postgresql/pg_hba.conf"]
 command = ["-c", "hba_file=/etc/postgresql/pg_hba.conf"]
 healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
@@ -284,12 +300,12 @@ healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
 
 ### Two-Build Stacks (`frontend` + `api` + `db`)
 
-Sublet builds one app image per `sublet.toml`:
+Sublet builds one app image per `sublet.toml` (`[workers.*]` are background job processors without DNS aliases, not addressable HTTP backends):
 
-1. **Multi-stage `Dockerfile` (recommended for SPA + API):** Build the frontend assets in stage 1 and serve them alongside the API in stage 2, giving you one image, one atomic release, and one hitless blue/green `[web]` cutover.
-2. **Two independent apps (`api/sublet.toml` and `frontend/sublet.toml`):** Deploy each with `sublet deploy -m api/sublet.toml` and `sublet deploy -m frontend/sublet.toml`.
+1. **Multi-stage `Dockerfile` (recommended for SPA + API):** Build the frontend assets in stage 1 and serve them alongside the API in stage 2, giving you one image, one atomic release, and one hitless blue/green `[web]` cutover. If you supervise multiple HTTP processes inside one `[web]` container on different ports, beware of `PORT` env-var collisions — explicitly bind each process to its own port or override `PORT` in `[env]`.
+2. **Two independent apps (`api/sublet.toml` and `frontend/sublet.toml`):** Deploy each with `sublet -C api deploy` and `sublet -C frontend deploy` (or `-m api/sublet.toml`).
    - **Browser-side SPA fetches** from `https://app.example.com` to `https://api.example.com` work directly over public domains with no egress configuration.
-   - **SSR server-to-server fetches** (e.g., Next.js/Remix calling `api` over private/LAN/internal-CA hosts) are blocked by `nftables` by default; set `visibility = "internal"` (or `"both"` if also public) on `api`'s `[[routes]]` entry and authorize the route in root-owned `/etc/sublet/egress.toml` (see [`HOST_SETUP.md`](./HOST_SETUP.md)).
+   - **SSR server-to-server fetches** (e.g., Next.js/Remix calling `api` privately) are blocked by `nftables` by default. Set `visibility = "internal"` (or `"both"` if also public) on `api`'s `[[routes]]` entry, authorize `frontend` → `api` in root-owned `/etc/sublet/egress.toml` (`systemctl reload sublet-egress` + `sublet egress apply`), and configure `frontend` to trust the host's internal CA certificate (configured in Traefik `apps.d/_internal/tls.yml` — e.g. mount the public CA cert via `files` and point `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE` at it; see [`HOST_SETUP.md`](./HOST_SETUP.md)).
 
 ### Intentional Divergences & Non-Goals
 

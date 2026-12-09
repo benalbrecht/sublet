@@ -92,6 +92,10 @@ type statusCmd struct {
 	JSON bool   `name:"json" help:"Emit machine-readable status as JSON."`
 }
 
+func (*statusCmd) Help() string {
+	return "Without -a or -C, shows all apps on the host. With -a <app> or -C <dir>, shows detailed single-app status including routes, ports, and pending secrets.\n\nTraefik router names use the pattern app-<name>_<idx> (0-indexed per [[routes]] entry in sublet.toml)."
+}
+
 func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
 	fail := func(err error) error {
 		if cmd.JSON {
@@ -650,7 +654,7 @@ func (cmd *startCmd) Execute(ctx context.Context, c *cli) error {
 }
 
 type rmCmd struct {
-	PurgeData bool   `name:"purge-data" help:"Permanently delete /var/lib/sublet/apps/<app> including persistent volumes."`
+	PurgeData bool   `name:"purge-data" help:"Permanently delete /var/lib/sublet/apps/<app> including persistent volumes (preserves shared deploys.jsonl used by sublet history)."`
 	Yes       bool   `name:"yes" short:"y" help:"Skip interactive confirmation for --purge-data."`
 	JSON      bool   `name:"json" help:"Emit machine-readable removal disposition as JSON."`
 	App       string `arg:"" name:"app" help:"App name (always required explicitly)."`
@@ -1457,6 +1461,15 @@ func printEgressApplyResult(w io.Writer, r *deploy.EgressApplyResult) {
 }
 
 type mcpCmd struct{}
+
+func (*mcpCmd) Help() string {
+	return `Exposes 9 secret-safe MCP tools over stdio:
+  sublet_status, sublet_history, sublet_logs, sublet_releases,
+  sublet_secret_ls, sublet_diagnose, sublet_doctor, sublet_rollback,
+  sublet_maintenance
+
+Forward to a remote host with -H <host> / --host <host> or SUBLET_HOST.`
+}
 
 func (cmd *mcpCmd) Execute(ctx context.Context, c *cli) error {
 	baseDir := c.defaultBaseDir()

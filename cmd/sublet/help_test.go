@@ -52,6 +52,7 @@ func TestHelpOutputHidesInternalTerms(t *testing.T) {
 		{"egress", "ls", "--help"},
 		{"egress", "apply", "--help"},
 		{"doctor", "--help"},
+		{"manifest", "--help"},
 		{"mcp", "--help"},
 	}
 
@@ -68,6 +69,50 @@ func TestHelpOutputHidesInternalTerms(t *testing.T) {
 			for _, term := range forbidden {
 				if strings.Contains(out, term) {
 					t.Errorf("sublet %v help leaked internal term %q:\n%s", args, term, out)
+				}
+			}
+		})
+	}
+}
+
+func TestHelpIncludesExpectedGuidance(t *testing.T) {
+	ctx := t.Context()
+	cases := []struct {
+		args  []string
+		wants []string
+	}{
+		{
+			args: []string{"mcp", "--help"},
+			wants: []string{
+				"sublet_status", "sublet_history", "sublet_logs", "sublet_releases",
+				"sublet_secret_ls", "sublet_diagnose", "sublet_doctor", "sublet_rollback",
+				"sublet_maintenance", "SUBLET_HOST",
+			},
+		},
+		{
+			args:  []string{"rm", "--help"},
+			wants: []string{"deploys.jsonl", "sublet history"},
+		},
+		{
+			args:  []string{"status", "--help"},
+			wants: []string{"app-<name>_<idx>"},
+		},
+		{
+			args:  []string{"diagnose", "--help"},
+			wants: []string{"app-<name>_<idx>"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(strings.Join(tc.args, "_"), func(t *testing.T) {
+			c, _, _, stdout, stderr := newTestCLI(t)
+			if err := c.run(ctx, tc.args); err != nil {
+				t.Fatalf("sublet %v failed: %v\nstderr:\n%s", tc.args, err, stderr.String())
+			}
+			out := stdout.String() + stderr.String()
+			for _, want := range tc.wants {
+				if !strings.Contains(out, want) {
+					t.Errorf("sublet %v help missing %q:\n%s", tc.args, want, out)
 				}
 			}
 		})

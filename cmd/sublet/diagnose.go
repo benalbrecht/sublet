@@ -13,6 +13,10 @@ type diagnoseCmd struct {
 	JSON bool   `name:"json" help:"Emit diagnostic report as JSON."`
 }
 
+func (*diagnoseCmd) Help() string {
+	return "Checks subuid slice, volume ownership, systemd units/timers, loopback health probes, Traefik routers, egress, and recent logs.\n\nTraefik router names use the pattern app-<name>_<idx> (0-indexed per [[routes]] entry in sublet.toml)."
+}
+
 func (cmd *diagnoseCmd) Execute(ctx context.Context, c *cli) error {
 	fail := func(err error) error {
 		if cmd.JSON {

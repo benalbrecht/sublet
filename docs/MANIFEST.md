@@ -31,7 +31,7 @@ Declares one or more HTTP ingress routes (`1`–`8`) served by Traefik into the 
 | `max_body_size` | `string` | *(Traefik default)* | Maximum HTTP request body size for this route. `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, and `G`/`GB`/`GiB` are powers of 1024 (e.g. `"10M"`, `"50MiB"`). |
 | `visibility` | `string` | `"public"` | Controls which Traefik entrypoints expose this route: `"public"` (public `:443` `websecure` only), `"internal"` (loopback `sublet-internal` `127.0.0.1:17443` only — never exposed on public `:443`), or `"both"` (`websecure` + `sublet-internal`). `"internal"` and `"both"` attach per-app `tls.options` (`snicheck` 421); callers still require a root-managed `/etc/sublet/egress.toml` rule + `systemctl reload sublet-egress` + `sublet egress apply`. Note: `visibility = "internal"` never binds `websecure`, so it does not trigger ACME certificate issuance — Traefik serves its internal/wildcard cert (from `apps.d/_internal/tls.yml`) or default self-signed cert, and calling containers must trust that CA. |
 
-> **Single-port vs. multi-port defaults:** When all `[[routes]]` entries target a single unique container port, Sublet automatically injects `PORT=<port>` (unless `PORT` is already set in `[env]` or secrets) and defaults `[web].healthcheck_port` and `[telemetry].metrics_port` to that port. When `[[routes]]` spans 2 or more distinct container ports, `PORT=` is not auto-injected, `[web].healthcheck_port` is required, and `[telemetry].metrics_port` is required if `metrics_path` is set.
+> **Single-port vs. multi-port defaults:** When all `[[routes]]` entries target a single unique container port, Sublet automatically injects `PORT=<port>` (unless `PORT` is already set in `[env]` or secrets) and defaults `[web].healthcheck_port` and `[telemetry].metrics_port` to that port. Setting `[web].healthcheck_port` or `[telemetry].metrics_port` to a separate port does **not** disable `PORT=<port>` auto-injection as long as `[[routes]]` itself uses one unique port. When `[[routes]]` spans 2 or more distinct container ports, `PORT=` is not auto-injected, `[web].healthcheck_port` is required, and `[telemetry].metrics_port` is required if `metrics_path` is set.
 
 ```toml
 app = "myapp"
@@ -59,8 +59,8 @@ Configures the primary container served behind `[[routes]]`.
 | `healthcheck_port` | `int` | *(sole route port)* | Container port (`1`–`65535`) probed for `healthcheck`. Defaults to the sole container port when `[[routes]]` uses one unique port; required when `[[routes]]` spans 2+ container ports. May be a dedicated non-routed port (e.g. `9000`). |
 | `healthcheck_allow_redirect` | `bool` | `true` | Set to `false` to require `2xx` only (reject `3xx` redirects during readiness checks). |
 | `strategy` | `string` | `"blue-green"` | Alias for `[deploy].strategy` (`"blue-green"` or `"recreate"`). Must not conflict with `[deploy].strategy`. |
-| `entrypoint` | `string` or `[]string` | *(image default)* | Override container `ENTRYPOINT`. Pass `""` or `[]` to clear the image's entrypoint. |
-| `command` | `string` or `[]string` | *(image default)* | Override container `CMD`. |
+| `entrypoint` | `string` or `[]string` | *(image default)* | Override container `ENTRYPOINT`. Pass `""` or `[]` to clear the image's entrypoint. Newlines (`\n`/`\r`) are rejected. |
+| `command` | `string` or `[]string` | *(image default)* | Override container `CMD`. Newlines (`\n`/`\r`) are rejected (preventing Quadlet INI injection); mount structured scripts or config with `files`. |
 | `volumes` | `[]string` | `[]` | Persistent volume mounts (`"<name>:<container_path>[:uid=U,gid=G]"`). See [Volumes](#volumes). |
 | `files` | `[]string` | `[]` | Read-only config file mounts (`"<rel_path>:<container_path>"`) relative to `sublet.toml`. See [Config Files](#config-files-files). |
 
@@ -74,13 +74,13 @@ Selects how the app image is obtained. Specify **either** `dockerfile` **or** `i
 | :--- | :--- | :--- | :--- |
 | `dockerfile` | `string` | `"Dockerfile"` | Relative path to the Dockerfile/Containerfile inside the manifest's directory. |
 | `target` | `string` | `""` | Optional multi-stage build target (`--target`). |
-| `image` | `string` | `""` | Prebuilt OCI image reference (e.g. `"ghcr.io/org/app:v1.2.0"`). Skips source rsync and host build. |
+| `image` | `string` | `""` | Prebuilt OCI image reference (e.g. `"ghcr.io/org/app:v1.2.0"`). Skips source rsync and host build. Sublet records the pulled image's immutable digest (`@sha256:...` when available) in the release snapshot so `sublet rollback` restores the exact deployed digest instead of re-pulling a moved mutable tag such as `:latest` (though pinning immutable tags or digests in `sublet.toml` is still recommended so fresh `sublet deploy` runs are deterministic). |
 
 ---
 
 ## `[env]`
 
-Non-secret environment variables injected into `web`, `workers`, `cron`, `deploy.release`, and `sublet run` containers. Use `sublet secret set` / `sublet secret import` for sensitive values.
+Environment variables injected into `web`, `workers`, `cron`, `deploy.release`, and `sublet run` containers (per-role `[web].env`, `[workers.<name>].env`, and `[cron.<name>].env` override top-level `[env]` per key). Use `"${secret:KEY}"` for sensitive values staged via `sublet secret set` / `sublet secret import`. Newlines (`\n`/`\r`) are rejected in env keys and values to prevent Quadlet INI injection — use `files` for multiline config.
 
 ```toml
 [env]
@@ -119,7 +119,7 @@ Optional cgroup v2 resource limits applied to app containers.
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `memory` | `string` | *(unlimited)* | Memory limit (e.g. `"256M"`, `"1G"`, `"512MiB"`, `"50%"`, or `"infinity"`). |
-| `cpu` | `string` | *(unlimited)* | CPU quota percentage (e.g. `"50%"` for 0.5 cores, `"200%"` for 2 cores). |
+| `cpu` | `string` | *(unlimited)* | CPU quota percentage (e.g. `"50%"` for 0.5 cores, `"100%"` for 1.0 cores / Docker Compose `cpus: "1.0"`, `"200%"` for 2 cores). |
 
 ---
 
@@ -249,3 +249,11 @@ files = ["pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini"]
 - **Paths & collisions:** Leading `./` on `<rel_source_path>` is stripped automatically. Symlinks (at any path component) and non-regular files are rejected. `<container_path>` must be a clean absolute file path and cannot overlap (exact or path-prefix) with another `files` mount or any `volumes` mount on the same role.
 - **Limits:** At most `16` distinct source files per release (a source file shared across multiple roles counts once), `64 KiB` per file, and `256 KiB` total distinct payload per release.
 - **Rollback & stability:** Unchanged files hash to the same content-addressed path (so addons do not restart when only web config changes), and `sublet rollback` atomically rewinds mounted `files` to the target release's snapshot. `deploy.release` hooks do not mount `files`.
+
+---
+
+## Runtime & Security Notes
+
+- **Non-root `USER` defense-in-depth:** Every app runs inside its own isolated unprivileged host UID/GID slice (never host root). Setting a non-root `USER` in your `Dockerfile` (and optionally `read_only = true` / `cap_drop = ["ALL"]` per role) adds defense-in-depth inside the container namespace.
+- **`pasta` host-IP mirroring on `eth0`:** Rootless Podman's `pasta` networking mirrors the host's primary interface IP onto `eth0` inside the container namespace. Seeing the host's LAN IP in `ip addr` inside a container is normal — outbound traffic to RFC1918/LAN/host addresses is still blocked at the kernel level by `inet sublet_egress` unless explicitly allowlisted in `/etc/sublet/egress.toml`.
+- **`sublet-runtime` SSH trust boundary:** Sublet never prints secret values in CLI output, logs, `--json`, or MCP responses, but anyone with SSH access as `sublet-runtime` can inspect running container environments (for example via `sublet exec -- env` or `podman inspect`). Treat `sublet-runtime` SSH keys as production operator credentials.
