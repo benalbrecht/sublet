@@ -265,7 +265,7 @@ func TestSoakRebootPrep(t *testing.T) {
 	}
 	deployApp(manifestOpts{
 		App: "soak-rb-a", Version: "rba2", Strategy: "blue-green", AutoRollback: true,
-		WithVolume: true, WithWorker: true, WithCron: true, WithAddonImg: env.fixtures.imageV1,
+		WithAPIKeySecret: true, WithVolume: true, WithWorker: true, WithCron: true, WithAddonImg: env.fixtures.imageV1,
 	}, env.fixtures.imageV2)
 
 	wantBodyA := "rba2:" + secretHash(secA)

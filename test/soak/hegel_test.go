@@ -43,6 +43,7 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 	if strat == "recreate" {
 		autoRollback = hegel.Draw(tc, hegel.Booleans())
 	}
+	withAPIKeySecret := st.pendingHasAPIKey
 	withVol := hegel.Draw(tc, hegel.Booleans())
 	withFiles := hegel.Draw(tc, hegel.Booleans())
 	withWorker := hegel.Draw(tc, hegel.Booleans())
@@ -78,7 +79,7 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 	}
 	ver := fmt.Sprintf("h%d", m.seq)
 	oldBody := st.expectedBody()
-	candBody := ver + ":" + st.pendingSecretHash
+	candBody := st.expectedBodyFor(ver, withAPIKeySecret)
 	wasLiveBG := strat == "blue-green" && st.isLive()
 	var bgGateTok uint64
 	if m.prober != nil {
@@ -103,6 +104,7 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 		Version:              ver,
 		Strategy:             strat,
 		AutoRollback:         autoRollback,
+		WithAPIKeySecret:     withAPIKeySecret,
 		WithVolume:           withVol,
 		WithFiles:            withFiles,
 		WithWorker:           withWorker,
@@ -144,6 +146,7 @@ func (m *liveHegelSM) RuleDeploy(tc hegel.TestCase) {
 		st.recordDeployOK(releaseExpectation{
 			ver:                ver,
 			strategy:           strat,
+			withAPIKeySecret:   withAPIKeySecret,
 			withVolume:         withVol,
 			withFiles:          withFiles,
 			withWorker:         withWorker,
@@ -247,7 +250,7 @@ func (m *liveHegelSM) RuleRedeploy(tc hegel.TestCase) {
 	m.env.metrics.Redeploys.Add(1)
 	curRel, hasCur := st.activeRelease()
 	oldBody := st.expectedBody()
-	candBody := curRel.ver + ":" + st.pendingSecretHash
+	candBody := st.expectedBodyFor(curRel.ver, curRel.withAPIKeySecret)
 	wasLiveBG := st.isLive() && hasCur && curRel.strategy == "blue-green"
 	var bgGateTok uint64
 	if m.prober != nil {
@@ -268,11 +271,11 @@ func (m *liveHegelSM) RuleRedeploy(tc hegel.TestCase) {
 	})
 	_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "redeploy", "-a", app)
 	finishBlueGreenDeployGate(m.ctx, m.env, m.prober, redeploySpan, app, gitSHA, err, bgGateTok)
-	expectMissingAddonSec := hasCur && curRel.withAddonSecretEnv && !st.pendingHasAPIKey
-	if expectMissingAddonSec {
+	expectMissingSec := hasCur && curRel.requiresAPIKey() && !st.pendingHasAPIKey
+	if expectMissingSec {
 		if err == nil {
-			m.failRule(tc, "hegel_redeploy_missing_sec", "redeploy %s unexpectedly succeeded with unset addon secret_env", app)
-		} else if !strings.Contains(stderr, "sublet secret set --stdin API_KEY") {
+			m.failRule(tc, "hegel_redeploy_missing_sec", "redeploy %s unexpectedly succeeded with unset referenced secret API_KEY", app)
+		} else if !isMissingAPIKeyErr(stderr) {
 			m.failRule(tc, "hegel_redeploy_missing_sec", "redeploy %s missing actionable secret hint: %v (%s)", app, err, stderr)
 		}
 		if wasLiveBG && m.prober != nil {
@@ -324,7 +327,7 @@ func (m *liveHegelSM) RuleRollback(tc hegel.TestCase) {
 	prevRel, hasPrev := st.prevRelease()
 	if m.prober != nil {
 		if st.isLive() && hasPrev && prevRel.strategy == "blue-green" {
-			m.prober.SetStrictHTTPBodies(app, st.expectedBody(), prevRel.ver+":"+st.pendingSecretHash)
+			m.prober.SetStrictHTTPBodies(app, st.expectedBody(), st.expectedBodyFor(prevRel.ver, prevRel.withAPIKeySecret))
 		} else {
 			m.prober.SetStrictHTTP(app, false)
 		}
@@ -333,11 +336,11 @@ func (m *liveHegelSM) RuleRollback(tc hegel.TestCase) {
 	oldBody := st.expectedBody()
 	wasLiveBG := st.isLive() && hasPrev && prevRel.strategy == "blue-green"
 	_, stderr, err := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "rollback", "-a", app)
-	expectMissingAddonSec := hasPrev && prevRel.withAddonSecretEnv && !st.pendingHasAPIKey
-	if expectMissingAddonSec {
+	expectMissingSec := hasPrev && prevRel.requiresAPIKey() && !st.pendingHasAPIKey
+	if expectMissingSec {
 		if err == nil {
-			m.failRule(tc, "hegel_rollback_missing_sec", "rollback %s unexpectedly succeeded with unset addon secret_env", app)
-		} else if !strings.Contains(stderr, "sublet secret set --stdin API_KEY") {
+			m.failRule(tc, "hegel_rollback_missing_sec", "rollback %s unexpectedly succeeded with unset referenced secret API_KEY", app)
+		} else if !isMissingAPIKeyErr(stderr) {
 			m.failRule(tc, "hegel_rollback_missing_sec", "rollback %s missing actionable secret hint: %v (%s)", app, err, stderr)
 		}
 		if wasLiveBG && m.prober != nil {
@@ -820,10 +823,11 @@ func TestSoakHegelLifecycle(t *testing.T) {
 				targetSt := sm.states[targetApp]
 				if !targetSt.deployed || targetSt.stopped || targetSt.failed || !targetSt.withVolume {
 					isoManifest := renderManifest(manifestOpts{
-						App:        targetApp,
-						Version:    fmt.Sprintf("h-iso-%d", round),
-						Strategy:   "blue-green",
-						WithVolume: true,
+						App:              targetApp,
+						Version:          fmt.Sprintf("h-iso-%d", round),
+						Strategy:         "blue-green",
+						WithAPIKeySecret: targetSt.pendingHasAPIKey,
+						WithVolume:       true,
 					})
 					if _, stderr, dErr := env.runAs(t.Context(), "sublet-runtime", isoManifest,
 						env.subletBin, "_server", "deploy", "--app", targetApp, "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("hiso%d", round)); dErr != nil {
@@ -831,10 +835,11 @@ func TestSoakHegelLifecycle(t *testing.T) {
 						ht.Errorf("hegel isolation prep deploy %s failed: %v (%s)", targetApp, dErr, stderr)
 					} else {
 						targetSt.recordDeployOK(releaseExpectation{
-							ver:        fmt.Sprintf("h-iso-%d", round),
-							gitSHA:     fmt.Sprintf("hiso%d", round),
-							strategy:   "blue-green",
-							withVolume: true,
+							ver:              fmt.Sprintf("h-iso-%d", round),
+							gitSHA:           fmt.Sprintf("hiso%d", round),
+							strategy:         "blue-green",
+							withAPIKeySecret: targetSt.pendingHasAPIKey,
+							withVolume:       true,
 						})
 					}
 				}

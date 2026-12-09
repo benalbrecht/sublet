@@ -215,20 +215,22 @@ func TestSoakChaosDuration(t *testing.T) {
 			seq++
 			isoVer := fmt.Sprintf("b%d-iso", batch)
 			isoManifest := renderManifest(manifestOpts{
-				App:        "soak-a",
-				Version:    isoVer,
-				Strategy:   "blue-green",
-				WithVolume: true,
+				App:              "soak-a",
+				Version:          isoVer,
+				Strategy:         "blue-green",
+				WithAPIKeySecret: soakA.pendingHasAPIKey,
+				WithVolume:       true,
 			})
 			if _, stderr, err := env.runAs(t.Context(), "sublet-runtime", isoManifest,
 				env.subletBin, "_server", "deploy", "--app", "soak-a", "--local", "--image", fx.imageV1, "--git-sha", fmt.Sprintf("b%diso", batch)); err != nil {
 				env.recordFailure(batch, "iso_prep_deploy", "end-of-batch isolation prep deploy for soak-a failed: %v (%s)", err, stderr)
 			} else {
 				soakA.recordDeployOK(releaseExpectation{
-					ver:        isoVer,
-					gitSHA:     fmt.Sprintf("b%diso", batch),
-					strategy:   "blue-green",
-					withVolume: true,
+					ver:              isoVer,
+					gitSHA:           fmt.Sprintf("b%diso", batch),
+					strategy:         "blue-green",
+					withAPIKeySecret: soakA.pendingHasAPIKey,
+					withVolume:       true,
 				})
 			}
 		}
@@ -382,6 +384,7 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 	} else if rng.IntN(4) == 0 {
 		rel = "release-ok"
 	}
+	withAPIKeySecret := st.pendingHasAPIKey
 	withVol := app == "soak-a" || rng.IntN(2) == 0
 	withFiles := rng.IntN(3) == 0
 	withWorker := rng.IntN(3) == 0
@@ -404,6 +407,7 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 		Version:              ver,
 		Strategy:             strat,
 		AutoRollback:         autoRollback,
+		WithAPIKeySecret:     withAPIKeySecret,
 		WithVolume:           withVol,
 		WithFiles:            withFiles,
 		WithWorker:           withWorker,
@@ -426,7 +430,7 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 
 	// Only keep strict HTTP 5xx + body assertions enabled during hitless blue-green cutovers on already-live apps.
 	oldBody := st.expectedBody()
-	candBody := ver + ":" + st.pendingSecretHash
+	candBody := st.expectedBodyFor(ver, withAPIKeySecret)
 	wasLiveBG := strat == "blue-green" && st.isLive()
 	var bgGateTok uint64
 	if wasLiveBG {
@@ -460,6 +464,7 @@ func runChaosDeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng *
 		st.recordDeployOK(releaseExpectation{
 			ver:                ver,
 			strategy:           strat,
+			withAPIKeySecret:   withAPIKeySecret,
 			withVolume:         withVol,
 			withFiles:          withFiles,
 			withWorker:         withWorker,
@@ -534,7 +539,7 @@ func runChaosRedeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng
 
 	curRel, hasCur := targetSt.activeRelease()
 	oldBody := targetSt.expectedBody()
-	candBody := curRel.ver + ":" + targetSt.pendingSecretHash
+	candBody := targetSt.expectedBodyFor(curRel.ver, curRel.withAPIKeySecret)
 	wasLiveBG := targetSt.isLive() && hasCur && curRel.strategy == "blue-green"
 	var bgGateTok uint64
 	if wasLiveBG {
@@ -553,9 +558,11 @@ func runChaosRedeploy(ctx context.Context, env *soakEnv, prober *liveProber, rng
 	})
 	_, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "redeploy", "-a", target)
 	finishBlueGreenDeployGate(ctx, env, prober, redeploySpan, target, gitSHA, err, bgGateTok)
-	if hasCur && curRel.withAddonSecretEnv && !targetSt.pendingHasAPIKey {
+	if hasCur && curRel.requiresAPIKey() && !targetSt.pendingHasAPIKey {
 		if err == nil {
-			env.recordFailure(batch, "redeploy_missing_addon_sec", "redeploy %s unexpectedly succeeded with unset addon secret_env", target)
+			env.recordFailure(batch, "redeploy_missing_sec", "redeploy %s unexpectedly succeeded with unset referenced secret API_KEY", target)
+		} else if !isMissingAPIKeyErr(stderr) {
+			env.recordFailure(batch, "redeploy_missing_sec", "redeploy %s missing actionable secret hint: %v (%s)", target, err, stderr)
 		}
 		if wasLiveBG {
 			prober.SetStrictHTTPBodies(target, oldBody)
@@ -626,16 +633,16 @@ func runChaosRollback(ctx context.Context, env *soakEnv, prober *liveProber, bat
 	prevRel, hasPrev := st.prevRelease()
 	wasLiveBG := st.isLive() && hasPrev && prevRel.strategy == "blue-green"
 	if wasLiveBG {
-		prober.SetStrictHTTPBodies(app, oldBody, prevRel.ver+":"+st.pendingSecretHash)
+		prober.SetStrictHTTPBodies(app, oldBody, st.expectedBodyFor(prevRel.ver, prevRel.withAPIKeySecret))
 	} else {
 		prober.SetStrictHTTP(app, false)
 	}
 	env.logAction("op: rollback %s", app)
 	if _, stderr, err := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "rollback", "-a", app); err != nil {
 		// Rollback can legitimately fail if the previous release used a pruned builder tag, failed release,
-		// or requires an unset addon secret_env key.
-		expectMissingAddonSec := hasPrev && prevRel.withAddonSecretEnv && !st.pendingHasAPIKey
-		if !strings.Contains(stderr, "no previous release") && !(expectMissingAddonSec && strings.Contains(stderr, "sublet secret set --stdin API_KEY")) {
+		// or requires an unset referenced secret key.
+		expectMissingSec := hasPrev && prevRel.requiresAPIKey() && !st.pendingHasAPIKey
+		if !strings.Contains(stderr, "no previous release") && !(expectMissingSec && isMissingAPIKeyErr(stderr)) {
 			env.recordFailure(batch, "rollback_err", "rollback %s failed: %v (%s)", app, err, stderr)
 		}
 		if wasLiveBG {

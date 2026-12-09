@@ -46,7 +46,8 @@ type manifestOpts struct {
 	ExtraDomains    []string
 	Version         string
 	Strategy        string // "blue-green" or "recreate"
-	AutoRollback    bool
+	AutoRollback         bool
+	WithAPIKeySecret     bool // adds API_KEY = "${secret:API_KEY}" to [env]
 	WithVolume           bool
 	WithFiles            bool
 	WithWorker           bool
@@ -54,7 +55,7 @@ type manifestOpts struct {
 	WithCronVolume       bool
 	WithO11y             bool
 	WithAddonImg         string // non-empty adds [addons.cache] running `/app addon`
-	WithAddonSecretEnv   bool   // adds secret_env = { ADDON_TOKEN = "API_KEY" } to [addons.cache]
+	WithAddonSecretEnv   bool   // adds ADDON_TOKEN = "${secret:API_KEY}" to [addons.cache] env
 	WithAddonHealthcheck bool   // adds healthcheck = ["addon-ready"] to [addons.cache]
 	FailAddonHealth      bool   // overrides addon healthcheck to ["addon-fail"]
 	AddonBootDelay       string // optional ADDON_BOOT_DELAY env var on [addons.cache]
@@ -80,6 +81,9 @@ func renderManifest(o manifestOpts) string {
 	}
 	fmt.Fprintf(&b, "\n[[routes]]\nport = 3000\ndomains = [%s]\n\n", strings.Join(doms, ", "))
 	fmt.Fprintf(&b, "[env]\nAPP_VER = %q\n", o.Version)
+	if o.WithAPIKeySecret {
+		fmt.Fprintf(&b, "API_KEY = \"${secret:API_KEY}\"\n")
+	}
 	if o.FailHealth {
 		fmt.Fprintf(&b, "FAIL_HEALTH = \"1\"\n")
 	}

@@ -19,6 +19,7 @@ type releaseExpectation struct {
 	secretHash         string
 	hasAPIKey          bool
 	strategy           string
+	withAPIKeySecret   bool
 	withVolume         bool
 	withFiles          bool
 	withWorker         bool
@@ -28,6 +29,18 @@ type releaseExpectation struct {
 	withAddonSecretEnv bool
 	withAddonHealth    bool
 	withO11y           bool
+}
+
+func (r releaseExpectation) requiresAPIKey() bool {
+	return r.withAPIKeySecret || r.withAddonSecretEnv
+}
+
+// isMissingAPIKeyErr reports whether stderr contains the fail-closed unset-secret
+// diagnostic for API_KEY emitted by manifest.ValidateAllSecretRefs / ResolveRoleSecrets.
+func isMissingAPIKeyErr(stderr string) bool {
+	return strings.Contains(stderr, "references unset secret(s):") &&
+		strings.Contains(stderr, "API_KEY") &&
+		strings.Contains(stderr, "sublet secret set")
 }
 
 func secretHash(val string) string {
@@ -73,8 +86,15 @@ func (a *appTracker) expectedBody() string {
 	return cur.ver + ":" + cur.secretHash
 }
 
-func (a *appTracker) expectedBodyFor(ver string) string {
-	return ver + ":" + a.pendingSecretHash
+func (a *appTracker) expectedSecretHash(withAPIKeySecret bool) string {
+	if withAPIKeySecret {
+		return a.pendingSecretHash
+	}
+	return secretHash("")
+}
+
+func (a *appTracker) expectedBodyFor(ver string, withAPIKeySecret bool) string {
+	return ver + ":" + a.expectedSecretHash(withAPIKeySecret)
 }
 
 func (a *appTracker) activeRelease() (releaseExpectation, bool) {
@@ -111,12 +131,12 @@ func (a *appTracker) recordDeployOK(rel releaseExpectation) {
 	a.withAddon = rel.withAddon
 	a.withO11y = rel.withO11y
 	a.deploysOK++
-	a.liveSecretHash = a.pendingSecretHash
 	if rel.gitSHA == "" {
 		rel.gitSHA = rel.ver
 	}
-	rel.secretHash = a.liveSecretHash
-	rel.hasAPIKey = a.pendingHasAPIKey
+	rel.secretHash = a.expectedSecretHash(rel.withAPIKeySecret)
+	rel.hasAPIKey = rel.requiresAPIKey()
+	a.liveSecretHash = rel.secretHash
 	a.releases = append(a.releases, rel)
 }
 
@@ -124,7 +144,6 @@ func (a *appTracker) recordRedeployOK() {
 	a.stopped = false
 	a.failed = false
 	a.deploysOK++
-	a.liveSecretHash = a.pendingSecretHash
 	if len(a.releases) > 0 {
 		cur := a.releases[len(a.releases)-1]
 		a.withVolume = cur.withVolume
@@ -132,8 +151,9 @@ func (a *appTracker) recordRedeployOK() {
 		a.withCron = cur.withCron
 		a.withAddon = cur.withAddon
 		a.withO11y = cur.withO11y
-		cur.secretHash = a.liveSecretHash
-		cur.hasAPIKey = a.pendingHasAPIKey
+		cur.secretHash = a.expectedSecretHash(cur.withAPIKeySecret)
+		cur.hasAPIKey = cur.requiresAPIKey()
+		a.liveSecretHash = cur.secretHash
 		a.releases = append(a.releases, cur)
 	}
 }
@@ -141,7 +161,6 @@ func (a *appTracker) recordRedeployOK() {
 func (a *appTracker) recordRollbackOK() {
 	a.stopped = false
 	a.failed = false
-	a.liveSecretHash = a.pendingSecretHash
 	if len(a.releases) >= 2 {
 		prev := a.releases[len(a.releases)-2]
 		a.withVolume = prev.withVolume
@@ -149,12 +168,15 @@ func (a *appTracker) recordRollbackOK() {
 		a.withCron = prev.withCron
 		a.withAddon = prev.withAddon
 		a.withO11y = prev.withO11y
+		secHash := a.expectedSecretHash(prev.withAPIKeySecret)
+		a.liveSecretHash = secHash
 		a.releases = append(a.releases, releaseExpectation{
 			ver:                prev.ver,
 			gitSHA:             prev.gitSHA,
-			secretHash:         a.liveSecretHash,
-			hasAPIKey:          a.pendingHasAPIKey,
+			secretHash:         secHash,
+			hasAPIKey:          prev.requiresAPIKey(),
 			strategy:           prev.strategy,
+			withAPIKeySecret:   prev.withAPIKeySecret,
 			withVolume:         prev.withVolume,
 			withFiles:          prev.withFiles,
 			withWorker:         prev.withWorker,
@@ -232,18 +254,22 @@ func reconcileAppTracker(ctx context.Context, env *soakEnv, app string, st *appT
 		strat := string(m.EffectiveStrategy())
 		addon, hasAddon := m.Addons["cache"]
 		cronJob, hasCron := m.Cron["tick"]
+		withAPIKeySecret := len(m.SecretRefs) > 0
+		withAddonSecretEnv := hasAddon && len(addon.SecretRefs) > 0
 		rebuilt = append(rebuilt, releaseExpectation{
 			ver:                m.Env["APP_VER"],
 			gitSHA:             cmp.Or(env.readReleaseGitSHA(ctx, app, relID), m.Env["APP_VER"]),
-			secretHash:         st.liveSecretHash,
+			secretHash:         st.expectedSecretHash(withAPIKeySecret),
+			hasAPIKey:          withAPIKeySecret || withAddonSecretEnv,
 			strategy:           strat,
+			withAPIKeySecret:   withAPIKeySecret,
 			withVolume:         len(m.Web.Volumes) > 0,
 			withFiles:          m.HasFiles(),
 			withWorker:         len(m.Workers) > 0,
 			withCron:           hasCron,
 			withCronVol:        hasCron && len(cronJob.Volumes) > 0,
 			withAddon:          hasAddon,
-			withAddonSecretEnv: hasAddon && len(addon.SecretRefs) > 0,
+			withAddonSecretEnv: withAddonSecretEnv,
 			withAddonHealth:    hasAddon && !addon.Healthcheck.IsZero(),
 			withO11y:           m.HasTelemetry(),
 		})

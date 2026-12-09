@@ -197,7 +197,7 @@ func TestSoakJepsenSmoke(t *testing.T) {
 	for i := range 3 {
 		ver := fmt.Sprintf("async%d", i)
 		oldBody := states["soak-a"].expectedBody()
-		prober.SetStrictHTTPBodies("soak-a", oldBody, states["soak-a"].expectedBodyFor(ver))
+		prober.SetStrictHTTPBodies("soak-a", oldBody, states["soak-a"].expectedBodyFor(ver, false))
 		span := env.events.Begin(soakEvent{Actor: "client", Op: "deploy", App: "soak-a", Batch: 1, Strategy: "blue-green", Version: ver})
 		raw := renderManifest(manifestOpts{App: "soak-a", Version: ver, Strategy: "blue-green", WithVolume: true, BootDelay: "800ms"})
 		_, stderr, err := env.runAs(t.Context(), "sublet-runtime", raw,

@@ -106,14 +106,16 @@ func runChaosBuildVariant(ctx context.Context, env *soakEnv, prober *liveProber,
 
 	ver := fmt.Sprintf("b4v%d", seq)
 	withVol := app == "soak-a"
+	withAPIKey := st.pendingHasAPIKey
 	raw := renderManifest(manifestOpts{
-		App:        app,
-		Version:    ver,
-		Strategy:   "blue-green",
-		WithVolume: withVol,
+		App:              app,
+		Version:          ver,
+		Strategy:         "blue-green",
+		WithAPIKeySecret: withAPIKey,
+		WithVolume:       withVol,
 	})
 	oldBody := st.expectedBody()
-	candBody := ver + ":" + st.pendingSecretHash
+	candBody := st.expectedBodyFor(ver, withAPIKey)
 	wasLiveBG := st.isLive()
 	if wasLiveBG {
 		prober.SetStrictHTTPBodies(app, oldBody, candBody)
@@ -128,7 +130,7 @@ func runChaosBuildVariant(ctx context.Context, env *soakEnv, prober *liveProber,
 		prober.SetStrictHTTP(app, false)
 		return
 	}
-	st.recordDeployOK(releaseExpectation{ver: ver, strategy: "blue-green", withVolume: withVol})
+	st.recordDeployOK(releaseExpectation{ver: ver, strategy: "blue-green", withAPIKeySecret: withAPIKey, withVolume: withVol})
 	if !st.maintenance {
 		wantBody := st.expectedBody()
 		if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
@@ -239,16 +241,18 @@ func runFaultBootDelayOK(ctx context.Context, env *soakEnv, prober *liveProber, 
 	env.metrics.FaultBootDelayOK.Add(1)
 	ver := fmt.Sprintf("p4bdok%d", seq)
 	withVol := app == "soak-a"
+	withAPIKey := st.pendingHasAPIKey
 	raw := renderManifest(manifestOpts{
-		App:           app,
-		Version:       ver,
-		Strategy:      "blue-green",
-		WithVolume:    withVol,
-		DeployTimeout: "15s",
-		BootDelay:     "1500ms",
+		App:              app,
+		Version:          ver,
+		Strategy:         "blue-green",
+		WithAPIKeySecret: withAPIKey,
+		WithVolume:       withVol,
+		DeployTimeout:    "15s",
+		BootDelay:        "1500ms",
 	})
 	oldBody := st.expectedBody()
-	candBody := ver + ":" + st.pendingSecretHash
+	candBody := st.expectedBodyFor(ver, withAPIKey)
 	if st.isLive() {
 		prober.SetStrictHTTPBodies(app, oldBody, candBody)
 	} else {
@@ -261,7 +265,7 @@ func runFaultBootDelayOK(ctx context.Context, env *soakEnv, prober *liveProber, 
 		prober.SetStrictHTTP(app, false)
 		return
 	}
-	st.recordDeployOK(releaseExpectation{ver: ver, strategy: "blue-green", withVolume: withVol})
+	st.recordDeployOK(releaseExpectation{ver: ver, strategy: "blue-green", withAPIKeySecret: withAPIKey, withVolume: withVol})
 	if !st.maintenance {
 		wantBody := st.expectedBody()
 		if err := checkTraefikBody(ctx, app+".sublet.test", wantBody); err != nil {
@@ -512,12 +516,14 @@ func runFaultIgnoreSIGTERM(ctx context.Context, env *soakEnv, prober *liveProber
 		return
 	}
 	prober.SetStrictHTTP(target, false)
+	withAPIKey := targetSt.pendingHasAPIKey
 	ver1 := fmt.Sprintf("p4ign%d", seq)
 	raw1 := renderManifest(manifestOpts{
-		App:           target,
-		Version:       ver1,
-		Strategy:      "blue-green",
-		IgnoreSIGTERM: true,
+		App:              target,
+		Version:          ver1,
+		Strategy:         "blue-green",
+		WithAPIKeySecret: withAPIKey,
+		IgnoreSIGTERM:    true,
 	})
 	env.logAction("op: phase4 ignore-sigterm deploy+replace on %s (exercises 5s drain_timeout SIGKILL)", target)
 	if _, stderr, err := env.runAs(ctx, "sublet-runtime", raw1,
@@ -525,18 +531,19 @@ func runFaultIgnoreSIGTERM(ctx context.Context, env *soakEnv, prober *liveProber
 		env.recordFailure(batch, "fault_ignore_sigterm_init", "IGNORE_SIGTERM=1 deploy on %s failed: %v (%s)", target, err, stderr)
 		return
 	}
-	targetSt.recordDeployOK(releaseExpectation{ver: ver1, strategy: "blue-green"})
+	targetSt.recordDeployOK(releaseExpectation{ver: ver1, strategy: "blue-green", withAPIKeySecret: withAPIKey})
 
 	// Immediately swap in a normal container so systemd must SIGKILL the IGNORE_SIGTERM=1 old slot after drain_timeout=5s.
 	ver2 := fmt.Sprintf("p4ignok%d", seq)
 	raw2 := renderManifest(manifestOpts{
-		App:      target,
-		Version:  ver2,
-		Strategy: "blue-green",
+		App:              target,
+		Version:          ver2,
+		Strategy:         "blue-green",
+		WithAPIKeySecret: withAPIKey,
 	})
 	if !targetSt.maintenance {
 		oldBody := targetSt.expectedBody()
-		candBody := ver2 + ":" + targetSt.pendingSecretHash
+		candBody := targetSt.expectedBodyFor(ver2, withAPIKey)
 		if err := checkTraefikBody(ctx, target+".sublet.test", oldBody); err == nil {
 			prober.SetStrictHTTPBodies(target, oldBody, candBody)
 		}
@@ -551,7 +558,7 @@ func runFaultIgnoreSIGTERM(ctx context.Context, env *soakEnv, prober *liveProber
 	if elapsed := time.Since(t0); elapsed < 4*time.Second {
 		env.recordFailure(batch, "fault_ignore_sigterm_fast", "replacement deploy over IGNORE_SIGTERM=1 on %s finished in %s (expected >=4s drain_timeout wait)", target, elapsed.Round(time.Millisecond))
 	}
-	targetSt.recordDeployOK(releaseExpectation{ver: ver2, strategy: "blue-green"})
+	targetSt.recordDeployOK(releaseExpectation{ver: ver2, strategy: "blue-green", withAPIKeySecret: withAPIKey})
 	if !targetSt.maintenance {
 		wantBody := targetSt.expectedBody()
 		if err := checkTraefikBody(ctx, target+".sublet.test", wantBody); err != nil {

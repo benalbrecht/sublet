@@ -597,7 +597,7 @@ func nemesisKillSecret(ctx context.Context, env *soakEnv, rng *rand.Rand, batch,
 		env.recordFailure(batch, "nemesis_secret_recover", "recovery secret set on %s after SIGKILL failed: %v (%s)", app, err, stderr)
 		return true
 	}
-	st.pendingSecretHash = secretHash(val)
+	st.setSecret(val)
 	afterTmp, _, _ := env.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
 		`ls -1 /var/lib/sublet/apps/%s/.meta.toml.tmp.* 2>/dev/null || true`, app))
 	if strings.TrimSpace(afterTmp) != "" {
@@ -1127,9 +1127,9 @@ func nemesisPauseDeployContention(ctx context.Context, env *soakEnv, prober *liv
 
 	// Only enable multi-body strict probing if app was already live beforehand (matching runChaosDeploy).
 	if st.isLive() {
-		allowed := []string{st.expectedBody(), st.expectedBodyFor(pausedVer)}
+		allowed := []string{st.expectedBody(), st.expectedBodyFor(pausedVer, false)}
 		if mode == 1 {
-			allowed = append(allowed, st.expectedBodyFor(contVer))
+			allowed = append(allowed, st.expectedBodyFor(contVer, false))
 		}
 		prober.SetStrictHTTPBodies(app, allowed...)
 	}
