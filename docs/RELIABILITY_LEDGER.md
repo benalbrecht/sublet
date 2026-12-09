@@ -16,6 +16,7 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| [`REL-032`](#rel-032--sigstop_domain_claim-froze-target-deploy-while-holding-alloclock-during-port-backfill) | `verifying` | `test/soak` | `sigstop_domain_claim` froze target deploy while holding `.alloc.lock` during pre-deploy port backfill, timing out sibling `ClaimDomains` | `aef3101` | `3982919` |
 | [`REL-031`](#rel-031--soak-manifests-omitted-secretapi_key-after-declarative-secret-ref-migration) | `verifying` | `test/soak` | Soak manifests omitted `${secret:API_KEY}` after declarative secret-ref migration, causing empty `API_KEY` (`e3b0c44298fc1c14`) body mismatches | `fb75d38` | `d56dd35` |
 | [`REL-030`](#rel-030--daily-sublet-prune-runtime-timer-deletes-in-flight-cached-deploy-image-image-not-known) | `verifying` | `prune/deploy/build` | Daily `sublet-prune-runtime` timer deletes in-flight cached deploy image (`image not known`) due to OCI `Created` grace-window flaw & missing store lock | `9148210` | `8e2c5ad` |
 | [`REL-029`](#rel-029--soak-addon-recovery-probes-expected-exact-addon_ok-after-fixture-format-change) | `verifying` | `test/soak` | Soak `/addon` recovery probes expected exact `ADDON_OK` after fixture switched to `ADDON_OK:<secHex>:<cfgHex>` | `f010df9` | `f813eef` |
@@ -56,6 +57,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 | Bundle Category | Related Incident(s) | Notes |
 | :--- | :--- | :--- |
+| `nemesis_pause_claim_wrong_err` (`signal: killed ()`) | `REL-032` | Harness-only: `waitForLockHolderPID` matched `apps/.locks/<app>.lock` while `ensureExistingAppLocked` still held `.alloc.lock`, blocking sibling `ClaimDomains` past its 10s timeout. |
 | `deploy_body_settle`, `redeploy_body_settle`, `rollback_body_settle`, `http_body_mismatch`, `hegel_deploy_body`, `hegel_redeploy_body`, `hegel_rollback_body` (`body="<ver>:e3b0c44298fc1c14"`) | `REL-031` | Harness-only: `171089a` switched secret injection from implicit to declarative `${secret:KEY}`, but `renderManifest` in `test/soak/manifest_probe.go` omitted `API_KEY = "${secret:API_KEY}"`, leaving `API_KEY` unset in web containers while the tracker expected `<ver>:<sha256(API_KEY)>`. |
 | `deploy_err` (`image not known` / `image pull-error`) | `REL-030` | Daily `sublet-prune-runtime.timer` firing concurrently with an in-flight deploy whose cached/reproducible image has an old OCI `Created` timestamp, bypassing `DefaultImageGraceWindow` and deleting the tag before `meta.toml` commits. |
 | `scale_addon_dns`, `hegel_nemesis_ext_stop`, `nemesis_usermgr_addon`, `nemesis_addon_drift_recover` (`want 200 ADDON_OK`) | `REL-029` | Harness-only: `f010df9` changed the soak addon fixture body to `ADDON_OK:<secHex>:<cfgHex>`, but 4 `pollLocalEndpoint(..., "/addon", "ADDON_OK", ...)` call sites still required exact `"ADDON_OK"` equality despite HTTP `200`. |
@@ -446,6 +448,16 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ---
 
 ### Diagnostics, OOM Detection & Harness Calibration
+
+#### `REL-032` — `sigstop_domain_claim` froze target deploy while holding `.alloc.lock` during port backfill
+- **Status:** `verifying` (fixed in `3982919`; awaiting fleet roll) · **Subsystem:** `test/soak`
+- **Observed Symptoms:** `nemesis_pause_claim_wrong_err` (1× on `aef3101` in `sublet-soak-2` `chaos` batch 3; 267,955 live HTTP probes, `0` HTTP 5xx, `0` body errors, `0` WS drops).
+  - `sibling soak-a rejected on claim-31.sublet.test with unexpected error (want pending-claim error): signal: killed ()`
+- **Representative Evidence:**
+  - `20261209-154727-sublet-soak-2-chaos` (`sublet-soak-2`, `debian-13`, `aef3101`, seed `1796831246812706040`, batch `3`, `bundle-01-nemesis_pause_claim_wrong_err`) — `secret set` created `soak-b` with `status = "undeployed"` and no `[ports]`; when `sigstop_domain_claim` launched `soak-b`, `WithEnsuredAppPortsTracked` -> `ensureApp` -> `ensureExistingAppLocked` acquired `apps/.locks/soak-b.lock` while holding `apps/.alloc.lock` (`meta.toml` `updated_at = 2026-12-09T15:50:59.919983355Z`). `waitForLockHolderPID` polled only `apps/.locks/soak-b.lock` and sent `SIGSTOP` inside that window, blocking `soak-a`'s `ClaimDomains` on `.alloc.lock` until its 10s `sibCtx` timeout fired (`duration_ms = 10121`). On `SIGCONT`, `soak-b` completed cleanly in 3.5s.
+- **Root Cause:** `waitForLockHolderPID` (`test/soak/host_nemesis.go`) checked `/proc/locks` only for `apps/.locks/<app>.lock`, assuming any holder had already entered `deployLocked` without `.alloc.lock`. Both pre-deploy port backfill (`ensureExistingAppLocked`) and post-commit domain sync (`SyncAppDomains`) hold `.alloc.lock` alongside `app.lock` in strict `.alloc.lock -> app.lock` order.
+- **Fix (`3982919`):** Added `selectSafeAppLockHolder` (`test/soak/events.go`) and updated `waitForLockHolderPID` and the post-`SIGSTOP` verification in `nemesisPauseDeployContention` (`test/soak/host_nemesis.go`) to inspect `/var/lib/sublet/apps/.alloc.lock` and never pause (or immediately resume) if a descendant PID holds `.alloc.lock`.
+- **Regression Guards:** `TestSelectSafeAppLockHolder` (`test/soak/events_test.go`).
 
 #### `REL-031` — Soak manifests omitted `${secret:API_KEY}` after declarative secret-ref migration
 - **Status:** `verifying` (fixed in `d56dd35`; awaiting fleet roll) · **Subsystem:** `test/soak`
