@@ -1006,6 +1006,32 @@ func TestTraefikAPICutoverConfirmationAndFallback(t *testing.T) {
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: raw, Image: "localhost/sublet-demo:v3", LocalImage: true}); err != nil {
 		t.Fatalf("v3 deploy with API fallback failed: %v", err)
 	}
+
+	// Visibility transition (public -> internal under recreate): pollTraefikRouter MUST wait
+	// until Traefik reports entryPoints=["sublet-internal"], not confirm on stale ["websecure"].
+	var epPolls atomic.Int32
+	eng.HTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.URL.Path, "/api/http/routers/app-demo_0@file") {
+			n := epPolls.Add(1)
+			body := `{"service":"app-demo_0-blue","status":"enabled","entryPoints":["websecure"],"middlewares":["app-demo-retry@file"]}`
+			if n >= 3 {
+				body = `{"service":"app-demo_0-blue","status":"enabled","entryPoints":["sublet-internal"],"middlewares":["app-demo-retry@file"]}`
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Header:     make(http.Header),
+			}, nil
+		}
+		return httpResp(http.StatusOK), nil
+	})}
+	intRaw := []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\nvisibility = \"internal\"\n[deploy]\nstrategy = \"recreate\"\n[web]\nhealthcheck = \"/healthz\"\n")
+	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: intRaw, Image: "localhost/sublet-demo:v4", LocalImage: true}); err != nil {
+		t.Fatalf("v4 deploy (public -> internal) failed: %v", err)
+	}
+	if got := epPolls.Load(); got < 3 {
+		t.Fatalf("pollTraefikRouter confirmed on poll %d before entryPoints switched to sublet-internal", got)
+	}
 }
 
 func TestDeployWithEgressSidecarAndInternalIngress(t *testing.T) {
@@ -1038,8 +1064,8 @@ allow_apps = ["client", "firstfail"]
 `)
 	eng.EgressConfigPath = egCfg
 
-	// 1. Deploy keycloak with [[routes]] internal_egress = true (verifies sublet-internal + per-app tls.options).
-	kcRaw := []byte("app = \"keycloak\"\n[[routes]]\nport = 8080\ndomains = [\"auth.example.com\"]\ninternal_egress = true\n[web]\n")
+	// 1. Deploy keycloak with [[routes]] visibility = "internal" (verifies sublet-internal only + per-app tls.options).
+	kcRaw := []byte("app = \"keycloak\"\n[[routes]]\nport = 8080\ndomains = [\"auth.example.com\"]\nvisibility = \"internal\"\n[web]\n")
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: kcRaw, Image: "localhost/sublet-keycloak:v1", LocalImage: true}); err != nil {
 		t.Fatalf("deploy keycloak: %v", err)
 	}
@@ -1049,6 +1075,9 @@ allow_apps = ["client", "firstfail"]
 	}
 	if !strings.Contains(string(kcRoute), "- sublet-internal") || !strings.Contains(string(kcRoute), "options: app-keycloak") {
 		t.Fatalf("expected keycloak route to include sublet-internal and per-app tls.options:\n%s", kcRoute)
+	}
+	if strings.Contains(string(kcRoute), "- websecure") {
+		t.Fatalf("visibility=internal keycloak route must not include websecure:\n%s", kcRoute)
 	}
 
 	// 2. Deploy client app authorized in egress.toml -> renders sidecar + network + uidmap.json.
@@ -2489,7 +2518,7 @@ func TestMultiPortDeployCutoverMaintenancePruneAndRollback(t *testing.T) {
 	})
 	eng, unitDir, traefikDir := newTestEngine(t, fr, rt)
 
-	// v1: two public routes (8080, 9001 with max_body_size + internal_egress) plus separate healthcheck_port 9000.
+	// v1: two routes (8080 public, 9001 with max_body_size + visibility="both") plus separate healthcheck_port 9000.
 	manifestV1 := []byte(`
 app = "multi"
 
@@ -2501,7 +2530,7 @@ domains = ["app.example.com"]
 port = 9001
 domains = ["admin.example.com"]
 max_body_size = "10mb"
-internal_egress = true
+visibility = "both"
 
 [web]
 healthcheck = "/healthz"
@@ -2552,7 +2581,7 @@ metrics_port = 9000
 		t.Fatalf("multi-port app must not auto-inject PORT=:\n%s", unitRaw)
 	}
 
-	// Verify Traefik renders both indexed routers with per-route middleware and internal_egress.
+	// Verify Traefik renders both indexed routers with per-route middleware and visibility="both".
 	routeRaw, err := os.ReadFile(filepath.Join(traefikDir, "multi.yml"))
 	if err != nil {
 		t.Fatal(err)

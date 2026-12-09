@@ -289,7 +289,7 @@ Sublet builds one app image per `sublet.toml`:
 1. **Multi-stage `Dockerfile` (recommended for SPA + API):** Build the frontend assets in stage 1 and serve them alongside the API in stage 2, giving you one image, one atomic release, and one hitless blue/green `[web]` cutover.
 2. **Two independent apps (`api/sublet.toml` and `frontend/sublet.toml`):** Deploy each with `sublet deploy -m api/sublet.toml` and `sublet deploy -m frontend/sublet.toml`.
    - **Browser-side SPA fetches** from `https://app.example.com` to `https://api.example.com` work directly over public domains with no egress configuration.
-   - **SSR server-to-server fetches** (e.g., Next.js/Remix calling `api` over private/LAN/internal-CA hosts) are blocked by `nftables` by default; enable `internal_egress = true` on `api`'s `[[routes]]` entry and authorize the route in root-owned `/etc/sublet/egress.toml` (see [`HOST_SETUP.md`](./HOST_SETUP.md)).
+   - **SSR server-to-server fetches** (e.g., Next.js/Remix calling `api` over private/LAN/internal-CA hosts) are blocked by `nftables` by default; set `visibility = "internal"` (or `"both"` if also public) on `api`'s `[[routes]]` entry and authorize the route in root-owned `/etc/sublet/egress.toml` (see [`HOST_SETUP.md`](./HOST_SETUP.md)).
 
 ### Intentional Divergences & Non-Goals
 

@@ -375,7 +375,7 @@ func (d *Doctor) checkEgressTraefikTargets(cfg *egress.Config) (CheckResult, boo
 			Name:    "egress-allowlist",
 			Status:  StatusWarn,
 			Message: fmt.Sprintf("service(s) %s target local Traefik general :%d entrypoint (domain-fronting risk)", strings.Join(frontingWarnings, ", "), epSummary.websecurePort),
-			Hint:    fmt.Sprintf("set `internal_egress = true` on the target app's [[routes]] entry and point target at %s (%s)", egress.DefaultInternalEntryPointAddr, egress.DefaultInternalEntryPointName),
+			Hint:    fmt.Sprintf("set `visibility = \"internal\"` (or `\"both\"`) on the target app's [[routes]] entry and point target at %s (%s)", egress.DefaultInternalEntryPointAddr, egress.DefaultInternalEntryPointName),
 		}, true
 	}
 	return CheckResult{}, false

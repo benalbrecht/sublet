@@ -72,7 +72,7 @@ app = "myapp"
 port = 3000
 domains = ["myapp.app.example.com"]
 max_body_size = "100MB"
-internal_egress = true               # optional: also expose on Traefik `sublet-internal` (127.0.0.1:17443) with per-app tls.options
+visibility = "both"                  # optional: "public" (default), "internal" (sublet-internal 127.0.0.1:17443 only), or "both"
 
 [build]
 dockerfile = "Dockerfile"
@@ -209,7 +209,7 @@ internal/
   archtest/             # Zero-dependency AST & port-disjointness architectural invariant tests
   subid/                # Shared /etc/subuid & /etc/subgid parser (reused by state, doctor, and egress)
   validate/             # Strict identifier, domain, env key, and path validators
-  manifest/             # sublet.toml parsing, defaults, volume specs, auto_rollback, internal_egress, validation
+  manifest/             # sublet.toml parsing, defaults, volume specs, auto_rollback, route visibility, validation
   backend/              # Backend interface + Runner + RootlessBackend (v0.3: RootfulBackend)
   state/                # os.Root-sandboxed meta.toml, canonical release ring, domain leases, purging guard, monotonic/wraparound ID & bind-probed port allocator, transactional uidmap.json, *AppTx
   egress/               # Host UDS egress daemon (typed TargetSpec, SO_PEERCRED, raw SNI peek, sd_notify, revocation) + TCP->UDS sidecar

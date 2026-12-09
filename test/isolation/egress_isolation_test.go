@@ -448,19 +448,40 @@ healthcheck = "/healthz"
 		t.Fatalf("expected raw TCP echo through sidecar, got:\n%s", outTCP)
 	}
 
-	// 8. Cross-app Traefik 421 Misdirected Request anti-domain-fronting check on 127.0.0.1:17443.
+	// 8. Cross-app Traefik 421 Misdirected Request anti-domain-fronting check on 127.0.0.1:17443,
+	//    plus verification that visibility = "internal" is reachable via sublet-internal and 404 on public :443.
 	if hasLocalInternal {
 		imgKC, stageKC := buildEgressProbeImage(t, subletBin, appKC, tag, caPEM, "KC_BODY")
-		manifestKC := "app = \"eg-kc\"\n[[routes]]\nport = 3000\ndomains = [\"eg-kc.sublet.test\"]\ninternal_egress = true\n[web]\nhealthcheck = \"/healthz\"\n"
+		manifestKC := "app = \"eg-kc\"\n[[routes]]\nport = 3000\ndomains = [\"eg-kc.sublet.test\"]\nvisibility = \"internal\"\n[web]\nhealthcheck = \"/healthz\"\n"
 		_ = runAs(t, "sublet-runtime", manifestKC, subletBin, "_server", "deploy", "--app", appKC, "--stage", stageKC, "--image", imgKC)
 		runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageKC)
 
 		imgVault, stageVault := buildEgressProbeImage(t, subletBin, appVault, tag, caPEM, "VAULT_SECRET")
-		manifestVault := "app = \"eg-vault\"\n[[routes]]\nport = 3000\ndomains = [\"eg-vault.sublet.test\"]\ninternal_egress = true\n[web]\nhealthcheck = \"/healthz\"\n"
+		manifestVault := "app = \"eg-vault\"\n[[routes]]\nport = 3000\ndomains = [\"eg-vault.sublet.test\"]\nvisibility = \"both\"\n[web]\nhealthcheck = \"/healthz\"\n"
 		_ = runAs(t, "sublet-runtime", manifestVault, subletBin, "_server", "deploy", "--app", appVault, "--stage", stageVault, "--image", imgVault)
 		runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stageVault)
 
-		// Matching SNI + Host reaches eg-kc (200 KC_BODY).
+		// Public :443 MUST NOT route visibility="internal" eg-kc (Traefik returns 404).
+		pubDialer := &net.Dialer{Timeout: 2 * time.Second}
+		pubClient := &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "eg-kc.sublet.test"},
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return pubDialer.DialContext(ctx, network, "127.0.0.1:443")
+				},
+			},
+		}
+		pubResp, pubErr := pubClient.Get("https://eg-kc.sublet.test/id")
+		if pubErr != nil {
+			t.Fatalf("public :443 probe for visibility=internal eg-kc failed: %v", pubErr)
+		}
+		_ = pubResp.Body.Close()
+		if pubResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("visibility=internal app eg-kc returned HTTP %d on public :443, want 404", pubResp.StatusCode)
+		}
+
+		// Matching SNI + Host reaches eg-kc (200 KC_BODY) over sublet-egress -> 127.0.0.1:17443.
 		outMatch := runAs(t, "sublet-runtime", "", "bash", "-c",
 			`export XDG_RUNTIME_DIR=/run/user/$(id -u); podman exec systemd-app_eg-ok_web-blue /probe front https://eg-kc.sublet.test/id eg-kc.sublet.test eg-kc.sublet.test`)
 		if !strings.Contains(outMatch, "FRONT_STATUS:200:KC_BODY") {

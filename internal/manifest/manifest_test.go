@@ -88,7 +88,7 @@ volumes = ["uploads:/app/uploads"]
 port = 3000
 domains = ["myapp.app.example.com"]
 max_body_size = "100MB"
-internal_egress = true
+visibility = "both"
 
 [workers.default]
 command = "npm run worker"
@@ -119,8 +119,8 @@ volumes = ["redis-data:/data"]
 	if !m.IsMultiContainer() {
 		t.Fatalf("expected multi-container app")
 	}
-	if len(m.Routes) != 1 || !m.Routes[0].InternalEgress {
-		t.Fatalf("expected routes[0].internal_egress = true")
+	if len(m.Routes) != 1 || m.Routes[0].Visibility != VisibilityBoth {
+		t.Fatalf("expected routes[0].visibility = %q, got %q", VisibilityBoth, m.Routes[0].Visibility)
 	}
 	if m.DeployTimeoutDuration() != 45*time.Second {
 		t.Fatalf("unexpected deploy timeout: %v", m.DeployTimeoutDuration())
@@ -779,7 +779,7 @@ healthcheck_port = 9000
 [[routes]]
 port = 9000
 domains = ["s3.example.com"]
-internal_egress = true
+visibility = "internal"
 
 [[routes]]
 port = 9001
@@ -788,6 +788,15 @@ max_body_size = "10MB"
 `))
 	if err != nil {
 		t.Fatalf("Parse minio manifest: %v", err)
+	}
+	if minio.Routes[0].Visibility != VisibilityInternal {
+		t.Fatalf("Routes[0].Visibility = %q, want %q", minio.Routes[0].Visibility, VisibilityInternal)
+	}
+	if minio.Routes[1].Visibility != VisibilityPublic {
+		t.Fatalf("Routes[1].Visibility = %q, want %q (normalized default)", minio.Routes[1].Visibility, VisibilityPublic)
+	}
+	if _, err := Parse([]byte("app = \"badvis\"\n[[routes]]\nport = 8080\ndomains = [\"a.example.com\"]\nvisibility = \"private\"\n")); err == nil {
+		t.Fatalf("expected error for invalid route visibility")
 	}
 	if !slices.Equal(minio.AllDomains(), []string{"console.example.com", "s3.example.com"}) {
 		t.Fatalf("AllDomains = %v, want [console.example.com s3.example.com]", minio.AllDomains())

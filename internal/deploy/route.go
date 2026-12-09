@@ -94,10 +94,11 @@ func parseTraefikLoopbackBase(apiURL string) (baseURL *url.URL, port int, pinIPv
 }
 
 type expectedTraefikRouter struct {
-	routerName  string
-	endpoint    string
-	wantService string
-	wantRule    string
+	routerName      string
+	endpoint        string
+	wantService     string
+	wantRule        string
+	wantEntryPoints []string
 }
 
 func (e *Engine) pollTraefikRouter(ctx context.Context, apiURL string, cfg traefik.RouteConfig) (confirmed bool, fallback bool, err error) {
@@ -113,11 +114,16 @@ func (e *Engine) pollTraefikRouter(ctx context.Context, apiURL string, cfg traef
 		rName := traefik.RouterName(cfg.App, i)
 		epURL := baseURL.Clone()
 		epURL.Path = baseURL.Path + "/api/http/routers/" + url.PathEscape(rName) + "@file"
+		eps := r.EntryPoints
+		if len(eps) == 0 {
+			eps = []string{"websecure"}
+		}
 		targets[i] = expectedTraefikRouter{
-			routerName:  rName,
-			endpoint:    epURL.String(),
-			wantService: traefik.ServiceName(cfg.App, i, cfg.Slot, cfg.Maintenance),
-			wantRule:    traefik.HostRule(r.Domains),
+			routerName:      rName,
+			endpoint:        epURL.String(),
+			wantService:     traefik.ServiceName(cfg.App, i, cfg.Slot, cfg.Maintenance),
+			wantRule:        traefik.HostRule(r.Domains),
+			wantEntryPoints: eps,
 		}
 	}
 
@@ -133,7 +139,7 @@ func (e *Engine) pollTraefikRouter(ctx context.Context, apiURL string, cfg traef
 	for {
 		allConfirmed := true
 		for _, target := range targets {
-			st, probeErr := probeTraefikRouterOnce(ctx, client, target.endpoint, cfg.App, target.routerName, target.wantService, target.wantRule, wantRetryMW)
+			st, probeErr := probeTraefikRouterOnce(ctx, client, target.endpoint, cfg.App, target.routerName, target.wantService, target.wantRule, target.wantEntryPoints, wantRetryMW)
 			if probeErr != nil {
 				return false, false, probeErr
 			}
@@ -159,10 +165,11 @@ func (e *Engine) pollTraefikRouter(ctx context.Context, apiURL string, cfg traef
 	}
 }
 
-func probeTraefikRouterOnce(ctx context.Context, client *http.Client, endpoint, app, routerName, wantService, wantRule string, wantRetryMW bool) (routerProbeState, error) {
+func probeTraefikRouterOnce(ctx context.Context, client *http.Client, endpoint, app, routerName, wantService, wantRule string, wantEntryPoints []string, wantRetryMW bool) (routerProbeState, error) {
 	type routerResp struct {
 		Service     string   `json:"service"`
 		Rule        string   `json:"rule"`
+		EntryPoints []string `json:"entryPoints"`
 		Middlewares []string `json:"middlewares"`
 		Status      string   `json:"status"`
 		Error       []string `json:"error"`
@@ -212,6 +219,9 @@ func probeTraefikRouterOnce(ctx context.Context, client *http.Client, endpoint, 
 	if rr.Rule != "" && wantRule != "" && rr.Rule != wantRule {
 		return routerPending, nil
 	}
+	if len(rr.EntryPoints) > 0 && len(wantEntryPoints) > 0 && !equalStringSet(rr.EntryPoints, wantEntryPoints) {
+		return routerPending, nil
+	}
 	retryName := traefik.RetryMiddlewareName(app)
 	hasRetryMW := slices.ContainsFunc(rr.Middlewares, func(mw string) bool {
 		return mw == retryName || mw == retryName+"@file"
@@ -220,6 +230,17 @@ func probeTraefikRouterOnce(ctx context.Context, client *http.Client, endpoint, 
 		return routerPending, nil
 	}
 	return routerConfirmed, nil
+}
+
+func equalStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	sa := slices.Clone(a)
+	sb := slices.Clone(b)
+	slices.Sort(sa)
+	slices.Sort(sb)
+	return slices.Equal(sa, sb)
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {

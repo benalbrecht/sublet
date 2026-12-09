@@ -21,10 +21,11 @@
 #   }
 #
 # Domain-fronting note for services hosted on this Sublet host:
-# Set `internal_egress = true` under `[ingress]` in the target app's
-# `sublet.toml`, and point `target` at `127.0.0.1:17443` (Traefik's dedicated
-# `sublet-internal` entrypoint, which attaches per-app `tls.options` so Traefik
-# enforces SNI/Host parity with HTTP 421 Misdirected Request) rather than `:443`.
+# Set `visibility = "internal"` (or `"both"`) on the target app's `[[routes]]`
+# entry in `sublet.toml`, and point `target` at `127.0.0.1:17443` (Traefik's
+# dedicated `sublet-internal` entrypoint, which attaches per-app `tls.options`
+# so Traefik enforces SNI/Host parity with HTTP 421 Misdirected Request) rather
+# than `:443`.
 
 # Example 1: Keycloak hosted on this Sublet host
 # [services.keycloak]

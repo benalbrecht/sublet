@@ -895,21 +895,21 @@ func main() {
 }
 `, "FROM scratch\nCOPY app /app\nENTRYPOINT [\"/app\"]\n")
 
-	deployApp := func(app, host, ver string, internalEgress bool) {
+	deployApp := func(app, host, ver, visibility string) {
 		t.Helper()
 		img, stage := buildAndStage(t, subletBin, app, ver, srcDir)
 		var b strings.Builder
 		fmt.Fprintf(&b, "app = %q\n[[routes]]\nport = 3000\ndomains = [%q]\n", app, host)
-		if internalEgress {
-			b.WriteString("internal_egress = true\n")
+		if visibility != "" {
+			fmt.Fprintf(&b, "visibility = %q\n", visibility)
 		}
 		fmt.Fprintf(&b, "[env]\nAPP_VER = %q\n[web]\nhealthcheck = \"/healthz\"\n", ver)
 		runAs(t, "sublet-runtime", b.String(), subletBin, "_server", "deploy", "--app", app, "--stage", stage, "--image", img, "--git-sha", ver)
 		runAs(t, "sublet-builder", "", subletBin, "_build", "--cleanup", stage)
 	}
 
-	deployApp(appA, hostA, "v1", false)
-	deployApp(appB, hostB, "v1", true)
+	deployApp(appA, hostA, "v1", "")
+	deployApp(appB, hostB, "v1", "both")
 
 	fetchViaWebOnce := func(host, path string) (int, string, error) {
 		t.Helper()
@@ -1077,7 +1077,7 @@ allow_apps = [%q, %q]
 		t.Fatalf("web container restarted during _reconcile converge: before=%s after=%s", webIDBefore, webIDAfter)
 	}
 
-	// 3. App-to-app internal_egress=true (127.0.0.1:17443) zero-downtime blue-green cutover
+	// 3. App-to-app visibility="both" (127.0.0.1:17443) zero-downtime blue-green cutover
 	//    on appB without restarting appA's web container or egress sidecar. Keep appB out of
 	//    egress.toml here so appB remains non-egress (pasta) for Scenario 5's topology-on check.
 	cfgInternal := fmt.Sprintf(`
@@ -1097,7 +1097,7 @@ allow_apps = [%q]
 	writeAndReloadEgress(cfgInternal)
 	runAs(t, "sublet-runtime", "", subletBin, "egress", "apply", "-a", appA)
 	if code, body := fetchViaWeb(hostA, "/https?url=https://"+hostB+"/"); code != http.StatusOK || body != "v1" {
-		t.Fatalf("initial app-to-app internal_egress call: status=%d body=%q", code, body)
+		t.Fatalf("initial app-to-app internal egress call: status=%d body=%q", code, body)
 	}
 	sidecarIDBefore := inspectSidecarID(appA)
 
@@ -1134,7 +1134,7 @@ allow_apps = [%q]
 		}
 	})
 
-	deployApp(appB, hostB, "v2", true)
+	deployApp(appB, hostB, "v2", "both")
 	stopProbe()
 	probeWG.Wait()
 	if len(probeErrs) > 0 {

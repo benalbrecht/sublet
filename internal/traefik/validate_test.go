@@ -55,13 +55,18 @@ func TestValidateRenderedYAMLValidFixtures(t *testing.T) {
 					{
 						Domains:      []string{"s3.example.com"},
 						UpstreamPort: 18003,
-						EntryPoints:  EntryPointsForIngress(true),
+						EntryPoints:  EntryPointsForVisibility("both"),
 					},
 					{
 						Domains:      []string{"console.example.com"},
 						UpstreamPort: 18005,
-						EntryPoints:  EntryPointsForIngress(false),
+						EntryPoints:  EntryPointsForVisibility("public"),
 						MaxBodyBytes: 10485760,
+					},
+					{
+						Domains:      []string{"internal-s3.example.com"},
+						UpstreamPort: 18007,
+						EntryPoints:  EntryPointsForVisibility("internal"),
 					},
 				},
 				Retry: true,
@@ -132,7 +137,7 @@ func TestValidateRenderedYAMLRejectsInvalidOutputs(t *testing.T) {
 		Routes: []Route{{
 			Domains:      []string{"demo.example.com"},
 			UpstreamPort: 18002,
-			EntryPoints:  EntryPointsForIngress(true),
+			EntryPoints:  EntryPointsForVisibility("both"),
 		}},
 		TLS: true,
 	}

@@ -24,15 +24,15 @@ func TestHegelTraefikUniformPriorityAndValidYAML(t *testing.T) {
 				domains[i] = fmt.Sprintf("r%d-h%d.%s.example.com", rIdx, i, app)
 			}
 			port := hegel.Draw(ht, hegel.Integers(18002, 28001))
-			internal := hegel.Draw(ht, hegel.Booleans())
-			if internal {
+			visibility := hegel.Draw(ht, hegel.SampledFrom([]string{"public", "internal", "both"}))
+			if visibility == "internal" || visibility == "both" {
 				anyInternal = true
 			}
 			maxBody := int64(hegel.Draw(ht, hegel.SampledFrom([]int{0, 1024, 10485760})))
 			routes[rIdx] = Route{
 				Domains:      domains,
 				UpstreamPort: port,
-				EntryPoints:  EntryPointsForIngress(internal),
+				EntryPoints:  EntryPointsForVisibility(visibility),
 				MaxBodyBytes: maxBody,
 			}
 		}
@@ -62,7 +62,7 @@ func TestHegelTraefikUniformPriorityAndValidYAML(t *testing.T) {
 			ht.Fatalf("maintenance route leaked upstream URL:\n%s", s)
 		}
 		if anyInternal && !strings.Contains(s, "options: app-"+app) {
-			ht.Fatalf("internal_egress route missing per-app tls.options:\n%s", s)
+			ht.Fatalf("sublet-internal route missing per-app tls.options:\n%s", s)
 		}
 		if !anyInternal && strings.Contains(s, "options: app-"+app) {
 			ht.Fatalf("public route unexpectedly emitted per-app tls.options:\n%s", s)

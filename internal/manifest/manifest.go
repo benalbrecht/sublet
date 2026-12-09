@@ -50,12 +50,21 @@ type Manifest struct {
 	Telemetry TelemetryConfig         `toml:"telemetry"`
 }
 
+// RouteVisibility controls which Traefik entrypoints expose a [[routes]] entry.
+type RouteVisibility string
+
+const (
+	VisibilityPublic   RouteVisibility = "public"
+	VisibilityInternal RouteVisibility = "internal"
+	VisibilityBoth     RouteVisibility = "both"
+)
+
 // RouteConfig defines one HTTP(S) ingress route exposed behind Traefik.
 type RouteConfig struct {
-	Port           int      `toml:"port"`
-	Domains        []string `toml:"domains"`
-	MaxBodySize    string   `toml:"max_body_size"`
-	InternalEgress bool     `toml:"internal_egress"`
+	Port        int             `toml:"port"`
+	Domains     []string        `toml:"domains"`
+	MaxBodySize string          `toml:"max_body_size"`
+	Visibility  RouteVisibility `toml:"visibility"`
 }
 
 type BuildConfig struct {
@@ -272,6 +281,13 @@ func (m *Manifest) validateRoutes() error {
 			if _, err := ParseByteSize(r.MaxBodySize); err != nil {
 				return fmt.Errorf("routes[%d].max_body_size: %w", i, err)
 			}
+		}
+		switch r.Visibility {
+		case "", VisibilityPublic:
+			m.Routes[i].Visibility = VisibilityPublic
+		case VisibilityInternal, VisibilityBoth:
+		default:
+			return fmt.Errorf("routes[%d].visibility: unsupported value %q (must be \"public\", \"internal\", or \"both\")", i, r.Visibility)
 		}
 	}
 	return nil

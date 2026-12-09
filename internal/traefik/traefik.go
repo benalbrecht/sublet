@@ -22,7 +22,7 @@ const (
 	// DefaultAPIURL is the base URL for querying Traefik's loopback router status endpoint.
 	DefaultAPIURL = "http://" + DefaultAPIAddr
 	// InternalEntryPoint is the loopback-only Traefik entryPoint (127.0.0.1:17443) for
-	// apps that opt in via [[routes]] internal_egress = true.
+	// apps that opt in via [[routes]] visibility = "internal" or "both".
 	InternalEntryPoint = "sublet-internal"
 	// DefaultRouterPriority assigns a uniform low priority to every app router so a
 	// multi-host `Host(...) || Host(...)` rule never outranks another app's router,
@@ -31,12 +31,18 @@ const (
 	DefaultRouterPriority = 1
 )
 
-// EntryPointsForIngress returns the Traefik entrypoints for an app route.
-func EntryPointsForIngress(internalEgress bool) []string {
-	if internalEgress {
+// EntryPointsForVisibility returns the Traefik entrypoints for an app route visibility
+// ("public" or "" -> ["websecure"], "internal" -> ["sublet-internal"],
+// "both" -> ["websecure", "sublet-internal"]).
+func EntryPointsForVisibility(visibility string) []string {
+	switch visibility {
+	case "internal":
+		return []string{InternalEntryPoint}
+	case "both":
 		return []string{"websecure", InternalEntryPoint}
+	default:
+		return []string{"websecure"}
 	}
-	return []string{"websecure"}
 }
 
 // Route defines one HTTP(S) ingress route within an app's Traefik dynamic config.
@@ -235,7 +241,7 @@ func RenderYAML(cfg RouteConfig) ([]byte, error) {
 		if cfg.TLS {
 			if slices.Contains(eps, InternalEntryPoint) {
 				// Assign a dedicated per-app tls.options name so Traefik v3's built-in snicheck
-				// enforces SNI/Host parity across internal_egress apps with HTTP 421 Misdirected Request.
+				// enforces SNI/Host parity across sublet-internal apps with HTTP 421 Misdirected Request.
 				optName := "app-" + cfg.App
 				rc.TLS = &tlsConfig{Options: optName}
 				if tlsSec == nil {

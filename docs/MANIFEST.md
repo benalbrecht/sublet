@@ -26,10 +26,10 @@ Declares one or more HTTP ingress routes (`1`–`8`) served by Traefik into the 
 
 | Field | Type | Required / Default | Description |
 | :--- | :--- | :---: | :--- |
-| `port` | `int` | *(required)* | Container port (`1`–`65535`) this route forwards to. Multiple `[[routes]]` entries may target the same container port (e.g. different `max_body_size` or `internal_egress` settings). |
+| `port` | `int` | *(required)* | Container port (`1`–`65535`) this route forwards to. Multiple `[[routes]]` entries may target the same container port (e.g. different `max_body_size` or `visibility` settings). |
 | `domains` | `[]string` | *(required)* | One or more hostnames routed by Traefik to `port`. |
 | `max_body_size` | `string` | *(Traefik default)* | Maximum HTTP request body size for this route. `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, and `G`/`GB`/`GiB` are powers of 1024 (e.g. `"10M"`, `"50MiB"`). |
-| `internal_egress` | `bool` | `false` | Also exposes this route on Traefik's loopback `sublet-internal` entrypoint (`127.0.0.1:17443`) with per-app `tls.options`; callers still require a root-managed `/etc/sublet/egress.toml` rule + `systemctl reload sublet-egress` + `sublet egress apply`. |
+| `visibility` | `string` | `"public"` | Controls which Traefik entrypoints expose this route: `"public"` (public `:443` `websecure` only), `"internal"` (loopback `sublet-internal` `127.0.0.1:17443` only — never exposed on public `:443`), or `"both"` (`websecure` + `sublet-internal`). `"internal"` and `"both"` attach per-app `tls.options` (`snicheck` 421); callers still require a root-managed `/etc/sublet/egress.toml` rule + `systemctl reload sublet-egress` + `sublet egress apply`. Note: `visibility = "internal"` never binds `websecure`, so it does not trigger ACME certificate issuance — Traefik serves its internal/wildcard cert (from `apps.d/_internal/tls.yml`) or default self-signed cert, and calling containers must trust that CA. |
 
 > **Single-port vs. multi-port defaults:** When all `[[routes]]` entries target a single unique container port, Sublet automatically injects `PORT=<port>` (unless `PORT` is already set in `[env]` or secrets) and defaults `[web].healthcheck_port` and `[telemetry].metrics_port` to that port. When `[[routes]]` spans 2 or more distinct container ports, `PORT=` is not auto-injected, `[web].healthcheck_port` is required, and `[telemetry].metrics_port` is required if `metrics_path` is set.
 
@@ -44,7 +44,7 @@ domains = ["app.example.com"]
 port = 9001
 domains = ["admin.example.com"]
 max_body_size = "50MiB"
-internal_egress = true
+visibility = "both"
 ```
 
 ---

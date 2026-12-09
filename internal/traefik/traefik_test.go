@@ -123,19 +123,19 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 		}
 	}
 
-	// Verify internal_egress attaches sublet-internal alongside websecure and emits per-app tls.options.
-	intYAML, err := RenderYAML(RouteConfig{
+	// Verify visibility="both" attaches sublet-internal alongside websecure and emits per-app tls.options.
+	bothYAML, err := RenderYAML(RouteConfig{
 		App:  "keycloak",
 		Slot: state.SlotBlue,
 		Routes: []Route{{
 			Domains:      []string{"auth.example.com"},
 			UpstreamPort: 18002,
-			EntryPoints:  EntryPointsForIngress(true),
+			EntryPoints:  EntryPointsForVisibility("both"),
 		}},
 		TLS: true,
 	})
 	if err != nil {
-		t.Fatalf("RenderYAML internal_egress failed: %v", err)
+		t.Fatalf("RenderYAML visibility=both failed: %v", err)
 	}
 	for _, want := range []string{
 		"priority: 1",
@@ -144,9 +144,36 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 		"options: app-keycloak",
 		"minVersion: VersionTLS12",
 	} {
-		if !strings.Contains(string(intYAML), want) {
-			t.Fatalf("expected %q in internal_egress route:\n%s", want, intYAML)
+		if !strings.Contains(string(bothYAML), want) {
+			t.Fatalf("expected %q in visibility=both route:\n%s", want, bothYAML)
 		}
+	}
+
+	// Verify visibility="internal" attaches ONLY sublet-internal (never websecure) and emits per-app tls.options.
+	intOnlyYAML, err := RenderYAML(RouteConfig{
+		App:  "intapi",
+		Slot: state.SlotBlue,
+		Routes: []Route{{
+			Domains:      []string{"intapi.example.com"},
+			UpstreamPort: 18006,
+			EntryPoints:  EntryPointsForVisibility("internal"),
+		}},
+		TLS: true,
+	})
+	if err != nil {
+		t.Fatalf("RenderYAML visibility=internal failed: %v", err)
+	}
+	for _, want := range []string{
+		"- sublet-internal",
+		"options: app-intapi",
+		"minVersion: VersionTLS12",
+	} {
+		if !strings.Contains(string(intOnlyYAML), want) {
+			t.Fatalf("expected %q in visibility=internal route:\n%s", want, intOnlyYAML)
+		}
+	}
+	if strings.Contains(string(intOnlyYAML), "websecure") {
+		t.Fatalf("visibility=internal route must not bind websecure:\n%s", intOnlyYAML)
 	}
 
 	// Verify standard public routes do not emit per-app tls.options (preserving HTTP/2 coalescing on :443).
@@ -156,7 +183,7 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 		Routes: []Route{{
 			Domains:      []string{"blog.example.com"},
 			UpstreamPort: 18004,
-			EntryPoints:  EntryPointsForIngress(false),
+			EntryPoints:  EntryPointsForVisibility("public"),
 		}},
 		TLS: true,
 	})

@@ -140,7 +140,7 @@ func desiredRoute(m *manifest.Manifest, meta *state.Meta, slot state.Slot, maint
 		routes[i] = traefik.Route{
 			Domains:      r.Domains,
 			UpstreamPort: hostPort,
-			EntryPoints:  traefik.EntryPointsForIngress(r.InternalEgress),
+			EntryPoints:  traefik.EntryPointsForVisibility(string(r.Visibility)),
 			MaxBodyBytes: maxBody,
 		}
 	}
