@@ -443,7 +443,7 @@ func TestStatusPerRoleHealthAndDrift(t *testing.T) {
 	if !strings.Contains(out, "ROLES") {
 		t.Fatalf("expected ROLES column header in status output:\n%s", out)
 	}
-	if !strings.Contains(out, "addon:cache=ok,worker:bg=failed !") {
+	if !strings.Contains(out, "addon:cache=ok") || !strings.Contains(out, "worker:bg=failed !") {
 		t.Fatalf("expected per-role drift in ROLES column:\n%s", out)
 	}
 
@@ -460,7 +460,7 @@ func TestStatusPerRoleHealthAndDrift(t *testing.T) {
 		t.Fatalf("status healthy: %v", err)
 	}
 	out = stdout.String()
-	if !strings.Contains(out, "addon:cache=ok,worker:bg=ok") || strings.Contains(out, " !") {
+	if !strings.Contains(out, "addon:cache=ok") || !strings.Contains(out, "worker:bg=ok") || strings.Contains(out, " !") {
 		t.Fatalf("expected clean healthy ROLES column without drift marker:\n%s", out)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -141,10 +142,6 @@ type statusColumns struct {
 	showSecrets bool
 }
 
-type statusRow struct {
-	app, id, desired, live, roles, slot, port, egress, secrets, image string
-}
-
 func printStatusTable(c *cli, statuses []deploy.AppStatus) {
 	var cols statusColumns
 	for _, st := range statuses {
@@ -158,18 +155,20 @@ func printStatusTable(c *cli, statuses []deploy.AppStatus) {
 			cols.showSecrets = true
 		}
 	}
-	printStatusRow(c, cols, statusRow{
-		app:     "APP",
-		id:      "ID",
-		desired: "DESIRED",
-		live:    "LIVE",
-		roles:   "ROLES",
-		slot:    "SLOT",
-		port:    "PORT",
-		egress:  "EGRESS",
-		secrets: "SECRETS",
-		image:   "IMAGE",
-	})
+	headers := []string{"APP", "ID", "DESIRED", "LIVE"}
+	if cols.showRoles {
+		headers = append(headers, "ROLES")
+	}
+	headers = append(headers, "SLOT", "PORT")
+	if cols.showEgress {
+		headers = append(headers, "EGRESS")
+	}
+	if cols.showSecrets {
+		headers = append(headers, "SECRETS")
+	}
+	headers = append(headers, "IMAGE")
+
+	rows := make([][][]string, 0, len(statuses))
 	for _, st := range statuses {
 		secretsStr := "-"
 		switch {
@@ -178,19 +177,117 @@ func printStatusTable(c *cli, statuses []deploy.AppStatus) {
 		case st.PendingSecrets > 0:
 			secretsStr = fmt.Sprintf("%d pending", st.PendingSecrets)
 		}
-		printStatusRow(c, cols, statusRow{
-			app:     st.App,
-			id:      fmt.Sprintf("%d", st.ID),
-			desired: string(st.Status),
-			live:    formatAppLiveStatus(st),
-			roles:   formatAppRoleStatus(st),
-			slot:    string(st.ActiveSlot),
-			port:    deploy.FormatPortMap(st.ActivePorts),
-			egress:  formatAppEgressColumn(st),
-			secrets: secretsStr,
-			image:   cmp.Or(st.ActiveImage, "-"),
-		})
+		cells := [][]string{
+			{st.App},
+			{fmt.Sprintf("%d", st.ID)},
+			{string(st.Status)},
+			{formatAppLiveStatus(st)},
+		}
+		if cols.showRoles {
+			cells = append(cells, formatAppRoleLines(st))
+		}
+		cells = append(cells,
+			[]string{cmp.Or(string(st.ActiveSlot), "-")},
+			formatPortMapLines(st.ActivePorts),
+		)
+		if cols.showEgress {
+			cells = append(cells, formatAppEgressLines(st))
+		}
+		if cols.showSecrets {
+			cells = append(cells, []string{secretsStr})
+		}
+		cells = append(cells, []string{cmp.Or(st.ActiveImage, "-")})
+		rows = append(rows, cells)
 	}
+	printMultiLineTable(c.stdout, headers, rows)
+}
+
+func printMultiLineTable(w io.Writer, headers []string, rows [][][]string) {
+	widths := make([]int, len(headers))
+	for i, h := range headers {
+		widths[i] = len(h)
+	}
+	for _, row := range rows {
+		for i, cell := range row {
+			for _, line := range cell {
+				if len(line) > widths[i] {
+					widths[i] = len(line)
+				}
+			}
+		}
+	}
+	writeRowLine := func(vals []string) {
+		var b strings.Builder
+		lastNonEmpty := -1
+		for i, v := range vals {
+			if v != "" {
+				lastNonEmpty = i
+			}
+		}
+		for i := 0; i <= lastNonEmpty; i++ {
+			if i > 0 {
+				b.WriteString("  ")
+			}
+			b.WriteString(vals[i])
+			if i < lastNonEmpty {
+				if pad := widths[i] - len(vals[i]); pad > 0 {
+					b.WriteString(strings.Repeat(" ", pad))
+				}
+			}
+		}
+		b.WriteByte('\n')
+		_, _ = io.WriteString(w, b.String())
+	}
+	writeRowLine(headers)
+	for _, row := range rows {
+		maxLines := 1
+		for _, cell := range row {
+			if len(cell) > maxLines {
+				maxLines = len(cell)
+			}
+		}
+		vals := make([]string, len(headers))
+		for lineIdx := range maxLines {
+			for colIdx, cell := range row {
+				if lineIdx < len(cell) {
+					vals[colIdx] = cell[lineIdx]
+				} else {
+					vals[colIdx] = ""
+				}
+			}
+			writeRowLine(vals)
+		}
+	}
+}
+
+func formatPortMapLines(ports map[int]int) []string {
+	if len(ports) == 0 {
+		return []string{"-"}
+	}
+	cps := slices.Sorted(maps.Keys(ports))
+	lines := make([]string, 0, len(cps))
+	for _, cp := range cps {
+		lines = append(lines, fmt.Sprintf("%d->%d", cp, ports[cp]))
+	}
+	return lines
+}
+
+func formatRouteStatusLine(r deploy.RouteStatus) string {
+	base := strings.Join(r.Domains, ", ")
+	if r.Port > 0 {
+		base = fmt.Sprintf("%s -> :%d", base, r.Port)
+	}
+	var flags []string
+	if r.MaxBodySize != "" {
+		flags = append(flags, "max_body="+r.MaxBodySize)
+	}
+	if r.Visibility != "" && r.Visibility != "public" {
+		flags = append(flags, "visibility="+r.Visibility)
+	}
+	if len(flags) > 0 {
+		return fmt.Sprintf("%s (%s)", base, strings.Join(flags, ", "))
+	}
+	return base
 }
 
 func printAppStatusDetail(w io.Writer, st deploy.AppStatus) {
@@ -207,13 +304,33 @@ func printAppStatusDetail(w io.Writer, st deploy.AppStatus) {
 		fmt.Fprintf(w, "Maintenance: off\n")
 	}
 	fmt.Fprintf(w, "Release:     %s\n", cmp.Or(st.ActiveReleaseID, "-"))
-	if st.ActiveSlot != "" {
-		fmt.Fprintf(w, "Slot:        %s (ports %s)\n", st.ActiveSlot, deploy.FormatPortMap(st.ActivePorts))
-	} else {
+	switch {
+	case st.ActiveSlot == "":
 		fmt.Fprintf(w, "Slot:        -\n")
+	case len(st.ActivePorts) > 1:
+		fmt.Fprintf(w, "Slot:        %s\n", st.ActiveSlot)
+		for i, line := range formatPortMapLines(st.ActivePorts) {
+			if i == 0 {
+				fmt.Fprintf(w, "Ports:       %s\n", line)
+			} else {
+				fmt.Fprintf(w, "             %s\n", line)
+			}
+		}
+	default:
+		fmt.Fprintf(w, "Slot:        %s (ports %s)\n", st.ActiveSlot, deploy.FormatPortMap(st.ActivePorts))
 	}
 	fmt.Fprintf(w, "Image:       %s\n", cmp.Or(st.ActiveImage, "-"))
-	fmt.Fprintf(w, "Domains:     %s\n", cmp.Or(strings.Join(st.Domains, ", "), "-"))
+	if len(st.Routes) == 0 {
+		fmt.Fprintf(w, "Routes:      -\n")
+	} else {
+		for i, r := range st.Routes {
+			if i == 0 {
+				fmt.Fprintf(w, "Routes:      %s\n", formatRouteStatusLine(r))
+			} else {
+				fmt.Fprintf(w, "             %s\n", formatRouteStatusLine(r))
+			}
+		}
+	}
 	if len(st.Roles) > 0 {
 		fmt.Fprintf(w, "Roles:       %s\n", formatAppRoleStatus(st))
 	}
@@ -281,34 +398,25 @@ func formatAppLastDeploy(ev *telemetry.DeployEvent) string {
 	return line
 }
 
-func formatAppEgressColumn(st deploy.AppStatus) string {
+func formatAppEgressLines(st deploy.AppStatus) []string {
 	switch {
 	case len(st.EgressServices) > 0 && st.EgressStale:
-		return strings.Join(st.EgressServices, ",") + " (stale)"
+		lines := make([]string, len(st.EgressServices))
+		for i, svc := range st.EgressServices {
+			if i == len(st.EgressServices)-1 {
+				lines[i] = svc + " (stale)"
+			} else {
+				lines[i] = svc
+			}
+		}
+		return lines
 	case len(st.EgressServices) > 0:
-		return strings.Join(st.EgressServices, ",")
+		return slices.Clone(st.EgressServices)
 	case st.EgressStale:
-		return "egress: stale"
+		return []string{"egress: stale"}
 	default:
-		return "-"
+		return []string{"-"}
 	}
-}
-
-func printStatusRow(c *cli, cols statusColumns, row statusRow) {
-	var b strings.Builder
-	fmt.Fprintf(&b, "%-20s %-6s %-11s %-24s", row.app, row.id, row.desired, row.live)
-	if cols.showRoles {
-		fmt.Fprintf(&b, " %-28s", row.roles)
-	}
-	fmt.Fprintf(&b, " %-8s %-10s", row.slot, row.port)
-	if cols.showEgress {
-		fmt.Fprintf(&b, " %-18s", row.egress)
-	}
-	if cols.showSecrets {
-		fmt.Fprintf(&b, " %-12s", row.secrets)
-	}
-	fmt.Fprintf(&b, " %s\n", row.image)
-	_, _ = c.stdout.Write([]byte(b.String()))
 }
 
 func formatAppLiveStatus(st deploy.AppStatus) string {
@@ -319,9 +427,9 @@ func formatAppLiveStatus(st deploy.AppStatus) string {
 	return base
 }
 
-func formatAppRoleStatus(st deploy.AppStatus) string {
+func formatAppRoleLines(st deploy.AppStatus) []string {
 	if len(st.Roles) == 0 {
-		return "-"
+		return []string{"-"}
 	}
 	parts := make([]string, 0, len(st.Roles))
 	for _, r := range st.Roles {
@@ -339,7 +447,11 @@ func formatAppRoleStatus(st deploy.AppStatus) string {
 		}
 		parts = append(parts, r.Role+"=ok")
 	}
-	return strings.Join(parts, ",")
+	return parts
+}
+
+func formatAppRoleStatus(st deploy.AppStatus) string {
+	return strings.Join(formatAppRoleLines(st), ",")
 }
 
 type lifecycleResult struct {

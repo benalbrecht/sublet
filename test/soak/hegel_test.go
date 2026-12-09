@@ -561,9 +561,9 @@ func (m *liveHegelSM) RuleNemesis(tc hegel.TestCase) {
 		_, _, _ = m.env.runAs(m.ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
 			`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user stop %q`, svc))
 
-		statusOut, _, sErr := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "status")
-		if sErr != nil || !statusRowHasToken(statusOut, app, wantToken) {
-			m.failRule(tc, "hegel_nemesis_ext_stop", "hegel nemesis ext-stop: sublet status did not flag %q drift for %s:\n%s", wantToken, svc, statusOut)
+		statusOut, _, sErr := m.env.runAs(m.ctx, "sublet-runtime", "", m.env.subletBin, "status", "--json")
+		if sErr != nil || !statusJSONHasRoleDrift(statusOut, app, targetRole) {
+			m.failRule(tc, "hegel_nemesis_ext_stop", "hegel nemesis ext-stop: sublet status --json did not flag %q drift for %s:\n%s", wantToken, svc, statusOut)
 		}
 		if targetRole == "addon:cache" && soakActivePort(meta) >= state.MinAppPort {
 			if err := checkAddonEndpointDown(m.ctx, soakActivePort(meta)); err != nil {

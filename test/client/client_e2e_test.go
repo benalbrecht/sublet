@@ -495,7 +495,7 @@ echo "sync-v2-ok"
 
 	// status (single-app detail view, host-wide --json, single-app --json, unknown app --json error)
 	stOut, _ := mustRemote("", "status", "-a", testAppName)
-	for _, want := range []string{"App:", testAppName, "running", "Domains:", testAppDomain, "Last deploy:"} {
+	for _, want := range []string{"App:", testAppName, "running", "Routes:", testAppDomain, "Last deploy:"} {
 		if !strings.Contains(stOut, want) {
 			t.Fatalf("remote status -a %s missing %q:\n%s", testAppName, want, stOut)
 		}
@@ -520,7 +520,7 @@ echo "sync-v2-ok"
 	if err := json.Unmarshal([]byte(strings.TrimSpace(stOneJSON)), &oneStatus); err != nil {
 		t.Fatalf("unmarshal remote status -a --json: %v\nstdout:\n%s", err, stOneJSON)
 	}
-	if oneStatus.App != testAppName || oneStatus.ActiveReleaseID != "000002" || len(oneStatus.Domains) == 0 || oneStatus.LastDeploy == nil {
+	if oneStatus.App != testAppName || oneStatus.ActiveReleaseID != "000002" || len(oneStatus.Routes) == 0 || oneStatus.LastDeploy == nil {
 		t.Fatalf("unexpected remote single-app status --json: %+v", oneStatus)
 	}
 	missArgs := append([]string{"-H", vm.host}, vm.portFlags()...)

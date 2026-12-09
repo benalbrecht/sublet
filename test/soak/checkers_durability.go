@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/state"
 )
 
@@ -68,18 +69,22 @@ func (e *soakEnv) checkVolLogDurability(ctx context.Context, batch int, app stri
 
 // checkStatusNoDrift runs `sublet status` and verifies desired-vs-live reconciliation
 // matches meta.toml with zero drift (`!`) for every managed app.
+// checkStatusNoDrift asserts that `sublet status --json` lists every managed app with
+// desired state matching meta.toml and zero drift or unknown live states.
 func (e *soakEnv) checkStatusNoDrift(ctx context.Context, batch int, apps []string) {
-	out, stderr, err := e.runAs(ctx, "sublet-runtime", "", e.subletBin, "status")
+	out, stderr, err := e.runAs(ctx, "sublet-runtime", "", e.subletBin, "status", "--json")
 	if err != nil {
-		e.recordFailure(batch, "status_err", "sublet status failed: %v (%s)", err, stderr)
+		e.recordFailure(batch, "status_err", "sublet status --json failed: %v (%s)", err, stderr)
 		return
 	}
-	rows := map[string]string{}
-	for line := range strings.SplitSeq(out, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 3 && fields[0] != "APP" && fields[0] != "No" {
-			rows[fields[0]] = line
-		}
+	var statuses []deploy.AppStatus
+	if err := json.Unmarshal([]byte(out), &statuses); err != nil {
+		e.recordFailure(batch, "status_json_err", "sublet status --json decode failed: %v (%s)", err, out)
+		return
+	}
+	byApp := make(map[string]deploy.AppStatus, len(statuses))
+	for _, st := range statuses {
+		byApp[st.App] = st
 	}
 	for _, app := range apps {
 		meta, pres, metaErr := e.readMeta(ctx, app)
@@ -92,10 +97,10 @@ func (e *soakEnv) checkStatusNoDrift(ctx context.Context, batch int, apps []stri
 			continue
 		case PresenceAbsent, PresencePresent:
 		}
-		row, shown := rows[app]
+		st, shown := byApp[app]
 		if pres == PresenceAbsent {
 			if shown {
-				e.recordFailure(batch, "status_ghost_app", "sublet status listed nonexistent app %s: %q", app, row)
+				e.recordFailure(batch, "status_ghost_app", "sublet status listed nonexistent app %s: %+v", app, st)
 			}
 			continue
 		}
@@ -103,13 +108,11 @@ func (e *soakEnv) checkStatusNoDrift(ctx context.Context, batch int, apps []stri
 			e.recordFailure(batch, "status_missing_app", "sublet status omitted existing app %s", app)
 			continue
 		}
-		fields := strings.Fields(row)
-		wantDesired := string(meta.Status)
-		if len(fields) < 4 || fields[2] != wantDesired {
-			e.recordFailure(batch, "status_desired_mismatch", "sublet status for %s: row=%q want desired=%q", app, row, wantDesired)
+		if st.Status != meta.Status {
+			e.recordFailure(batch, "status_desired_mismatch", "sublet status for %s: status=%q want desired=%q", app, st.Status, meta.Status)
 		}
-		if strings.Contains(row, " !") || strings.Contains(row, "unknown") {
-			e.recordFailure(batch, "status_live_drift", "sublet status reported live drift/unknown for %s: %q", app, row)
+		if st.Drifted || strings.Contains(st.LiveState, "unknown") || strings.Contains(st.LiveDisplay, "unknown") {
+			e.recordFailure(batch, "status_live_drift", "sublet status reported live drift/unknown for %s: live=%q display=%q drifted=%v roles=%+v", app, st.LiveState, st.LiveDisplay, st.Drifted, st.Roles)
 		}
 	}
 }

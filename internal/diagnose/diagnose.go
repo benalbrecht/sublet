@@ -91,6 +91,8 @@ type UnitHop struct {
 	Result         string `json:"result,omitempty"`
 	ExecMainStatus int    `json:"exec_main_status,omitzero"`
 	NRestarts      int    `json:"n_restarts,omitzero"`
+	NextElapse     string `json:"next_elapse,omitempty"`
+	LastTrigger    string `json:"last_trigger,omitempty"`
 	OK             bool   `json:"ok"`
 }
 
@@ -124,12 +126,15 @@ type LoopbackHop struct {
 
 // TraefikRouterHop reports the live Traefik API status of one app router (app-<app>_<i>@file).
 type TraefikRouterHop struct {
-	Router  string   `json:"router"`
-	Status  string   `json:"status,omitempty"`
-	Service string   `json:"service,omitempty"`
-	Errors  []string `json:"errors,omitempty"`
-	OK      bool     `json:"ok"`
-	Message string   `json:"message"`
+	Router        string   `json:"router"`
+	Domains       []string `json:"domains,omitempty"`
+	ContainerPort int      `json:"container_port,omitzero"`
+	EntryPoints   []string `json:"entry_points,omitempty"`
+	Status        string   `json:"status,omitempty"`
+	Service       string   `json:"service,omitempty"`
+	Errors        []string `json:"errors,omitempty"`
+	OK            bool     `json:"ok"`
+	Message       string   `json:"message"`
 }
 
 // TraefikHop reports apps.d/<app>.yml permissions and live loopback router API state.
@@ -313,7 +318,7 @@ func (d *Diagnoser) checkUnits(ctx context.Context, sd backend.SystemdTarget, me
 		default:
 			ok = p.active != "active"
 		}
-		out = append(out, UnitHop{
+		uh := UnitHop{
 			Unit:           unit,
 			Role:           role,
 			LoadState:      cmp.Or(p.load, "unknown"),
@@ -323,7 +328,12 @@ func (d *Diagnoser) checkUnits(ctx context.Context, sd backend.SystemdTarget, me
 			ExecMainStatus: p.exitStatus,
 			NRestarts:      p.restarts,
 			OK:             ok,
-		})
+		}
+		if strings.HasSuffix(unit, ".timer") {
+			uh.NextElapse = cleanSystemdTimestamp(p.nextElapse)
+			uh.LastTrigger = cleanSystemdTimestamp(p.lastTrigger)
+		}
+		out = append(out, uh)
 	}
 	if desiredRunning {
 		if _, hasNet := onDisk[quadlet.NetworkUnitFile(meta.App)]; hasNet {
@@ -375,13 +385,23 @@ func collectExpectedUnits(meta *state.Meta, m *manifest.Manifest, onDisk map[str
 }
 
 type unitProps struct {
-	id         string
-	load       string
-	active     string
-	sub        string
-	result     string
-	exitStatus int
-	restarts   int
+	id          string
+	load        string
+	active      string
+	sub         string
+	result      string
+	exitStatus  int
+	restarts    int
+	nextElapse  string
+	lastTrigger string
+}
+
+func cleanSystemdTimestamp(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" || strings.EqualFold(v, "n/a") {
+		return ""
+	}
+	return v
 }
 
 func (d *Diagnoser) querySystemdUnits(ctx context.Context, sd backend.SystemdTarget, units []string) map[string]unitProps {
@@ -391,7 +411,7 @@ func (d *Diagnoser) querySystemdUnits(ctx context.Context, sd backend.SystemdTar
 	}
 	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	args := append([]string{"show", "--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts"}, units...)
+	args := append([]string{"show", "--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts,NextElapseUSecRealtime,LastTriggerUSec"}, units...)
 	res, err := d.Runner.Run(qCtx, sd.SystemctlCmd(args...))
 	if err != nil || strings.TrimSpace(res.Stdout) == "" {
 		return out
@@ -436,6 +456,10 @@ func (d *Diagnoser) querySystemdUnits(ctx context.Context, sd backend.SystemdTar
 			if n, err := strconv.Atoi(v); err == nil {
 				cur.restarts = n
 			}
+		case "NextElapseUSecRealtime":
+			cur.nextElapse = v
+		case "LastTriggerUSec":
+			cur.lastTrigger = v
 		}
 	}
 	flush()
@@ -483,7 +507,7 @@ func (d *Diagnoser) checkVolumes(ctx context.Context, meta *state.Meta, m *manif
 		vh := VolumeHop{
 			Name:        vm.Name,
 			Target:      vm.Target,
-			ActualOwner: fmt.Sprintf("%d:%d", gotU, gotG),
+			ActualOwner: formatVolumeActualOwner(subUID, subGID, meta.UIDOffset, haveSubID, gotU, gotG),
 			OK:          true,
 		}
 		if !haveSubID {
@@ -505,7 +529,7 @@ func (d *Diagnoser) checkVolumes(ctx context.Context, meta *state.Meta, m *manif
 					vh.OK = false
 					vh.Hint = "cannot verify volume ownership: host UID/GID slice out of range"
 				} else {
-					vh.ExpectedOwner = fmt.Sprintf("%d:%d", expU, expG)
+					vh.ExpectedOwner = fmt.Sprintf("%d:%d", wantCtrUID, wantCtrGID)
 					if gotU != expU || gotG != expG {
 						vh.OK = false
 						vh.Hint = volumeMismatchHint(vm, subUID, subGID, meta.UIDOffset, gotU, gotG, wantCtrUID, wantCtrGID)
@@ -516,6 +540,25 @@ func (d *Diagnoser) checkVolumes(ctx context.Context, meta *state.Meta, m *manif
 		out = append(out, vh)
 	}
 	return out
+}
+
+func formatVolumeActualOwner(subUID, subGID, uidOffset int, haveSubID bool, gotU, gotG uint32) string {
+	if !haveSubID {
+		return fmt.Sprintf("host:%d:%d", gotU, gotG)
+	}
+	baseU, uok := subid.HostID(subUID, uidOffset, 0)
+	baseG, gok := subid.HostID(subGID, uidOffset, 0)
+	if !uok || !gok {
+		return fmt.Sprintf("host:%d:%d", gotU, gotG)
+	}
+	if gotU >= baseU && gotG >= baseG {
+		ctrU := gotU - baseU
+		ctrG := gotG - baseG
+		if ctrU < uint32(backend.UIDSliceSize) && ctrG < uint32(backend.UIDSliceSize) {
+			return fmt.Sprintf("%d:%d", ctrU, ctrG)
+		}
+	}
+	return fmt.Sprintf("host:%d:%d (outside app slice)", gotU, gotG)
 }
 
 func volumeMismatchHint(vm manifest.VolumeMount, subUID, subGID, uidOffset int, gotU, gotG uint32, wantCtrUID, wantCtrGID int) string {
@@ -761,10 +804,10 @@ func (d *Diagnoser) checkTraefik(ctx context.Context, meta *state.Meta, m *manif
 	if m != nil && len(m.Routes) > 0 {
 		routeCount = len(m.Routes)
 	}
-	return d.queryTraefikRouters(ctx, apiURL, meta, routeCount, th)
+	return d.queryTraefikRouters(ctx, apiURL, meta, m, routeCount, th)
 }
 
-func (d *Diagnoser) queryTraefikRouters(ctx context.Context, apiURL string, meta *state.Meta, routeCount int, th TraefikHop) TraefikHop {
+func (d *Diagnoser) queryTraefikRouters(ctx context.Context, apiURL string, meta *state.Meta, m *manifest.Manifest, routeCount int, th TraefikHop) TraefikHop {
 	client := d.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 2 * time.Second}
@@ -773,21 +816,63 @@ func (d *Diagnoser) queryTraefikRouters(ctx context.Context, apiURL string, meta
 	allOK := true
 	var summary []string
 	for i := range routeCount {
-		rh := d.queryOneTraefikRouter(ctx, client, apiURL, meta, i)
+		var route *manifest.RouteConfig
+		if m != nil && i < len(m.Routes) {
+			route = &m.Routes[i]
+		}
+		rh := d.queryOneTraefikRouter(ctx, client, apiURL, meta, i, route)
 		th.Routers = append(th.Routers, rh)
 		if !rh.OK {
 			allOK = false
 		}
-		summary = append(summary, fmt.Sprintf("%s: %s", rh.Router, rh.Message))
+		summary = append(summary, fmt.Sprintf("%s: %s", formatRouterSummaryLabel(rh), rh.Message))
 	}
 	th.OK = allOK
 	th.Message = strings.Join(summary, "; ")
 	return th
 }
 
-func (d *Diagnoser) queryOneTraefikRouter(ctx context.Context, client *http.Client, apiURL string, meta *state.Meta, idx int) TraefikRouterHop {
+func formatRouterSummaryLabel(rh TraefikRouterHop) string {
+	if len(rh.Domains) == 0 && rh.ContainerPort == 0 {
+		return rh.Router
+	}
+	target := strings.Join(rh.Domains, ", ")
+	if rh.ContainerPort > 0 {
+		if target != "" {
+			target = fmt.Sprintf("%s -> :%d", target, rh.ContainerPort)
+		} else {
+			target = fmt.Sprintf(":%d", rh.ContainerPort)
+		}
+	}
+	if vis := visibilityFromEntryPoints(rh.EntryPoints); vis != "" && vis != "public" {
+		target += " visibility=" + vis
+	}
+	return fmt.Sprintf("%s (%s)", rh.Router, target)
+}
+
+func visibilityFromEntryPoints(eps []string) string {
+	hasPublic := slices.Contains(eps, "websecure")
+	hasInternal := slices.Contains(eps, traefik.InternalEntryPoint)
+	switch {
+	case hasInternal && hasPublic:
+		return "both"
+	case hasInternal:
+		return "internal"
+	case hasPublic:
+		return "public"
+	default:
+		return ""
+	}
+}
+
+func (d *Diagnoser) queryOneTraefikRouter(ctx context.Context, client *http.Client, apiURL string, meta *state.Meta, idx int, route *manifest.RouteConfig) TraefikRouterHop {
 	rName := traefik.RouterName(meta.App, idx)
 	rh := TraefikRouterHop{Router: rName + "@file"}
+	if route != nil {
+		rh.Domains = slices.Clone(route.Domains)
+		rh.ContainerPort = route.Port
+		rh.EntryPoints = traefik.EntryPointsForVisibility(string(route.Visibility))
+	}
 	endpoint := fmt.Sprintf("%s/api/http/routers/%s@file", strings.TrimRight(apiURL, "/"), rName)
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -809,9 +894,10 @@ func (d *Diagnoser) queryOneTraefikRouter(ctx context.Context, client *http.Clie
 		return rh
 	}
 	var rr struct {
-		Service string   `json:"service"`
-		Status  string   `json:"status"`
-		Error   []string `json:"error"`
+		Service     string   `json:"service"`
+		Status      string   `json:"status"`
+		EntryPoints []string `json:"entryPoints"`
+		Error       []string `json:"error"`
 	}
 	if err := json.Unmarshal(body, &rr); err != nil {
 		rh.Message = fmt.Sprintf("invalid Traefik API JSON: %v", err)
@@ -820,6 +906,9 @@ func (d *Diagnoser) queryOneTraefikRouter(ctx context.Context, client *http.Clie
 	rh.Status = rr.Status
 	rh.Service = rr.Service
 	rh.Errors = rr.Error
+	if len(rr.EntryPoints) > 0 {
+		rh.EntryPoints = rr.EntryPoints
+	}
 
 	wantService := traefik.ServiceName(meta.App, idx, meta.ActiveSlot, meta.Maintenance)
 	if rr.Status != "enabled" || len(rr.Error) > 0 || rr.Service != wantService {

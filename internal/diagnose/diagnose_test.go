@@ -125,10 +125,10 @@ allow_apps = ["shop"]
 
 	runner := &diagFakeRunner{
 		results: map[string]backend.Result{
-			"systemctl --user show --property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts app_shop_addon-redis.service app_shop_egress.service app_shop_web-blue.service": {
+			"systemctl --user show --property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts,NextElapseUSecRealtime,LastTriggerUSec app_shop_addon-redis.service app_shop_egress.service app_shop_web-blue.service": {
 				Stdout: "Id=app_shop_web-blue.service\nLoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nNRestarts=0\n\nId=app_shop_addon-redis.service\nLoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nNRestarts=0\n\nId=app_shop_egress.service\nLoadState=loaded\nActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nNRestarts=0\n",
 			},
-			"systemctl --user show --property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts app_shop_egress.service": {
+			"systemctl --user show --property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts,NextElapseUSecRealtime,LastTriggerUSec app_shop_egress.service": {
 				Stdout: "Id=app_shop_egress.service\nLoadState=loaded\nActiveState=active\nSubState=running\nResult=success\n",
 			},
 			"podman image inspect --format {{.Config.User}} -- docker.io/library/redis:7-alpine": {
@@ -184,12 +184,15 @@ allow_apps = ["shop"]
 		t.Fatalf("expected 2 volumes (redis-data + uploads), got %+v", rep.Volumes)
 	}
 	for _, v := range rep.Volumes {
-		if v.Name == "redis-data" && v.ExpectedOwner != "1000999:1000999" {
-			t.Errorf("redis-data ExpectedOwner = %q, want 1000999:1000999", v.ExpectedOwner)
+		if v.Name == "redis-data" && (v.ActualOwner != "999:999" || v.ExpectedOwner != "999:999") {
+			t.Errorf("redis-data owner = actual:%q expected:%q, want 999:999 / 999:999", v.ActualOwner, v.ExpectedOwner)
 		}
-		if v.Name == "uploads" && v.ExpectedOwner != "1001000:1001000" {
-			t.Errorf("uploads ExpectedOwner = %q, want 1001000:1001000", v.ExpectedOwner)
+		if v.Name == "uploads" && (v.ActualOwner != "1000:1000" || v.ExpectedOwner != "1000:1000") {
+			t.Errorf("uploads owner = actual:%q expected:%q, want 1000:1000 / 1000:1000", v.ActualOwner, v.ExpectedOwner)
 		}
+	}
+	if len(rep.Traefik.Routers) != 1 || rep.Traefik.Routers[0].ContainerPort != 3000 || !strings.Contains(rep.Traefik.Message, "app-shop_0@file (shop.example.com -> :3000)") {
+		t.Fatalf("expected router context in Traefik hop, got routers=%+v msg=%q", rep.Traefik.Routers, rep.Traefik.Message)
 	}
 
 	// Simulate mismatched volume ownership (1000000 instead of 1001000 on uploads) -> must fail with exact :uid=1000,gid=1000 hint.
@@ -205,7 +208,7 @@ allow_apps = ["shop"]
 	}
 	foundMismatch := false
 	for _, v := range repBad.Volumes {
-		if v.Name == "uploads" && !v.OK && strings.Contains(v.Hint, "uploads:/app/uploads:uid=0,gid=0") && strings.Contains(v.Hint, "re-chown to 1000:1000") {
+		if v.Name == "uploads" && !v.OK && v.ActualOwner == "0:0" && v.ExpectedOwner == "1000:1000" && strings.Contains(v.Hint, "uploads:/app/uploads:uid=0,gid=0") && strings.Contains(v.Hint, "re-chown to 1000:1000") {
 			foundMismatch = true
 		}
 	}

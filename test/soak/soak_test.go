@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/quadlet"
 	"github.com/benalbrecht/sublet/internal/state"
 )
@@ -923,9 +924,9 @@ func runNemesisFault(ctx context.Context, env *soakEnv, prober *liveProber, rng 
 		_, _, _ = env.runAs(ctx, "sublet-runtime", "", "bash", "-c", fmt.Sprintf(
 			`export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; systemctl --user stop %q`, svc))
 
-		statusOut, _, sErr := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "status")
-		if sErr != nil || !statusRowHasToken(statusOut, app, wantToken) {
-			env.recordFailure(batch, "nemesis_drift_undetected", "sublet status did not flag %q drift after external stop of %s:\n%s", wantToken, svc, statusOut)
+		statusOut, _, sErr := env.runAs(ctx, "sublet-runtime", "", env.subletBin, "status", "--json")
+		if sErr != nil || !statusJSONHasRoleDrift(statusOut, app, targetRole) {
+			env.recordFailure(batch, "nemesis_drift_undetected", "sublet status --json did not flag %q drift after external stop of %s:\n%s", wantToken, svc, statusOut)
 		}
 		if targetRole == "addon:cache" && soakActivePort(meta) >= state.MinAppPort {
 			if err := checkAddonEndpointDown(ctx, soakActivePort(meta)); err != nil {
@@ -1099,11 +1100,22 @@ func killAndRecoverRedeploy(ctx context.Context, env *soakEnv, prober *liveProbe
 	}
 }
 
-func statusRowHasToken(statusOut, app, wantToken string) bool {
-	for line := range strings.SplitSeq(statusOut, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 4 && fields[0] == app && strings.Contains(line, wantToken) {
-			return true
+func statusJSONHasRoleDrift(statusJSON, app, targetRole string) bool {
+	var statuses []deploy.AppStatus
+	if err := json.Unmarshal([]byte(statusJSON), &statuses); err != nil {
+		return false
+	}
+	for _, st := range statuses {
+		if st.App != app {
+			continue
+		}
+		if targetRole == "web" {
+			return st.Drifted
+		}
+		for _, r := range st.Roles {
+			if r.Role == targetRole && r.Drifted && r.Active == "inactive" {
+				return true
+			}
 		}
 	}
 	return false

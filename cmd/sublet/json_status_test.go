@@ -191,8 +191,8 @@ volumes = ["redis:/var/lib/redis"]
 	if st.App != "rich" || st.ActiveReleaseID != "000001" || st.PendingSecrets != 1 {
 		t.Fatalf("unexpected core status fields: %+v", st)
 	}
-	if !reflect.DeepEqual(st.Domains, []string{"rich.example.com", "www.rich.example.com"}) {
-		t.Fatalf("domains = %v", st.Domains)
+	if len(st.Routes) != 1 || st.Routes[0].Port != 3000 || !reflect.DeepEqual(st.Routes[0].Domains, []string{"rich.example.com", "www.rich.example.com"}) || st.Routes[0].Visibility != "public" {
+		t.Fatalf("routes = %+v", st.Routes)
 	}
 	if !reflect.DeepEqual(st.Workers, []string{"queue"}) || !reflect.DeepEqual(st.Cron, []string{"cleanup"}) || !reflect.DeepEqual(st.Addons, []string{"redis"}) {
 		t.Fatalf("roles metadata mismatch: workers=%v cron=%v addons=%v", st.Workers, st.Cron, st.Addons)
@@ -286,7 +286,7 @@ command = "nightly-job"
 		"Release:     000001",
 		"Slot:        blue (ports 8080->18002)",
 		"Image:       localhost/sublet-detail:v1",
-		"Domains:     detail.example.com",
+		"Routes:      detail.example.com -> :8080",
 		"Workers:     bg",
 		"Cron:        nightly",
 		"Volumes:     uploads:/srv/uploads",
@@ -311,7 +311,7 @@ command = "nightly-job"
 		t.Fatalf("status -a --json should emit a single JSON object, got:\n%s", stdout.String())
 	}
 	single := decodeJSONStrict[deploy.AppStatus](t, stdout.String())
-	if single.App != "detail" || single.ActiveReleaseID != "000001" || len(single.Domains) != 1 || single.LastDeploy == nil {
+	if single.App != "detail" || single.ActiveReleaseID != "000001" || len(single.Routes) != 1 || single.Routes[0].Port != 8080 || single.LastDeploy == nil {
 		t.Fatalf("unexpected single-app AppStatus: %+v", single)
 	}
 

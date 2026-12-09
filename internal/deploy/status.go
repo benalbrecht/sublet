@@ -30,6 +30,14 @@ type RoleStatus struct {
 	Drifted bool   `json:"drifted"`
 }
 
+// RouteStatus summarizes one configured HTTP ingress route for `sublet status`.
+type RouteStatus struct {
+	Port        int      `json:"port,omitzero"`
+	Domains     []string `json:"domains"`
+	MaxBodySize string   `json:"max_body_size,omitempty"`
+	Visibility  string   `json:"visibility,omitempty"`
+}
+
 // AppStatus is the canonical machine-readable status record for one app,
 // shared between `sublet status --json` and MCP `sublet_status`.
 type AppStatus struct {
@@ -47,7 +55,7 @@ type AppStatus struct {
 	ActiveImage           string                 `json:"active_image,omitempty"`
 	ActiveReleaseID       string                 `json:"active_release_id,omitempty"`
 	Maintenance           bool                   `json:"maintenance"`
-	Domains               []string               `json:"domains,omitempty"`
+	Routes                []RouteStatus          `json:"routes,omitempty"`
 	Roles                 []RoleStatus           `json:"roles,omitempty"`
 	Workers               []string               `json:"workers,omitempty"`
 	Cron                  []string               `json:"cron,omitempty"`
@@ -145,9 +153,9 @@ func (e *Engine) buildAppStatus(a *state.Meta, live map[string]LiveStatus, egCfg
 	}
 
 	e.populateReleaseStatusDetails(a, &st)
-	if len(st.Domains) == 0 && e.Traefik != nil {
+	if len(st.Routes) == 0 && e.Traefik != nil {
 		if d, exists, err := e.Traefik.ReadDomains(a.App); err == nil && exists && len(d) > 0 {
-			st.Domains = d
+			st.Routes = []RouteStatus{{Domains: d}}
 		}
 	}
 	if checkEgress {
@@ -184,8 +192,16 @@ func (e *Engine) populateReleaseStatusDetails(a *state.Meta, st *AppStatus) {
 	if err != nil {
 		return
 	}
-	if doms := m.AllDomains(); len(doms) > 0 {
-		st.Domains = doms
+	if len(m.Routes) > 0 {
+		st.Routes = make([]RouteStatus, 0, len(m.Routes))
+		for _, r := range m.Routes {
+			st.Routes = append(st.Routes, RouteStatus{
+				Port:        r.Port,
+				Domains:     slices.Clone(r.Domains),
+				MaxBodySize: r.MaxBodySize,
+				Visibility:  string(r.Visibility),
+			})
+		}
 	}
 	if len(m.Workers) > 0 {
 		st.Workers = slices.Sorted(maps.Keys(m.Workers))

@@ -84,8 +84,15 @@ func (c *cli) printDiagnoseReport(rep *diagnose.Report) {
 	}
 	fmt.Fprintf(c.stdout, "%s %-14s %s\n", tag(rep.QuadletCheck.OK), "quadlet", rep.QuadletCheck.Message)
 	for _, u := range rep.Units {
-		fmt.Fprintf(c.stdout, "%s %-14s %s (%s/%s, result=%s, exit=%d, restarts=%d)\n",
-			unitTag(u), "unit:"+u.Role, u.Unit, u.ActiveState, u.SubState, u.Result, u.ExecMainStatus, u.NRestarts)
+		extra := ""
+		if u.NextElapse != "" {
+			extra += ", next=" + u.NextElapse
+		}
+		if u.LastTrigger != "" {
+			extra += ", last=" + u.LastTrigger
+		}
+		fmt.Fprintf(c.stdout, "%s %-14s %s (%s/%s, result=%s, exit=%d, restarts=%d%s)\n",
+			unitTag(u), "unit:"+u.Role, u.Unit, u.ActiveState, u.SubState, u.Result, u.ExecMainStatus, u.NRestarts, extra)
 	}
 	for _, v := range rep.Volumes {
 		fmt.Fprintf(c.stdout, "%s %-14s %s -> %s (actual=%s expected=%s)\n",
