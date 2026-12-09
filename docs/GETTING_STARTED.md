@@ -75,7 +75,7 @@ healthcheck = "/healthz"
 dockerfile = "Dockerfile"
 
 [deploy]
-strategy = "blue-green"
+strategy = "blue-green"   # default without web volumes; "recreate" when web volumes are mounted
 
 [resources]
 memory = "512M"

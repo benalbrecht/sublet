@@ -58,7 +58,7 @@ Configures the primary container served behind `[[routes]]`.
 | `healthcheck` | `string` | `"/"` | HTTP path (must start with `/`) probed on loopback before cutover. `2xx`/`3xx` counts as healthy. |
 | `healthcheck_port` | `int` | *(sole route port)* | Container port (`1`–`65535`) probed for `healthcheck`. Defaults to the sole container port when `[[routes]]` uses one unique port; required when `[[routes]]` spans 2+ container ports. May be a dedicated non-routed port (e.g. `9000`). |
 | `healthcheck_allow_redirect` | `bool` | `true` | Set to `false` to require `2xx` only (reject `3xx` redirects during readiness checks). |
-| `strategy` | `string` | `"blue-green"` | Alias for `[deploy].strategy` (`"blue-green"` or `"recreate"`). Must not conflict with `[deploy].strategy`. |
+| `strategy` | `string` | *(volume-aware)* | Alias for `[deploy].strategy` (`"blue-green"` or `"recreate"`). Defaults to `"blue-green"` when no web/release volumes are mounted, or `"recreate"` when `[web].volumes` or `deploy.release_volumes` is set. Must not conflict with `[deploy].strategy`. |
 | `entrypoint` | `string` or `[]string` | *(image default)* | Override container `ENTRYPOINT`. Pass `""` or `[]` to clear the image's entrypoint. Newlines (`\n`/`\r`) are rejected. |
 | `command` | `string` or `[]string` | *(image default)* | Override container `CMD`. Newlines (`\n`/`\r`) are rejected (preventing Quadlet INI injection); mount structured scripts or config with `files`. |
 | `volumes` | `[]string` | `[]` | Persistent volume mounts (`"<name>:<container_path>[:uid=U,gid=G]"`). See [Volumes](#volumes). |
@@ -96,7 +96,7 @@ Controls cutover behavior, timeouts, and release hooks.
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `strategy` | `string` | `"blue-green"` | `"blue-green"` (hitless swap) or `"recreate"` (stops old web/workers/cron before starting new release). |
+| `strategy` | `string` | *(volume-aware)* | `"blue-green"` (hitless swap; default when no `[web].volumes` or `deploy.release_volumes` are mounted, including when only `[addons.*]` mount volumes) or `"recreate"` (stops old web/workers/cron before starting new release; default when `[web].volumes` or `deploy.release_volumes` is set). Adding web volumes to an existing `blue-green` app without setting `strategy` explicitly is rejected pre-cutover so downtime is never silent. |
 | `auto_rollback` | `bool` | `true` | Only for `"recreate"`: automatically restore the previous release if the new one fails healthcheck. |
 | `deploy_timeout` | `duration` | `"30s"` | Maximum time to wait for healthcheck readiness (Go duration, e.g. `"60s"`, `"2m"`). |
 | `drain_timeout` | `duration` | `"30s"` | Graceful `SIGTERM` drain window before `SIGKILL` when stopping a web slot (sets Podman `StopTimeout` in `[Container]` and systemd `TimeoutStopSec` 5s higher as a backstop; apps should handle `SIGTERM` to drain cleanly before the deadline). |

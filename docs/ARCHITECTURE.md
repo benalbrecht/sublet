@@ -83,7 +83,7 @@ REDIS_URL = "redis://redis:6379"
 
 [deploy]
 release = "npm run db:migrate"   # string = shell form (sh -c), array (["/app", "migrate"]) = exec form (no /bin/sh needed)
-strategy = "blue-green"          # "blue-green" (default) or "recreate" (SQLite-safe)
+strategy = "blue-green"          # default without web volumes; "recreate" when web/release volumes are mounted (SQLite-safe)
 auto_rollback = true             # recreate only (default true; set false for destructive migrations)
 deploy_timeout = "30s"
 drain_timeout = "30s"
