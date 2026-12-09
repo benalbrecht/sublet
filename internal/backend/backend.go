@@ -10,6 +10,12 @@ import (
 	"strings"
 )
 
+// ServiceUnsetEnvironment lists non-essential systemd --user manager variables
+// stripped from Quadlet [Service] units and transient systemd-run containers
+// so rootless Podman only sees the minimal environment it requires (HOME,
+// XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS, PATH).
+const ServiceUnsetEnvironment = "SSH_AUTH_SOCK GPG_AGENT_INFO USER LOGNAME SHELL LANG XDG_CONFIG_HOME XDG_DATA_HOME"
+
 // Cmd describes an external command invocation executed via Runner.
 type Cmd struct {
 	Name  string

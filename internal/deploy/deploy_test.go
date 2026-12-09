@@ -668,6 +668,9 @@ func TestEnsureVolumesAddonUserAndExplicitRechown(t *testing.T) {
 		respondTo: func(cmd backend.Cmd) (backend.Result, bool) {
 			if cmd.Name == "podman" && len(cmd.Args) >= 2 && cmd.Args[0] == "image" && cmd.Args[1] == "inspect" {
 				if cmd.Args[len(cmd.Args)-1] == "docker.io/library/redis:7-alpine" {
+					if slices.Contains(cmd.Args, "{{json .Config.Env}}") {
+						return backend.Result{Stdout: "[]\n"}, true
+					}
 					return backend.Result{Stdout: "999:999\n"}, true
 				}
 			}

@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 
+	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/egress"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/o11y"
@@ -65,6 +66,7 @@ func renderManagedSidecar(opts RenderOptions, sc ManagedSidecar, uidMap string, 
 	w.kv("Entrypoint", string(epRaw))
 
 	w.section("Service")
+	w.kv("UnsetEnvironment", backend.ServiceUnsetEnvironment)
 	writeBridgeDNSStartupHooks(&w, true)
 	w.kv("Restart", "always")
 	w.kv("RestartSec", "1s")

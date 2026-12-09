@@ -258,6 +258,7 @@ func TestOneOffExecAndForceRemoveCmds(t *testing.T) {
 		"After=app_api_net-network.service",
 		"MemoryMax=512M",
 		"CPUQuota=100%",
+		"-p UnsetEnvironment=" + ServiceUnsetEnvironment,
 		"-- podman run --rm --name app_api_release_1234 --entrypoint ",
 		"--network app_api_net",
 	} {

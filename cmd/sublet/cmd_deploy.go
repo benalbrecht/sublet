@@ -542,11 +542,17 @@ func manifestNeedsAppImageUser(m *manifest.Manifest) bool {
 func (c *cli) inspectOrPullImageUser(ctx context.Context, b backend.Backend, img string, local, requireUser bool) (uid, gid int, known bool, err error) {
 	uid, gid, err = build.InspectImageUser(ctx, b, c.runner, img)
 	if err == nil {
+		if envErr := build.ValidateImageEnv(ctx, b, c.runner, img); envErr != nil {
+			return 0, 0, false, envErr
+		}
 		return uid, gid, true, nil
 	}
 	if !local {
 		if pullErr := build.PullImage(ctx, b, c.runner, img); pullErr == nil {
 			if uid, gid, err = build.InspectImageUser(ctx, b, c.runner, img); err == nil {
+				if envErr := build.ValidateImageEnv(ctx, b, c.runner, img); envErr != nil {
+					return 0, 0, false, envErr
+				}
 				return uid, gid, true, nil
 			}
 		}

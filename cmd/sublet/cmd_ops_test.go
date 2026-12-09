@@ -37,6 +37,9 @@ func TestLocalDeployLifecycleStatusLogsHistory(t *testing.T) {
 			if !inspectWarned {
 				return backend.Result{}, true, errors.New("image not local yet")
 			}
+			if slices.Contains(cmd.Args, "{{json .Config.Env}}") {
+				return backend.Result{Stdout: "[]\n"}, true, nil
+			}
 			return backend.Result{Stdout: "1000:1000\n"}, true, nil
 		}
 		return backend.Result{}, false, nil

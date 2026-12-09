@@ -675,6 +675,7 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 	writeEntrypointAndCommand(&w, m.Web.Entrypoint, m.Web.Command)
 
 	w.section("Service")
+	w.kv("UnsetEnvironment", backend.ServiceUnsetEnvironment)
 	writeBridgeDNSStartupHooks(&w, m.IsMultiContainer() || opts.HasEgress())
 	w.kv("Restart", "always")
 	w.kv("RestartSec", "1s")
@@ -727,6 +728,7 @@ func renderAddon(opts RenderOptions, name string, addon manifest.AddonConfig, ui
 	writeEntrypointAndCommand(&w, addon.Entrypoint, addon.Command)
 
 	w.section("Service")
+	w.kv("UnsetEnvironment", backend.ServiceUnsetEnvironment)
 	writeBridgeDNSStartupHooks(&w, true)
 	w.kv("Restart", "always")
 	w.kv("RestartSec", "1s")
@@ -798,6 +800,7 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 	writeEntrypointAndCommand(&w, wk.Entrypoint, wk.Command)
 
 	w.section("Service")
+	w.kv("UnsetEnvironment", backend.ServiceUnsetEnvironment)
 	writeBridgeDNSStartupHooks(&w, true)
 	w.kv("Restart", "always")
 	w.kv("RestartSec", "1s")
@@ -870,6 +873,7 @@ func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig,
 
 	w.section("Service")
 	w.kv("Type", "oneshot")
+	w.kv("UnsetEnvironment", backend.ServiceUnsetEnvironment)
 	writeBridgeDNSStartupHooks(&w, true)
 	if opts.LogDir != "" {
 		w.kv("UMask", "0027")

@@ -24,11 +24,17 @@ type imageUIDGID struct {
 func (e *Engine) inspectAddonImageUser(ctx context.Context, addonImg string) imageUIDGID {
 	u, g, err := build.InspectImageUser(ctx, e.Backend, e.Runner, addonImg)
 	if err == nil {
+		if envErr := build.ValidateImageEnv(ctx, e.Backend, e.Runner, addonImg); envErr != nil {
+			return imageUIDGID{err: envErr}
+		}
 		return imageUIDGID{uid: u, gid: g, known: true}
 	}
 	// If the addon image is not yet in local storage, pull it once and retry inspect.
 	if pullErr := build.PullImage(ctx, e.Backend, e.Runner, addonImg); pullErr == nil {
 		if u, g, err = build.InspectImageUser(ctx, e.Backend, e.Runner, addonImg); err == nil {
+			if envErr := build.ValidateImageEnv(ctx, e.Backend, e.Runner, addonImg); envErr != nil {
+				return imageUIDGID{err: envErr}
+			}
 			return imageUIDGID{uid: u, gid: g, known: true}
 		}
 	}

@@ -261,7 +261,7 @@ func allowedContainerSchema(phase RenderPhase, role string) map[string]map[strin
 		}
 	}
 
-	serviceKeys := keySet("ExecStartPre", "ExecStartPost", "UMask", "MemoryMax", "CPUQuota")
+	serviceKeys := keySet("ExecStartPre", "ExecStartPost", "UMask", "MemoryMax", "CPUQuota", "UnsetEnvironment")
 	if role == "cron" {
 		serviceKeys["Type"] = struct{}{}
 	} else {
@@ -837,6 +837,9 @@ func validateAppInstall(phase RenderPhase, filename, role string, u *parsedUnit)
 func validateContainerServiceSection(opts RenderOptions, multi bool, filename, role string, u *parsedUnit) error {
 	if !u.hasSection("Service") {
 		return fmt.Errorf("%s (%s): missing [Service] section", filename, role)
+	}
+	if err := requireExactSpecifier(filename, role, u, "Service", "UnsetEnvironment", backend.ServiceUnsetEnvironment); err != nil {
+		return err
 	}
 	wantBridgeHooks := multi || role != "web"
 	if err := validateServiceBridgeHooks(filename, role, u, wantBridgeHooks); err != nil {

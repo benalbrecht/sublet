@@ -442,7 +442,11 @@ func (r *Rootless) OneOffRunCmd(spec OneOffRunSpec) Cmd {
 		}
 	}
 
-	args := []string{"--user", "--quiet", "--wait", "--collect", "--pipe", "--unit", spec.SystemdUnit}
+	args := []string{
+		"--user", "--quiet", "--wait", "--collect", "--pipe",
+		"--unit", spec.SystemdUnit,
+		"-p", "UnsetEnvironment=" + ServiceUnsetEnvironment,
+	}
 	if spec.MultiContainer {
 		netSvc := "app_" + spec.App + "_net-network.service"
 		args = append(args, "-p", "Requires="+netSvc, "-p", "After="+netSvc)
