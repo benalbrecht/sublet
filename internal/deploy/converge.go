@@ -266,7 +266,7 @@ func (e *Engine) startWorkersAndCron(ctx context.Context, sd backend.SystemdTarg
 	sortedCrons := slices.Clone(crons)
 	slices.Sort(sortedCrons)
 	for _, name := range sortedCrons {
-		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(app, name))); err != nil {
+		if err := e.runSystemctlWithReexecRetry(ctx, defaultCmdTimeout, sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(app, name))); err != nil {
 			return fmt.Errorf("enable cron timer %q: %w", name, err)
 		}
 	}
@@ -302,7 +302,7 @@ func (e *Engine) stopUnitFilesOrdered(ctx context.Context, sd backend.SystemdTar
 	stopTimeout := cmp.Or(timeout, defaultCmdTimeout)
 	var errs []error
 	runOne := func(t target, cmd backend.Cmd) {
-		if runErr := e.runCmd(ctx, stopTimeout, cmd); runErr != nil {
+		if runErr := e.runSystemctlWithReexecRetry(ctx, stopTimeout, cmd); runErr != nil {
 			if backend.IsUnitNotFoundError(runErr) {
 				return
 			}

@@ -223,6 +223,7 @@ func isSystemdReexecDisconnect(err error) bool {
 	lower := strings.ToLower(err.Error())
 	return strings.Contains(lower, "d-bus connection terminated") ||
 		strings.Contains(lower, "connection reset by peer") ||
+		strings.Contains(lower, "transport endpoint is not connected") ||
 		(strings.Contains(lower, "user scope bus") && strings.Contains(lower, "connection refused"))
 }
 
@@ -247,17 +248,24 @@ func (e *Engine) retryBackoff(ctx context.Context, base time.Duration) error {
 	}
 }
 
-// daemonReload runs `systemctl [--user] daemon-reload`, retrying briefly if
-// systemd --user drops the D-Bus connection during a concurrent daemon-reexec.
-func (e *Engine) daemonReload(ctx context.Context, sd backend.SystemdTarget) error {
-	err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload"))
-	for attempt := 1; err != nil && ctx.Err() == nil && attempt <= 2 && isSystemdReexecDisconnect(err); attempt++ {
+// runSystemctlWithReexecRetry runs an idempotent systemctl command, retrying up to 3 times
+// (500ms, 1000ms, 1500ms) only when systemd --user drops the D-Bus connection during a
+// concurrent daemon-reexec. Genuine unit or persistent bus failures still fail closed.
+func (e *Engine) runSystemctlWithReexecRetry(ctx context.Context, timeout time.Duration, cmd backend.Cmd) error {
+	err := e.runCmd(ctx, timeout, cmd)
+	for attempt := 1; err != nil && ctx.Err() == nil && attempt <= 3 && isSystemdReexecDisconnect(err); attempt++ {
 		if sleepErr := e.retryBackoff(ctx, time.Duration(attempt)*500*time.Millisecond); sleepErr != nil {
 			return err
 		}
-		err = e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload"))
+		err = e.runCmd(ctx, timeout, cmd)
 	}
 	return err
+}
+
+// daemonReload runs `systemctl [--user] daemon-reload`, retrying briefly if
+// systemd --user drops the D-Bus connection during a concurrent daemon-reexec.
+func (e *Engine) daemonReload(ctx context.Context, sd backend.SystemdTarget) error {
+	return e.runSystemctlWithReexecRetry(ctx, defaultCmdTimeout, sd.SystemctlCmd("daemon-reload"))
 }
 
 // resetAndStart clears any prior systemd start-limit/failed state before an explicit

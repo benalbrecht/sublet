@@ -264,6 +264,66 @@ func waitBootConvergeSucceeded(ctx context.Context, env *soakEnv, timeout time.D
 	return fmt.Errorf("timed out waiting for sublet-boot-converge.service (%s; err=%v; sublet-dns-heal.service: %s)", lastState, lastErr, dnsSummary)
 }
 
+func isSoakReexecDisconnect(text string) bool {
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "d-bus connection terminated") ||
+		strings.Contains(lower, "connection reset by peer") ||
+		strings.Contains(lower, "transport endpoint is not connected")
+}
+
+func readSystemdUnitStamp(ctx context.Context, env *soakEnv, unit string) string {
+	out, _, err := env.runAs(ctx, "root", "", "systemctl", "show", "-p", "MainPID", "-p", "ActiveEnterTimestampMonotonic", "--value", unit)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+func waitSystemdUnitActive(ctx context.Context, env *soakEnv, unit string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return false
+		}
+		out, _, err := env.runAs(ctx, "root", "", "systemctl", "is-active", unit)
+		if err == nil && strings.TrimSpace(out) == "active" {
+			return true
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return false
+}
+
+// restartUserManagerWithReexecRecovery restarts user@<uid>.service while tolerating
+// a concurrent PID 1 daemon-reexec D-Bus disconnect: if PID 1 already completed the
+// restart (MainPID / ActiveEnterTimestampMonotonic changed and unit is active), it
+// proceeds without issuing a redundant second restart; otherwise it retries once.
+// Even on a non-retryable failure, it waits briefly for the unit to settle active so
+// subsequent teardown does not cascade into spurious Connection refused errors.
+func restartUserManagerWithReexecRecovery(ctx context.Context, env *soakEnv, userSvc string) (string, error) {
+	beforeStamp := readSystemdUnitStamp(ctx, env, userSvc)
+	_, stderr, err := env.runAs(ctx, "root", "", "systemctl", "restart", userSvc)
+	if err == nil {
+		return "", nil
+	}
+	if isSoakReexecDisconnect(err.Error() + " " + stderr) {
+		active := waitSystemdUnitActive(ctx, env, userSvc, 30*time.Second)
+		afterStamp := readSystemdUnitStamp(ctx, env, userSvc)
+		if active && beforeStamp != "" && afterStamp != "" && afterStamp != beforeStamp {
+			env.logAction("restart %s: recovered from PID 1 daemon-reexec disconnect (unit already restarted)", userSvc)
+			return "", nil
+		}
+		_, retryStderr, retryErr := env.runAs(ctx, "root", "", "systemctl", "restart", userSvc)
+		if retryErr == nil {
+			return "", nil
+		}
+		waitSystemdUnitActive(ctx, env, userSvc, 15*time.Second)
+		return retryStderr, retryErr
+	}
+	waitSystemdUnitActive(ctx, env, userSvc, 15*time.Second)
+	return stderr, err
+}
+
 // nemesisRestartRuntimeUserManager restarts user@<runtime_uid>.service while pausing
 // strict live HTTP/WS assertions for the brief expected container restart window, then
 // verifies boot convergence, full HTTP/addon recovery, and `sublet diagnose`.
@@ -289,7 +349,7 @@ func nemesisRestartRuntimeUserManager(ctx context.Context, env *soakEnv, prober 
 	prober.SetTraefikPaused(true)
 	defer prober.SetTraefikPaused(false)
 
-	if _, stderr, err := env.runAs(ctx, "root", "", "systemctl", "restart", svc); err != nil {
+	if stderr, err := restartUserManagerWithReexecRecovery(ctx, env, svc); err != nil {
 		spanResult, spanErr = "error", err.Error()
 		env.recordFailure(batch, "nemesis_usermgr_restart", "systemctl restart %s failed: %v (%s)", svc, err, stderr)
 		return

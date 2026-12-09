@@ -229,7 +229,7 @@ func checkScaleUserManagerRestart(
 	env.metrics.NemesisUserMgr.Add(1)
 	env.logAction("scale: systemctl restart %s with %d active apps", userSvc, nApps)
 	restartStart := time.Now()
-	if _, stderr, rErr := env.runAs(ctx, "root", "", "systemctl", "restart", userSvc); rErr != nil {
+	if stderr, rErr := restartUserManagerWithReexecRecovery(ctx, env, userSvc); rErr != nil {
 		env.recordFailure(round, "scale_usermgr_restart", "systemctl restart %s failed: %v (%s)", userSvc, rErr, stderr)
 		return
 	}

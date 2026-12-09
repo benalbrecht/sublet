@@ -39,7 +39,7 @@ func (e *Engine) ensureBootReconciled(ctx context.Context, app string) error {
 		return nil
 	}
 	sd := e.Backend.Systemd()
-	if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("start", quadlet.ReconcileServiceName(app))); err != nil {
+	if err := e.runSystemctlWithReexecRetry(ctx, defaultCmdTimeout, sd.SystemctlCmd("start", quadlet.ReconcileServiceName(app))); err != nil {
 		if backend.IsUnitNotFoundError(err) {
 			return nil
 		}
@@ -630,7 +630,7 @@ func (e *Engine) convergeWorkersAndCron(ctx context.Context, sd backend.SystemdT
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(plan.manifest.Cron)) {
-		if err := e.runCmd(ctx, defaultCmdTimeout, sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(app, name))); err != nil {
+		if err := e.runSystemctlWithReexecRetry(ctx, defaultCmdTimeout, sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(app, name))); err != nil {
 			return fmt.Errorf("enable cron timer %q: %w", name, err)
 		}
 	}

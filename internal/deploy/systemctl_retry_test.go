@@ -323,3 +323,98 @@ func TestDaemonReload_RetriesOnReexecDisconnect(t *testing.T) {
 		t.Fatalf("expected 1 daemon-reload call on non-disconnect error, got %d", calls)
 	}
 }
+
+func TestStopUnitFilesOrdered_ReexecDisconnectRetries(t *testing.T) {
+	t.Parallel()
+	disconnectErrs := []string{
+		"Failed to stop app_demo_web-blue.service: D-Bus connection terminated",
+		"Failed to stop app_demo_web-blue.service: Connection reset by peer",
+		"Failed to stop app_demo_web-blue.service: Transport endpoint is not connected",
+	}
+	for _, errMsg := range disconnectErrs {
+		t.Run(errMsg, func(t *testing.T) {
+			t.Parallel()
+			var stopCalls int
+			r := &scriptRunner{
+				fn: func(cmd backend.Cmd) (backend.Result, error) {
+					if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "stop") {
+						stopCalls++
+						if stopCalls == 1 {
+							return backend.Result{}, errors.New(errMsg)
+						}
+					}
+					return backend.Result{}, nil
+				},
+			}
+			eng := newRetryTestEngine(r)
+			failed, err := eng.stopUnitFilesOrdered(t.Context(), testSystemdTarget(), []string{"app_demo_web-blue.container"}, 0)
+			if err != nil || len(failed) != 0 {
+				t.Fatalf("stopUnitFilesOrdered(%q) = (%v, %v), want nil", errMsg, failed, err)
+			}
+			if stopCalls != 2 {
+				t.Fatalf("stopCalls = %d, want 2 (initial + 1 retry)", stopCalls)
+			}
+		})
+	}
+}
+
+func TestStopUnitFilesOrdered_FailsClosedOnPersistentBusRefusal(t *testing.T) {
+	t.Parallel()
+	var stopCalls int
+	r := &scriptRunner{
+		fn: func(cmd backend.Cmd) (backend.Result, error) {
+			if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "stop") {
+				stopCalls++
+				return backend.Result{}, errors.New("Failed to connect to user scope bus via local transport: Connection refused")
+			}
+			return backend.Result{}, nil
+		},
+	}
+	eng := newRetryTestEngine(r)
+	failed, err := eng.stopUnitFilesOrdered(t.Context(), testSystemdTarget(), []string{"app_demo_web-blue.container"}, 0)
+	if err == nil {
+		t.Fatal("expected stopUnitFilesOrdered to fail closed on persistent bus refusal")
+	}
+	if !slices.Equal(failed, []string{"app_demo_web-blue.container"}) {
+		t.Fatalf("failed = %v, want [app_demo_web-blue.container]", failed)
+	}
+	if stopCalls != 4 {
+		t.Fatalf("stopCalls = %d, want 4 (initial + 3 retries)", stopCalls)
+	}
+}
+
+func TestEnsureBootReconciledAndCronEnable_ReexecDisconnectRetries(t *testing.T) {
+	t.Parallel()
+	var reconcileCalls, cronCalls int
+	r := &scriptRunner{
+		fn: func(cmd backend.Cmd) (backend.Result, error) {
+			if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "sublet-reconcile@demo.service") {
+				reconcileCalls++
+				if reconcileCalls == 1 {
+					return backend.Result{}, errors.New("Failed to start sublet-reconcile@demo.service: Transport endpoint is not connected")
+				}
+			}
+			if cmd.Name == "systemctl" && slices.Contains(cmd.Args, "enable") && slices.Contains(cmd.Args, "--now") {
+				cronCalls++
+				if cronCalls == 1 {
+					return backend.Result{}, errors.New("Failed to enable unit: D-Bus connection terminated")
+				}
+			}
+			return backend.Result{}, nil
+		},
+	}
+	eng := newRetryTestEngine(r)
+	eng.Backend = backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1002, HomeDir: t.TempDir()})
+	if err := eng.ensureBootReconciled(t.Context(), "demo"); err != nil {
+		t.Fatalf("ensureBootReconciled should retry on ENOTCONN: %v", err)
+	}
+	if reconcileCalls != 2 {
+		t.Fatalf("reconcileCalls = %d, want 2", reconcileCalls)
+	}
+	if err := eng.startWorkersAndCron(t.Context(), testSystemdTarget(), "demo", nil, []string{"cleanup"}, "start"); err != nil {
+		t.Fatalf("startWorkersAndCron cron enable should retry on D-Bus disconnect: %v", err)
+	}
+	if cronCalls != 2 {
+		t.Fatalf("cronCalls = %d, want 2", cronCalls)
+	}
+}

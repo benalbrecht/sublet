@@ -608,7 +608,7 @@ func (e *Engine) convergePostCommit(ctx context.Context, tx *state.AppTx, p *dep
 
 	// 4. Enable and start cron timers best-effort even if earlier steps warned.
 	for _, name := range slices.Sorted(maps.Keys(p.m.Cron)) {
-		if err := e.runCmd(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(p.m.App, name))); err != nil {
+		if err := e.runSystemctlWithReexecRetry(ctx, defaultCmdTimeout, p.sd.SystemctlCmd("enable", "--now", quadlet.CronTimerName(p.m.App, name))); err != nil {
 			p.addWarning("cron", fmt.Errorf("enable cron timer %q: %w", name, err))
 		}
 	}
