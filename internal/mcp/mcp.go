@@ -121,6 +121,38 @@ func (s *Server) sdkServer() *sdkmcp.Server {
 	}, s.handleRollback)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "sublet_redeploy",
+		Description: "Re-deploy an app's currently active committed release without a local build (applies staged secrets/egress changes).",
+		Annotations: &sdkmcp.ToolAnnotations{
+			DestructiveHint: new(true),
+			OpenWorldHint:   new(false),
+		},
+		OutputSchema: mustOutputSchema[deploy.Result](),
+	}, s.handleRedeploy)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "sublet_start",
+		Description: "Start a previously stopped app's units, wait for its web healthcheck, and restore its Traefik route.",
+		Annotations: &sdkmcp.ToolAnnotations{
+			DestructiveHint: new(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   new(false),
+		},
+		OutputSchema: mustOutputSchema[lifecycleOutput](),
+	}, s.handleStart)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "sublet_stop",
+		Description: "Stop an app's running containers/timers and remove its Traefik route without deleting volumes or secrets.",
+		Annotations: &sdkmcp.ToolAnnotations{
+			DestructiveHint: new(true),
+			IdempotentHint:  true,
+			OpenWorldHint:   new(false),
+		},
+		OutputSchema: mustOutputSchema[lifecycleOutput](),
+	}, s.handleStop)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "sublet_maintenance",
 		Description: "Toggle 503 maintenance mode for an app without stopping running containers.",
 		Annotations: &sdkmcp.ToolAnnotations{
@@ -190,6 +222,15 @@ type rollbackInput struct {
 	RunReleaseHook bool   `json:"run_release_hook,omitempty" jsonschema:"Run manifest deploy.release hook during rollback (default false)"`
 }
 
+type redeployInput struct {
+	App            string `json:"app" jsonschema:"App name"`
+	RunReleaseHook bool   `json:"run_release_hook,omitempty" jsonschema:"Run manifest deploy.release hook during redeploy (default false)"`
+}
+
+type appLifecycleInput struct {
+	App string `json:"app" jsonschema:"App name"`
+}
+
 type maintenanceInput struct {
 	App string `json:"app" jsonschema:"App name"`
 	On  bool   `json:"on" jsonschema:"true to enable 503 maintenance, false to restore"`
@@ -220,6 +261,16 @@ type secretLsOutput struct {
 type maintenanceOutput struct {
 	App         string `json:"app"`
 	Maintenance bool   `json:"maintenance"`
+}
+
+type lifecycleOutput struct {
+	App                 string `json:"app"`
+	Op                  string `json:"op"`
+	MetaSaved           bool   `json:"meta_saved,omitzero"`
+	PurgingRejected     bool   `json:"purging_rejected,omitzero"`
+	DurabilityUncertain bool   `json:"durability_uncertain,omitzero"`
+	PostCommitWarning   bool   `json:"post_commit_warning,omitzero"`
+	Error               string `json:"error,omitempty"`
 }
 
 func (s *Server) requireEngine() error {
@@ -454,6 +505,20 @@ func (s *Server) handleRollback(ctx context.Context, _ *sdkmcp.CallToolRequest, 
 	res, err := s.Engine.Rollback(ctx, args.App, args.Release, deploy.RollbackOptions{
 		RunReleaseHook: args.RunReleaseHook,
 	})
+	return deployToolResult(res, err)
+}
+
+func (s *Server) handleRedeploy(ctx context.Context, _ *sdkmcp.CallToolRequest, args redeployInput) (*sdkmcp.CallToolResult, deploy.Result, error) {
+	if err := s.requireEngine(); err != nil {
+		return nil, deploy.Result{}, err
+	}
+	res, err := s.Engine.Redeploy(ctx, args.App, deploy.RedeployOptions{
+		RunReleaseHook: args.RunReleaseHook,
+	})
+	return deployToolResult(res, err)
+}
+
+func deployToolResult(res *deploy.Result, err error) (*sdkmcp.CallToolResult, deploy.Result, error) {
 	if err != nil {
 		if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok && wErr.Result != nil {
 			b, mErr := json.Marshal(wErr.Result)
@@ -471,6 +536,53 @@ func (s *Server) handleRollback(ctx context.Context, _ *sdkmcp.CallToolRequest, 
 		return nil, deploy.Result{}, nil
 	}
 	return nil, *res, nil
+}
+
+func (s *Server) handleStart(ctx context.Context, _ *sdkmcp.CallToolRequest, args appLifecycleInput) (*sdkmcp.CallToolResult, lifecycleOutput, error) {
+	if err := s.requireEngine(); err != nil {
+		return nil, lifecycleOutput{}, err
+	}
+	if err := validate.AppName(args.App); err != nil {
+		return nil, lifecycleOutput{}, err
+	}
+	return lifecycleToolResult(args.App, "start", s.Engine.Start(ctx, args.App))
+}
+
+func (s *Server) handleStop(ctx context.Context, _ *sdkmcp.CallToolRequest, args appLifecycleInput) (*sdkmcp.CallToolResult, lifecycleOutput, error) {
+	if err := s.requireEngine(); err != nil {
+		return nil, lifecycleOutput{}, err
+	}
+	if err := validate.AppName(args.App); err != nil {
+		return nil, lifecycleOutput{}, err
+	}
+	return lifecycleToolResult(args.App, "stop", s.Engine.Stop(ctx, args.App))
+}
+
+func lifecycleToolResult(app, op string, err error) (*sdkmcp.CallToolResult, lifecycleOutput, error) {
+	if err == nil {
+		return nil, lifecycleOutput{App: app, Op: op, MetaSaved: true}, nil
+	}
+	if wErr, ok := errors.AsType[*deploy.PostCommitWarningError](err); ok {
+		out := lifecycleOutput{
+			App:               app,
+			Op:                op,
+			MetaSaved:         true,
+			PostCommitWarning: true,
+			Error:             err.Error(),
+		}
+		if wErr.Result != nil && wErr.Result.MetaDurabilityUncertain {
+			out.DurabilityUncertain = true
+		}
+		b, mErr := json.Marshal(out)
+		if mErr != nil {
+			return nil, lifecycleOutput{}, err
+		}
+		return &sdkmcp.CallToolResult{
+			IsError: true,
+			Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: string(b)}},
+		}, lifecycleOutput{}, nil
+	}
+	return nil, lifecycleOutput{}, err
 }
 
 func (s *Server) handleMaintenance(ctx context.Context, _ *sdkmcp.CallToolRequest, args maintenanceInput) (*sdkmcp.CallToolResult, maintenanceOutput, error) {

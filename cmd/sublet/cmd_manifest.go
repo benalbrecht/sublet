@@ -34,13 +34,13 @@ type resolvedBuildView struct {
 }
 
 type resolvedDeployView struct {
-	Release           []string `toml:"release,omitempty" json:"release,omitempty"`
-	ReleaseEntrypoint []string `toml:"release_entrypoint,omitempty" json:"release_entrypoint,omitempty"`
-	ReleaseVolumes    []string `toml:"release_volumes,omitempty" json:"release_volumes,omitempty"`
-	Strategy          string   `toml:"strategy" json:"strategy"`
-	AutoRollback      bool     `toml:"auto_rollback" json:"auto_rollback"`
-	DeployTimeout     string   `toml:"deploy_timeout" json:"deploy_timeout"`
-	DrainTimeout      string   `toml:"drain_timeout" json:"drain_timeout"`
+	Release           []string  `toml:"release,omitempty" json:"release,omitempty"`
+	ReleaseEntrypoint *[]string `toml:"release_entrypoint" json:"release_entrypoint,omitzero"`
+	ReleaseVolumes    []string  `toml:"release_volumes,omitempty" json:"release_volumes,omitempty"`
+	Strategy          string    `toml:"strategy" json:"strategy"`
+	AutoRollback      bool      `toml:"auto_rollback" json:"auto_rollback"`
+	DeployTimeout     string    `toml:"deploy_timeout" json:"deploy_timeout"`
+	DrainTimeout      string    `toml:"drain_timeout" json:"drain_timeout"`
 }
 
 type resolvedResourcesView struct {
@@ -52,7 +52,7 @@ type resolvedWebView struct {
 	Healthcheck              string            `toml:"healthcheck" json:"healthcheck"`
 	HealthcheckPort          int               `toml:"healthcheck_port" json:"healthcheck_port"`
 	HealthcheckAllowRedirect bool              `toml:"healthcheck_allow_redirect" json:"healthcheck_allow_redirect"`
-	Entrypoint               []string          `toml:"entrypoint,omitempty" json:"entrypoint,omitempty"`
+	Entrypoint               *[]string         `toml:"entrypoint" json:"entrypoint,omitzero"`
 	Command                  []string          `toml:"command,omitempty" json:"command,omitempty"`
 	Env                      map[string]string `toml:"env,omitempty" json:"env,omitempty"`
 	ReadOnly                 bool              `toml:"read_only,omitempty" json:"read_only,omitzero"`
@@ -62,7 +62,7 @@ type resolvedWebView struct {
 }
 
 type resolvedWorkerView struct {
-	Entrypoint []string          `toml:"entrypoint,omitempty" json:"entrypoint,omitempty"`
+	Entrypoint *[]string         `toml:"entrypoint" json:"entrypoint,omitzero"`
 	Command    []string          `toml:"command,omitempty" json:"command,omitempty"`
 	Env        map[string]string `toml:"env,omitempty" json:"env,omitempty"`
 	ReadOnly   bool              `toml:"read_only,omitempty" json:"read_only,omitzero"`
@@ -73,7 +73,7 @@ type resolvedWorkerView struct {
 
 type resolvedCronView struct {
 	OnCalendar string            `toml:"on_calendar" json:"on_calendar"`
-	Entrypoint []string          `toml:"entrypoint,omitempty" json:"entrypoint,omitempty"`
+	Entrypoint *[]string         `toml:"entrypoint" json:"entrypoint,omitzero"`
 	Command    []string          `toml:"command,omitempty" json:"command,omitempty"`
 	Env        map[string]string `toml:"env,omitempty" json:"env,omitempty"`
 	ReadOnly   bool              `toml:"read_only,omitempty" json:"read_only,omitzero"`
@@ -84,7 +84,7 @@ type resolvedCronView struct {
 
 type resolvedAddonView struct {
 	Image       string            `toml:"image" json:"image"`
-	Entrypoint  []string          `toml:"entrypoint,omitempty" json:"entrypoint,omitempty"`
+	Entrypoint  *[]string         `toml:"entrypoint" json:"entrypoint,omitzero"`
 	Command     []string          `toml:"command,omitempty" json:"command,omitempty"`
 	Healthcheck []string          `toml:"healthcheck,omitempty" json:"healthcheck,omitempty"`
 	Env         map[string]string `toml:"env,omitempty" json:"env,omitempty"`
@@ -113,6 +113,16 @@ type resolvedManifestView struct {
 	Cron      map[string]resolvedCronView   `toml:"cron,omitempty" json:"cron,omitempty"`
 	Addons    map[string]resolvedAddonView  `toml:"addons,omitempty" json:"addons,omitempty"`
 	Telemetry *resolvedTelemetryView        `toml:"telemetry,omitempty" json:"telemetry,omitempty"`
+}
+
+func resolvedEntrypoint(ep manifest.Entrypoint) *[]string {
+	if !ep.IsSet() {
+		return nil
+	}
+	if ep.IsCleared() {
+		return new([]string{})
+	}
+	return new(ep.Args())
 }
 
 func combineEnvWithSecretRefs(plain, secRefs map[string]string) map[string]string {
@@ -161,7 +171,7 @@ func buildResolvedManifestView(m *manifest.Manifest) resolvedManifestView {
 		Env: combineEnvWithSecretRefs(m.Env, m.SecretRefs),
 		Deploy: resolvedDeployView{
 			Release:           m.Deploy.Release.Args(),
-			ReleaseEntrypoint: m.Deploy.ReleaseEntrypoint.Args(),
+			ReleaseEntrypoint: resolvedEntrypoint(m.Deploy.ReleaseEntrypoint),
 			ReleaseVolumes:    slices.Clone(m.Deploy.ReleaseVolumes),
 			Strategy:          string(m.EffectiveStrategy()),
 			AutoRollback:      m.Deploy.AutoRollback == nil || *m.Deploy.AutoRollback,
@@ -173,7 +183,7 @@ func buildResolvedManifestView(m *manifest.Manifest) resolvedManifestView {
 			Healthcheck:              m.Web.Healthcheck,
 			HealthcheckPort:          m.EffectiveHealthcheckPort(),
 			HealthcheckAllowRedirect: m.Web.HealthcheckAllowsRedirect(),
-			Entrypoint:               m.Web.Entrypoint.Args(),
+			Entrypoint:               resolvedEntrypoint(m.Web.Entrypoint),
 			Command:                  m.Web.Command.Args(),
 			Env:                      webEnv,
 			ReadOnly:                 m.Web.ReadOnly,
@@ -193,7 +203,7 @@ func buildResolvedManifestView(m *manifest.Manifest) resolvedManifestView {
 		view.Workers = make(map[string]resolvedWorkerView, len(m.Workers))
 		for name, wk := range m.Workers {
 			view.Workers[name] = resolvedWorkerView{
-				Entrypoint: wk.Entrypoint.Args(),
+				Entrypoint: resolvedEntrypoint(wk.Entrypoint),
 				Command:    wk.Command.Args(),
 				Env:        combineEnvWithSecretRefs(wk.Env, wk.SecretRefs),
 				ReadOnly:   wk.ReadOnly,
@@ -208,7 +218,7 @@ func buildResolvedManifestView(m *manifest.Manifest) resolvedManifestView {
 		for name, cr := range m.Cron {
 			view.Cron[name] = resolvedCronView{
 				OnCalendar: cr.OnCalendar,
-				Entrypoint: cr.Entrypoint.Args(),
+				Entrypoint: resolvedEntrypoint(cr.Entrypoint),
 				Command:    cr.Command.Args(),
 				Env:        combineEnvWithSecretRefs(cr.Env, cr.SecretRefs),
 				ReadOnly:   cr.ReadOnly,
@@ -223,7 +233,7 @@ func buildResolvedManifestView(m *manifest.Manifest) resolvedManifestView {
 		for name, a := range m.Addons {
 			view.Addons[name] = resolvedAddonView{
 				Image:       a.Image,
-				Entrypoint:  a.Entrypoint.Args(),
+				Entrypoint:  resolvedEntrypoint(a.Entrypoint),
 				Command:     a.Command.Args(),
 				Healthcheck: a.Healthcheck.Args(),
 				Env:         combineEnvWithSecretRefs(a.Env, a.SecretRefs),

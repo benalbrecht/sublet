@@ -147,8 +147,8 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools failed: %v", err)
 	}
-	if len(listRes.Tools) != 9 {
-		t.Fatalf("got %d tools, want 9", len(listRes.Tools))
+	if len(listRes.Tools) != 12 {
+		t.Fatalf("got %d tools, want 12", len(listRes.Tools))
 	}
 	var maintTool *sdkmcp.Tool
 	for _, tool := range listRes.Tools {
@@ -294,6 +294,29 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 	metaAfter, _ := store.LoadMeta("demo")
 	if !metaAfter.Maintenance || metaAfter.ActiveImage != "localhost/sublet-demo:v1" {
 		t.Fatalf("expected maintenance=true and rolled-back v1 image, got %+v", metaAfter)
+	}
+
+	// Redeploy, stop, and start via MCP.
+	if res, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_redeploy", Arguments: map[string]any{"app": "demo"}}); err != nil || res.IsError {
+		t.Fatalf("sublet_redeploy failed: err=%v res=%+v", err, res)
+	} else if !strings.Contains(firstText(t, res), `"app":"demo"`) {
+		t.Fatalf("unexpected sublet_redeploy output: %s", firstText(t, res))
+	}
+	if res, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_stop", Arguments: map[string]any{"app": "demo"}}); err != nil || res.IsError {
+		t.Fatalf("sublet_stop failed: err=%v res=%+v", err, res)
+	} else if !strings.Contains(firstText(t, res), `"op":"stop"`) || !strings.Contains(firstText(t, res), `"meta_saved":true`) {
+		t.Fatalf("unexpected sublet_stop output: %s", firstText(t, res))
+	}
+	if metaStopped, _ := store.LoadMeta("demo"); metaStopped.Status != state.StatusStopped {
+		t.Fatalf("expected status=stopped after sublet_stop, got %s", metaStopped.Status)
+	}
+	if res, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "sublet_start", Arguments: map[string]any{"app": "demo"}}); err != nil || res.IsError {
+		t.Fatalf("sublet_start failed: err=%v res=%+v", err, res)
+	} else if !strings.Contains(firstText(t, res), `"op":"start"`) || !strings.Contains(firstText(t, res), `"meta_saved":true`) {
+		t.Fatalf("unexpected sublet_start output: %s", firstText(t, res))
+	}
+	if metaStarted, _ := store.LoadMeta("demo"); metaStarted.Status != state.StatusMaintenance {
+		t.Fatalf("expected status=maintenance after sublet_start (maintenance flag preserved), got %s", metaStarted.Status)
 	}
 
 	// Log path traversal must return a tool error (IsError=true).
@@ -558,6 +581,9 @@ func TestMCPRejectsHostileAppNamesAndReleaseIDs(t *testing.T) {
 			{"sublet_secret_ls", map[string]any{"app": bad}},
 			{"sublet_diagnose", map[string]any{"app": bad}},
 			{"sublet_rollback", map[string]any{"app": bad}},
+			{"sublet_redeploy", map[string]any{"app": bad}},
+			{"sublet_start", map[string]any{"app": bad}},
+			{"sublet_stop", map[string]any{"app": bad}},
 			{"sublet_maintenance", map[string]any{"app": bad, "on": true}},
 			{"sublet_history", map[string]any{"app": bad}},
 			{"sublet_logs", map[string]any{"app": bad}},

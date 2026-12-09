@@ -114,14 +114,15 @@ type VolumeHop struct {
 
 // LoopbackHop reports the direct 127.0.0.1:<host_port> probe result for one container port.
 type LoopbackHop struct {
-	ContainerPort int    `json:"container_port,omitzero"`
-	HostPort      int    `json:"host_port,omitzero"`
-	Kind          string `json:"kind,omitempty"` // "http" or "tcp"
-	URL           string `json:"url,omitempty"`
-	StatusCode    int    `json:"status_code,omitzero"`
-	LatencyMS     int64  `json:"latency_ms,omitzero"`
-	OK            bool   `json:"ok"`
-	Message       string `json:"message"`
+	ContainerPort int      `json:"container_port,omitzero"`
+	HostPort      int      `json:"host_port,omitzero"`
+	Roles         []string `json:"roles,omitempty"`
+	Kind          string   `json:"kind,omitempty"` // "http" or "tcp"
+	URL           string   `json:"url,omitempty"`
+	StatusCode    int      `json:"status_code,omitzero"`
+	LatencyMS     int64    `json:"latency_ms,omitzero"`
+	OK            bool     `json:"ok"`
+	Message       string   `json:"message"`
 }
 
 // TraefikRouterHop reports the live Traefik API status of one app router (app-<app>_<i>@file).
@@ -197,7 +198,7 @@ func (d *Diagnoser) Run(ctx context.Context, app string) (*Report, error) {
 
 	rep := &Report{
 		App:           app,
-		State:         d.checkState(meta),
+		State:         d.checkState(meta, m),
 		ManifestCheck: manifestCheck,
 	}
 
@@ -254,12 +255,31 @@ func computeOverallOK(rep *Report) bool {
 	return true
 }
 
-func (d *Diagnoser) checkState(meta *state.Meta) StateHop {
+func activeReleasePorts(meta *state.Meta, m *manifest.Manifest) map[int]int {
+	if meta == nil || m == nil || meta.ActiveReleaseID == "" || !meta.ActiveSlot.Valid() {
+		return nil
+	}
+	want := m.ContainerPorts()
+	if len(want) == 0 {
+		return nil
+	}
+	out := make(map[int]int, len(want))
+	for _, cp := range want {
+		hp, ok := meta.PortFor(meta.ActiveSlot, cp)
+		if !ok {
+			return nil
+		}
+		out[cp] = hp
+	}
+	return out
+}
+
+func (d *Diagnoser) checkState(meta *state.Meta, m *manifest.Manifest) StateHop {
 	sh := StateHop{
 		ID:            meta.ID,
 		DesiredStatus: meta.Status,
 		ActiveSlot:    meta.ActiveSlot,
-		ActivePorts:   meta.ActivePorts(),
+		ActivePorts:   activeReleasePorts(meta, m),
 		UIDOffset:     meta.UIDOffset,
 		ActiveImage:   meta.ActiveImage,
 		Maintenance:   meta.Maintenance,
@@ -658,22 +678,47 @@ func (d *Diagnoser) checkLoopback(ctx context.Context, meta *state.Meta, m *mani
 
 	hops := make([]LoopbackHop, 0, len(containerPorts))
 	for _, cp := range containerPorts {
+		roles := loopbackPortRoles(m, cp)
 		hp, ok := meta.PortFor(meta.ActiveSlot, cp)
 		if !ok {
 			hops = append(hops, LoopbackHop{
 				ContainerPort: cp,
+				Roles:         roles,
 				OK:            false,
 				Message:       fmt.Sprintf("missing allocated loopback port for container port %d", cp),
 			})
 			continue
 		}
+		var hop LoopbackHop
 		if cp == hcPort {
-			hops = append(hops, d.probeLoopbackHTTP(ctx, cp, hp, healthPath, allowRedirect))
+			hop = d.probeLoopbackHTTP(ctx, cp, hp, healthPath, allowRedirect)
 		} else {
-			hops = append(hops, d.probeLoopbackTCP(ctx, cp, hp))
+			hop = d.probeLoopbackTCP(ctx, cp, hp)
 		}
+		hop.Roles = roles
+		hops = append(hops, hop)
 	}
 	return hops
+}
+
+func loopbackPortRoles(m *manifest.Manifest, cp int) []string {
+	if m == nil {
+		return nil
+	}
+	var roles []string
+	for _, r := range m.Routes {
+		if r.Port == cp {
+			roles = append(roles, "route")
+			break
+		}
+	}
+	if m.EffectiveHealthcheckPort() == cp {
+		roles = append(roles, "healthcheck")
+	}
+	if m.Telemetry.MetricsPath != "" && m.EffectiveMetricsPort() == cp {
+		roles = append(roles, "metrics")
+	}
+	return roles
 }
 
 func (d *Diagnoser) probeLoopbackHTTP(ctx context.Context, containerPort, hostPort int, healthPath string, allowRedirect bool) LoopbackHop {

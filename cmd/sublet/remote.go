@@ -123,6 +123,9 @@ func (c *cli) forwardRemote(ctx context.Context, kctx *kong.Context, cmdPath str
 	if err != nil {
 		return fail(err)
 	}
+	if !jsonMode {
+		c.printTargetBanner(cmdPath, target)
+	}
 
 	remoteArgs := append(sshclient.ProtocolPrefix(cliProtocol), "sublet")
 	if spec.exitOnStdinEOF {

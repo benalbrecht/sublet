@@ -8,7 +8,9 @@ import (
 	"testing"
 
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/diagnose"
 	"github.com/benalbrecht/sublet/internal/doctor"
+	"github.com/benalbrecht/sublet/internal/state"
 )
 
 type doctorFakeSSH struct {
@@ -149,5 +151,55 @@ func TestDoctorRemoteHostAndFixCLI(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "App: web") {
 		t.Fatalf("unexpected diagnose output: %q", stdout.String())
+	}
+}
+
+func TestPrintDiagnoseReportRolesAndMultiRouter(t *testing.T) {
+	c, _, _, stdout, _ := newTestCLI(t)
+	rep := &diagnose.Report{
+		App: "multi",
+		OK:  true,
+		State: diagnose.StateHop{
+			ID:            1,
+			DesiredStatus: state.StatusRunning,
+			ActiveSlot:    state.SlotBlue,
+			ActivePorts:   map[int]int{8080: 18002, 9000: 18004, 9001: 18006},
+			UIDOffset:     1,
+			SubIDOK:       true,
+			SubIDMessage:  "subuid/subgid starts match",
+		},
+		ManifestCheck: diagnose.HopStatus{OK: true, Message: "active release manifest valid"},
+		QuadletCheck:  diagnose.HopStatus{OK: true, Message: "1 Quadlet unit(s) passed dry-run validation"},
+		Loopback: []diagnose.LoopbackHop{
+			{ContainerPort: 8080, HostPort: 18002, Roles: []string{"route"}, Kind: "tcp", URL: "tcp://127.0.0.1:18002", OK: true, Message: "TCP ok in 1ms"},
+			{ContainerPort: 9000, HostPort: 18004, Roles: []string{"healthcheck", "metrics"}, Kind: "http", URL: "http://127.0.0.1:18004/healthz", OK: true, Message: "HTTP 200 in 2ms"},
+		},
+		Traefik: diagnose.TraefikHop{
+			RoutePresent: true,
+			OK:           true,
+			Message:      "app-multi_0@file: enabled; app-multi_1@file: enabled",
+			Routers: []diagnose.TraefikRouterHop{
+				{Router: "app-multi_0@file", Domains: []string{"app.example.com"}, ContainerPort: 8080, OK: true, Message: "enabled (service=app-multi_0-blue)"},
+				{Router: "app-multi_1@file", Domains: []string{"admin.example.com"}, ContainerPort: 9001, OK: true, Message: "enabled (service=app-multi_1-blue)"},
+			},
+		},
+	}
+
+	c.printDiagnoseReport(rep)
+	out := stdout.String()
+	if strings.Contains(out, "loopback:8080 [") {
+		t.Fatalf("single routed port should not show role bracket:\n%s", out)
+	}
+	if !strings.Contains(out, "loopback:9000 [healthcheck,metrics]") {
+		t.Fatalf("expected unrouted multi-role label in diagnose output:\n%s", out)
+	}
+	for _, want := range []string{
+		"2 routers",
+		"       [OK]   app-multi_0@file (app.example.com -> :8080): enabled (service=app-multi_0-blue)",
+		"       [OK]   app-multi_1@file (admin.example.com -> :9001): enabled (service=app-multi_1-blue)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected multi-line Traefik router output %q:\n%s", want, out)
+		}
 	}
 }

@@ -319,9 +319,6 @@ func (c *cli) run(ctx context.Context, args []string) (retErr error) {
 		return err
 	}
 	if target.Remote {
-		if !kongJSONFlagTrue(kctx) {
-			c.printTargetBanner(cmdPath, target)
-		}
 		if specializedRemoteCommands[cmdPath] {
 			c.remoteTarget = target
 			return cmd.Execute(ctx, c)

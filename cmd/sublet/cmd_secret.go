@@ -409,6 +409,7 @@ func (cmd *registryLoginCmd) Execute(ctx context.Context, c *cli) error {
 		return fmt.Errorf("registry password must be provided via stdin (e.g. echo \"$TOKEN\" | sublet registry login --username USER %s)", reg)
 	}
 	if c.remoteTarget.Remote {
+		c.printTargetBanner("registry login", c.remoteTarget)
 		if err := c.runRegistryRemote(ctx, "login",
 			func() io.Reader { return strings.NewReader(password.Reveal() + "\n") },
 			"sublet", "registry", "login", "--username", string(userName), string(reg),
@@ -439,6 +440,7 @@ func (cmd *registryLogoutCmd) Execute(ctx context.Context, c *cli) error {
 		return err
 	}
 	if c.remoteTarget.Remote {
+		c.printTargetBanner("registry logout", c.remoteTarget)
 		if err := c.runRegistryRemote(ctx, "logout", nil,
 			"sublet", "registry", "logout", string(reg),
 		); err != nil {

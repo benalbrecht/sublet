@@ -2618,9 +2618,17 @@ metrics_port = 9000
 		t.Fatalf("SetMaintenance(false): %v", err)
 	}
 
-	// Stop + Start preserves all 3 ports and re-publishes both routes.
+	// Stop + Start preserves all 3 ports (including unrouted healthcheck/metrics port 9000) and re-publishes both routes.
 	if err := eng.Stop(t.Context(), "multi"); err != nil {
 		t.Fatalf("Stop: %v", err)
+	}
+	stoppedMeta, err := eng.Store.LoadMeta("multi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stoppedStatuses := eng.CollectAppStatuses(t.Context(), []*state.Meta{stoppedMeta})
+	if len(stoppedStatuses) != 1 || !maps.Equal(stoppedStatuses[0].ActivePorts, res1.ActivePorts) {
+		t.Fatalf("stopped status ActivePorts = %+v, want %+v", stoppedStatuses[0].ActivePorts, res1.ActivePorts)
 	}
 	if err := eng.Start(t.Context(), "multi"); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -2781,6 +2789,128 @@ func TestImplicitStrategyFlipGuardAndRollback(t *testing.T) {
 	if res5.Strategy != manifest.StrategyRecreate {
 		t.Fatalf("v5 strategy = %q, want %q", res5.Strategy, manifest.StrategyRecreate)
 	}
+}
+
+func TestActivePortsDerivedFromActiveRelease(t *testing.T) {
+	t.Run("rejected_candidate_port_omitted_from_status", func(t *testing.T) {
+		fr := &fakeRunner{secrets: map[string]struct{}{}}
+		var failHealth atomic.Bool
+		rt := roundTripFunc(func(*http.Request) (*http.Response, error) {
+			if failHealth.Load() {
+				return httpResp(http.StatusServiceUnavailable), nil
+			}
+			return httpResp(http.StatusOK), nil
+		})
+		eng, _, _ := newTestEngine(t, fr, rt)
+
+		manifestV1 := []byte("app = \"portview\"\n[deploy]\ndeploy_timeout = \"50ms\"\n[[routes]]\nport = 8080\ndomains = [\"portview.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
+		res1, err := eng.Deploy(t.Context(), Request{
+			ManifestRaw: manifestV1,
+			Image:       "localhost/sublet-portview:v1",
+			LocalImage:  true,
+		})
+		if err != nil {
+			t.Fatalf("v1 deploy: %v", err)
+		}
+
+		// Rejected blue-green v2 introduces healthcheck_port = 9999.
+		failHealth.Store(true)
+		manifestV2 := []byte("app = \"portview\"\n[deploy]\ndeploy_timeout = \"50ms\"\n[[routes]]\nport = 8080\ndomains = [\"portview.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nhealthcheck_port = 9999\n")
+		res2, err := eng.Deploy(t.Context(), Request{
+			ManifestRaw: manifestV2,
+			Image:       "localhost/sublet-portview:v2",
+			LocalImage:  true,
+		})
+		if err == nil {
+			t.Fatal("expected v2 deploy to fail healthcheck")
+		}
+		if res2.MetaEffect != MetaEffectRejected {
+			t.Fatalf("v2 MetaEffect = %q, want %q", res2.MetaEffect, MetaEffectRejected)
+		}
+
+		meta, err := eng.Store.LoadMeta("portview")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.ActiveReleaseID != res1.ReleaseID {
+			t.Fatalf("ActiveReleaseID = %q, want %q", meta.ActiveReleaseID, res1.ReleaseID)
+		}
+		statuses := eng.CollectAppStatuses(t.Context(), []*state.Meta{meta})
+		if len(statuses) != 1 {
+			t.Fatalf("expected 1 status, got %d", len(statuses))
+		}
+		if !maps.Equal(statuses[0].ActivePorts, res1.ActivePorts) {
+			t.Fatalf("status ActivePorts = %+v, want v1 %+v (9999 must be omitted)", statuses[0].ActivePorts, res1.ActivePorts)
+		}
+	})
+
+	t.Run("no_active_release_corrupt_manifest_and_missing_allocation", func(t *testing.T) {
+		fr := &fakeRunner{secrets: map[string]struct{}{}}
+		rt := roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return httpResp(http.StatusServiceUnavailable), nil
+		})
+		eng, _, _ := newTestEngine(t, fr, rt)
+
+		// Failed first-ever deploy -> ActiveReleaseID == "", ActivePorts must be empty.
+		manifestFirst := []byte("app = \"firstfail\"\n[deploy]\ndeploy_timeout = \"50ms\"\n[[routes]]\nport = 8080\ndomains = [\"firstfail.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
+		if _, err := eng.Deploy(t.Context(), Request{
+			ManifestRaw: manifestFirst,
+			Image:       "localhost/sublet-firstfail:v1",
+			LocalImage:  true,
+		}); err == nil {
+			t.Fatal("expected first deploy to fail")
+		}
+		metaFirst, err := eng.Store.LoadMeta("firstfail")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if metaFirst.ActiveReleaseID != "" {
+			t.Fatalf("expected empty ActiveReleaseID, got %q", metaFirst.ActiveReleaseID)
+		}
+		stFirst := eng.CollectAppStatuses(t.Context(), []*state.Meta{metaFirst})
+		if len(stFirst[0].ActivePorts) != 0 {
+			t.Fatalf("failed first deploy ActivePorts = %+v, want empty", stFirst[0].ActivePorts)
+		}
+
+		// Corrupt active manifest -> ActivePorts empty and PendingSecretsUnknown true.
+		engOK, _, _ := newTestEngine(t, &fakeRunner{secrets: map[string]struct{}{}}, roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return httpResp(http.StatusOK), nil
+		}))
+		manifestGood := []byte("app = \"edgeapp\"\n[[routes]]\nport = 8080\ndomains = [\"edgeapp.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nhealthcheck_port = 9000\n")
+		res, err := engOK.Deploy(t.Context(), Request{
+			ManifestRaw: manifestGood,
+			Image:       "localhost/sublet-edgeapp:v1",
+			LocalImage:  true,
+		})
+		if err != nil {
+			t.Fatalf("deploy edgeapp: %v", err)
+		}
+		metaEdge, err := engOK.Store.LoadMeta("edgeapp")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Missing required allocation -> ActivePorts must be omitted rather than inventing mappings.
+		metaMissing := metaEdge.Clone()
+		delete(metaMissing.Ports, "9000")
+		stMissing := engOK.CollectAppStatuses(t.Context(), []*state.Meta{metaMissing})
+		if len(stMissing[0].ActivePorts) != 0 {
+			t.Fatalf("missing allocation ActivePorts = %+v, want empty", stMissing[0].ActivePorts)
+		}
+
+		// Corrupt the active release manifest on disk -> ActivePorts empty and PendingSecretsUnknown true.
+		relManifestPath := filepath.Join(engOK.Store.BaseDir(), "apps", "edgeapp", "releases", res.ReleaseID, "sublet.toml")
+		if err := os.WriteFile(relManifestPath, []byte("not valid toml [[["), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stCorrupt := engOK.CollectAppStatuses(t.Context(), []*state.Meta{metaEdge})
+		if len(stCorrupt[0].ActivePorts) != 0 {
+			t.Fatalf("corrupt manifest ActivePorts = %+v, want empty", stCorrupt[0].ActivePorts)
+		}
+		if !stCorrupt[0].PendingSecretsUnknown {
+			t.Fatal("expected PendingSecretsUnknown=true for corrupt active manifest")
+		}
+	})
 }
 
 func firstActivePort(ports map[int]int) int {

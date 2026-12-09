@@ -535,4 +535,23 @@ func TestExact13CommandStderrTargetBanner(t *testing.T) {
 			t.Errorf("%v unexpectedly emitted target banner: stdout=%q stderr=%q", argv, stdout.String(), stderr.String())
 		}
 	}
+
+	// Local validation failure (invalid sublet.toml or invalid registry) must not print target banner.
+	badManifest := filepath.Join(t.TempDir(), "sublet.toml")
+	if err := os.WriteFile(badManifest, []byte("not valid toml [[["), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, argv := range [][]string{
+		{"deploy", "-H", "prod", "--manifest", badManifest},
+		{"registry", "logout", "-H", "prod", "bad..registry"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if err := c.run(ctx, argv); err == nil {
+			t.Fatalf("expected %v to fail local validation", argv)
+		}
+		if strings.Contains(stderr.String(), "sublet: target") || strings.Contains(stdout.String(), "sublet: target") {
+			t.Errorf("%v printed target banner despite local validation error: stdout=%q stderr=%q", argv, stdout.String(), stderr.String())
+		}
+	}
 }

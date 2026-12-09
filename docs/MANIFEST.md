@@ -61,6 +61,8 @@ Configures the primary container served behind `[[routes]]`.
 | `strategy` | `string` | *(volume-aware)* | Alias for `[deploy].strategy` (`"blue-green"` or `"recreate"`). Defaults to `"blue-green"` when no web/release volumes are mounted, or `"recreate"` when `[web].volumes` or `deploy.release_volumes` is set. Must not conflict with `[deploy].strategy`. |
 | `entrypoint` | `string` or `[]string` | *(image default)* | Override container `ENTRYPOINT`. Pass `""` or `[]` to clear the image's entrypoint. Newlines (`\n`/`\r`) are rejected. |
 | `command` | `string` or `[]string` | *(image default)* | Override container `CMD`. Newlines (`\n`/`\r`) are rejected (preventing Quadlet INI injection); mount structured scripts or config with `files`. |
+| `read_only` | `bool` | `false` | Mounts the container root filesystem read-only (`ReadOnly=true`; `/tmp` and `/run` remain writable tmpfs mounts). |
+| `cap_drop` | `[]string` | `[]` | Linux capabilities to drop (`DropCapability=...`, e.g. `["ALL"]`, case-insensitive, optional `CAP_` prefix). |
 | `volumes` | `[]string` | `[]` | Persistent volume mounts (`"<name>:<container_path>[:uid=U,gid=G]"`). See [Volumes](#volumes). |
 | `files` | `[]string` | `[]` | Read-only config file mounts (`"<rel_path>:<container_path>"`) relative to `sublet.toml`. See [Config Files](#config-files-files). |
 
@@ -96,7 +98,7 @@ Controls cutover behavior, timeouts, and release hooks.
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `strategy` | `string` | *(volume-aware)* | `"blue-green"` (hitless swap; default when no `[web].volumes` or `deploy.release_volumes` are mounted, including when only `[addons.*]` mount volumes) or `"recreate"` (stops old web/workers/cron before starting new release; default when `[web].volumes` or `deploy.release_volumes` is set). Adding web volumes to an existing `blue-green` app without setting `strategy` explicitly is rejected pre-cutover so downtime is never silent. |
+| `strategy` | `string` | *(volume-aware)* | `"blue-green"` (hitless swap; default when no `[web].volumes` or `deploy.release_volumes` are mounted, including when only `[addons.*]` mount volumes — and also explicitly supported with `[web].volumes` when the app tolerates concurrent blue/green slot access) or `"recreate"` (stops old web/workers/cron before starting new release; default when `[web].volumes` or `deploy.release_volumes` is set). Adding web volumes to an existing `blue-green` app without setting `strategy` explicitly is rejected pre-cutover so downtime is never silent. |
 | `auto_rollback` | `bool` | `true` | Only for `"recreate"`: automatically restore the previous release if the new one fails healthcheck. |
 | `deploy_timeout` | `duration` | `"30s"` | Maximum time to wait for healthcheck readiness (Go duration, e.g. `"60s"`, `"2m"`). |
 | `drain_timeout` | `duration` | `"30s"` | Graceful `SIGTERM` drain window before `SIGKILL` when stopping a web slot (sets Podman `StopTimeout` in `[Container]` and systemd `TimeoutStopSec` 5s higher as a backstop; apps should handle `SIGTERM` to drain cleanly before the deadline). |
@@ -114,7 +116,7 @@ Controls cutover behavior, timeouts, and release hooks.
 
 ## `[resources]`
 
-Optional cgroup v2 resource limits applied to app containers.
+Optional cgroup v2 resource limits applied uniformly (app-wide, not per-role) to each systemd-managed app container (`[web]`, `[workers.*]`, `[cron.*]`, and `[addons.*]`). One-off `deploy.release` and `sublet run` containers run outside systemd units and do not apply `[resources]`; internal egress/o11y sidecars use fixed limits.
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -131,6 +133,8 @@ Long-running background processes sharing the app image, `[env]`, secrets, and p
 | :--- | :--- | :---: | :--- |
 | `command` | `string` or `[]string` | Yes* | Command to run (*may be omitted if a non-empty `entrypoint` is set). |
 | `entrypoint` | `string` or `[]string` | No | Optional entrypoint override (`""` or `[]` clears image entrypoint). |
+| `read_only` | `bool` | No | Mounts the container root filesystem read-only (`ReadOnly=true`; `/tmp` and `/run` remain writable tmpfs mounts). |
+| `cap_drop` | `[]string` | No | Linux capabilities to drop (`DropCapability=...`, e.g. `["ALL"]`, case-insensitive, optional `CAP_` prefix). |
 | `volumes` | `[]string` | No | Persistent volume mounts. |
 | `files` | `[]string` | No | Read-only config file mounts relative to `sublet.toml`. |
 
@@ -152,6 +156,8 @@ Scheduled one-shot jobs backed by systemd user timers. Specify **either** `sched
 | `on_calendar` | `string` | One of two | Native systemd `OnCalendar=` expression (e.g. `"daily"`, `"*-*-* 03:00:00"`). |
 | `command` | `string` or `[]string` | Yes* | Command to run (*may be omitted if a non-empty `entrypoint` is set). |
 | `entrypoint` | `string` or `[]string` | No | Optional entrypoint override. |
+| `read_only` | `bool` | No | Mounts the container root filesystem read-only (`ReadOnly=true`; `/tmp` and `/run` remain writable tmpfs mounts). |
+| `cap_drop` | `[]string` | No | Linux capabilities to drop (`DropCapability=...`, e.g. `["ALL"]`, case-insensitive, optional `CAP_` prefix). |
 | `volumes` | `[]string` | No | Persistent volume mounts. |
 | `files` | `[]string` | No | Read-only config file mounts relative to `sublet.toml`. |
 
@@ -246,7 +252,7 @@ files = ["pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini"]
 ```
 
 - **Read-only & non-secret:** Mounted files are always read-only (`:ro`, stored content-addressed with mode `0444` inside `0750` `/var/lib/sublet/apps/<app>/configs/`); omit `:ro`/`:rw` suffixes. **Never put passwords, API keys, or private keys in `files`** — use `sublet secret set --stdin <KEY>` and `"${secret:KEY}"` in `env` for secrets.
-- **Paths & collisions:** Leading `./` on `<rel_source_path>` is stripped automatically. Symlinks (at any path component) and non-regular files are rejected. `<container_path>` must be a clean absolute file path and cannot overlap (exact or path-prefix) with another `files` mount or any `volumes` mount on the same role.
+- **Paths & collisions:** Only single regular files are supported (directory mounts such as `./conf.d:/etc/app/conf.d` are rejected — list each file individually). Leading `./` on `<rel_source_path>` is stripped automatically. Symlinks (at any path component) and non-regular files are rejected. `<container_path>` must be a clean absolute file path and cannot overlap (exact or path-prefix) with another `files` mount or any `volumes` mount on the same role.
 - **Limits:** At most `16` distinct source files per release (a source file shared across multiple roles counts once), `64 KiB` per file, and `256 KiB` total distinct payload per release.
 - **Rollback & stability:** Unchanged files hash to the same content-addressed path (so addons do not restart when only web config changes), and `sublet rollback` atomically rewinds mounted `files` to the target release's snapshot. `deploy.release` hooks do not mount `files`.
 

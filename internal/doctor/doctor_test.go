@@ -221,6 +221,13 @@ func TestDoctorWarnsOnUnprivilegedNFTCheckAndDetectsMissingBinariesAndDirs(t *te
 	if statuses["nftables-egress"] != StatusWarn {
 		t.Fatalf("expected nftables-egress=warn when unprivileged, got %s", statuses["nftables-egress"])
 	}
+	for _, c := range rep.Checks {
+		if c.Name == "nftables-egress" {
+			if !strings.Contains(c.Hint, "sublet doctor --probe") || !strings.Contains(c.Hint, "sudo sublet doctor") {
+				t.Fatalf("nftables-egress hint = %q, want both `sublet doctor --probe` and `sudo sublet doctor`", c.Hint)
+			}
+		}
+	}
 
 	// Stopped sublet-traefik.service must now fail closed (StatusFail).
 	d.Runner = &fakeDoctorRunner{

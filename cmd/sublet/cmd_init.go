@@ -181,12 +181,17 @@ domains = [%q]
 
 [web]
 healthcheck = "/healthz"
+# volumes = ["data:/app/data"]
 
 %s
 
 # [deploy]
 # strategy = "blue-green" # default without web volumes; "recreate" when web volumes are mounted
 # release = ["migrate", "up"]
+
+# [cron.cleanup]
+# on_calendar = "daily"
+# command = ["./cleanup"]
 
 # [resources]
 # memory = "512M"

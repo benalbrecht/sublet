@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/diagnose"
@@ -110,13 +112,9 @@ func (c *cli) printDiagnoseReport(rep *diagnose.Report) {
 		}
 	}
 	for _, lb := range rep.Loopback {
-		label := "loopback"
-		if lb.ContainerPort > 0 {
-			label = fmt.Sprintf("loopback:%d", lb.ContainerPort)
-		}
-		fmt.Fprintf(c.stdout, "%s %-14s %s (%s)\n", tag(lb.OK), label, lb.Message, lb.URL)
+		fmt.Fprintf(c.stdout, "%s %-14s %s (%s)\n", tag(lb.OK), formatDiagnoseLoopbackLabel(lb), lb.Message, lb.URL)
 	}
-	fmt.Fprintf(c.stdout, "%s %-14s %s\n", tag(rep.Traefik.OK), "traefik", rep.Traefik.Message)
+	c.printDiagnoseTraefik(tag, rep.Traefik)
 	if rep.Egress != nil {
 		fmt.Fprintf(c.stdout, "%s %-14s %s (nft: %s)\n", tag(rep.Egress.OK), "egress", rep.Egress.Message, rep.Egress.NFTRejectStatus)
 		for _, drop := range rep.Egress.KernelDrops {
@@ -128,5 +126,39 @@ func (c *cli) printDiagnoseReport(rep *diagnose.Report) {
 		for _, line := range rep.RecentLogs {
 			fmt.Fprintf(c.stdout, "  %s\n", line)
 		}
+	}
+}
+
+func formatDiagnoseLoopbackLabel(lb diagnose.LoopbackHop) string {
+	label := "loopback"
+	if lb.ContainerPort > 0 {
+		label = fmt.Sprintf("loopback:%d", lb.ContainerPort)
+	}
+	if len(lb.Roles) > 0 && (!slices.Contains(lb.Roles, "route") || len(lb.Roles) > 1) {
+		label += " [" + strings.Join(lb.Roles, ",") + "]"
+	}
+	return label
+}
+
+func (c *cli) printDiagnoseTraefik(tag func(bool) string, th diagnose.TraefikHop) {
+	if len(th.Routers) <= 1 {
+		fmt.Fprintf(c.stdout, "%s %-14s %s\n", tag(th.OK), "traefik", th.Message)
+		return
+	}
+	fmt.Fprintf(c.stdout, "%s %-14s %d routers\n", tag(th.OK), "traefik", len(th.Routers))
+	for _, rh := range th.Routers {
+		label := rh.Router
+		if len(rh.Domains) > 0 || rh.ContainerPort > 0 {
+			target := strings.Join(rh.Domains, ", ")
+			if rh.ContainerPort > 0 {
+				if target != "" {
+					target = fmt.Sprintf("%s -> :%d", target, rh.ContainerPort)
+				} else {
+					target = fmt.Sprintf(":%d", rh.ContainerPort)
+				}
+			}
+			label = fmt.Sprintf("%s (%s)", rh.Router, target)
+		}
+		fmt.Fprintf(c.stdout, "       %s %s: %s\n", tag(rh.OK), label, rh.Message)
 	}
 }

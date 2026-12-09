@@ -79,6 +79,9 @@ func (cmd *deployCmd) Execute(ctx context.Context, c *cli) error {
 	}
 
 	if c.remoteTarget.Remote {
+		if !cmd.JSON {
+			c.printTargetBanner("deploy", c.remoteTarget)
+		}
 		return c.runRemoteDeploy(ctx, remoteDeployOptions{
 			Target:      c.remoteTarget,
 			SrcDir:      srcDir,

@@ -86,7 +86,8 @@ func TestHelpIncludesExpectedGuidance(t *testing.T) {
 			wants: []string{
 				"sublet_status", "sublet_history", "sublet_logs", "sublet_releases",
 				"sublet_secret_ls", "sublet_diagnose", "sublet_doctor", "sublet_rollback",
-				"sublet_maintenance", "SUBLET_HOST",
+				"sublet_redeploy", "sublet_start", "sublet_stop", "sublet_maintenance",
+				"SUBLET_HOST",
 			},
 		},
 		{

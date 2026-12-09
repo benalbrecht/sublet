@@ -144,7 +144,6 @@ func (e *Engine) buildAppStatus(a *state.Meta, live map[string]LiveStatus, egCfg
 		LiveWebDrifted:  ls.WebDrifted,
 		Drifted:         ls.Drifted,
 		ActiveSlot:      a.ActiveSlot,
-		ActivePorts:     a.ActivePorts(),
 		ActiveImage:     a.ActiveImage,
 		ActiveReleaseID: a.ActiveReleaseID,
 		Maintenance:     a.Maintenance,
@@ -194,6 +193,11 @@ func (e *Engine) populateReleaseStatusDetails(a *state.Meta, st *AppStatus) {
 		return
 	}
 	st.PendingSecrets = len(secrets.DiffKeys(secrets.FilterMap(a.ActiveSecrets, m.ReferencedSecrets()), snap.DeployedSecrets))
+	if a.ActiveSlot.Valid() {
+		if ports, pErr := hostPortsForSlot(m, a, a.ActiveSlot); pErr == nil {
+			st.ActivePorts = ports
+		}
+	}
 	if len(m.Routes) > 0 {
 		st.Routes = make([]RouteStatus, 0, len(m.Routes))
 		for _, r := range m.Routes {

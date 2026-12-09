@@ -41,6 +41,11 @@ func TestInitCommand(t *testing.T) {
 		if m.App != "my-cool-app" {
 			t.Fatalf("parsed app = %q, want my-cool-app", m.App)
 		}
+		for _, want := range []string{`# volumes = ["data:/app/data"]`, `# [cron.cleanup]`} {
+			if !strings.Contains(string(raw), want) {
+				t.Fatalf("starter manifest missing %q:\n%s", want, raw)
+			}
+		}
 	})
 
 	t.Run("explicit app name, trailing dash domain safety, and overwrite guard", func(t *testing.T) {

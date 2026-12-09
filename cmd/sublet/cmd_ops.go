@@ -1463,10 +1463,10 @@ func printEgressApplyResult(w io.Writer, r *deploy.EgressApplyResult) {
 type mcpCmd struct{}
 
 func (*mcpCmd) Help() string {
-	return `Exposes 9 secret-safe MCP tools over stdio:
+	return `Exposes 12 secret-safe MCP tools over stdio:
   sublet_status, sublet_history, sublet_logs, sublet_releases,
   sublet_secret_ls, sublet_diagnose, sublet_doctor, sublet_rollback,
-  sublet_maintenance
+  sublet_redeploy, sublet_start, sublet_stop, sublet_maintenance
 
 Forward to a remote host with -H <host> / --host <host> or SUBLET_HOST.`
 }

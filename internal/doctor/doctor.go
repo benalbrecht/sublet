@@ -773,7 +773,7 @@ func (d *Doctor) checkNFTables(ctx context.Context) CheckResult {
 				Name:    "nftables-egress",
 				Status:  StatusWarn,
 				Message: rulesPath + " present (run as root to verify live kernel table)",
-				Hint:    "run `sudo sublet doctor` to verify the live inet sublet_egress table",
+				Hint:    "run `sublet doctor --probe` for live unprivileged egress verification, or `sudo sublet doctor` to audit the live inet sublet_egress table",
 			}
 		}
 		return CheckResult{

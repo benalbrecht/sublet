@@ -82,6 +82,102 @@ env = { POSTGRES_PASSWORD = "${secret:DB_PASS}" }
 	if view.App != "frontend" || len(view.Routes) != 1 || view.Routes[0].Visibility != "public" || view.Web.Env["PORT"] != "3000" {
 		t.Fatalf("unexpected manifest --json view: %+v", view)
 	}
+	if view.Web.Entrypoint != nil || strings.Contains(stdout.String(), `"entrypoint"`) {
+		t.Fatalf("omitted entrypoint should be absent in JSON:\n%s", stdout.String())
+	}
+}
+
+func TestManifestCommandPreservesClearedEntrypoint(t *testing.T) {
+	c, _, _, stdout, _ := newTestCLI(t)
+	ctx := t.Context()
+
+	dir := t.TempDir()
+	raw := `
+app = "epapp"
+
+[deploy]
+release = ["migrate"]
+release_entrypoint = ""
+
+[[routes]]
+port = 8080
+domains = ["ep.example.com"]
+
+[web]
+entrypoint = []
+command = ["./server"]
+
+[workers.bg]
+entrypoint = ""
+command = ["./worker"]
+
+[cron.tick]
+on_calendar = "daily"
+entrypoint = ["/usr/bin/env", "sh"]
+command = ["-c", "echo hi"]
+
+[addons.cache]
+image = "docker.io/library/redis:7-alpine"
+entrypoint = []
+command = ["redis-server"]
+`
+	if err := os.WriteFile(filepath.Join(dir, "sublet.toml"), []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c.getwd = func() (string, error) { return dir, nil }
+
+	stdout.Reset()
+	if err := c.run(ctx, []string{"manifest"}); err != nil {
+		t.Fatalf("sublet manifest: %v", err)
+	}
+	rendered := stdout.String()
+	for _, want := range []string{
+		`release_entrypoint = []`,
+		`entrypoint = []`,
+		`entrypoint = ["/usr/bin/env", "sh"]`,
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("TOML output missing %q:\n%s", want, rendered)
+		}
+	}
+	reparsed, err := manifest.Parse([]byte(rendered))
+	if err != nil {
+		t.Fatalf("reparse TOML output: %v\n%s", err, rendered)
+	}
+	if !reparsed.Deploy.ReleaseEntrypoint.IsCleared() {
+		t.Fatalf("expected reparsed deploy.release_entrypoint cleared, got %+v", reparsed.Deploy.ReleaseEntrypoint)
+	}
+	if !reparsed.Web.Entrypoint.IsCleared() {
+		t.Fatalf("expected reparsed web.entrypoint cleared, got %+v", reparsed.Web.Entrypoint)
+	}
+	if !reparsed.Workers["bg"].Entrypoint.IsCleared() {
+		t.Fatalf("expected reparsed workers.bg.entrypoint cleared, got %+v", reparsed.Workers["bg"].Entrypoint)
+	}
+	if !reparsed.Addons["cache"].Entrypoint.IsCleared() {
+		t.Fatalf("expected reparsed addons.cache.entrypoint cleared, got %+v", reparsed.Addons["cache"].Entrypoint)
+	}
+
+	stdout.Reset()
+	if err := c.run(ctx, []string{"manifest", "--json"}); err != nil {
+		t.Fatalf("sublet manifest --json: %v", err)
+	}
+	jsonOut := stdout.String()
+	for _, want := range []string{
+		`"release_entrypoint":[]`,
+		`"entrypoint":[]`,
+		`"entrypoint":["/usr/bin/env","sh"]`,
+	} {
+		if !strings.Contains(jsonOut, want) {
+			t.Fatalf("JSON output missing %q:\n%s", want, jsonOut)
+		}
+	}
+	view := decodeJSONStrict[resolvedManifestView](t, jsonOut)
+	if view.Deploy.ReleaseEntrypoint == nil || len(*view.Deploy.ReleaseEntrypoint) != 0 {
+		t.Fatalf("expected empty non-nil release_entrypoint in JSON view, got %+v", view.Deploy.ReleaseEntrypoint)
+	}
+	if view.Web.Entrypoint == nil || len(*view.Web.Entrypoint) != 0 {
+		t.Fatalf("expected empty non-nil web.entrypoint in JSON view, got %+v", view.Web.Entrypoint)
+	}
 }
 
 func TestInitWithImageAndChdir(t *testing.T) {

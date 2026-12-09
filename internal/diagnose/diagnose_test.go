@@ -445,3 +445,152 @@ func TestDiagnoseLoopbackRedirectPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestDiagnoseActivePortsFromActiveRelease(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := state.Open(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.PortAvailable = func(int) bool { return true }
+	store.SubIDProvider = func() (int, int, bool) { return 1000000, 1000000, true }
+	b := backend.NewRootless(backend.RootlessConfig{RuntimeUID: 1001, HomeDir: t.TempDir()})
+
+	makeDiagnoser := func() *diagnose.Diagnoser {
+		return &diagnose.Diagnoser{
+			Store:   store,
+			Backend: b,
+			Runner:  &diagFakeRunner{},
+			HTTPClient: &http.Client{
+				Transport: rtFunc(func(_ *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+				}),
+			},
+			TCPProbeFunc: func(_ context.Context, _ int) (int64, error) { return 1, nil },
+		}
+	}
+
+	t.Run("omits_unreferenced_reservation_keeps_unrouted_healthcheck_port", func(t *testing.T) {
+		manifestRaw := []byte("app = \"multi-diag\"\n[[routes]]\nport = 8080\ndomains = [\"multi-diag.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nhealthcheck_port = 9000\n[telemetry]\nmetrics_path = \"/metrics\"\nmetrics_port = 9000\n")
+		if err := store.WithEnsuredAppPorts("multi-diag", b.UIDOffsetForApp, []int{8080, 9000, 9999}, func(tx *state.AppTx) error {
+			meta := tx.Meta()
+			meta.Status = state.StatusRunning
+			meta.ActiveSlot = state.SlotBlue
+			meta.ActiveImage = "localhost/sublet-multi-diag:v1"
+			snap, err := tx.StageRelease(state.ReleaseSnapshot{Image: meta.ActiveImage}, manifestRaw)
+			if err != nil {
+				return err
+			}
+			meta.RecordRelease(snap.ID, 5)
+			return tx.SaveMeta(meta)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := makeDiagnoser().Run(t.Context(), "multi-diag")
+		if err != nil {
+			t.Fatalf("Diagnoser.Run: %v", err)
+		}
+		if len(rep.State.ActivePorts) != 2 || rep.State.ActivePorts[8080] == 0 || rep.State.ActivePorts[9000] == 0 {
+			t.Fatalf("State.ActivePorts = %+v, want 8080 and 9000 only", rep.State.ActivePorts)
+		}
+		if _, leaked := rep.State.ActivePorts[9999]; leaked {
+			t.Fatalf("State.ActivePorts leaked unreferenced reservation 9999: %+v", rep.State.ActivePorts)
+		}
+		rolesByPort := map[int][]string{}
+		for _, lb := range rep.Loopback {
+			rolesByPort[lb.ContainerPort] = lb.Roles
+		}
+		if strings.Join(rolesByPort[8080], ",") != "route" {
+			t.Fatalf("port 8080 roles = %v, want [route]", rolesByPort[8080])
+		}
+		if strings.Join(rolesByPort[9000], ",") != "healthcheck,metrics" {
+			t.Fatalf("port 9000 roles = %v, want [healthcheck metrics]", rolesByPort[9000])
+		}
+	})
+
+	t.Run("no_active_release_reports_no_active_ports", func(t *testing.T) {
+		if err := store.WithEnsuredAppPorts("norel", b.UIDOffsetForApp, []int{8080}, func(tx *state.AppTx) error {
+			meta := tx.Meta()
+			meta.Status = state.StatusFailed
+			meta.ActiveSlot = state.SlotBlue
+			return tx.SaveMeta(meta)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := makeDiagnoser().Run(t.Context(), "norel")
+		if err != nil {
+			t.Fatalf("Diagnoser.Run: %v", err)
+		}
+		if len(rep.State.ActivePorts) != 0 {
+			t.Fatalf("State.ActivePorts = %+v, want empty when ActiveReleaseID is empty", rep.State.ActivePorts)
+		}
+	})
+
+	t.Run("invalid_manifest_reports_no_active_ports", func(t *testing.T) {
+		manifestRaw := []byte("app = \"badman\"\n[[routes]]\nport = 8080\ndomains = [\"badman.example.com\"]\n")
+		var badRelID string
+		if err := store.WithEnsuredAppPorts("badman", b.UIDOffsetForApp, []int{8080}, func(tx *state.AppTx) error {
+			meta := tx.Meta()
+			meta.Status = state.StatusRunning
+			meta.ActiveSlot = state.SlotBlue
+			meta.ActiveImage = "localhost/sublet-badman:v1"
+			snap, err := tx.StageRelease(state.ReleaseSnapshot{Image: meta.ActiveImage}, manifestRaw)
+			if err != nil {
+				return err
+			}
+			badRelID = snap.ID
+			meta.RecordRelease(snap.ID, 5)
+			return tx.SaveMeta(meta)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(baseDir, "apps", "badman", "releases", badRelID, "sublet.toml"), []byte("invalid [[["), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := makeDiagnoser().Run(t.Context(), "badman")
+		if err != nil {
+			t.Fatalf("Diagnoser.Run: %v", err)
+		}
+		if rep.ManifestCheck.OK {
+			t.Fatal("expected ManifestCheck.OK=false for invalid manifest")
+		}
+		if len(rep.State.ActivePorts) != 0 {
+			t.Fatalf("State.ActivePorts = %+v, want empty on invalid manifest", rep.State.ActivePorts)
+		}
+	})
+
+	t.Run("missing_required_allocation_preserves_loopback_failure", func(t *testing.T) {
+		manifestRaw := []byte("app = \"missport\"\n[[routes]]\nport = 8080\ndomains = [\"missport.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\nhealthcheck_port = 9000\n")
+		if err := store.WithEnsuredAppPorts("missport", b.UIDOffsetForApp, []int{8080}, func(tx *state.AppTx) error {
+			meta := tx.Meta()
+			meta.Status = state.StatusRunning
+			meta.ActiveSlot = state.SlotBlue
+			meta.ActiveImage = "localhost/sublet-missport:v1"
+			snap, err := tx.StageRelease(state.ReleaseSnapshot{Image: meta.ActiveImage}, manifestRaw)
+			if err != nil {
+				return err
+			}
+			meta.RecordRelease(snap.ID, 5)
+			return tx.SaveMeta(meta)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := makeDiagnoser().Run(t.Context(), "missport")
+		if err != nil {
+			t.Fatalf("Diagnoser.Run: %v", err)
+		}
+		if len(rep.State.ActivePorts) != 0 {
+			t.Fatalf("State.ActivePorts = %+v, want empty when required allocation is missing", rep.State.ActivePorts)
+		}
+		var sawMissing bool
+		for _, lb := range rep.Loopback {
+			if lb.ContainerPort == 9000 && !lb.OK && strings.Contains(lb.Message, "missing allocated loopback port") {
+				sawMissing = true
+			}
+		}
+		if !sawMissing {
+			t.Fatalf("expected loopback missing-port failure for 9000, got %+v", rep.Loopback)
+		}
+	})
+}
