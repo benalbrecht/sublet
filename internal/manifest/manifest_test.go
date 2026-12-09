@@ -24,8 +24,11 @@ volumes = ["data:/data:uid=1000,gid=1000"]
 	if err != nil {
 		t.Fatalf("Parse failed: %v", err)
 	}
-	if m.EffectiveStrategy() != StrategyBlueGreen {
-		t.Fatalf("expected blue-green default, got %q", m.EffectiveStrategy())
+	if m.EffectiveStrategy() != StrategyRecreate {
+		t.Fatalf("expected recreate default when web.volumes is set, got %q", m.EffectiveStrategy())
+	}
+	if m.Deploy.StrategyExplicit {
+		t.Fatal("expected StrategyExplicit=false when strategy is omitted")
 	}
 	if m.Web.Healthcheck != "/" {
 		t.Fatalf("expected default healthcheck '/', got %q", m.Web.Healthcheck)
@@ -210,6 +213,148 @@ func TestAutoRollbackDefaultAndOverride(t *testing.T) {
 	mOff, err := Parse([]byte("app = \"ok\"\n[deploy]\nstrategy = \"recreate\"\nauto_rollback = false\n[[routes]]\nport = 8080\ndomains = [\"a.example.com\"]\n"))
 	if err != nil || mOff.EffectiveAutoRollback() {
 		t.Fatalf("expected auto_rollback=false, got (%v, %v)", mOff, err)
+	}
+}
+
+func TestVolumeAwareDefaultStrategy(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		toml         string
+		wantStrategy Strategy
+		wantExplicit bool
+		wantErr      bool
+	}{
+		{
+			name:         "stateless web defaults to blue-green",
+			toml:         "app = \"ok\"\n[[routes]]\nport = 8080\ndomains = [\"a.example.com\"]\n",
+			wantStrategy: StrategyBlueGreen,
+			wantExplicit: false,
+		},
+		{
+			name: "addon volume alone keeps blue-green default",
+			toml: `app = "ok"
+[[routes]]
+port = 8080
+domains = ["a.example.com"]
+[addons.db]
+image = "postgres:17"
+volumes = ["pgdata:/var/lib/postgresql/data"]
+`,
+			wantStrategy: StrategyBlueGreen,
+			wantExplicit: false,
+		},
+		{
+			name: "worker volume alone keeps blue-green default",
+			toml: `app = "ok"
+[[routes]]
+port = 8080
+domains = ["a.example.com"]
+[workers.bg]
+command = "./worker"
+volumes = ["scratch:/tmp/work"]
+`,
+			wantStrategy: StrategyBlueGreen,
+			wantExplicit: false,
+		},
+		{
+			name: "web volume defaults to recreate",
+			toml: `app = "ok"
+[[routes]]
+port = 8080
+domains = ["a.example.com"]
+[web]
+volumes = ["data:/data"]
+`,
+			wantStrategy: StrategyRecreate,
+			wantExplicit: false,
+		},
+		{
+			name: "deploy.release_volumes defaults to recreate",
+			toml: `app = "ok"
+[[routes]]
+port = 8080
+domains = ["a.example.com"]
+[deploy]
+release = "./migrate"
+release_volumes = ["data:/data"]
+`,
+			wantStrategy: StrategyRecreate,
+			wantExplicit: false,
+		},
+		{
+			name: "omitted strategy with web volume allows auto_rollback=false",
+			toml: `app = "ok"
+[[routes]]
+port = 8080
+domains = ["a.example.com"]
+[deploy]
+auto_rollback = false
+[web]
+volumes = ["data:/data"]
+`,
+			wantStrategy: StrategyRecreate,
+			wantExplicit: false,
+		},
+		{
+			name: "omitted strategy without web volume rejects auto_rollback=false",
+			toml: `app = "ok"
+[[routes]]
+port = 8080
+domains = ["a.example.com"]
+[deploy]
+auto_rollback = false
+`,
+			wantErr: true,
+		},
+		{
+			name: "explicit blue-green overrides web volume default",
+			toml: `app = "ok"
+[[routes]]
+port = 8080
+domains = ["a.example.com"]
+[deploy]
+strategy = "blue-green"
+[web]
+volumes = ["uploads:/uploads"]
+`,
+			wantStrategy: StrategyBlueGreen,
+			wantExplicit: true,
+		},
+		{
+			name: "explicit web.strategy recreate overrides stateless default",
+			toml: `app = "ok"
+[[routes]]
+port = 8080
+domains = ["a.example.com"]
+[web]
+strategy = "recreate"
+`,
+			wantStrategy: StrategyRecreate,
+			wantExplicit: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m, err := Parse([]byte(tc.toml))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got strategy=%q", m.EffectiveStrategy())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse failed: %v", err)
+			}
+			if m.EffectiveStrategy() != tc.wantStrategy {
+				t.Fatalf("EffectiveStrategy() = %q, want %q", m.EffectiveStrategy(), tc.wantStrategy)
+			}
+			if m.Deploy.StrategyExplicit != tc.wantExplicit {
+				t.Fatalf("StrategyExplicit = %v, want %v", m.Deploy.StrategyExplicit, tc.wantExplicit)
+			}
+		})
 	}
 }
 

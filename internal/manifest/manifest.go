@@ -81,6 +81,7 @@ type DeployConfig struct {
 	ReleaseVolumes       []string      `toml:"release_volumes"`
 	ParsedReleaseVolumes []VolumeMount `toml:"-"`
 	Strategy             Strategy      `toml:"strategy"`
+	StrategyExplicit     bool          `toml:"-"`
 	AutoRollback         *bool         `toml:"auto_rollback"`
 	DeployTimeout        string        `toml:"deploy_timeout"`
 	DrainTimeout         string        `toml:"drain_timeout"`
@@ -344,7 +345,8 @@ func (m *Manifest) validateDeploy() error {
 	if m.Deploy.Strategy != "" && m.Web.Strategy != "" && m.Deploy.Strategy != m.Web.Strategy {
 		return fmt.Errorf("conflicting strategies: deploy.strategy=%q and web.strategy=%q", m.Deploy.Strategy, m.Web.Strategy)
 	}
-	strat := cmp.Or(m.Web.Strategy, m.Deploy.Strategy, StrategyBlueGreen)
+	m.Deploy.StrategyExplicit = m.Deploy.Strategy != "" || m.Web.Strategy != ""
+	strat := cmp.Or(m.Web.Strategy, m.Deploy.Strategy, m.defaultStrategy())
 	m.Deploy.Strategy = strat
 	m.Web.Strategy = strat
 	if m.Deploy.AutoRollback != nil && !*m.Deploy.AutoRollback && strat == StrategyBlueGreen {
@@ -956,9 +958,17 @@ func (m *Manifest) IsMultiContainer() bool {
 	return len(m.Addons) > 0 || len(m.Workers) > 0 || len(m.Cron) > 0 || m.HasTelemetry()
 }
 
-// EffectiveStrategy returns the resolved deploy strategy.
+func (m *Manifest) defaultStrategy() Strategy {
+	if len(m.Web.Volumes) > 0 || len(m.Deploy.ReleaseVolumes) > 0 {
+		return StrategyRecreate
+	}
+	return StrategyBlueGreen
+}
+
+// EffectiveStrategy returns the resolved deploy strategy (blue-green by default when no web
+// or deploy.release volumes are mounted; recreate by default when web/release volumes are set).
 func (m *Manifest) EffectiveStrategy() Strategy {
-	return cmp.Or(m.Web.Strategy, m.Deploy.Strategy, StrategyBlueGreen)
+	return cmp.Or(m.Web.Strategy, m.Deploy.Strategy, m.defaultStrategy())
 }
 
 // EffectiveAutoRollback reports whether failed recreate deploys automatically restore the previous slot (default true).
