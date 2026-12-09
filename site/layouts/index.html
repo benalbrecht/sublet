@@ -22,7 +22,7 @@
 
         {{- $s := $d.hero.stage -}}
         {{- $initSha := index $s.shas (mod $s.initial_version (len $s.shas)) -}}
-        <div class="stage" aria-label="Interactive zero-downtime deploy demonstration">
+        <div class="stage" data-strategy="blue-green" aria-label="Interactive deploy strategy demonstration">
           <div class="stage-bar">
             <div class="stage-cmd-wrap">
               <i class="run-dot" id="stage-dot" aria-hidden="true"></i>
@@ -32,6 +32,14 @@
               <button class="btn-dark" type="button" id="btn-deploy">Deploy v{{ add $s.initial_version 1 }}</button>
               <button class="btn-dark" type="button" id="btn-rollback">Rollback</button>
             </div>
+          </div>
+
+          <div class="stage-subbar">
+            <div class="strat-toggle" role="group" aria-label="Deploy strategy">
+              <button class="strat-btn is-active" type="button" id="btn-strat-bg" aria-pressed="true">blue-green</button>
+              <button class="strat-btn" type="button" id="btn-strat-recreate" aria-pressed="false">recreate</button>
+            </div>
+            <span class="stage-strat-note" id="stage-strat-note">{{ $s.bg_note }}</span>
           </div>
 
           <div class="host-columns">
@@ -52,7 +60,7 @@
                 </div>
                 {{- end }}
               </div>
-              <div class="col-state">isolated UID slice · private net</div>
+              <div class="col-state" id="runtime-state">{{ $s.runtime_bg_state }}</div>
             </div>
 
             <div class="host-col" id="col-ingress">

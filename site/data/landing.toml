@@ -21,7 +21,34 @@
   builder_cleaned = "staging: cleaned"
   builder_skipped = "skipped · saved build"
   standby_label = "standby"
+  recreate_unused_label = "unused · recreate"
+  draining_label = "draining…"
   drained_label = "drained"
+  bg_note = "default · stateless web · zero downtime"
+  recreate_note = "default with web volumes · SQLite-safe"
+  runtime_bg_state = "isolated UID slice · private net"
+  runtime_recreate_state = "exclusive volume · SQLite-safe"
+  recreate_initial_lines = [
+    '<span class="t-dim">01</span> <span class="t-hi">sync</span>    uploaded 1 changed file over SSH (65ms)',
+    '<span class="t-dim">02</span> <span class="t-hi">build</span>   rebuilt image on host with cached layers (590ms)',
+    '<span class="t-dim">03</span> <span class="t-hi">drain</span>   stopped old :18002 cleanly, released volume lock (140ms)',
+    '<span class="t-dim">04</span> <span class="t-hi">health</span>  GET :18002/healthz → 200 OK (230ms)',
+    '<span class="t-ok">✓</span>  <span class="t-hi">Deployed billing</span> (<span class="t-blue">recreate · slot=blue port=18002</span>, total=1.24s)'
+  ]
+  recreate_deploy_lines = [
+    '<span class="t-dim">01</span> <span class="t-hi">sync</span>    uploaded 2 changed files over SSH (65ms)',
+    '<span class="t-dim">02</span> <span class="t-hi">build</span>   rebuilt image on host with cached layers (590ms)',
+    '<span class="t-dim">03</span> <span class="t-hi">drain</span>   stopped old :{port} cleanly, released volume lock (140ms)',
+    '<span class="t-dim">04</span> <span class="t-hi">load</span>    imported new layer, started v{version} on :{port} (171ms)',
+    '<span class="t-dim">05</span> <span class="t-hi">health</span>  GET :{port}/healthz → 200 OK, restored HTTPS route (230ms)',
+    '<span class="t-ok">✓</span>  <span class="t-hi">Deployed billing</span> (<span class="{slotClass}">recreate · slot={slot} port={port}</span>, total=1.24s)'
+  ]
+  recreate_rollback_lines = [
+    '<span class="t-dim">01</span> <span class="t-hi">restore</span> loaded saved release v{version} (sha {sha}, current secrets)',
+    '<span class="t-dim">02</span> <span class="t-hi">drain</span>   stopped active :{port} cleanly before restoring volume (120ms)',
+    '<span class="t-dim">03</span> <span class="t-hi">health</span>  GET :{port}/healthz → 200 OK (188ms)',
+    '<span class="t-ok">✓</span>  <span class="t-hi">Rolled back billing</span> (<span class="{slotClass}">recreate · slot={slot} port={port}</span>, 0.49s)'
+  ]
   initial_lines = [
     '<span class="t-dim">01</span> <span class="t-hi">sync</span>    uploaded 1 changed file over SSH (65ms)',
     '<span class="t-dim">02</span> <span class="t-hi">build</span>   rebuilt image on host with cached layers (590ms)',
@@ -54,7 +81,7 @@
 
   [[why.items]]
     title = "Zero-downtime deploys and instant rollbacks"
-    body = "New releases boot beside the live container, pass a healthcheck, and take traffic without restarting sibling apps or dropping WebSockets. For SQLite apps that need exclusive database access, `recreate` mode stops the old slot cleanly before running migrations."
+    body = "Stateless web apps default to `blue-green` — new releases boot beside the live container, pass a healthcheck, and take traffic without dropping WebSockets. Mount a `[web]` volume (SQLite, lockfiles) and Sublet automatically defaults to `recreate`, draining the old slot cleanly before starting the new release."
 
   [[why.items]]
     title = "No control plane to maintain"
@@ -83,7 +110,7 @@ port    = 3000
 domains = [<span class="tok-s">"billing.example.com"</span>]
 
 <span class="tok-k">[deploy]</span>
-strategy = <span class="tok-s">"blue-green"</span>   <span class="tok-c"># or "recreate" for SQLite</span>
+strategy = <span class="tok-s">"blue-green"</span>   <span class="tok-c"># default without web volumes; "recreate" when volumes mounted</span>
 release  = <span class="tok-s">"./bin/migrate up"</span>
 
 <span class="tok-k">[web]</span>

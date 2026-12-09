@@ -309,6 +309,54 @@ h1, h2, h3 { margin: 0; font-weight: 400; }
 
 .stage-actions { display: flex; gap: 6px; flex: none; }
 
+.stage-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--dark-line);
+  font: 400 11px/16px var(--mono);
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.strat-toggle {
+  display: inline-flex;
+  border: 1px solid var(--dark-line);
+  border-radius: 4px;
+  overflow: hidden;
+  flex: none;
+}
+
+.strat-btn {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-right: 1px solid var(--dark-line);
+  color: var(--dark-ink-faint);
+  font: 400 11px/16px var(--mono);
+  padding: 3px 10px;
+  cursor: pointer;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+
+.strat-btn:last-child { border-right: 0; }
+.strat-btn:hover:not(:disabled) { color: var(--dark-ink); }
+.strat-btn:disabled { opacity: 0.45; cursor: default; }
+.strat-btn.is-active {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--dark-ink);
+  font-weight: 500;
+}
+
+.stage-strat-note {
+  color: var(--dark-ink-faint);
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .host-columns {
   display: grid;
   grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.3fr) minmax(0, 0.95fr);
@@ -362,6 +410,7 @@ h1, h2, h3 { margin: 0; font-weight: 400; }
 }
 
 .route-line.is-green { color: var(--slot-green-dark); }
+.route-line.is-warn { color: var(--warn-dark); }
 
 .stage-term {
   padding: 16px 18px 18px;

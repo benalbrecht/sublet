@@ -20,8 +20,13 @@ const cfgEl = document.getElementById('stage-config');
 if (cfgEl) {
   const cfg = JSON.parse(cfgEl.textContent);
   const el = (id) => document.getElementById(id);
+  const stageEl = document.querySelector('.stage');
   const btnDeploy = el('btn-deploy');
   const btnRollback = el('btn-rollback');
+  const btnStratBG = el('btn-strat-bg');
+  const btnStratRecreate = el('btn-strat-recreate');
+  const stratNote = el('stage-strat-note');
+  const runtimeState = el('runtime-state');
   const stageDot = el('stage-dot');
   const stageCmd = el('stage-cmd');
   const colBuilder = el('col-builder');
@@ -36,7 +41,13 @@ if (cfgEl) {
     green: { row: el('row-green'), ver: el('ver-green'), port: cfg.green_port }
   };
 
-  const state = { slot: cfg.initial_slot, version: cfg.initial_version, busy: false, timers: [] };
+  const state = {
+    strategy: 'blue-green',
+    slot: cfg.initial_slot,
+    version: cfg.initial_version,
+    busy: false,
+    timers: []
+  };
 
   const format = (tpl, vars) => tpl.replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? '');
 
@@ -48,11 +59,54 @@ if (cfgEl) {
     ver.textContent = label;
   };
 
-  const setRoute = (name) => {
+  const setRoute = (name, draining = false) => {
     const port = slots[name].port;
+    if (draining) {
+      routeLine.className = 'route-line is-warn';
+      routeLine.textContent = `⏸ draining (:${port})`;
+      stageDot.className = 'run-dot is-busy';
+      return;
+    }
     routeLine.className = 'route-line' + (name === 'green' ? ' is-green' : '');
     routeLine.textContent = `→ :${port} (${name})`;
     stageDot.className = 'run-dot' + (name === 'green' ? ' is-green' : '');
+  };
+
+  const setControlsDisabled = (disabled) => {
+    btnDeploy.disabled = disabled;
+    btnRollback.disabled = disabled;
+    if (btnStratBG) btnStratBG.disabled = disabled;
+    if (btnStratRecreate) btnStratRecreate.disabled = disabled;
+  };
+
+  const setStrategy = (nextStrat) => {
+    if (state.busy || state.strategy === nextStrat) return;
+    state.strategy = nextStrat;
+    const isRec = nextStrat === 'recreate';
+    if (stageEl) stageEl.dataset.strategy = nextStrat;
+    if (btnStratBG) {
+      btnStratBG.classList.toggle('is-active', !isRec);
+      btnStratBG.setAttribute('aria-pressed', String(!isRec));
+    }
+    if (btnStratRecreate) {
+      btnStratRecreate.classList.toggle('is-active', isRec);
+      btnStratRecreate.setAttribute('aria-pressed', String(isRec));
+    }
+    if (stratNote) stratNote.textContent = isRec ? cfg.recreate_note : cfg.bg_note;
+    if (runtimeState) runtimeState.textContent = isRec ? cfg.runtime_recreate_state : cfg.runtime_bg_state;
+
+    const otherSlot = state.slot === 'blue' ? 'green' : 'blue';
+    setSlot(otherSlot, 'idle', isRec ? cfg.recreate_unused_label : cfg.standby_label);
+    const sha = cfg.shas[state.version % cfg.shas.length];
+    const lines = isRec ? cfg.recreate_initial_lines : cfg.initial_lines;
+    const vars = {
+      version: state.version,
+      sha,
+      slot: state.slot,
+      port: slots[state.slot].port,
+      slotClass: state.slot === 'blue' ? 't-blue' : 't-ok'
+    };
+    stageTerm.innerHTML = lines.map((tpl) => `<div>${format(tpl, vars)}</div>`).join('');
   };
 
   const runStage = (kind) => {
@@ -60,11 +114,12 @@ if (cfgEl) {
     state.timers.forEach(clearTimeout);
     state.timers = [];
     state.busy = true;
-    btnDeploy.disabled = true;
-    btnRollback.disabled = true;
+    setControlsDisabled(true);
 
+    const isRec = state.strategy === 'recreate';
     const prevSlot = state.slot;
-    const nextSlot = prevSlot === 'blue' ? 'green' : 'blue';
+    const nextSlot = isRec ? prevSlot : (prevSlot === 'blue' ? 'green' : 'blue');
+    const otherSlot = nextSlot === 'blue' ? 'green' : 'blue';
     const nextVersion = kind === 'rollback' ? Math.max(1, state.version - 1) : state.version + 1;
     const nextSha = cfg.shas[nextVersion % cfg.shas.length];
     const nextLabel = `v${nextVersion} · ${nextSha}`;
@@ -89,20 +144,73 @@ if (cfgEl) {
     stageCmd.textContent = kind === 'rollback' ? cfg.rollback_cmd : cfg.deploy_cmd;
     stageDot.className = 'run-dot is-busy';
 
-    const finish = (prevLabel) => {
+    const finish = (idleLabel) => {
       state.slot = nextSlot;
       state.version = nextVersion;
       state.busy = false;
       setSlot(nextSlot, 'live', nextLabel);
-      setSlot(prevSlot, 'idle', prevLabel);
+      setSlot(otherSlot, 'idle', isRec ? cfg.recreate_unused_label : idleLabel);
       setRoute(nextSlot);
       colRuntime.className = 'host-col';
       colIngress.className = 'host-col';
       builderState.textContent = cfg.builder_idle;
       btnDeploy.textContent = `Deploy v${state.version + 1}`;
-      btnDeploy.disabled = false;
-      btnRollback.disabled = false;
+      setControlsDisabled(false);
     };
+
+    if (isRec) {
+      if (kind === 'rollback') {
+        colRuntime.className = 'host-col is-lit';
+        builderState.className = 'col-state';
+        builderState.textContent = cfg.builder_skipped;
+        pushLine(cfg.recreate_rollback_lines[0]);
+        at(1, () => {
+          setSlot(nextSlot, 'idle', cfg.draining_label);
+          setRoute(nextSlot, true);
+          pushLine(cfg.recreate_rollback_lines[1]);
+        });
+        at(2, () => {
+          setSlot(nextSlot, 'staging', nextLabel);
+          colIngress.className = 'host-col is-lit-green';
+          pushLine(cfg.recreate_rollback_lines[2]);
+        });
+        at(3, () => {
+          finish(cfg.recreate_unused_label);
+          pushLine(cfg.recreate_rollback_lines[3]);
+        });
+        return;
+      }
+
+      colBuilder.className = 'host-col is-lit';
+      builderState.className = 'col-state is-warn';
+      builderState.textContent = format(cfg.builder_building, vars);
+      pushLine(cfg.recreate_deploy_lines[0]);
+      at(1, () => pushLine(cfg.recreate_deploy_lines[1]));
+      at(2, () => {
+        colBuilder.className = 'host-col';
+        colRuntime.className = 'host-col is-lit';
+        builderState.className = 'col-state';
+        builderState.textContent = cfg.builder_cleaned;
+        setSlot(nextSlot, 'idle', cfg.draining_label);
+        setRoute(nextSlot, true);
+        pushLine(cfg.recreate_deploy_lines[2]);
+      });
+      at(3, () => {
+        setSlot(nextSlot, 'staging', nextLabel);
+        pushLine(cfg.recreate_deploy_lines[3]);
+      });
+      at(4, () => {
+        colRuntime.className = 'host-col';
+        colIngress.className = 'host-col is-lit-green';
+        setRoute(nextSlot);
+        pushLine(cfg.recreate_deploy_lines[4]);
+      });
+      at(5, () => {
+        finish(cfg.recreate_unused_label);
+        pushLine(cfg.recreate_deploy_lines[5]);
+      });
+      return;
+    }
 
     if (kind === 'rollback') {
       colRuntime.className = 'host-col is-lit';
@@ -150,4 +258,6 @@ if (cfgEl) {
 
   btnDeploy.addEventListener('click', () => runStage('deploy'));
   btnRollback.addEventListener('click', () => runStage('rollback'));
+  if (btnStratBG) btnStratBG.addEventListener('click', () => setStrategy('blue-green'));
+  if (btnStratRecreate) btnStratRecreate.addEventListener('click', () => setStrategy('recreate'));
 }
