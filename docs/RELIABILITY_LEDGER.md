@@ -16,6 +16,7 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| [`REL-030`](#rel-030--daily-sublet-prune-runtime-timer-deletes-in-flight-cached-deploy-image-image-not-known) | `verifying` | `prune/deploy/build` | Daily `sublet-prune-runtime` timer deletes in-flight cached deploy image (`image not known`) due to OCI `Created` grace-window flaw & missing store lock | `9148210` | `8e2c5ad` |
 | [`REL-029`](#rel-029--soak-addon-recovery-probes-expected-exact-addon_ok-after-fixture-format-change) | `verifying` | `test/soak` | Soak `/addon` recovery probes expected exact `ADDON_OK` after fixture switched to `ADDON_OK:<secHex>:<cfgHex>` | `f010df9` | `f813eef` |
 | [`REL-028`](#rel-028--systemd---user-daemon-reexec-drops-systemctl-d-bus-wait-during-deployredeploy) | `verified` | `deploy` | `systemd --user` `daemon-reexec` drops `systemctl` D-Bus wait during deploy/redeploy | `dcfaeab` | `4180d79` (verified on `3bd19d1`–`f010df9`) |
 | [`REL-027`](#rel-027--upstream-pasta-netlink-sequence-mismatch-exit126-under-concurrent-scale-deploys) | `verified` | `deploy` | Upstream `pasta` netlink sequence mismatch (`exit=126`) under concurrent scale deploys | `dcfaeab` | `4180d79` (verified on `3bd19d1`–`f010df9`) |
@@ -54,6 +55,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 | Bundle Category | Related Incident(s) | Notes |
 | :--- | :--- | :--- |
+| `deploy_err` (`image not known` / `image pull-error`) | `REL-030` | Daily `sublet-prune-runtime.timer` firing concurrently with an in-flight deploy whose cached/reproducible image has an old OCI `Created` timestamp, bypassing `DefaultImageGraceWindow` and deleting the tag before `meta.toml` commits. |
 | `scale_addon_dns`, `hegel_nemesis_ext_stop`, `nemesis_usermgr_addon`, `nemesis_addon_drift_recover` (`want 200 ADDON_OK`) | `REL-029` | Harness-only: `f010df9` changed the soak addon fixture body to `ADDON_OK:<secHex>:<cfgHex>`, but 4 `pollLocalEndpoint(..., "/addon", "ADDON_OK", ...)` call sites still required exact `"ADDON_OK"` equality despite HTTP `200`. |
 | `hegel_redeploy` (`D-Bus connection terminated`) | `REL-028` | `systemd --user` `daemon-reexec` (`SIGRTMIN+25` from `unattended-upgrades`) drops `systemctl`'s waiting D-Bus connection mid-job while the unit is still `activating/start`. |
 | `scale_deploy_v2` (`pasta failed` / `exit=126`) | `REL-027` | Upstream `pasta` (`0.0~git20260120.386b5f5-1`) aborts with `netlink: Unexpected sequence number (0 != 42)` (`ExecMainStatus=126`) under 25-app concurrent scale deploys. |
@@ -105,7 +107,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 - **Fix (`568c6b5`, `baa7f09`):**
   - Ship `sublet-netns-anchor.service` in `sublet-host` (`packaging/systemd/sublet-netns-anchor.service`, explicit `catatonit` dependency in `packaging/nfpm-host.yaml`, enabled and started for `sublet-runtime` in `packaging/scripts/postinstall.sh`): a hardened, read-only `catatonit -P` pause container (~49 KB RSS) on `--network podman` (isolated from `isolate=strict` app bridges) **without** custom `UIDMap=`/`GIDMap=`, so it creates and anchors `rootless-netns` and is itself immune to the `UIDMap=` creator-crash bug.
   - Order multi-container `.network` Quadlets (`internal/quadlet/quadlet.go`, `internal/quadlet/validate.go`) with `Wants=sublet-netns-anchor.service` and `After=... sublet-netns-anchor.service` so no app container ever becomes the `rootless-netns` creator.
-  - **Follow-up:** Once a multi-hour fleet soak confirms 0 `rejoin-net` firings in `user@` journald with `sublet-netns-anchor.service` active, evaluate removing the `_rejoin-net` `--phase pre`/`post` Quadlet hooks and evacuation state machine (retaining `_heal-dns` and read-only `CheckNetworkDNS`).
+  - **Follow-up (completed in `9148210`):** After confirming `0` `rejoin-net` firings in `sublet-runtime` journald across all 6 hosts (`sublet-soak-1`..`sublet-soak-6`, Debian 13 & Ubuntu 26.04) over 86+ soak hours with `sublet-netns-anchor.service` active, removed the `_rejoin-net` `--phase pre`/`post` Quadlet hooks and evacuation state machine (retaining a hidden no-op `_rejoin-net` upgrade stub, `_heal-dns`, read-only `CheckNetworkDNS`, and deploy/boot `DisplacedAppUnits` defense-in-depth) and added `probe-netns-anchor` to `sublet doctor --probe`.
 
 #### `REL-023` — Blue-green post-commit drain-before-worker order drops `rootless-netns` `ref-count` to `0`, splitting web and worker
 - **Status:** `verified` (fixed in `a31353a`; verified across 65.28h `ac2107f` soak with 0 `app_netns_split_brain`) · **Subsystem:** `deploy`
@@ -263,6 +265,23 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ---
 
 ### Deploy Lifecycle, Purge, State Locking & Reconciliation
+
+#### `REL-030` — Daily `sublet-prune-runtime` timer deletes in-flight cached deploy image (`image not known`)
+- **Status:** `verifying` (fixed in `8e2c5ad`; passed Tier 1 `-race` + Debian 13 `make vm-test`, awaiting multi-hour fleet soak verification) · **Subsystem:** `prune/deploy/build`
+- **Observed Symptoms:** `deploy_err` (`image pull-error ... image not known`) right after midnight UTC when `sublet-prune-runtime.timer` fired during an in-flight cached build+deploy.
+  - `Error: localhost/sublet-soak-a:p4b703: image not known`
+  - `image pull-error localhost/sublet-soak-a:p4b703 localhost/sublet-soak-a:p4b703: image not known`
+- **Representative Evidence:**
+  - `20261208-224904-sublet-soak-2-chaos` (`sublet-soak-2`, `debian-13`, `9148210`, batch `61`, `2026-12-09T00:00:48Z`) — a `multi-stage` build+deploy of `soak-a` (`localhost/sublet-soak-a:p4b703`) succeeded through `PullStagedImage` (`stage_transfer_ms=413`), image `USER` inspection, Quadlet generation, and `daemon-reload` (`daemon_reload_ms=239`), then failed on unit start with `image not known`. No harness `_prune` or async nemesis was running; systemd's daily `sublet-prune-runtime.timer` (`OnCalendar=daily`, `RandomizedDelaySec=15m`) fired 48s past midnight UTC and pruned the tag mid-deploy.
+- **Root Cause:**
+  1. `prune.Runtime` relied on `img.Created > now.Add(-10m).Unix()` (`DefaultImageGraceWindow`) to protect in-flight deploy images before `meta.toml` committed, but `podman images --format json` reports the **OCI image config creation timestamp**, not local import time. Any cached `--layers` build, reproducible build (`SOURCE_DATE_EPOCH`), or prebuilt image has an old `Created` timestamp and bypasses the grace window.
+  2. Image pulls (`PullStagedImage`, `inspectOrPullImageUser`, `Engine.Deploy`/`Rollback`/`Redeploy`/`Start`/`ReconcileConverge`) and `prune.Runtime` (`podman rmi` + `podman image prune -f`) ran outside any shared store lock (symmetric race on `sublet-builder` between `BuildAndStage` and `prune.Builder`, plus upstream Podman `containers/podman#26191` concurrent `image prune` race).
+- **Fix (`8e2c5ad`):**
+  - Added context-aware `*os.Root` `0o600` readers-writer `flock` (`internal/flock`) with per-store locks: `apps/.runtime-store.lock` (`sublet-runtime`) and `<stageRoot>/.builder-store.lock` (`sublet-builder`), enforcing `.runtime-store.lock → .alloc.lock → apps/.locks/<app>.lock` statically in `internal/archtest` (`TestLockOrderGuard`).
+  - Acquired `LOCK_SH` (100% parallel across apps) in `cmd_deploy.go` (`serverDeployCmd`, `deployCmd`), `Engine` (`Deploy`, `Rollback`, `Redeploy`, `Start`, `ReconcileConverge`; deliberately excluding `ReconcilePrestart` to prevent cross-process re-entrant deadlocks via `ensureBootReconciled`), and `Builder.BuildAndStage`, recording `store_lock_wait_ms` in deploy telemetry.
+  - Acquired `LOCK_EX` in `prune.Runtime` (strictly around `store.ListApps()`, fail-closed active/rollback/addon keep-set collection, probe sweep, `podman rmi`, and `podman image prune -f`; releasing `LOCK_EX` before per-app secret/config/temp pruning) and `prune.Builder`. Extended `prune.Runtime` to canonicalize and prune unreferenced remote and digest-pinned (`@sha256:...`) app/addon images while leaving non-sublet `localhost/` images untouched.
+  - Added `TimeoutStartSec=15m` / `20m` to `sublet-prune-runtime.service` / `sublet-prune-builder.service`, and scoped soak's `kill_prune` nemesis to `pkill -9 -P <sudoPID>` so it cannot SIGKILL the systemd timer's unit.
+  - Regression tests: `internal/flock/flock_test.go`, `internal/prune/images_test.go`, `internal/prune/storelock_remote_test.go` (`TestPruneRuntimeWaitsForSharedDeployLockWithEpochZeroImage`, `TestPruneBuilderWaitsForSharedBuildLock`, `TestPruneRuntimeRemoteAddonDigestAndLocalhostPolicy`, `TestPruneRuntimeFailsClosedOnCorruptReleaseManifest`), and `internal/archtest/arch_test.go`.
 
 #### `REL-028` — `systemd --user` `daemon-reexec` drops `systemctl` D-Bus wait during deploy/redeploy
 - **Status:** `verified` (fixed in `4180d79`; 37.86h across `3bd19d1`, `48507f7`, and `f010df9` with zero recurrences) · **Subsystem:** `deploy`
