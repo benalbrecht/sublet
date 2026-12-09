@@ -14,10 +14,23 @@ import (
 )
 
 func (c *cli) cwd() (string, error) {
+	var base string
+	var err error
 	if c.getwd != nil {
-		return c.getwd()
+		base, err = c.getwd()
+	} else {
+		base, err = os.Getwd()
 	}
-	return os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	if c.chdir == "" {
+		return base, nil
+	}
+	if filepath.IsAbs(c.chdir) {
+		return filepath.Clean(c.chdir), nil
+	}
+	return filepath.Join(base, c.chdir), nil
 }
 
 func (c *cli) resolveManifestPath(file string) (string, error) {
@@ -61,6 +74,7 @@ func (c *cli) resolveApp(explicit string) (string, error) {
 
 type initCmd struct {
 	Force bool   `name:"force" help:"Overwrite an existing sublet.toml."`
+	Image string `name:"image" help:"Pre-built OCI image reference for [build].image (e.g. ghcr.io/org/app:latest)."`
 	App   string `arg:"" optional:"" name:"app" help:"App name (defaults to current directory name)."`
 }
 
@@ -80,6 +94,11 @@ func (cmd *initCmd) Execute(_ context.Context, c *cli) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	content := renderStarterManifest(app, cmd.Image)
+	if _, err := manifest.Parse([]byte(content)); err != nil {
+		return err
 	}
 
 	root, err := os.OpenRoot(wd)
@@ -102,7 +121,6 @@ func (cmd *initCmd) Execute(_ context.Context, c *cli) error {
 		return fmt.Errorf("create sublet.toml: %w", err)
 	}
 
-	content := renderStarterManifest(app)
 	_, writeErr := f.WriteString(content)
 	closeErr := f.Close()
 	if writeErr != nil {
@@ -138,7 +156,7 @@ func deriveAppName(dirBase string) (string, error) {
 	return name, nil
 }
 
-func renderStarterManifest(app string) string {
+func renderStarterManifest(app, image string) string {
 	domain := app + ".example.com"
 	if validate.Domain(domain) != nil {
 		trimmed := strings.TrimRight(app, "-")
@@ -147,6 +165,13 @@ func renderStarterManifest(app string) string {
 		} else {
 			domain = "app.example.com"
 		}
+	}
+	buildBlock := fmt.Sprintf(`# [build]
+# dockerfile = "Dockerfile"
+# # Or deploy a pre-built OCI image instead of building from source:
+# # image = "ghcr.io/org/%s:latest"`, app)
+	if strings.TrimSpace(image) != "" {
+		buildBlock = fmt.Sprintf("[build]\nimage = %q", strings.TrimSpace(image))
 	}
 	return fmt.Sprintf(`app = %q
 
@@ -157,10 +182,7 @@ domains = [%q]
 [web]
 healthcheck = "/healthz"
 
-# [build]
-# dockerfile = "Dockerfile"
-# # Or deploy a pre-built OCI image instead of building from source:
-# # image = "ghcr.io/org/%s:latest"
+%s
 
 # [deploy]
 # strategy = "blue-green" # or "recreate" (for SQLite / exclusive-lock migrations)
@@ -169,5 +191,5 @@ healthcheck = "/healthz"
 # [resources]
 # memory = "512M"
 # cpu = "100%%"
-`, app, domain, app)
+`, app, domain, buildBlock)
 }

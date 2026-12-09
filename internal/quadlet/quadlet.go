@@ -566,25 +566,48 @@ func renderNetwork(app string) string {
 	return out
 }
 
-func appEnvWithTelemetry(opts RenderOptions) map[string]string {
+// resolveRoleEnvAndSecrets computes the exact plain Environment= and Secret= maps for one
+// app container role ("web", "worker", "cron", or "addon"), applying O11y OTEL_* defaults
+// (non-addon) and single-port web PORT= auto-injection only when not overridden by either
+// plain env or a ${secret:...} mapping targeting that key.
+func resolveRoleEnvAndSecrets(opts RenderOptions, role, name string) (env map[string]string, sec map[string]string, err error) {
 	m := opts.Manifest
-	if !opts.HasO11y() {
-		return m.Env
+	plainEnv, _ := m.RoleEnvAndSecrets(role, name)
+	sec, err = m.ResolveRoleSecrets(role, name, opts.Meta.ActiveSecrets)
+	if err != nil {
+		return nil, nil, err
 	}
-	env := maps.Clone(m.Env)
-	if env == nil {
-		env = make(map[string]string, 3)
+	if role == "addon" {
+		return plainEnv, sec, nil
 	}
-	if _, ok := env["OTEL_EXPORTER_OTLP_ENDPOINT"]; !ok {
-		env["OTEL_EXPORTER_OTLP_ENDPOINT"] = fmt.Sprintf("http://%s:4318", manifest.O11yNetworkAlias)
+	env = maps.Clone(plainEnv)
+	hasKey := func(k string) bool {
+		if _, ok := env[k]; ok {
+			return true
+		}
+		_, ok := sec[k]
+		return ok
 	}
-	if _, ok := env["OTEL_EXPORTER_OTLP_PROTOCOL"]; !ok {
-		env["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf"
+	setDefault := func(k, v string) {
+		if hasKey(k) {
+			return
+		}
+		if env == nil {
+			env = make(map[string]string, 4)
+		}
+		env[k] = v
 	}
-	if _, ok := env["OTEL_SERVICE_NAME"]; !ok {
-		env["OTEL_SERVICE_NAME"] = m.App
+	if opts.HasO11y() {
+		setDefault("OTEL_EXPORTER_OTLP_ENDPOINT", fmt.Sprintf("http://%s:4318", manifest.O11yNetworkAlias))
+		setDefault("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+		setDefault("OTEL_SERVICE_NAME", m.App)
 	}
-	return env
+	if role == "web" {
+		if envPort, ok := m.DefaultEnvPort(); ok {
+			setDefault("PORT", strconv.Itoa(envPort))
+		}
+	}
+	return env, sec, nil
 }
 
 func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string) (string, error) {
@@ -632,11 +655,21 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 		w.kv("PublishPort", fmt.Sprintf("127.0.0.1:%d:%d", opts.HostPorts[cp], cp))
 	}
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("web-%s.log", opts.Slot))
-	webEnv := appEnvWithTelemetry(opts)
-	if envPort, ok := m.DefaultEnvPort(); ok {
-		webEnv = webEnvWithPort(webEnv, envPort, opts.Meta.ActiveSecrets)
+	webEnv, webSecrets, err := resolveRoleEnvAndSecrets(opts, "web", "")
+	if err != nil {
+		return "", err
 	}
-	writeHardeningAndCommon(&w, webEnv, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, opts.VolumeDir, m.Web.ParsedFiles, opts.ConfigDir, opts.DeployedFiles)
+	writeHardeningAndCommon(&w, roleContainerSpec{
+		env:           webEnv,
+		secrets:       webSecrets,
+		readOnly:      m.Web.ReadOnly,
+		capDrop:       m.Web.CapDrop,
+		vols:          m.Web.ParsedVolumes,
+		volumeDir:     opts.VolumeDir,
+		files:         m.Web.ParsedFiles,
+		configDir:     opts.ConfigDir,
+		deployedFiles: opts.DeployedFiles,
+	})
 	stopSec := max(1, int(m.DrainTimeoutDuration().Seconds()))
 	w.kv("StopTimeout", fmt.Sprintf("%d", stopSec))
 	writeEntrypointAndCommand(&w, m.Web.Entrypoint, m.Web.Command)
@@ -659,28 +692,9 @@ func renderWeb(opts RenderOptions, uidMap string, netLines, addonNames []string)
 	return w.result()
 }
 
-// ResolveAddonSecrets resolves an addon's secret_env mapping (targetEnv -> secretKey)
-// against activeSecrets (secretKey -> versionedPodmanSecretName).
-// It fails closed if any referenced secret key is missing from activeSecrets.
-func ResolveAddonSecrets(addonName string, secretEnv, activeSecrets map[string]string) (map[string]string, error) {
-	if len(secretEnv) == 0 {
-		return nil, nil
-	}
-	resolved := make(map[string]string, len(secretEnv))
-	for _, target := range slices.Sorted(maps.Keys(secretEnv)) {
-		srcKey := secretEnv[target]
-		ver, ok := activeSecrets[srcKey]
-		if !ok || ver == "" {
-			return nil, fmt.Errorf("addons.%s.secret_env.%s references missing secret %q; stage it first with: sublet secret set --stdin %s", addonName, target, srcKey, srcKey)
-		}
-		resolved[target] = ver
-	}
-	return resolved, nil
-}
-
 func renderAddon(opts RenderOptions, name string, addon manifest.AddonConfig, uidMap string, netLines []string) (string, error) {
 	m := opts.Manifest
-	addonSecrets, err := ResolveAddonSecrets(name, addon.SecretEnv, opts.Meta.ActiveSecrets)
+	addonEnv, addonSecrets, err := resolveRoleEnvAndSecrets(opts, "addon", name)
 	if err != nil {
 		return "", err
 	}
@@ -699,7 +713,17 @@ func renderAddon(opts RenderOptions, name string, addon manifest.AddonConfig, ui
 	}
 	w.kv("NetworkAlias", name)
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("addon-%s.log", name))
-	writeHardeningAndCommon(&w, addon.Env, addonSecrets, addon.ParsedVolumes, opts.VolumeDir, addon.ParsedFiles, opts.ConfigDir, opts.DeployedFiles)
+	writeHardeningAndCommon(&w, roleContainerSpec{
+		env:           addonEnv,
+		secrets:       addonSecrets,
+		readOnly:      addon.ReadOnly,
+		capDrop:       addon.CapDrop,
+		vols:          addon.ParsedVolumes,
+		volumeDir:     opts.VolumeDir,
+		files:         addon.ParsedFiles,
+		configDir:     opts.ConfigDir,
+		deployedFiles: opts.DeployedFiles,
+	})
 	writeEntrypointAndCommand(&w, addon.Entrypoint, addon.Command)
 
 	w.section("Service")
@@ -756,7 +780,21 @@ func renderWorker(opts RenderOptions, name string, wk manifest.WorkerConfig, uid
 		w.raw(nl)
 	}
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("worker-%s.log", name))
-	writeHardeningAndCommon(&w, appEnvWithTelemetry(opts), opts.Meta.ActiveSecrets, wk.ParsedVolumes, opts.VolumeDir, wk.ParsedFiles, opts.ConfigDir, opts.DeployedFiles)
+	wkEnv, wkSecrets, err := resolveRoleEnvAndSecrets(opts, "worker", name)
+	if err != nil {
+		return "", err
+	}
+	writeHardeningAndCommon(&w, roleContainerSpec{
+		env:           wkEnv,
+		secrets:       wkSecrets,
+		readOnly:      wk.ReadOnly,
+		capDrop:       wk.CapDrop,
+		vols:          wk.ParsedVolumes,
+		volumeDir:     opts.VolumeDir,
+		files:         wk.ParsedFiles,
+		configDir:     opts.ConfigDir,
+		deployedFiles: opts.DeployedFiles,
+	})
 	writeEntrypointAndCommand(&w, wk.Entrypoint, wk.Command)
 
 	w.section("Service")
@@ -813,7 +851,21 @@ func renderCronContainer(opts RenderOptions, name string, c manifest.CronConfig,
 		w.raw(nl)
 	}
 	writeLogOpts(&w, opts.LogDir, opts.LogMaxSize, fmt.Sprintf("cron-%s.log", name))
-	writeHardeningAndCommon(&w, appEnvWithTelemetry(opts), opts.Meta.ActiveSecrets, c.ParsedVolumes, opts.VolumeDir, c.ParsedFiles, opts.ConfigDir, opts.DeployedFiles)
+	cronEnv, cronSecrets, err := resolveRoleEnvAndSecrets(opts, "cron", name)
+	if err != nil {
+		return "", err
+	}
+	writeHardeningAndCommon(&w, roleContainerSpec{
+		env:           cronEnv,
+		secrets:       cronSecrets,
+		readOnly:      c.ReadOnly,
+		capDrop:       c.CapDrop,
+		vols:          c.ParsedVolumes,
+		volumeDir:     opts.VolumeDir,
+		files:         c.ParsedFiles,
+		configDir:     opts.ConfigDir,
+		deployedFiles: opts.DeployedFiles,
+	})
 	writeEntrypointAndCommand(&w, c.Entrypoint, c.Command)
 
 	w.section("Service")
@@ -849,26 +901,44 @@ func renderCronTimer(app, name string, c manifest.CronConfig) (string, error) {
 	return w.result()
 }
 
-func writeHardeningAndCommon(w *systemdWriter, env, secrets map[string]string, vols []manifest.VolumeMount, volumeDir string, files []manifest.FileMount, configDir string, deployedFiles map[string]string) {
+type roleContainerSpec struct {
+	env           map[string]string
+	secrets       map[string]string
+	readOnly      bool
+	capDrop       []string
+	vols          []manifest.VolumeMount
+	volumeDir     string
+	files         []manifest.FileMount
+	configDir     string
+	deployedFiles map[string]string
+}
+
+func writeHardeningAndCommon(w *systemdWriter, spec roleContainerSpec) {
 	w.kv("NoNewPrivileges", "true")
+	if spec.readOnly {
+		w.kv("ReadOnly", "true")
+	}
+	for _, capName := range spec.capDrop {
+		w.kv("DropCapability", capName)
+	}
 	w.kv("Tmpfs", "/tmp:rw,noexec,nosuid")
 	w.kv("Tmpfs", "/run:rw,noexec,nosuid")
-	for _, k := range slices.Sorted(maps.Keys(env)) {
-		w.env(k, env[k])
+	for _, k := range slices.Sorted(maps.Keys(spec.env)) {
+		w.env(k, spec.env[k])
 	}
-	for _, k := range slices.Sorted(maps.Keys(secrets)) {
-		w.kv("Secret", fmt.Sprintf("%s,type=env,target=%s", secrets[k], k))
+	for _, k := range slices.Sorted(maps.Keys(spec.secrets)) {
+		w.kv("Secret", fmt.Sprintf("%s,type=env,target=%s", spec.secrets[k], k))
 	}
-	for _, v := range vols {
+	for _, v := range spec.vols {
 		if err := validate.ContainerPath(v.Target); err != nil {
 			if w.err == nil {
 				w.err = err
 			}
 			continue
 		}
-		w.kv("Volume", fmt.Sprintf("%s:%s", filepath.Join(volumeDir, v.Name), v.Target))
+		w.kv("Volume", fmt.Sprintf("%s:%s", filepath.Join(spec.volumeDir, v.Name), v.Target))
 	}
-	writeConfigFileMounts(w, files, configDir, deployedFiles)
+	writeConfigFileMounts(w, spec.files, spec.configDir, spec.deployedFiles)
 }
 
 func writeConfigFileMounts(w *systemdWriter, files []manifest.FileMount, configDir string, deployedFiles map[string]string) {
@@ -926,21 +996,6 @@ func validateHostPorts(opts RenderOptions) error {
 		seenHost[hp] = struct{}{}
 	}
 	return nil
-}
-
-func webEnvWithPort(env map[string]string, port int, activeSecrets map[string]string) map[string]string {
-	if _, ok := env["PORT"]; ok {
-		return env
-	}
-	if _, ok := activeSecrets["PORT"]; ok {
-		return env
-	}
-	out := maps.Clone(env)
-	if out == nil {
-		out = make(map[string]string, 1)
-	}
-	out["PORT"] = strconv.Itoa(port)
-	return out
 }
 
 func writeEntrypointAndCommand(w *systemdWriter, ep manifest.Entrypoint, cmd manifest.Command) {

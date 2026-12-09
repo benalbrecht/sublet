@@ -10,6 +10,7 @@ import (
 
 	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
+	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/registry"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/sshclient"
@@ -182,15 +183,25 @@ func (cmd *secretLsCmd) Execute(_ context.Context, c *cli) error {
 	if err != nil {
 		return fail(err)
 	}
-	var deployed map[string]string
+	var (
+		deployed    map[string]string
+		refKeys     []string
+		hasManifest bool
+	)
 	if meta.ActiveReleaseID != "" {
-		snap, _, relErr := store.LoadRelease(app, meta.ActiveReleaseID)
+		snap, rawManifest, relErr := store.LoadRelease(app, meta.ActiveReleaseID)
 		if relErr != nil {
 			return fail(fmt.Errorf("load active release %q: %w", meta.ActiveReleaseID, relErr))
 		}
 		deployed = snap.DeployedSecrets
+		if len(rawManifest) > 0 {
+			if m, pErr := manifest.Parse(rawManifest); pErr == nil {
+				refKeys = m.ReferencedSecrets()
+				hasManifest = true
+			}
+		}
 	}
-	items := secrets.StatusList(meta, deployed)
+	items := secrets.StatusListWithRefs(meta, deployed, refKeys, hasManifest)
 	if cmd.JSON {
 		out := make([]secretListEntry, 0, len(items))
 		for _, it := range items {

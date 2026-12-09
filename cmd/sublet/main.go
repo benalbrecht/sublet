@@ -56,6 +56,7 @@ type command interface {
 
 type rootCLI struct {
 	VersionFlag    kong.VersionFlag `name:"version" short:"v" help:"Print version and exit."`
+	Chdir          string           `name:"chdir" short:"C" help:"Change working directory before running command (like git -C)."`
 	Host           *string          `name:"host" short:"H" help:"Remote Sublet host alias or address (pass --host= to force local)."`
 	SSHPort        int              `name:"ssh-port" default:"0" help:"Optional SSH port (overrides config.toml; defaults to ~/.ssh/config)."`
 	ExitOnStdinEOF bool             `name:"exit-on-stdin-eof" hidden:""`
@@ -78,6 +79,7 @@ type rootCLI struct {
 	Exec execCmd `cmd:"" group:"Containers" help:"Execute a command inside a running app container."`
 	Run  runCmd  `cmd:"" group:"Containers" help:"Run a one-off command in an app's environment."`
 
+	Manifest manifestCmd `cmd:"" group:"Config" help:"Validate sublet.toml locally and print the resolved manifest with defaults."`
 	Secret   secretCmd   `cmd:"" group:"Config" help:"Manage versioned app secrets."`
 	Registry registryCmd `cmd:"" group:"Config" help:"Authenticate against private OCI registries."`
 	Egress   egressCmd   `cmd:"" group:"Config" help:"List and apply host-configured internal egress routes."`
@@ -118,6 +120,7 @@ type cli struct {
 	getwd            func() (string, error)
 	statPath         func(string) (os.FileInfo, error)
 	goos             string
+	chdir            string
 	remoteTarget     clientcfg.ResolvedTarget
 	httpClient       *http.Client
 	healthURLFunc    func(port int, healthPath string) string
@@ -302,8 +305,9 @@ func (c *cli) run(ctx context.Context, args []string) (retErr error) {
 
 	cmdPath := kongCommandPath(kctx)
 	c.remoteTarget = clientcfg.ResolvedTarget{}
+	c.chdir = root.Chdir
 
-	if cmdPath == "init" || cmdPath == "version" || strings.HasPrefix(cmdPath, "_") {
+	if cmdPath == "init" || cmdPath == "manifest" || cmdPath == "version" || strings.HasPrefix(cmdPath, "_") {
 		return cmd.Execute(ctx, c)
 	}
 

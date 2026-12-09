@@ -41,8 +41,15 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 	}
 	prior := classifyPriorState(firstDeploy, m.App, oldSlot, meta, prevUnits)
 
-	if err := validateAddonSecrets(m, meta.ActiveSecrets); err != nil {
+	if err := m.ValidateAllSecretRefs(meta.ActiveSecrets); err != nil {
 		return nil, "secrets", err
+	}
+	var secretWarnings []string
+	if unused := m.UnreferencedActiveSecrets(meta.ActiveSecrets); len(unused) > 0 {
+		secretWarnings = append(secretWarnings, fmt.Sprintf(
+			"active secret(s) not referenced by any ${secret:KEY} in sublet.toml (not injected): %s",
+			strings.Join(unused, ", "),
+		))
 	}
 
 	deployedFiles, err := resolveDeployFiles(tx, m, req)
@@ -155,7 +162,7 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		deployedFiles:  deployedFiles,
 		volumeOwners:   volRes.owners,
 		pendingChowns:  volRes.pending,
-		warnings:       volRes.warnings,
+		warnings:       append(secretWarnings, volRes.warnings...),
 		routeCfg:       routeCfg,
 		egressSpec:     egressSpec,
 		egressChanged:  egChanged,
@@ -164,15 +171,6 @@ func (e *Engine) prepareDeploy(ctx context.Context, tx *state.AppTx, m *manifest
 		fullUnits:      fullUnits,
 		prevUnits:      prevUnits,
 	}, "", nil
-}
-
-func validateAddonSecrets(m *manifest.Manifest, activeSecrets map[string]string) error {
-	for _, name := range slices.Sorted(maps.Keys(m.Addons)) {
-		if _, err := quadlet.ResolveAddonSecrets(name, m.Addons[name].SecretEnv, activeSecrets); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func resolveDeployFiles(tx *state.AppTx, m *manifest.Manifest, req Request) (map[string]string, error) {
@@ -598,6 +596,11 @@ func (e *Engine) runReleaseHook(ctx context.Context, m *manifest.Manifest, meta 
 			ContainerPath: v.Target,
 		})
 	}
+	webEnv, _ := m.RoleEnvAndSecrets("web", "")
+	webSecrets, err := m.ResolveRoleSecrets("web", "", meta.ActiveSecrets)
+	if err != nil {
+		return fmt.Errorf("deploy.release secrets: %w", err)
+	}
 	cmd := e.Backend.OneOffRunCmd(backend.OneOffRunSpec{
 		App:            m.App,
 		ContainerName:  ctrName,
@@ -608,8 +611,8 @@ func (e *Engine) runReleaseHook(ctx context.Context, m *manifest.Manifest, meta 
 		UIDOffset:      meta.UIDOffset,
 		Image:          image,
 		CmdArgs:        m.Deploy.Release.Args(),
-		Env:            m.Env,
-		Secrets:        meta.ActiveSecrets,
+		Env:            webEnv,
+		Secrets:        webSecrets,
 		Volumes:        vols,
 		MemLimit:       m.Resources.Memory,
 		CPUQuota:       m.Resources.CPU,

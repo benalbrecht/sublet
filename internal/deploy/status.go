@@ -184,14 +184,16 @@ func (e *Engine) populateReleaseStatusDetails(a *state.Meta, st *AppStatus) {
 		st.PendingSecretsUnknown = true
 		return
 	}
-	st.PendingSecrets = len(secrets.DiffKeys(a.ActiveSecrets, snap.DeployedSecrets))
 	if len(rawManifest) == 0 {
+		st.PendingSecrets = len(secrets.DiffKeys(a.ActiveSecrets, snap.DeployedSecrets))
 		return
 	}
 	m, err := manifest.Parse(rawManifest)
 	if err != nil {
+		st.PendingSecretsUnknown = true
 		return
 	}
+	st.PendingSecrets = len(secrets.DiffKeys(secrets.FilterMap(a.ActiveSecrets, m.ReferencedSecrets()), snap.DeployedSecrets))
 	if len(m.Routes) > 0 {
 		st.Routes = make([]RouteStatus, 0, len(m.Routes))
 		for _, r := range m.Routes {

@@ -17,6 +17,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/deploy"
 	"github.com/benalbrecht/sublet/internal/diagnose"
 	"github.com/benalbrecht/sublet/internal/doctor"
+	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
@@ -420,15 +421,25 @@ func (s *Server) handleSecretLs(_ context.Context, _ *sdkmcp.CallToolRequest, ar
 	if err != nil {
 		return nil, secretLsOutput{}, err
 	}
-	var deployed map[string]string
+	var (
+		deployed    map[string]string
+		refKeys     []string
+		hasManifest bool
+	)
 	if meta.ActiveReleaseID != "" {
-		snap, _, relErr := s.Engine.Store.LoadRelease(args.App, meta.ActiveReleaseID)
+		snap, rawManifest, relErr := s.Engine.Store.LoadRelease(args.App, meta.ActiveReleaseID)
 		if relErr != nil {
 			return nil, secretLsOutput{}, fmt.Errorf("load active release %q: %w", meta.ActiveReleaseID, relErr)
 		}
 		deployed = snap.DeployedSecrets
+		if len(rawManifest) > 0 {
+			if m, pErr := manifest.Parse(rawManifest); pErr == nil {
+				refKeys = m.ReferencedSecrets()
+				hasManifest = true
+			}
+		}
 	}
-	items := secrets.StatusList(meta, deployed)
+	items := secrets.StatusListWithRefs(meta, deployed, refKeys, hasManifest)
 	out := make([]safeSecret, 0, len(items))
 	for _, item := range items {
 		out = append(out, safeSecret{Key: item.Key, State: item.State, UpdatedAt: item.UpdatedAt})

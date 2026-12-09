@@ -325,7 +325,7 @@ func (e *Engine) rollbackLocked(ctx context.Context, tx *state.AppTx, app, relea
 		err := fmt.Errorf("rollback %q: target release ports changed concurrently; retry rollback", app)
 		return lockedRejectionResult(app, strat, err), err
 	}
-	secretWarn := rollbackSecretWarning(tx, snap)
+	secretWarn := rollbackSecretWarning(tx, snap, m)
 	out, depErr := e.deployLocked(ctx, tx, m, Request{
 		ManifestRaw:     raw,
 		Manifest:        m,
@@ -351,19 +351,29 @@ func (e *Engine) rollbackLocked(ctx context.Context, tx *state.AppTx, app, relea
 // release's deployed_secrets. Rollback is code/manifest-only and never rewinds secrets.
 // If the active release snapshot cannot be read, it reports that status as unknown rather
 // than treating deployed_secrets as empty.
-func rollbackSecretWarning(tx *state.AppTx, target *state.ReleaseSnapshot) string {
+func rollbackSecretWarning(tx *state.AppTx, target *state.ReleaseSnapshot, targetManifest *manifest.Manifest) string {
 	meta := tx.Meta()
 	var activeDeployed map[string]string
+	var activeRefSecrets map[string]string
 	activeKnown := true
 	if meta.ActiveReleaseID != "" {
-		activeSnap, _, err := tx.LoadRelease(meta.ActiveReleaseID)
+		activeSnap, activeRaw, err := tx.LoadRelease(meta.ActiveReleaseID)
 		if err != nil {
 			activeKnown = false
 		} else {
 			activeDeployed = activeSnap.DeployedSecrets
+			if am, pErr := manifest.Parse(activeRaw); pErr == nil {
+				activeRefSecrets = secrets.FilterMap(meta.ActiveSecrets, am.ReferencedSecrets())
+			} else {
+				activeRefSecrets = meta.ActiveSecrets
+			}
 		}
 	}
-	diffVsTarget := secrets.DiffKeys(meta.ActiveSecrets, target.DeployedSecrets)
+	targetRefSecrets := meta.ActiveSecrets
+	if targetManifest != nil {
+		targetRefSecrets = secrets.FilterMap(meta.ActiveSecrets, targetManifest.ReferencedSecrets())
+	}
+	diffVsTarget := secrets.DiffKeys(targetRefSecrets, target.DeployedSecrets)
 	if !activeKnown {
 		if len(diffVsTarget) > 0 {
 			return fmt.Sprintf("rollback is code/manifest-only and applied current active_secrets (not rewound); active release %s could not be read (staged secret status unknown); keys differing from target release %s: %s",
@@ -372,7 +382,7 @@ func rollbackSecretWarning(tx *state.AppTx, target *state.ReleaseSnapshot) strin
 		return fmt.Sprintf("rollback is code/manifest-only and applied current active_secrets (not rewound); active release %s could not be read (staged secret status unknown)",
 			meta.ActiveReleaseID)
 	}
-	stagedVsActive := secrets.DiffKeys(meta.ActiveSecrets, activeDeployed)
+	stagedVsActive := secrets.DiffKeys(activeRefSecrets, activeDeployed)
 	switch {
 	case len(stagedVsActive) == 0 && len(diffVsTarget) == 0:
 		return ""

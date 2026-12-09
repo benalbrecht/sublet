@@ -44,6 +44,8 @@ func TestPhase2FailedBlueGreenDrainPreservesUnitStripsInstallProtectsSecretsAndW
 
 	manifestV1 := []byte(`
 app = "demo"
+[env]
+API_KEY = "${secret:API_KEY}"
 [[routes]]
 port = 3000
 domains = ["demo.example.com"]

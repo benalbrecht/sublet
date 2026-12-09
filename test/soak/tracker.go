@@ -246,7 +246,7 @@ func reconcileAppTracker(ctx context.Context, env *soakEnv, app string, st *appT
 			withCron:           hasCron,
 			withCronVol:        hasCron && len(cronJob.Volumes) > 0,
 			withAddon:          hasAddon,
-			withAddonSecretEnv: hasAddon && len(addon.SecretEnv) > 0,
+			withAddonSecretEnv: hasAddon && len(addon.SecretRefs) > 0,
 			withAddonHealth:    hasAddon && !addon.Healthcheck.IsZero(),
 			withO11y:           m.HasTelemetry(),
 		})

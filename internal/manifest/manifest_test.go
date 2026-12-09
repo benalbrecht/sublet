@@ -636,25 +636,51 @@ func TestActionableValidationErrors(t *testing.T) {
 	})
 }
 
-func TestParseAddonSecretEnv(t *testing.T) {
-	// Valid: same-name, remapped, and sharing a secret key with app [env] are allowed.
+func TestParseDeclarativeSecretsAndHardening(t *testing.T) {
+	// Valid: ${secret:KEY} in top-level [env], per-role env overrides, and [addons.*].env,
+	// plus read_only and cap_drop normalization.
 	m, err := Parse([]byte(`
 app = "demo"
 [env]
 SHARED = "app-val"
+API_KEY = "${secret:API_KEY}"
 [[routes]]
 port = 8080
 domains = ["demo.example.com"]
+[web]
+read_only = true
+cap_drop = ["cap_net_raw", "all", "NET_RAW"]
+env = { WEB_ONLY = "${secret:WEB_SECRET}" }
+[workers.bg]
+command = "work"
+env = { API_KEY = "plain-override" }
 [addons.db]
 image = "docker.io/library/postgres:16-alpine"
-env = { POSTGRES_USER = "app" }
-secret_env = { POSTGRES_PASSWORD = "DB_PASSWORD", OTHER = "SHARED" }
+read_only = true
+cap_drop = ["ALL"]
+env = { POSTGRES_USER = "app", POSTGRES_PASSWORD = "${secret:DB_PASSWORD}", OTHER = "${secret:SHARED}" }
 `))
 	if err != nil {
-		t.Fatalf("Parse valid addon secret_env: %v", err)
+		t.Fatalf("Parse valid declarative secrets & hardening: %v", err)
 	}
-	if got := m.Addons["db"].SecretEnv["POSTGRES_PASSWORD"]; got != "DB_PASSWORD" {
-		t.Fatalf("SecretEnv[POSTGRES_PASSWORD] = %q, want DB_PASSWORD", got)
+	if _, leaked := m.Env["API_KEY"]; leaked {
+		t.Fatalf("secret ref must be stripped from plain m.Env: %v", m.Env)
+	}
+	if got := m.Addons["db"].SecretRefs["POSTGRES_PASSWORD"]; got != "DB_PASSWORD" {
+		t.Fatalf("Addons[db].SecretRefs[POSTGRES_PASSWORD] = %q, want DB_PASSWORD", got)
+	}
+	if !m.Web.ReadOnly || !slices.Equal(m.Web.CapDrop, []string{"ALL", "NET_RAW"}) {
+		t.Fatalf("web hardening = read_only:%v cap_drop:%v", m.Web.ReadOnly, m.Web.CapDrop)
+	}
+	// Role env merge: worker overrides top-level secret API_KEY with plain value.
+	wkPlain, wkSec := m.RoleEnvAndSecrets("worker", "bg")
+	if wkPlain["API_KEY"] != "plain-override" || wkSec["API_KEY"] != "" {
+		t.Fatalf("worker env merge failed: plain=%v sec=%v", wkPlain, wkSec)
+	}
+	// Addon does NOT inherit top-level [env].
+	dbPlain, dbSec := m.RoleEnvAndSecrets("addon", "db")
+	if _, inherited := dbPlain["SHARED"]; inherited || dbSec["API_KEY"] != "" {
+		t.Fatalf("addon unexpectedly inherited top-level env/secrets: plain=%v sec=%v", dbPlain, dbSec)
 	}
 
 	cases := []struct {
@@ -663,19 +689,24 @@ secret_env = { POSTGRES_PASSWORD = "DB_PASSWORD", OTHER = "SHARED" }
 		wantSub string
 	}{
 		{
-			name:    "invalid target key",
-			toml:    "app = \"demo\"\n[[routes]]\nport = 8080\ndomains = [\"demo.example.com\"]\n[addons.db]\nimage = \"postgres:16\"\nsecret_env = { \"bad-key\" = \"DB_PASSWORD\" }\n",
-			wantSub: "addons.db.secret_env.bad-key",
+			name:    "legacy secret_env hard migration error",
+			toml:    "app = \"demo\"\n[[routes]]\nport = 8080\ndomains = [\"demo.example.com\"]\n[addons.db]\nimage = \"postgres:16\"\nsecret_env = { POSTGRES_PASSWORD = \"DB_PASSWORD\" }\n",
+			wantSub: "addons.db.secret_env has been removed",
 		},
 		{
-			name:    "invalid source secret key",
-			toml:    "app = \"demo\"\n[[routes]]\nport = 8080\ndomains = [\"demo.example.com\"]\n[addons.db]\nimage = \"postgres:16\"\nsecret_env = { POSTGRES_PASSWORD = \"bad-secret\" }\n",
-			wantSub: "addons.db.secret_env.POSTGRES_PASSWORD",
+			name:    "partial secret interpolation rejected",
+			toml:    "app = \"demo\"\n[env]\nDATABASE_URL = \"postgres://${secret:PASS}@db\"\n[[routes]]\nport = 8080\ndomains = [\"demo.example.com\"]\n",
+			wantSub: "partial interpolation is not supported",
 		},
 		{
-			name:    "collision with addon.env",
-			toml:    "app = \"demo\"\n[[routes]]\nport = 8080\ndomains = [\"demo.example.com\"]\n[addons.db]\nimage = \"postgres:16\"\nenv = { POSTGRES_PASSWORD = \"plain\" }\nsecret_env = { POSTGRES_PASSWORD = \"DB_PASSWORD\" }\n",
-			wantSub: "conflicts with addons.db.env.POSTGRES_PASSWORD",
+			name:    "invalid secret key inside ref",
+			toml:    "app = \"demo\"\n[[routes]]\nport = 8080\ndomains = [\"demo.example.com\"]\n[addons.db]\nimage = \"postgres:16\"\nenv = { POSTGRES_PASSWORD = \"${secret:bad-secret}\" }\n",
+			wantSub: "addons.db.env.POSTGRES_PASSWORD",
+		},
+		{
+			name:    "unsupported cap_drop rejected",
+			toml:    "app = \"demo\"\n[[routes]]\nport = 8080\ndomains = [\"demo.example.com\"]\n[web]\ncap_drop = [\"SYS_ADMIN\"]\n",
+			wantSub: "unsupported capability",
 		},
 	}
 	for _, tc := range cases {
@@ -688,6 +719,22 @@ secret_env = { POSTGRES_PASSWORD = "DB_PASSWORD", OTHER = "SHARED" }
 				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantSub)
 			}
 		})
+	}
+
+	// Aggregated validation errors report multiple independent section errors together.
+	_, aggErr := Parse([]byte(`
+app = "multi"
+[[routes]]
+port = 8080
+domains = ["a.example.com"]
+[[routes]]
+port = 9001
+domains = ["b.example.com"]
+[telemetry]
+metrics_path = "/metrics"
+`))
+	if aggErr == nil || !strings.Contains(aggErr.Error(), "web.healthcheck_port") || !strings.Contains(aggErr.Error(), "telemetry.metrics_port") {
+		t.Fatalf("expected aggregated errors for both healthcheck_port and metrics_port, got: %v", aggErr)
 	}
 }
 

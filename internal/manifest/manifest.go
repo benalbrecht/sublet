@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -37,17 +38,18 @@ const (
 
 // Manifest represents an application's sublet.toml file.
 type Manifest struct {
-	App       string                  `toml:"app"`
-	Build     BuildConfig             `toml:"build"`
-	Env       map[string]string       `toml:"env"`
-	Deploy    DeployConfig            `toml:"deploy"`
-	Resources ResourceConfig          `toml:"resources"`
-	Web       WebConfig               `toml:"web"`
-	Routes    []RouteConfig           `toml:"routes"`
-	Workers   map[string]WorkerConfig `toml:"workers"`
-	Cron      map[string]CronConfig   `toml:"cron"`
-	Addons    map[string]AddonConfig  `toml:"addons"`
-	Telemetry TelemetryConfig         `toml:"telemetry"`
+	App        string                  `toml:"app"`
+	Build      BuildConfig             `toml:"build"`
+	Env        map[string]string       `toml:"env"`
+	SecretRefs map[string]string       `toml:"-"`
+	Deploy     DeployConfig            `toml:"deploy"`
+	Resources  ResourceConfig          `toml:"resources"`
+	Web        WebConfig               `toml:"web"`
+	Routes     []RouteConfig           `toml:"routes"`
+	Workers    map[string]WorkerConfig `toml:"workers"`
+	Cron       map[string]CronConfig   `toml:"cron"`
+	Addons     map[string]AddonConfig  `toml:"addons"`
+	Telemetry  TelemetryConfig         `toml:"telemetry"`
 }
 
 // RouteVisibility controls which Traefik entrypoints expose a [[routes]] entry.
@@ -90,16 +92,20 @@ type ResourceConfig struct {
 }
 
 type WebConfig struct {
-	Healthcheck              string        `toml:"healthcheck"`
-	HealthcheckPort          int           `toml:"healthcheck_port"`
-	HealthcheckAllowRedirect *bool         `toml:"healthcheck_allow_redirect"`
-	Strategy                 Strategy      `toml:"strategy"`
-	Entrypoint               Entrypoint    `toml:"entrypoint"`
-	Command                  Command       `toml:"command"`
-	Volumes                  []string      `toml:"volumes"`
-	ParsedVolumes            []VolumeMount `toml:"-"`
-	Files                    []string      `toml:"files"`
-	ParsedFiles              []FileMount   `toml:"-"`
+	Healthcheck              string            `toml:"healthcheck"`
+	HealthcheckPort          int               `toml:"healthcheck_port"`
+	HealthcheckAllowRedirect *bool             `toml:"healthcheck_allow_redirect"`
+	Strategy                 Strategy          `toml:"strategy"`
+	Entrypoint               Entrypoint        `toml:"entrypoint"`
+	Command                  Command           `toml:"command"`
+	Env                      map[string]string `toml:"env"`
+	SecretRefs               map[string]string `toml:"-"`
+	ReadOnly                 bool              `toml:"read_only"`
+	CapDrop                  []string          `toml:"cap_drop"`
+	Volumes                  []string          `toml:"volumes"`
+	ParsedVolumes            []VolumeMount     `toml:"-"`
+	Files                    []string          `toml:"files"`
+	ParsedFiles              []FileMount       `toml:"-"`
 }
 
 // HealthcheckAllowsRedirect reports whether 3xx HTTP responses count as healthy
@@ -109,23 +115,31 @@ func (w WebConfig) HealthcheckAllowsRedirect() bool {
 }
 
 type WorkerConfig struct {
-	Entrypoint    Entrypoint    `toml:"entrypoint"`
-	Command       Command       `toml:"command"`
-	Volumes       []string      `toml:"volumes"`
-	ParsedVolumes []VolumeMount `toml:"-"`
-	Files         []string      `toml:"files"`
-	ParsedFiles   []FileMount   `toml:"-"`
+	Entrypoint    Entrypoint        `toml:"entrypoint"`
+	Command       Command           `toml:"command"`
+	Env           map[string]string `toml:"env"`
+	SecretRefs    map[string]string `toml:"-"`
+	ReadOnly      bool              `toml:"read_only"`
+	CapDrop       []string          `toml:"cap_drop"`
+	Volumes       []string          `toml:"volumes"`
+	ParsedVolumes []VolumeMount     `toml:"-"`
+	Files         []string          `toml:"files"`
+	ParsedFiles   []FileMount       `toml:"-"`
 }
 
 type CronConfig struct {
-	OnCalendar    string        `toml:"on_calendar"`
-	Schedule      string        `toml:"schedule"`
-	Entrypoint    Entrypoint    `toml:"entrypoint"`
-	Command       Command       `toml:"command"`
-	Volumes       []string      `toml:"volumes"`
-	ParsedVolumes []VolumeMount `toml:"-"`
-	Files         []string      `toml:"files"`
-	ParsedFiles   []FileMount   `toml:"-"`
+	OnCalendar    string            `toml:"on_calendar"`
+	Schedule      string            `toml:"schedule"`
+	Entrypoint    Entrypoint        `toml:"entrypoint"`
+	Command       Command           `toml:"command"`
+	Env           map[string]string `toml:"env"`
+	SecretRefs    map[string]string `toml:"-"`
+	ReadOnly      bool              `toml:"read_only"`
+	CapDrop       []string          `toml:"cap_drop"`
+	Volumes       []string          `toml:"volumes"`
+	ParsedVolumes []VolumeMount     `toml:"-"`
+	Files         []string          `toml:"files"`
+	ParsedFiles   []FileMount       `toml:"-"`
 }
 
 type AddonConfig struct {
@@ -134,7 +148,9 @@ type AddonConfig struct {
 	Command       Command           `toml:"command"`
 	Healthcheck   Command           `toml:"healthcheck"`
 	Env           map[string]string `toml:"env"`
-	SecretEnv     map[string]string `toml:"secret_env"`
+	SecretRefs    map[string]string `toml:"-"`
+	ReadOnly      bool              `toml:"read_only"`
+	CapDrop       []string          `toml:"cap_drop"`
 	Volumes       []string          `toml:"volumes"`
 	ParsedVolumes []VolumeMount     `toml:"-"`
 	Files         []string          `toml:"files"`
@@ -181,6 +197,11 @@ func Parse(data []byte) (*Manifest, error) {
 		return nil, fmt.Errorf("parse sublet.toml: %w", err)
 	}
 	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		for _, key := range undecoded {
+			if len(key) > 0 && key[len(key)-1] == "secret_env" {
+				return nil, fmt.Errorf("%s has been removed; reference secrets in env instead, e.g. env = { TARGET = \"${secret:KEY}\" }", key.String())
+			}
+		}
 		return nil, fmt.Errorf("unknown field(s) in sublet.toml: %v", undecoded)
 	}
 	if err := m.applyDefaultsAndValidate(); err != nil {
@@ -210,43 +231,36 @@ func ParseAppName(data []byte) (string, error) {
 }
 
 func (m *Manifest) applyDefaultsAndValidate() error {
-	if err := m.validateIdentity(); err != nil {
-		return err
+	var errs []error
+	record := func(err error) {
+		if err != nil {
+			errs = append(errs, err)
+		}
 	}
-	if err := m.validateRoutes(); err != nil {
-		return err
+	record(m.validateIdentity())
+	record(m.validateRoutes())
+	record(m.validateBuild())
+	plainEnv, secretRefs, envErr := parseEnvAndSecrets("env", m.Env)
+	if envErr != nil {
+		errs = append(errs, envErr)
+	} else {
+		m.Env = plainEnv
+		m.SecretRefs = secretRefs
 	}
-	if err := m.validateBuild(); err != nil {
-		return err
+	record(m.validateDeploy())
+	record(m.validateResources())
+	record(m.validateWeb())
+	record(m.validateWorkers())
+	record(m.validateCron())
+	record(m.validateAddons())
+	if len(errs) == 0 {
+		record(m.validateVolumeConflicts())
+		if n := len(m.AllUniqueFileSources()); n > MaxFilesPerRelease {
+			record(fmt.Errorf("files: at most %d distinct source files allowed per release (got %d)", MaxFilesPerRelease, n))
+		}
 	}
-	if err := validateEnvMap("env", m.Env); err != nil {
-		return err
-	}
-	if err := m.validateDeploy(); err != nil {
-		return err
-	}
-	if err := m.validateResources(); err != nil {
-		return err
-	}
-	if err := m.validateWeb(); err != nil {
-		return err
-	}
-	if err := m.validateWorkers(); err != nil {
-		return err
-	}
-	if err := m.validateCron(); err != nil {
-		return err
-	}
-	if err := m.validateAddons(); err != nil {
-		return err
-	}
-	if err := m.validateVolumeConflicts(); err != nil {
-		return err
-	}
-	if n := len(m.AllUniqueFileSources()); n > MaxFilesPerRelease {
-		return fmt.Errorf("files: at most %d distinct source files allowed per release (got %d)", MaxFilesPerRelease, n)
-	}
-	return m.validateTelemetry()
+	record(m.validateTelemetry())
+	return errors.Join(errs...)
 }
 
 func (m *Manifest) validateIdentity() error {
@@ -379,6 +393,17 @@ func (m *Manifest) validateWeb() error {
 	if err := validate.NoControlChars(m.Web.Healthcheck); err != nil {
 		return fmt.Errorf("web.healthcheck: %w", err)
 	}
+	plainEnv, secretRefs, err := parseEnvAndSecrets("web.env", m.Web.Env)
+	if err != nil {
+		return err
+	}
+	m.Web.Env = plainEnv
+	m.Web.SecretRefs = secretRefs
+	caps, err := validateCapDrop("web.cap_drop", m.Web.CapDrop)
+	if err != nil {
+		return err
+	}
+	m.Web.CapDrop = caps
 	vols, err := parseVolumes(m.Web.Volumes)
 	if err != nil {
 		return fmt.Errorf("web.volumes: %w", err)
@@ -401,6 +426,17 @@ func (m *Manifest) validateWorkers() error {
 		if w.Command.IsZero() && (!w.Entrypoint.IsSet() || w.Entrypoint.IsCleared()) {
 			return fmt.Errorf("workers.%s.command: required (or set a non-empty entrypoint)", name)
 		}
+		plainEnv, secretRefs, err := parseEnvAndSecrets("workers."+name+".env", w.Env)
+		if err != nil {
+			return err
+		}
+		w.Env = plainEnv
+		w.SecretRefs = secretRefs
+		caps, err := validateCapDrop("workers."+name+".cap_drop", w.CapDrop)
+		if err != nil {
+			return err
+		}
+		w.CapDrop = caps
 		vols, err := parseVolumes(w.Volumes)
 		if err != nil {
 			return fmt.Errorf("workers.%s.volumes: %w", name, err)
@@ -445,6 +481,17 @@ func (m *Manifest) validateCron() error {
 		if c.Command.IsZero() && (!c.Entrypoint.IsSet() || c.Entrypoint.IsCleared()) {
 			return fmt.Errorf("cron.%s.command: required (or set a non-empty entrypoint)", name)
 		}
+		plainEnv, secretRefs, err := parseEnvAndSecrets("cron."+name+".env", c.Env)
+		if err != nil {
+			return err
+		}
+		c.Env = plainEnv
+		c.SecretRefs = secretRefs
+		caps, err := validateCapDrop("cron."+name+".cap_drop", c.CapDrop)
+		if err != nil {
+			return err
+		}
+		c.CapDrop = caps
 		vols, err := parseVolumes(c.Volumes)
 		if err != nil {
 			return fmt.Errorf("cron.%s.volumes: %w", name, err)
@@ -472,12 +519,17 @@ func (m *Manifest) validateAddons() error {
 		if err := validateImageRef("addons."+name+".image", a.Image); err != nil {
 			return err
 		}
-		if err := validateEnvMap("addons."+name+".env", a.Env); err != nil {
+		plainEnv, secretRefs, err := parseEnvAndSecrets("addons."+name+".env", a.Env)
+		if err != nil {
 			return err
 		}
-		if err := validateAddonSecretEnv("addons."+name, a.Env, a.SecretEnv); err != nil {
+		a.Env = plainEnv
+		a.SecretRefs = secretRefs
+		caps, err := validateCapDrop("addons."+name+".cap_drop", a.CapDrop)
+		if err != nil {
 			return err
 		}
+		a.CapDrop = caps
 		vols, err := parseVolumes(a.Volumes)
 		if err != nil {
 			return fmt.Errorf("addons.%s.volumes: %w", name, err)
@@ -539,35 +591,210 @@ func (m *Manifest) validateTelemetry() error {
 	return nil
 }
 
-func validateEnvMap(prefix string, env map[string]string) error {
-	for _, k := range slices.Sorted(maps.Keys(env)) {
+const secretRefPrefix = "${secret:"
+
+var allowedDropCapabilities = map[string]struct{}{
+	"ALL":              {},
+	"AUDIT_WRITE":      {},
+	"CHOWN":            {},
+	"DAC_OVERRIDE":     {},
+	"FOWNER":           {},
+	"FSETID":           {},
+	"KILL":             {},
+	"MKNOD":            {},
+	"NET_BIND_SERVICE": {},
+	"NET_RAW":          {},
+	"SETFCAP":          {},
+	"SETGID":           {},
+	"SETPCAP":          {},
+	"SETUID":           {},
+	"SYS_CHROOT":       {},
+}
+
+func validateCapDrop(prefix string, caps []string) ([]string, error) {
+	if len(caps) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(caps))
+	out := make([]string, 0, len(caps))
+	for _, raw := range caps {
+		norm := strings.ToUpper(strings.TrimSpace(raw))
+		norm = strings.TrimPrefix(norm, "CAP_")
+		if _, ok := allowedDropCapabilities[norm]; !ok {
+			return nil, fmt.Errorf("%s: unsupported capability %q", prefix, raw)
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func parseEnvAndSecrets(prefix string, raw map[string]string) (plain, secretRefs map[string]string, err error) {
+	if len(raw) == 0 {
+		return nil, nil, nil
+	}
+	for _, k := range slices.Sorted(maps.Keys(raw)) {
 		if err := validate.EnvKey(k); err != nil {
-			return fmt.Errorf("%s.%s: %w", prefix, k, err)
+			return nil, nil, fmt.Errorf("%s.%s: %w", prefix, k, err)
 		}
-		if strings.ContainsAny(env[k], "\r\n") {
-			return fmt.Errorf("%s.%s value: multiline environment values (containing newlines) are not supported in sublet.toml", prefix, k)
+		v := raw[k]
+		if strings.ContainsAny(v, "\r\n") {
+			return nil, nil, fmt.Errorf("%s.%s value: multiline environment values (containing newlines) are not supported in sublet.toml", prefix, k)
 		}
-		if err := validate.NoControlChars(env[k]); err != nil {
-			return fmt.Errorf("%s.%s value: %w", prefix, k, err)
+		if err := validate.NoControlChars(v); err != nil {
+			return nil, nil, fmt.Errorf("%s.%s value: %w", prefix, k, err)
 		}
+		if strings.Contains(v, secretRefPrefix) {
+			if !strings.HasPrefix(v, secretRefPrefix) || !strings.HasSuffix(v, "}") {
+				return nil, nil, fmt.Errorf("%s.%s: secret references must be exact \"${secret:KEY}\" values (partial interpolation is not supported)", prefix, k)
+			}
+			secKey := v[len(secretRefPrefix) : len(v)-1]
+			if err := validate.EnvKey(secKey); err != nil {
+				return nil, nil, fmt.Errorf("%s.%s secret key %q: %w", prefix, k, secKey, err)
+			}
+			if secretRefs == nil {
+				secretRefs = make(map[string]string)
+			}
+			secretRefs[k] = secKey
+			continue
+		}
+		if plain == nil {
+			plain = make(map[string]string)
+		}
+		plain[k] = v
+	}
+	return plain, secretRefs, nil
+}
+
+// RoleEnvAndSecrets returns the effective plain environment variables and secret references
+// (target env var -> secret key) for a container role ("web", "worker", "cron", or "addon").
+// Web, workers, and cron inherit top-level [env] with per-role env overlaid (role wins per key);
+// addons receive only [addons.<name>].env.
+func (m *Manifest) RoleEnvAndSecrets(role, name string) (plainEnv, secretRefs map[string]string) {
+	if role == "addon" {
+		a := m.Addons[name]
+		return maps.Clone(a.Env), maps.Clone(a.SecretRefs)
+	}
+	plainEnv = maps.Clone(m.Env)
+	secretRefs = maps.Clone(m.SecretRefs)
+	var rolePlain, roleSec map[string]string
+	switch role {
+	case "web":
+		rolePlain, roleSec = m.Web.Env, m.Web.SecretRefs
+	case "worker":
+		wk := m.Workers[name]
+		rolePlain, roleSec = wk.Env, wk.SecretRefs
+	case "cron":
+		c := m.Cron[name]
+		rolePlain, roleSec = c.Env, c.SecretRefs
+	}
+	for k, v := range rolePlain {
+		if plainEnv == nil {
+			plainEnv = make(map[string]string)
+		}
+		plainEnv[k] = v
+		delete(secretRefs, k)
+	}
+	for k, secKey := range roleSec {
+		if secretRefs == nil {
+			secretRefs = make(map[string]string)
+		}
+		secretRefs[k] = secKey
+		delete(plainEnv, k)
+	}
+	return plainEnv, secretRefs
+}
+
+// ReferencedSecrets returns the sorted unique secret key names referenced via ${secret:KEY}
+// anywhere in the manifest ([env] and all per-role env maps).
+func (m *Manifest) ReferencedSecrets() []string {
+	seen := make(map[string]struct{})
+	addRefs := func(refs map[string]string) {
+		for _, secKey := range refs {
+			seen[secKey] = struct{}{}
+		}
+	}
+	addRefs(m.SecretRefs)
+	addRefs(m.Web.SecretRefs)
+	for _, wk := range m.Workers {
+		addRefs(wk.SecretRefs)
+	}
+	for _, c := range m.Cron {
+		addRefs(c.SecretRefs)
+	}
+	for _, a := range m.Addons {
+		addRefs(a.SecretRefs)
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
+// ResolveRoleSecrets maps each target env var referenced as ${secret:KEY} by the given role
+// to its versioned Podman secret name from activeSecrets, failing closed if any key is missing.
+func (m *Manifest) ResolveRoleSecrets(role, name string, activeSecrets map[string]string) (map[string]string, error) {
+	_, refs := m.RoleEnvAndSecrets(role, name)
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(refs))
+	var missing []string
+	for _, target := range slices.Sorted(maps.Keys(refs)) {
+		secKey := refs[target]
+		verName, ok := activeSecrets[secKey]
+		if !ok || strings.TrimSpace(verName) == "" {
+			missing = append(missing, fmt.Sprintf("%s (for %s)", secKey, target))
+			continue
+		}
+		out[target] = verName
+	}
+	if len(missing) > 0 {
+		label := role
+		if name != "" {
+			label = role + ":" + name
+		}
+		return nil, fmt.Errorf("%s references unset secret(s): %s (set them with `sublet secret set` first)", label, strings.Join(missing, ", "))
+	}
+	return out, nil
+}
+
+// ValidateAllSecretRefs verifies that every ${secret:KEY} referenced anywhere in the manifest
+// exists in activeSecrets.
+func (m *Manifest) ValidateAllSecretRefs(activeSecrets map[string]string) error {
+	var missing []string
+	for _, secKey := range m.ReferencedSecrets() {
+		if verName, ok := activeSecrets[secKey]; !ok || strings.TrimSpace(verName) == "" {
+			missing = append(missing, secKey)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("manifest references unset secret(s): %s (set them with `sublet secret set` first)", strings.Join(missing, ", "))
 	}
 	return nil
 }
 
-func validateAddonSecretEnv(prefix string, env, secretEnv map[string]string) error {
-	for _, target := range slices.Sorted(maps.Keys(secretEnv)) {
-		if err := validate.EnvKey(target); err != nil {
-			return fmt.Errorf("%s.secret_env.%s: %w", prefix, target, err)
-		}
-		srcKey := secretEnv[target]
-		if err := validate.EnvKey(srcKey); err != nil {
-			return fmt.Errorf("%s.secret_env.%s secret key %q: %w", prefix, target, srcKey, err)
-		}
-		if _, dup := env[target]; dup {
-			return fmt.Errorf("%s.secret_env.%s conflicts with %s.env.%s", prefix, target, prefix, target)
+// UnreferencedActiveSecrets returns sorted secret keys in activeSecrets that are not
+// referenced by any ${secret:KEY} entry in the manifest.
+func (m *Manifest) UnreferencedActiveSecrets(activeSecrets map[string]string) []string {
+	if len(activeSecrets) == 0 {
+		return nil
+	}
+	refs := make(map[string]struct{})
+	for _, k := range m.ReferencedSecrets() {
+		refs[k] = struct{}{}
+	}
+	var unused []string
+	for _, k := range slices.Sorted(maps.Keys(activeSecrets)) {
+		if _, used := refs[k]; !used {
+			unused = append(unused, k)
 		}
 	}
-	return nil
+	return unused
 }
 
 // ParseVolume parses "<name>:<target>[:uid=U,gid=G]".

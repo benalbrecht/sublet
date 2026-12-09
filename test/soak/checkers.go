@@ -546,11 +546,11 @@ func (e *soakEnv) checkAppAddonLiveParity(ctx context.Context, batch int, app st
 	gotSecHash, gotCfgHash := parts[1], parts[2]
 	cacheAddon := m.Addons["cache"]
 	emptyHash := secretHash("")
-	if len(cacheAddon.SecretEnv) == 0 && gotSecHash != emptyHash {
-		e.recordFailure(batch, "addon_secret_leak", "addon cache for %s saw unexpected ADDON_TOKEN hash %q when secret_env is empty", app, gotSecHash)
+	if len(cacheAddon.SecretRefs) == 0 && gotSecHash != emptyHash {
+		e.recordFailure(batch, "addon_secret_leak", "addon cache for %s saw unexpected ADDON_TOKEN hash %q when addon secret refs are empty", app, gotSecHash)
 	}
-	if len(cacheAddon.SecretEnv) > 0 && gotSecHash == emptyHash {
-		e.recordFailure(batch, "addon_secret_missing", "addon cache for %s saw empty ADDON_TOKEN despite declared secret_env", app)
+	if len(cacheAddon.SecretRefs) > 0 && gotSecHash == emptyHash {
+		e.recordFailure(batch, "addon_secret_missing", "addon cache for %s saw empty ADDON_TOKEN despite declared addon secret ref", app)
 	}
 	if hasSnap {
 		wantCfg := snap.DeployedFiles["addon.conf"]

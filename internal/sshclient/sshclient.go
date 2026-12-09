@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -129,6 +130,47 @@ func defaultControlDir() string {
 	})
 }
 
+const staleControlSocketMinAge = 5 * time.Second
+
+func pruneStaleControlSockets(ctx context.Context, ctrlDir string) {
+	if ctrlDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(ctrlDir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	d := net.Dialer{Timeout: 50 * time.Millisecond}
+	for _, ent := range entries {
+		name := ent.Name()
+		if !strings.HasPrefix(name, "sublet-ssh-") {
+			continue
+		}
+		path := filepath.Join(ctrlDir, name)
+		fi, err := os.Lstat(path)
+		if err != nil || fi.Mode()&os.ModeSocket == 0 {
+			continue
+		}
+		if now.Sub(fi.ModTime()) <= staleControlSocketMinAge {
+			continue
+		}
+		conn, dialErr := d.DialContext(ctx, "unix", path)
+		if dialErr == nil {
+			_ = conn.Close()
+			continue
+		}
+		if errors.Is(dialErr, syscall.ECONNREFUSED) {
+			_ = os.Remove(path)
+		}
+	}
+}
+
+// PruneStaleControlSockets removes dead ControlMaster Unix sockets older than 5s in the control dir.
+func (c *Client) PruneStaleControlSockets(ctx context.Context) {
+	pruneStaleControlSockets(ctx, cmp.Or(c.ControlDir, defaultControlDir()))
+}
+
 // SSHOptions returns the reusable ControlMaster options for ssh and rsync -e.
 func (c *Client) SSHOptions() []string {
 	ctrlDir := cmp.Or(c.ControlDir, defaultControlDir())
@@ -205,6 +247,7 @@ func (c *Client) Command(target string, opts ExecOptions, remoteArgs ...string) 
 
 // Run executes a remote command over the multiplexed SSH ControlMaster session.
 func (c *Client) Run(ctx context.Context, target string, stdin io.Reader, remoteArgs ...string) (backend.Result, error) {
+	c.PruneStaleControlSockets(ctx)
 	cmd, err := c.Command(target, ExecOptions{Stdin: stdin}, remoteArgs...)
 	if err != nil {
 		return backend.Result{}, err

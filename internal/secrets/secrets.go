@@ -60,6 +60,7 @@ type KeyState string
 const (
 	StateDeployed      KeyState = "deployed"
 	StateStaged        KeyState = "staged"
+	StateStagedUnused  KeyState = "staged (unused)"
 	StateStagedUpdated KeyState = "staged (updated)"
 	StateStagedRemoved KeyState = "staged (removed)"
 )
@@ -218,10 +219,36 @@ func (m *Manager) List(meta *state.Meta) []Metadata {
 	return out
 }
 
+// FilterMap returns a new map containing only entries from src whose keys appear in allowKeys.
+func FilterMap(src map[string]string, allowKeys []string) map[string]string {
+	if len(src) == 0 || len(allowKeys) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(allowKeys))
+	for _, k := range allowKeys {
+		if v, ok := src[k]; ok {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // StatusList compares meta.ActiveSecrets against deployedSecrets (from the active release)
-// and returns sorted per-key status entries covering deployed, newly staged, updated, and
-// staged-for-removal keys without ever exposing secret values.
+// without manifest reference filtering (all active-only keys report StateStaged).
 func StatusList(meta *state.Meta, deployedSecrets map[string]string) []KeyStatus {
+	return StatusListWithRefs(meta, deployedSecrets, nil, false)
+}
+
+// StatusListWithRefs compares meta.ActiveSecrets against deployedSecrets and, when hasManifest
+// is true, labels active keys not referenced by the active manifest as StateStagedUnused.
+func StatusListWithRefs(meta *state.Meta, deployedSecrets map[string]string, referencedKeys []string, hasManifest bool) []KeyStatus {
+	refSet := make(map[string]struct{}, len(referencedKeys))
+	for _, k := range referencedKeys {
+		refSet[k] = struct{}{}
+	}
 	keys := make(map[string]struct{}, len(meta.ActiveSecrets)+len(deployedSecrets))
 	for k := range meta.ActiveSecrets {
 		keys[k] = struct{}{}
@@ -236,7 +263,15 @@ func StatusList(meta *state.Meta, deployedSecrets map[string]string) []KeyStatus
 		var st KeyState
 		switch {
 		case inActive && !inDeployed:
-			st = StateStaged
+			if hasManifest {
+				if _, used := refSet[k]; !used {
+					st = StateStagedUnused
+				} else {
+					st = StateStaged
+				}
+			} else {
+				st = StateStaged
+			}
 		case !inActive && inDeployed:
 			st = StateStagedRemoved
 		case activeName != deployedName:

@@ -436,8 +436,8 @@ echo "sync-ok"
 	if err != nil {
 		t.Fatalf("remote deploy v2 --json (SUBLET_HOST + negation .dockerignore) failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 	}
-	if !strings.Contains(stderr, "sublet: target "+vm.host) {
-		t.Fatalf("expected stderr target banner on remote deploy --json, got stderr=%q", stderr)
+	if strings.TrimSpace(stderr) != "" {
+		t.Fatalf("expected clean stderr on remote deploy --json, got stderr=%q", stderr)
 	}
 	var deployV2Res deploy.Result
 	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &deployV2Res); err != nil {
@@ -561,10 +561,11 @@ echo "sync-v2-ok"
 	}
 
 	// redeploy, rollback, releases, history, maintenance, stop/start, egress ls
+	// (staged secrets are not referenced in sublet.toml via ${secret:KEY}, so releases stay "-")
 	mustRemote("", "redeploy", "-a", testAppName)
 	mustRemote("", "rollback", "-a", testAppName)
 	relOut, _ := mustRemote("", "releases", "-a", testAppName)
-	if !strings.Contains(relOut, "000004") || !strings.Contains(relOut, "E2E_KEY,IMP_KEY") {
+	if !strings.Contains(relOut, "000004") || strings.Contains(relOut, "E2E_KEY") || strings.Contains(relOut, "IMP_KEY") {
 		t.Fatalf("unexpected remote releases output:\n%s", relOut)
 	}
 	histOut, _ := mustRemote("", "history", "-a", testAppName)

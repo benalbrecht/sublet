@@ -403,6 +403,8 @@ func main() {
 
 	manifestRaw := fmt.Sprintf(`
 app = %q
+[env]
+API_KEY = "${secret:API_KEY}"
 [[routes]]
 port = 3000
 domains = [%q]
@@ -1494,7 +1496,7 @@ healthcheck = "/healthz"
 [addons.helper]
 image = "docker.io/library/alpine:3.21"
 command = ["sh", "-c", "sleep 300"]
-secret_env = { MAPPED_PASS = "DB_PASSWORD" }
+env = { MAPPED_PASS = "${secret:DB_PASSWORD}" }
 `, app, host)
 
 	runAs(t, "sublet-runtime", manifest, subletBin, "_server", "deploy", "--app", app, "--stage", stage, "--image", img, "--git-sha", "v1")
@@ -1715,7 +1717,7 @@ healthcheck = "/healthz"
 [addons.db]
 image = "docker.io/library/postgres:16-alpine"
 volumes = ["pgdata:/var/lib/postgresql/data:uid=70,gid=0"]
-secret_env = { POSTGRES_PASSWORD = "POSTGRES_PASSWORD" }
+env = { POSTGRES_PASSWORD = "${secret:POSTGRES_PASSWORD}" }
 healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
 `, app, host)
 
@@ -1745,7 +1747,7 @@ healthcheck = "/healthz"
 [addons.db]
 image = "docker.io/library/postgres:16-alpine"
 volumes = ["pgdata:/var/lib/postgresql/data:uid=70,gid=0"]
-secret_env = { POSTGRES_PASSWORD = "POSTGRES_PASSWORD" }
+env = { POSTGRES_PASSWORD = "${secret:POSTGRES_PASSWORD}" }
 healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
 [addons.bad]
 image = "docker.io/library/alpine:3.21"

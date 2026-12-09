@@ -141,27 +141,35 @@ func renderManifest(o manifestOpts) string {
 		}
 	}
 	if o.WithAddonImg != "" {
-		fmt.Fprintf(&b, "\n[addons.cache]\nimage = %q\ncommand = \"addon\"\n", o.WithAddonImg)
-		if o.AddonBootDelay != "" {
-			fmt.Fprintf(&b, "env = { ADDON_BOOT_DELAY = %q }\n", o.AddonBootDelay)
-		}
-		if o.WithAddonSecretEnv {
-			fmt.Fprintf(&b, "secret_env = { ADDON_TOKEN = \"API_KEY\" }\n")
-		}
-		if o.WithFiles {
-			fmt.Fprintf(&b, "files = [\"addon.conf:/etc/soak/addon.conf\"]\n")
-		}
-		switch {
-		case o.FailAddonHealth:
-			fmt.Fprintf(&b, "healthcheck = [\"/app\", \"addon-fail\"]\n")
-		case o.WithAddonHealthcheck:
-			fmt.Fprintf(&b, "healthcheck = [\"/app\", \"addon-ready\"]\n")
-		}
+		writeAddonManifestSection(&b, o)
 	}
 	if o.WithO11y {
 		fmt.Fprintf(&b, "\n[telemetry]\notlp = true\nmetrics_path = \"/metrics\"\nmetrics_interval = \"10s\"\n")
 	}
 	return b.String()
+}
+
+func writeAddonManifestSection(b *strings.Builder, o manifestOpts) {
+	fmt.Fprintf(b, "\n[addons.cache]\nimage = %q\ncommand = \"addon\"\n", o.WithAddonImg)
+	var addonEnv []string
+	if o.AddonBootDelay != "" {
+		addonEnv = append(addonEnv, fmt.Sprintf("ADDON_BOOT_DELAY = %q", o.AddonBootDelay))
+	}
+	if o.WithAddonSecretEnv {
+		addonEnv = append(addonEnv, `ADDON_TOKEN = "${secret:API_KEY}"`)
+	}
+	if len(addonEnv) > 0 {
+		fmt.Fprintf(b, "env = { %s }\n", strings.Join(addonEnv, ", "))
+	}
+	if o.WithFiles {
+		fmt.Fprintf(b, "files = [\"addon.conf:/etc/soak/addon.conf\"]\n")
+	}
+	switch {
+	case o.FailAddonHealth:
+		fmt.Fprintf(b, "healthcheck = [\"/app\", \"addon-fail\"]\n")
+	case o.WithAddonHealthcheck:
+		fmt.Fprintf(b, "healthcheck = [\"/app\", \"addon-ready\"]\n")
+	}
 }
 
 func soakFilesFor(o manifestOpts) map[string][]byte {

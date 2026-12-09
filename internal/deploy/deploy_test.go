@@ -2162,12 +2162,23 @@ func TestRollbackSecretWarnings(t *testing.T) {
 	})
 	manifestRaw := []byte(`
 app = "rbwarn"
+[env]
+TOKEN = "${secret:TOKEN}"
 [[routes]]
 port = 3000
 domains = ["rbwarn.example.com"]
 [web]
 healthcheck = "/healthz"
 `)
+
+	// Seed initial TOKEN v1 before v1/v2 deploys.
+	if err := eng.Store.WithEnsuredApp("rbwarn", eng.Backend.UIDOffsetForApp, func(tx *state.AppTx) error {
+		meta := tx.Meta()
+		meta.ActiveSecrets = map[string]string{"TOKEN": "rbwarn_TOKEN_1111111111111111"}
+		return tx.SaveMeta(meta)
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Deploy v1 and v2 with identical secrets -> rollback emits zero warnings.
 	if _, err := eng.Deploy(t.Context(), Request{ManifestRaw: manifestRaw, Image: "ghcr.io/org/rbwarn:v1"}); err != nil {
@@ -2351,7 +2362,7 @@ domains = ["addonsec.example.com"]
 [web]
 [addons.db]
 image = "docker.io/library/postgres:16-alpine"
-secret_env = { POSTGRES_PASSWORD = "DB_PASSWORD" }
+env = { POSTGRES_PASSWORD = "${secret:DB_PASSWORD}" }
 `)
 	_, err := eng.Deploy(t.Context(), Request{
 		ManifestRaw: raw,
@@ -2359,9 +2370,9 @@ secret_env = { POSTGRES_PASSWORD = "DB_PASSWORD" }
 		LocalImage:  true,
 	})
 	if err == nil {
-		t.Fatal("expected deploy to fail when addon secret_env references unstaged secret")
+		t.Fatal("expected deploy to fail when addon env references unstaged secret")
 	}
-	for _, want := range []string{"addons.db.secret_env.POSTGRES_PASSWORD", "DB_PASSWORD", "sublet secret set --stdin DB_PASSWORD"} {
+	for _, want := range []string{"DB_PASSWORD", "sublet secret set"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("error = %q, want substring %q", err.Error(), want)
 		}

@@ -72,6 +72,7 @@ type DeployEvent struct {
 	HealthcheckAttempts  int       `json:"healthcheck_attempts,omitzero"`
 	DrainMS              int64     `json:"drain_ms,omitzero"`
 	SecretsPruned        int       `json:"secrets_pruned,omitzero"`
+	PurgeData            bool      `json:"purge_data,omitzero"`
 	RejoinedDisplacedWeb bool      `json:"rejoined_displaced_web,omitzero"`
 	EgressClassification string    `json:"egress_classification,omitempty"`
 	EgressAliasesBefore  []string  `json:"egress_aliases_before,omitempty"`

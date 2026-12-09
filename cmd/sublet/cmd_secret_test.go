@@ -125,6 +125,10 @@ func TestPhase2SecretsVisibilityAndCodeOnlyRollbackBoundary(t *testing.T) {
 	manifestFile := filepath.Join(manifestDir, "sublet.toml")
 	if err := os.WriteFile(manifestFile, []byte(`
 app = "demo"
+[env]
+API_KEY = "${secret:API_KEY}"
+KEEP = "${secret:KEEP}"
+DROP_ME = "${secret:DROP_ME}"
 [[routes]]
 port = 3000
 domains = ["demo.example.com"]
@@ -202,7 +206,7 @@ healthcheck = "/healthz"
 		t.Fatalf("secret ls mixed: %v", err)
 	}
 	lsOut := stdout.String()
-	for _, want := range []string{"deployed", "staged (updated)", "staged (removed)", "NEW_KEY"} {
+	for _, want := range []string{"deployed", "staged (updated)", "staged (removed)", "staged (unused)", "NEW_KEY"} {
 		if !strings.Contains(lsOut, want) {
 			t.Fatalf("expected %q in secret ls output:\n%s", want, lsOut)
 		}
@@ -211,12 +215,19 @@ healthcheck = "/healthz"
 	if err := c.run(ctx, []string{"status"}); err != nil {
 		t.Fatalf("status mixed: %v", err)
 	}
-	if !strings.Contains(stdout.String(), "3 pending") {
-		t.Fatalf("expected 3 pending in status output:\n%s", stdout.String())
+	// API_KEY (updated) and DROP_ME (removed) are referenced by the active manifest (2 pending); NEW_KEY is staged (unused).
+	if !strings.Contains(stdout.String(), "2 pending") {
+		t.Fatalf("expected 2 pending in status output:\n%s", stdout.String())
 	}
 
-	// (a)+(b) Rollback to v1 while B is staged: runs old image v1 with B, records B in new release's deployed_secrets,
-	// and emits an explicit warning naming changed/staged keys without leaking values.
+	// Unsetting a secret still referenced by the target release manifest must fail closed on rollback.
+	if err := c.run(ctx, []string{"rollback", "-a", "demo"}); err == nil || !strings.Contains(err.Error(), "DROP_ME") {
+		t.Fatalf("expected rollback to fail closed when referenced DROP_ME is unset, got: %v", err)
+	}
+	// Re-set DROP_ME so target release's referenced secrets are satisfied; rollback succeeds and warns on API_KEY + unreferenced NEW_KEY.
+	if err := c.run(ctx, []string{"secret", "set", "-a", "demo", "DROP_ME=drop-v2"}); err != nil {
+		t.Fatalf("re-set DROP_ME: %v", err)
+	}
 	stdout.Reset()
 	stderr.Reset()
 	if err := c.run(ctx, []string{"rollback", "-a", "demo"}); err != nil {

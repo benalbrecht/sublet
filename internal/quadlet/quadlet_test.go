@@ -149,6 +149,7 @@ command = "/app/server --port 8080"
 app = "api"
 [env]
 NODE_ENV = "production"
+DB_PASS = "${secret:DB_PASS}"
 [resources]
 memory = "1G"
 cpu = "200%"
@@ -751,14 +752,14 @@ command = "tick --once"
 		t.Fatalf("explicit [env] PORT should suppress auto-injection:\n%s", envUnits[WebUnitFile("comp", state.SlotBlue)])
 	}
 
-	// Explicit PORT in ActiveSecrets suppresses Environment=PORT=.
+	// Explicit PORT referenced via ${secret:PORT} suppresses Environment=PORT=.
 	secMeta := *meta
 	secMeta.ActiveSecrets = map[string]string{"PORT": "comp_PORT_1234567890abcdef"}
-	mNoEnv, err := manifest.Parse([]byte("app = \"comp\"\n[[routes]]\nport = 4000\ndomains = [\"comp.example.com\"]\n"))
+	mSecPort, err := manifest.Parse([]byte("app = \"comp\"\n[env]\nPORT = \"${secret:PORT}\"\n[[routes]]\nport = 4000\ndomains = [\"comp.example.com\"]\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	secUnits, err := RenderApp(RenderOptions{Manifest: mNoEnv, Meta: &secMeta, Backend: b, Image: "localhost/sublet-comp:v1", Slot: state.SlotBlue, HostPorts: map[int]int{4000: 18002}})
+	secUnits, err := RenderApp(RenderOptions{Manifest: mSecPort, Meta: &secMeta, Backend: b, Image: "localhost/sublet-comp:v1", Slot: state.SlotBlue, HostPorts: map[int]int{4000: 18002}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -51,6 +51,7 @@ func (e *Engine) RemoveWithResult(ctx context.Context, app string, purgeData boo
 		Event:     telemetry.EventRemove,
 		App:       app,
 		Result:    "ok",
+		PurgeData: purgeData,
 	}
 	fail := func(stage string, err error) error {
 		ev.Result = "error"

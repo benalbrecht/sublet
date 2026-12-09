@@ -3,11 +3,13 @@ package sshclient
 import (
 	"context"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/benalbrecht/sublet/internal/backend"
 )
@@ -199,4 +201,66 @@ func TestResolveControlDirVerifiesOwnershipModeAndRejectsSymlinks(t *testing.T) 
 			t.Fatalf("fallback control dir %q is not safe 0700", got)
 		}
 	})
+}
+
+func TestPruneStaleControlSockets(t *testing.T) {
+	// Use a short /tmp directory so Unix domain socket paths stay well under macOS's 104-byte sun_path limit.
+	dir, err := os.MkdirTemp("/tmp", "sublet-cs-") //nolint:usetesting // t.TempDir() on macOS exceeds 104-byte Unix sun_path limit
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	// 1. Live listening socket (>5s old) must be preserved.
+	livePath := filepath.Join(dir, "sublet-ssh-live")
+	liveLn, err := net.Listen("unix", livePath)
+	if err != nil {
+		t.Skipf("unix listen unavailable in environment: %v", err)
+	}
+	t.Cleanup(func() { _ = liveLn.Close() })
+	oldTime := time.Now().Add(-10 * time.Second)
+	_ = os.Chtimes(livePath, oldTime, oldTime)
+
+	// 2. Stale dead socket (>5s old) must be pruned.
+	stalePath := filepath.Join(dir, "sublet-ssh-stale")
+	staleLn, err := net.Listen("unix", stalePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Detach file descriptor without unlinking by using raw FileListener? On Unix, Close unlinks;
+	// verify via symlink/non-socket + fresh socket, and create a real dead socket using net.UnixListener.SetUnlinkOnClose(false).
+	if ul, ok := staleLn.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	_ = staleLn.Close()
+	_ = os.Chtimes(stalePath, oldTime, oldTime)
+
+	// 3. Fresh dead socket (<5s old) must be preserved (avoids racing with an in-flight bind).
+	freshPath := filepath.Join(dir, "sublet-ssh-fresh")
+	freshLn, err := net.Listen("unix", freshPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ul, ok := freshLn.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	_ = freshLn.Close()
+
+	// 4. Non-socket file must be preserved.
+	otherPath := filepath.Join(dir, "sublet-ssh-other")
+	if err := os.WriteFile(otherPath, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(otherPath, oldTime, oldTime)
+
+	pruneStaleControlSockets(t.Context(), dir)
+
+	if _, err := os.Lstat(stalePath); !os.IsNotExist(err) {
+		t.Fatalf("expected stale socket %q to be pruned, stat err=%v", stalePath, err)
+	}
+	for _, keep := range []string{livePath, freshPath, otherPath} {
+		if _, err := os.Lstat(keep); err != nil {
+			t.Fatalf("expected %q to be preserved, stat err=%v", keep, err)
+		}
+	}
 }

@@ -94,7 +94,7 @@ func TestMCPStdioLifecycleAndSecretSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rawManifest := []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
+	rawManifest := []byte("app = \"demo\"\n[env]\nAPI_KEY = \"${secret:API_KEY}\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n")
 	if _, err := eng.Deploy(t.Context(), deploy.Request{ManifestRaw: rawManifest, Image: "localhost/sublet-demo:v1", LocalImage: true}); err != nil {
 		t.Fatal(err)
 	}

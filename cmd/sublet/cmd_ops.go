@@ -100,8 +100,16 @@ func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
 		return err
 	}
 
-	if cmd.App != "" {
-		if err := validate.AppName(cmd.App); err != nil {
+	targetApp := cmd.App
+	if targetApp == "" && c.chdir != "" {
+		var rErr error
+		targetApp, rErr = c.resolveApp("")
+		if rErr != nil {
+			return fail(rErr)
+		}
+	}
+	if targetApp != "" {
+		if err := validate.AppName(targetApp); err != nil {
 			return fail(err)
 		}
 	}
@@ -113,11 +121,11 @@ func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
 	defer cleanup()
 
 	var apps []*state.Meta
-	if cmd.App != "" {
-		meta, err := eng.Store.LoadMeta(cmd.App)
+	if targetApp != "" {
+		meta, err := eng.Store.LoadMeta(targetApp)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return fail(fmt.Errorf("app %q not found", cmd.App))
+				return fail(fmt.Errorf("app %q not found", targetApp))
 			}
 			return fail(err)
 		}
@@ -131,13 +139,13 @@ func (cmd *statusCmd) Execute(ctx context.Context, c *cli) error {
 
 	statuses := eng.CollectAppStatuses(ctx, apps)
 	if cmd.JSON {
-		if cmd.App != "" {
+		if targetApp != "" {
 			return writeJSONValue(c, statuses[0])
 		}
 		return writeJSONValue(c, statuses)
 	}
 
-	if cmd.App != "" {
+	if targetApp != "" {
 		printAppStatusDetail(c.stdout, statuses[0])
 		return nil
 	}
@@ -923,6 +931,21 @@ func (c *cli) resolveHistoryApp(explicitApp string, all bool) (string, error) {
 	return app, nil
 }
 
+func filterHistoryPurgeEpoch(events []telemetry.DeployEvent, limit int) (kept []telemetry.DeployEvent, hiddenPurged int) {
+	kept = events
+	for i, ev := range events {
+		if ev.Event == telemetry.EventRemove && ev.PurgeData && ev.Result == "ok" {
+			hiddenPurged = len(events) - i
+			kept = events[:i]
+			break
+		}
+	}
+	if limit > 0 && len(kept) > limit {
+		kept = kept[:limit]
+	}
+	return kept, hiddenPurged
+}
+
 func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
 	fail := func(err error) error {
 		if cmd.JSON {
@@ -940,9 +963,17 @@ func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
 	}
 	defer tel.Close()
 
-	events, err := tel.ReadDeploys(app, cmd.Limit)
+	readLimit := cmd.Limit
+	if app != "" {
+		readLimit = 0 // filter by purge-data epoch before applying limit
+	}
+	events, err := tel.ReadDeploys(app, readLimit)
 	if err != nil {
 		return fail(err)
+	}
+	hiddenPurged := 0
+	if app != "" {
+		events, hiddenPurged = filterHistoryPurgeEpoch(events, cmd.Limit)
 	}
 	if cmd.JSON {
 		if events == nil {
@@ -951,6 +982,10 @@ func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
 		return writeJSONValue(c, events)
 	}
 	if len(events) == 0 {
+		if hiddenPurged > 0 {
+			fmt.Fprintf(c.stdout, "No deploy history since last rm --purge-data (%d older event(s) hidden; pass --all to view host-wide history).\n", hiddenPurged)
+			return nil
+		}
 		fmt.Fprintln(c.stdout, "No deploy history.")
 		return nil
 	}
@@ -964,6 +999,9 @@ func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
 		if ev.Event == telemetry.EventEgressApply && ev.Image == "" {
 			detail = cmp.Or(strings.Join(ev.EgressServicesAfter, ","), ev.EgressClassification, "-")
 		}
+		if ev.Event == telemetry.EventRemove && ev.PurgeData && ev.Result == "ok" && detail == "-" {
+			detail = "rm --purge-data"
+		}
 		if ev.Result != "ok" {
 			detail = fmt.Sprintf("[%s] %s", cmp.Or(ev.ErrorStage, "error"), ev.Error)
 		}
@@ -976,6 +1014,12 @@ func (cmd *historyCmd) Execute(_ context.Context, c *cli) error {
 			fmt.Sprintf("%dms", ev.DurationMS),
 			detail,
 		)
+		if cmd.All && ev.Event == telemetry.EventRemove && ev.PurgeData && ev.Result == "ok" {
+			fmt.Fprintf(c.stdout, "--- purged (rm --purge-data: %s) ---\n", ev.App)
+		}
+	}
+	if hiddenPurged > 0 {
+		fmt.Fprintf(c.stdout, "(%d older event(s) before rm --purge-data hidden; pass --all to view host-wide history)\n", hiddenPurged)
 	}
 	return nil
 }
@@ -1148,11 +1192,20 @@ func (cmd *runCmd) Execute(ctx context.Context, c *cli) error {
 	if err != nil {
 		return err
 	}
-	if err := c.passthrough(ctx, cmdSpec); err != nil {
+	started := time.Now()
+	err = c.passthrough(ctx, cmdSpec)
+	elapsedMS := time.Since(started).Milliseconds()
+	if err != nil {
 		if code, ok := sshclient.ExitCode(err); ok {
+			if !cmd.Interactive && cmd.Service != "" {
+				fmt.Fprintf(c.stderr, "sublet: %s exited %d (%dms)\n", cmd.Service, code, elapsedMS)
+			}
 			return exitCodeError{code: code}
 		}
 		return err
+	}
+	if !cmd.Interactive && cmd.Service != "" {
+		fmt.Fprintf(c.stderr, "sublet: %s exited 0 (%dms)\n", cmd.Service, elapsedMS)
 	}
 	return nil
 }

@@ -21,6 +21,8 @@ app = "demo"
 
 [env]
 APP_SECRET_ENV = "super-sensitive-env-value-999"
+DB_PASS = "${secret:DB_PASS}"
+API_KEY = "${secret:API_KEY}"
 
 [resources]
 memory = "50%"
@@ -751,12 +753,14 @@ func TestValidateRenderedUnitsRejectsPhaseTopologyTimerNetworkHashAndParserError
 func TestAddonSecretEnvRenderingAndValidation(t *testing.T) {
 	opts := fullTestRenderOptions(t, false)
 	pg := opts.Manifest.Addons["pg"]
-	pg.SecretEnv = map[string]string{"POSTGRES_PASSWORD": "DB_PASS"}
+	pg.SecretRefs = map[string]string{"POSTGRES_PASSWORD": "DB_PASS"}
+	pg.ReadOnly = true
+	pg.CapDrop = []string{"ALL"}
 	opts.Manifest.Addons["pg"] = pg
 
 	units, err := RenderApp(opts)
 	if err != nil {
-		t.Fatalf("RenderApp with addon secret_env: %v", err)
+		t.Fatalf("RenderApp with addon secret refs: %v", err)
 	}
 	pgFile := AddonUnitFile("demo", "pg")
 	pgUnit := units[pgFile]
@@ -764,11 +768,14 @@ func TestAddonSecretEnvRenderingAndValidation(t *testing.T) {
 	if !strings.Contains(pgUnit, wantSecretLine) {
 		t.Fatalf("addon unit missing %q:\n%s", wantSecretLine, pgUnit)
 	}
+	if !strings.Contains(pgUnit, "ReadOnly=true") || !strings.Contains(pgUnit, "DropCapability=ALL") {
+		t.Fatalf("addon unit missing ReadOnly=true / DropCapability=ALL:\n%s", pgUnit)
+	}
 	if strings.Contains(pgUnit, "API_KEY") {
 		t.Fatalf("addon unit unexpectedly received unreferenced app secret API_KEY:\n%s", pgUnit)
 	}
 	if err := ValidateRenderedUnits(opts, PhaseFinal, units); err != nil {
-		t.Fatalf("ValidateRenderedUnits failed for valid addon secret_env: %v", err)
+		t.Fatalf("ValidateRenderedUnits failed for valid addon secret refs + hardening: %v", err)
 	}
 
 	// Injecting an unreferenced app secret into the addon unit must fail validation.
@@ -778,20 +785,32 @@ func TestAddonSecretEnvRenderingAndValidation(t *testing.T) {
 		t.Fatal("expected validation failure when addon unit contains unreferenced app secret")
 	}
 
-	// Removing the declared secret_env from the addon unit must fail validation.
+	// Removing the declared secret ref from the addon unit must fail validation.
 	withMissing := maps.Clone(units)
 	withMissing[pgFile] = restampContainer(removeLinesWithPrefix(pgUnit, "Secret="))
 	if err := ValidateRenderedUnits(opts, PhaseFinal, withMissing); err == nil {
-		t.Fatal("expected validation failure when addon unit omits declared secret_env")
+		t.Fatal("expected validation failure when addon unit omits declared secret")
 	}
 
-	// Fail closed in both RenderApp and ValidateRenderedUnits when a referenced secret is missing from ActiveSecrets.
+	// Removing ReadOnly=true or DropCapability=ALL must fail validation.
+	noRO := maps.Clone(units)
+	noRO[pgFile] = restampContainer(removeLinesWithPrefix(pgUnit, "ReadOnly="))
+	if err := ValidateRenderedUnits(opts, PhaseFinal, noRO); err == nil {
+		t.Fatal("expected validation failure when addon unit omits ReadOnly=true")
+	}
+	noCap := maps.Clone(units)
+	noCap[pgFile] = restampContainer(removeLinesWithPrefix(pgUnit, "DropCapability="))
+	if err := ValidateRenderedUnits(opts, PhaseFinal, noCap); err == nil {
+		t.Fatal("expected validation failure when addon unit omits DropCapability=ALL")
+	}
+
+	// Fail closed in RenderApp when a referenced secret is missing from ActiveSecrets.
 	missingOpts := opts
 	missingMeta := *opts.Meta
 	missingMeta.ActiveSecrets = map[string]string{"API_KEY": "sublet_demo_API_KEY_v1_cafebabe"}
 	missingOpts.Meta = &missingMeta
-	if _, err := RenderApp(missingOpts); err == nil || !strings.Contains(err.Error(), "sublet secret set --stdin DB_PASS") {
-		t.Fatalf("RenderApp with missing addon secret = %v, want actionable error", err)
+	if _, err := RenderApp(missingOpts); err == nil || !strings.Contains(err.Error(), "DB_PASS") {
+		t.Fatalf("RenderApp with missing addon secret = %v, want actionable error naming DB_PASS", err)
 	}
 	if err := ValidateRenderedUnits(missingOpts, PhaseFinal, units); err == nil || !strings.Contains(err.Error(), "DB_PASS") {
 		t.Fatalf("ValidateRenderedUnits with missing addon secret = %v, want fail-closed error", err)

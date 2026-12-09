@@ -133,6 +133,11 @@ func (e *Engine) RunCommand(app string, opts RunOptions, cmdArgs []string) (back
 	if err != nil {
 		return backend.Cmd{}, err
 	}
+	roleEnv, _ := m.RoleEnvAndSecrets(role, svcName)
+	roleSecrets, err := m.ResolveRoleSecrets(role, svcName, meta.ActiveSecrets)
+	if err != nil {
+		return backend.Cmd{}, err
+	}
 	return e.Backend.OneOffRunCmd(backend.OneOffRunSpec{
 		App:            m.App,
 		EntrypointSet:  effectiveEP.IsSet(),
@@ -141,8 +146,8 @@ func (e *Engine) RunCommand(app string, opts RunOptions, cmdArgs []string) (back
 		UIDOffset:      meta.UIDOffset,
 		Image:          meta.ActiveImage,
 		CmdArgs:        effectiveCmd,
-		Env:            m.Env,
-		Secrets:        meta.ActiveSecrets,
+		Env:            roleEnv,
+		Secrets:        roleSecrets,
 		Volumes:        binds,
 		Interactive:    opts.Interactive,
 	}), nil

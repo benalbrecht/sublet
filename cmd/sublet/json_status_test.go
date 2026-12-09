@@ -100,6 +100,9 @@ allow_apps = ["rich"]
 	const richManifest = `
 app = "rich"
 
+[env]
+DEPLOYED_KEY = "${secret:DEPLOYED_KEY}"
+
 [[routes]]
 port = 3000
 domains = ["rich.example.com", "www.rich.example.com"]
@@ -124,8 +127,8 @@ volumes = ["redis:/var/lib/redis"]
 	if err := c.run(ctx, []string{"deploy", "--manifest", manifestPath, "--image", "localhost/sublet-rich:v1", "--local"}); err != nil {
 		t.Fatalf("deploy rich: %v", err)
 	}
-	if err := c.run(ctx, []string{"secret", "set", "-a", "rich", "STAGED_KEY=topsecret_staged"}); err != nil {
-		t.Fatalf("secret set staged: %v", err)
+	if err := c.run(ctx, []string{"secret", "set", "-a", "rich", "DEPLOYED_KEY=topsecret_rotated"}); err != nil {
+		t.Fatalf("secret set rotated: %v", err)
 	}
 
 	// 1. CLI `sublet status --json`
@@ -547,7 +550,7 @@ allow_apps = ["demo"]
 		t.Fatalf("secret ls --json: %v", err)
 	}
 	lsEntries := decodeJSONStrict[[]secretListEntry](t, stdout.String())
-	if len(lsEntries) != 2 || lsEntries[0].Key != "K1" || lsEntries[0].State != secrets.StateStaged || lsEntries[1].Key != "K2" {
+	if len(lsEntries) != 2 || lsEntries[0].Key != "K1" || lsEntries[0].State != secrets.StateStagedUnused || lsEntries[1].Key != "K2" {
 		t.Fatalf("unexpected secret ls JSON: %+v", lsEntries)
 	}
 

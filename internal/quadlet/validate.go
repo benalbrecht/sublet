@@ -253,7 +253,7 @@ func allowedContainerSchema(phase RenderPhase, role string) map[string]map[strin
 	} else {
 		containerKeys = keySet(
 			"Image", "Pull", "UIDMap", "GIDMap", "Network", "NetworkAlias",
-			"PublishPort", "LogDriver", "LogOpt", "NoNewPrivileges", "Tmpfs",
+			"PublishPort", "LogDriver", "LogOpt", "NoNewPrivileges", "ReadOnly", "DropCapability", "Tmpfs",
 			"Environment", "Secret", "Volume", "Entrypoint", "Exec", "Label",
 		)
 		if role == "web" {
@@ -496,32 +496,35 @@ func validateAppContainer(opts RenderOptions, phase RenderPhase, multi bool, fil
 		return fmt.Errorf("%s (%s): [Container] AddCapability= is forbidden on app role", filename, exp.role)
 	}
 
-	wantImage, wantPull, wantSecrets, vols, files, ep, cmd, err := appRoleSpec(opts, exp)
+	spec, err := appRoleSpec(opts, exp)
 	if err != nil {
 		return fmt.Errorf("%s (%s): %w", filename, exp.role, err)
 	}
-	if err := requireExactSpecifier(filename, exp.role, u, "Container", "Image", wantImage); err != nil {
+	if err := requireExactSpecifier(filename, exp.role, u, "Container", "Image", spec.image); err != nil {
 		return err
 	}
-	if err := validateAppPull(filename, exp.role, u, wantPull); err != nil {
+	if err := validateAppPull(filename, exp.role, u, spec.pullNever); err != nil {
+		return err
+	}
+	if err := validateAppHardening(filename, exp.role, u, spec.readOnly, spec.capDrop); err != nil {
 		return err
 	}
 	if err := validateAppTmpfs(filename, exp.role, u); err != nil {
 		return err
 	}
-	if err := validateAppEnvironment(opts, filename, exp, u); err != nil {
+	if err := validateAppEnvironment(filename, exp.role, u, spec.env); err != nil {
 		return err
 	}
-	if err := validateAppSecrets(filename, exp.role, u, wantSecrets); err != nil {
+	if err := validateAppSecrets(filename, exp.role, u, spec.secrets); err != nil {
 		return err
 	}
-	if err := validateAppVolumes(filename, exp.role, u, vols, opts.VolumeDir, files, opts.ConfigDir, opts.DeployedFiles); err != nil {
+	if err := validateAppVolumes(filename, exp.role, u, spec.vols, opts.VolumeDir, spec.files, opts.ConfigDir, opts.DeployedFiles); err != nil {
 		return err
 	}
 	if err := validateAppPublishPort(opts, filename, exp.role, u); err != nil {
 		return err
 	}
-	if err := validateEntrypointAndExec(filename, exp.role, u, ep, cmd); err != nil {
+	if err := validateEntrypointAndExec(filename, exp.role, u, spec.ep, spec.cmd); err != nil {
 		return err
 	}
 	if err := validateContainerServiceSection(opts, multi, filename, exp.role, u); err != nil {
@@ -530,30 +533,77 @@ func validateAppContainer(opts RenderOptions, phase RenderPhase, multi bool, fil
 	return validateAppInstall(phase, filename, exp.role, u)
 }
 
-func appRoleSpec(opts RenderOptions, exp expectedUnit) (
-	image string, pullNever bool, secrets map[string]string,
-	vols []manifest.VolumeMount, files []manifest.FileMount, ep manifest.Entrypoint, cmd manifest.Command, err error,
-) {
+type validatedRoleSpec struct {
+	image     string
+	pullNever bool
+	env       map[string]string
+	secrets   map[string]string
+	readOnly  bool
+	capDrop   []string
+	vols      []manifest.VolumeMount
+	files     []manifest.FileMount
+	ep        manifest.Entrypoint
+	cmd       manifest.Command
+}
+
+func appRoleSpec(opts RenderOptions, exp expectedUnit) (validatedRoleSpec, error) {
+	env, sec, err := resolveRoleEnvAndSecrets(opts, exp.role, exp.name)
+	if err != nil {
+		return validatedRoleSpec{}, err
+	}
 	m := opts.Manifest
 	switch exp.role {
 	case "web":
-		return opts.Image, opts.LocalImage, opts.Meta.ActiveSecrets, m.Web.ParsedVolumes, m.Web.ParsedFiles, m.Web.Entrypoint, m.Web.Command, nil
+		return validatedRoleSpec{
+			image: opts.Image, pullNever: opts.LocalImage, env: env, secrets: sec,
+			readOnly: m.Web.ReadOnly, capDrop: m.Web.CapDrop,
+			vols: m.Web.ParsedVolumes, files: m.Web.ParsedFiles, ep: m.Web.Entrypoint, cmd: m.Web.Command,
+		}, nil
 	case "worker":
 		wk := m.Workers[exp.name]
-		return opts.Image, opts.LocalImage, opts.Meta.ActiveSecrets, wk.ParsedVolumes, wk.ParsedFiles, wk.Entrypoint, wk.Command, nil
+		return validatedRoleSpec{
+			image: opts.Image, pullNever: opts.LocalImage, env: env, secrets: sec,
+			readOnly: wk.ReadOnly, capDrop: wk.CapDrop,
+			vols: wk.ParsedVolumes, files: wk.ParsedFiles, ep: wk.Entrypoint, cmd: wk.Command,
+		}, nil
 	case "cron":
 		c := m.Cron[exp.name]
-		return opts.Image, opts.LocalImage, opts.Meta.ActiveSecrets, c.ParsedVolumes, c.ParsedFiles, c.Entrypoint, c.Command, nil
+		return validatedRoleSpec{
+			image: opts.Image, pullNever: opts.LocalImage, env: env, secrets: sec,
+			readOnly: c.ReadOnly, capDrop: c.CapDrop,
+			vols: c.ParsedVolumes, files: c.ParsedFiles, ep: c.Entrypoint, cmd: c.Command,
+		}, nil
 	case "addon":
 		a := m.Addons[exp.name]
-		addonSecrets, resolveErr := ResolveAddonSecrets(exp.name, a.SecretEnv, opts.Meta.ActiveSecrets)
-		if resolveErr != nil {
-			return "", false, nil, nil, nil, manifest.Entrypoint{}, manifest.Command{}, resolveErr
-		}
-		return a.Image, false, addonSecrets, a.ParsedVolumes, a.ParsedFiles, a.Entrypoint, a.Command, nil
+		return validatedRoleSpec{
+			image: a.Image, pullNever: false, env: env, secrets: sec,
+			readOnly: a.ReadOnly, capDrop: a.CapDrop,
+			vols: a.ParsedVolumes, files: a.ParsedFiles, ep: a.Entrypoint, cmd: a.Command,
+		}, nil
 	default:
-		return "", false, nil, nil, nil, manifest.Entrypoint{}, manifest.Command{}, nil
+		return validatedRoleSpec{}, nil
 	}
+}
+
+func validateAppHardening(filename, role string, u *parsedUnit, wantReadOnly bool, wantCapDrop []string) error {
+	if wantReadOnly {
+		if err := requireExactSpecifier(filename, role, u, "Container", "ReadOnly", "true"); err != nil {
+			return err
+		}
+	} else if len(u.values("Container", "ReadOnly")) > 0 {
+		return fmt.Errorf("%s (%s): unexpected [Container] ReadOnly=", filename, role)
+	}
+	gotCaps := u.values("Container", "DropCapability")
+	if len(wantCapDrop) == 0 {
+		if len(gotCaps) > 0 {
+			return fmt.Errorf("%s (%s): unexpected [Container] DropCapability=", filename, role)
+		}
+		return nil
+	}
+	if !equalMultiset(gotCaps, wantCapDrop) {
+		return fmt.Errorf("%s (%s): [Container] DropCapability= entries do not match manifest cap_drop", filename, role)
+	}
+	return nil
 }
 
 func validateAppPull(filename, role string, u *parsedUnit, pullNever bool) error {
@@ -578,63 +628,30 @@ func validateAppTmpfs(filename, role string, u *parsedUnit) error {
 	return nil
 }
 
-func validateAppEnvironment(opts RenderOptions, filename string, exp expectedUnit, u *parsedUnit) error {
+func validateAppEnvironment(filename, role string, u *parsedUnit, want map[string]string) error {
 	rawVals := u.values("Container", "Environment")
-	want := expectedAppEnv(opts, exp)
 	if len(rawVals) != len(want) {
-		return fmt.Errorf("%s (%s): [Container] Environment= count mismatch", filename, exp.role)
+		return fmt.Errorf("%s (%s): [Container] Environment= count mismatch", filename, role)
 	}
 	seen := make(map[string]struct{}, len(rawVals))
 	for _, raw := range rawVals {
 		if raw == "" {
-			return fmt.Errorf("%s (%s): [Container] Environment= empty-value reset is forbidden", filename, exp.role)
+			return fmt.Errorf("%s (%s): [Container] Environment= empty-value reset is forbidden", filename, role)
 		}
 		k, v, err := parseSystemdEnvValue(raw)
 		if err != nil {
-			return fmt.Errorf("%s (%s): [Container] Environment= syntax error", filename, exp.role)
+			return fmt.Errorf("%s (%s): [Container] Environment= syntax error", filename, role)
 		}
 		if _, dup := seen[k]; dup {
-			return fmt.Errorf("%s (%s): [Container] Environment= duplicate key", filename, exp.role)
+			return fmt.Errorf("%s (%s): [Container] Environment= duplicate key", filename, role)
 		}
 		wantVal, ok := want[k]
 		if !ok || v != wantVal {
-			return fmt.Errorf("%s (%s): [Container] Environment= entries do not match expected environment", filename, exp.role)
+			return fmt.Errorf("%s (%s): [Container] Environment= entries do not match expected environment", filename, role)
 		}
 		seen[k] = struct{}{}
 	}
 	return nil
-}
-
-func expectedAppEnv(opts RenderOptions, exp expectedUnit) map[string]string {
-	m := opts.Manifest
-	if exp.role == "addon" {
-		return m.Addons[exp.name].Env
-	}
-	env := maps.Clone(m.Env)
-	if env == nil {
-		env = make(map[string]string)
-	}
-	if opts.HasO11y() {
-		if _, ok := env["OTEL_EXPORTER_OTLP_ENDPOINT"]; !ok {
-			env["OTEL_EXPORTER_OTLP_ENDPOINT"] = fmt.Sprintf("http://%s:4318", manifest.O11yNetworkAlias)
-		}
-		if _, ok := env["OTEL_EXPORTER_OTLP_PROTOCOL"]; !ok {
-			env["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf"
-		}
-		if _, ok := env["OTEL_SERVICE_NAME"]; !ok {
-			env["OTEL_SERVICE_NAME"] = m.App
-		}
-	}
-	if exp.role == "web" {
-		if envPort, ok := m.DefaultEnvPort(); ok {
-			if _, inEnv := env["PORT"]; !inEnv {
-				if _, inSec := opts.Meta.ActiveSecrets["PORT"]; !inSec {
-					env["PORT"] = fmt.Sprintf("%d", envPort)
-				}
-			}
-		}
-	}
-	return env
 }
 
 func parseSystemdEnvValue(raw string) (string, string, error) {

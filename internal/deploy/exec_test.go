@@ -30,6 +30,7 @@ func TestExecAndRunCommands(t *testing.T) {
 app = "opsapp"
 [env]
 NODE_ENV = "production"
+DB_URL = "${secret:DB_URL}"
 [[routes]]
 port = 3000
 domains = ["opsapp.example.com"]

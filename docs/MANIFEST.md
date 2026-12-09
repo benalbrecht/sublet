@@ -174,12 +174,13 @@ Managed companion containers (e.g. Redis, Postgres) running on the app's private
 | `command` | `string` or `[]string` | No | Optional command override. |
 | `entrypoint` | `string` or `[]string` | No | Optional entrypoint override. |
 | `healthcheck` | `string` or `[]string` | No | Optional readiness command polled via container `exec` during deploy, redeploy, rollback, and `sublet start` (shared `[deploy].deploy_timeout` budget) before `deploy.release` and `[web]` start. |
-| `env` | `map[string]string` | No | Environment variables scoped to this addon (addons do not inherit app `[env]` or secrets). |
-| `secret_env` | `map[string]string` | No | Maps `TARGET_ENV_VAR = "STAGED_SECRET_KEY"` from the app's staged secrets (`sublet secret set --stdin <KEY>`) into this addon. Target keys must not collide with `env`. |
+| `env` | `map[string]string` | No | Plain environment variables and `"${secret:KEY}"` secret references scoped to this addon (addons do not inherit top-level `[env]`). |
+| `read_only` | `bool` | No | Mounts the container root filesystem read-only (`ReadOnly=true`; `/tmp` and `/run` remain writable tmpfs mounts). Also supported on `[web]`, `[workers.*]`, and `[cron.*]`. |
+| `cap_drop` | `[]string` | No | Linux capabilities to drop (`DropCapability=...`, e.g. `["ALL"]`, case-insensitive, optional `CAP_` prefix). Also supported on `[web]`, `[workers.*]`, and `[cron.*]`. |
 | `volumes` | `[]string` | No | Persistent volume mounts. |
 | `files` | `[]string` | No | Read-only config file mounts relative to `sublet.toml`. |
 
-> **Addon secret scope & rotation:** Addons only receive secrets explicitly listed in `secret_env`. Because `secret_env` references keys in the app's staged secrets, any secret staged for an addon is also injected into `web`, `workers`, and `cron` — do not assume addon-only secret isolation. Also note that images like Postgres only apply `POSTGRES_PASSWORD` during initial `initdb` on an empty data directory (whereas addons like Redis `--requirepass` or MinIO keys pick up rotated env values on restart).
+> **Declarative secrets (`"${secret:KEY}"`) & per-role `env`:** Secrets are injected **only** into roles that explicitly reference `"${secret:KEY}"` in `[env]` (shared by `web`/`workers`/`cron`, with per-role `[web].env`, `[workers.<name>].env`, and `[cron.<name>].env` overriding top-level `[env]` per key) or `[addons.<name>].env` (isolated from top-level `[env]`). Each reference compiles to `Secret=<versioned_ref>,type=env,target=<ENV_VAR>`. Partial interpolation (e.g. `"postgres://${secret:PASS}@db"`) is rejected; legacy `secret_env` has been removed. Also note that images like Postgres only apply `POSTGRES_PASSWORD` during initial `initdb` on an empty data directory (whereas addons like Redis `--requirepass` or MinIO keys pick up rotated env values on restart).
 >
 > **Postgres `healthcheck` note:** Always pass `-h 127.0.0.1` (TCP) — e.g. `healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]` — rather than plain `pg_isready -U postgres`. During `initdb`, Postgres runs a temporary server listening only on its Unix socket; a socket-only probe can pass too early before Postgres restarts on TCP. Readiness is polled at deploy/redeploy/rollback/`sublet start` time only (never on host reboot, so WAL recovery is never killed by a systemd startup timeout).
 
@@ -187,7 +188,7 @@ Managed companion containers (e.g. Redis, Postgres) running on the app's private
 [addons.db]
 image = "docker.io/library/postgres:16-alpine"
 volumes = ["pgdata:/var/lib/postgresql/data:uid=70,gid=0"]
-secret_env = { POSTGRES_PASSWORD = "DB_PASSWORD" }
+env = { POSTGRES_PASSWORD = "${secret:DB_PASSWORD}" }
 healthcheck = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
 ```
 
@@ -244,7 +245,7 @@ image = "docker.io/edoburu/pgbouncer:latest"
 files = ["pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini"]
 ```
 
-- **Read-only & non-secret:** Mounted files are always read-only (`:ro`, stored content-addressed with mode `0444` inside `0750` `/var/lib/sublet/apps/<app>/configs/`); omit `:ro`/`:rw` suffixes. **Never put passwords, API keys, or private keys in `files`** — use `sublet secret set --stdin <KEY>` (and `[addons.<name>].secret_env` for addons) for secrets.
+- **Read-only & non-secret:** Mounted files are always read-only (`:ro`, stored content-addressed with mode `0444` inside `0750` `/var/lib/sublet/apps/<app>/configs/`); omit `:ro`/`:rw` suffixes. **Never put passwords, API keys, or private keys in `files`** — use `sublet secret set --stdin <KEY>` and `"${secret:KEY}"` in `env` for secrets.
 - **Paths & collisions:** Leading `./` on `<rel_source_path>` is stripped automatically. Symlinks (at any path component) and non-regular files are rejected. `<container_path>` must be a clean absolute file path and cannot overlap (exact or path-prefix) with another `files` mount or any `volumes` mount on the same role.
 - **Limits:** At most `16` distinct source files per release (a source file shared across multiple roles counts once), `64 KiB` per file, and `256 KiB` total distinct payload per release.
 - **Rollback & stability:** Unchanged files hash to the same content-addressed path (so addons do not restart when only web config changes), and `sublet rollback` atomically rewinds mounted `files` to the target release's snapshot. `deploy.release` hooks do not mount `files`.

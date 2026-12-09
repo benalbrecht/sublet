@@ -262,7 +262,7 @@ func TestReconcilePreservesDeployedSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	manifestRaw := []byte("app = \"demo\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work\"\n")
+	manifestRaw := []byte("app = \"demo\"\n[env]\nAPI_KEY = \"${secret:API_KEY}\"\n[[routes]]\nport = 3000\ndomains = [\"demo.example.com\"]\n[web]\nhealthcheck = \"/healthz\"\n[workers.jobs]\ncommand = \"work\"\n")
 	res, err := eng.Deploy(t.Context(), Request{
 		ManifestRaw: manifestRaw,
 		Image:       "localhost/sublet-demo:v1",

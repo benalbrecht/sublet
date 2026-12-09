@@ -144,6 +144,7 @@ func (c *cli) forwardRemote(ctx context.Context, kctx *kong.Context, cmdPath str
 	}
 
 	client := &sshclient.Client{Port: target.Port}
+	client.PruneStaleControlSockets(ctx)
 	sshCmd, err := client.Command(rtTarget, sshclient.ExecOptions{
 		AllocateTTY: spec.allocateTTY,
 		Stdin:       stdin,
@@ -171,6 +172,22 @@ type remoteForwardSpec struct {
 	exitOnStdinEOF bool
 }
 
+func localOnlyFlags(extra ...string) map[string]bool {
+	skip := map[string]bool{
+		"host":              true,
+		"ssh-port":          true,
+		"chdir":             true,
+		"exit-on-stdin-eof": true,
+		"version":           true,
+		"help":              true,
+		"app":               true,
+	}
+	for _, k := range extra {
+		skip[k] = true
+	}
+	return skip
+}
+
 func (c *cli) buildRemoteForwardSpec(kctx *kong.Context, cmdPath string) (remoteForwardSpec, error) {
 	selected := kctx.Selected()
 	if selected == nil {
@@ -188,14 +205,7 @@ func (c *cli) buildRemoteForwardSpec(kctx *kong.Context, cmdPath string) (remote
 	}
 
 	args := strings.Fields(cmdPath)
-	args = append(args, collectSetFlags(kctx, map[string]bool{
-		"host":              true,
-		"ssh-port":          true,
-		"exit-on-stdin-eof": true,
-		"version":           true,
-		"help":              true,
-		"app":               true,
-	})...)
+	args = append(args, collectSetFlags(kctx, localOnlyFlags())...)
 
 	spec := remoteForwardSpec{args: args}
 	if err := c.applyCommandForwardDetails(cmd, &spec); err != nil {
@@ -219,15 +229,7 @@ func (c *cli) buildSecretSetForwardSpec(kctx *kong.Context, setCmd *secretSetCmd
 	}
 
 	args := []string{"secret", "import", "--format=json", "-a", app}
-	args = append(args, collectSetFlags(kctx, map[string]bool{
-		"host":              true,
-		"ssh-port":          true,
-		"exit-on-stdin-eof": true,
-		"version":           true,
-		"help":              true,
-		"app":               true,
-		"stdin":             true,
-	})...)
+	args = append(args, collectSetFlags(kctx, localOnlyFlags("stdin"))...)
 	return remoteForwardSpec{
 		args:  args,
 		stdin: bytes.NewReader(payload),
@@ -237,7 +239,15 @@ func (c *cli) buildSecretSetForwardSpec(kctx *kong.Context, setCmd *secretSetCmd
 func (c *cli) applyCommandForwardDetails(cmd command, spec *remoteForwardSpec) error {
 	switch typed := cmd.(type) {
 	case *statusCmd:
-		return appendOptionalAppFlag(typed.App, spec, true)
+		app := typed.App
+		if app == "" && c.chdir != "" {
+			var err error
+			app, err = c.resolveApp("")
+			if err != nil {
+				return err
+			}
+		}
+		return appendOptionalAppFlag(app, spec, true)
 	case *historyCmd:
 		app, err := c.resolveHistoryApp(typed.App, typed.All)
 		if err != nil {

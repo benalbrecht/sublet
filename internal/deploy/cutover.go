@@ -13,6 +13,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/backend"
 	"github.com/benalbrecht/sublet/internal/manifest"
 	"github.com/benalbrecht/sublet/internal/quadlet"
+	"github.com/benalbrecht/sublet/internal/secrets"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
 )
@@ -340,7 +341,7 @@ func (e *Engine) commitLiveTraffic(ctx context.Context, tx *state.AppTx, p *depl
 			ImageUID:        p.req.ImageUID,
 			ImageGID:        p.req.ImageGID,
 			GitSHA:          p.req.GitSHA,
-			DeployedSecrets: maps.Clone(p.meta.ActiveSecrets),
+			DeployedSecrets: secrets.FilterMap(p.meta.ActiveSecrets, p.m.ReferencedSecrets()),
 			DeployedFiles:   maps.Clone(p.deployedFiles),
 		}, p.req.ManifestRaw)
 		if err != nil {
