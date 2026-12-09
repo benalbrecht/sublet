@@ -16,6 +16,7 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| [`REL-031`](#rel-031--soak-manifests-omitted-secretapi_key-after-declarative-secret-ref-migration) | `verifying` | `test/soak` | Soak manifests omitted `${secret:API_KEY}` after declarative secret-ref migration, causing empty `API_KEY` (`e3b0c44298fc1c14`) body mismatches | `fb75d38` | `d56dd35` |
 | [`REL-030`](#rel-030--daily-sublet-prune-runtime-timer-deletes-in-flight-cached-deploy-image-image-not-known) | `verifying` | `prune/deploy/build` | Daily `sublet-prune-runtime` timer deletes in-flight cached deploy image (`image not known`) due to OCI `Created` grace-window flaw & missing store lock | `9148210` | `8e2c5ad` |
 | [`REL-029`](#rel-029--soak-addon-recovery-probes-expected-exact-addon_ok-after-fixture-format-change) | `verifying` | `test/soak` | Soak `/addon` recovery probes expected exact `ADDON_OK` after fixture switched to `ADDON_OK:<secHex>:<cfgHex>` | `f010df9` | `f813eef` |
 | [`REL-028`](#rel-028--systemd---user-daemon-reexec-drops-systemctl-d-bus-wait-during-deployredeploy) | `verifying` | `deploy/soak` | `systemd --user` `daemon-reexec` drops `systemctl` D-Bus wait during deploy/redeploy, unit stops & `user@` restarts | `dcfaeab` (recurred `d888653`) | `4180d79`, `f0b0fd7` |
@@ -55,6 +56,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 | Bundle Category | Related Incident(s) | Notes |
 | :--- | :--- | :--- |
+| `deploy_body_settle`, `redeploy_body_settle`, `rollback_body_settle`, `http_body_mismatch`, `hegel_deploy_body`, `hegel_redeploy_body`, `hegel_rollback_body` (`body="<ver>:e3b0c44298fc1c14"`) | `REL-031` | Harness-only: `171089a` switched secret injection from implicit to declarative `${secret:KEY}`, but `renderManifest` in `test/soak/manifest_probe.go` omitted `API_KEY = "${secret:API_KEY}"`, leaving `API_KEY` unset in web containers while the tracker expected `<ver>:<sha256(API_KEY)>`. |
 | `deploy_err` (`image not known` / `image pull-error`) | `REL-030` | Daily `sublet-prune-runtime.timer` firing concurrently with an in-flight deploy whose cached/reproducible image has an old OCI `Created` timestamp, bypassing `DefaultImageGraceWindow` and deleting the tag before `meta.toml` commits. |
 | `scale_addon_dns`, `hegel_nemesis_ext_stop`, `nemesis_usermgr_addon`, `nemesis_addon_drift_recover` (`want 200 ADDON_OK`) | `REL-029` | Harness-only: `f010df9` changed the soak addon fixture body to `ADDON_OK:<secHex>:<cfgHex>`, but 4 `pollLocalEndpoint(..., "/addon", "ADDON_OK", ...)` call sites still required exact `"ADDON_OK"` equality despite HTTP `200`. |
 | `hegel_redeploy` (`D-Bus connection terminated`) | `REL-028` | `systemd --user` `daemon-reexec` (`SIGRTMIN+25` from `unattended-upgrades`) drops `systemctl`'s waiting D-Bus connection mid-job while the unit is still `activating/start`. |
@@ -444,6 +446,22 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ---
 
 ### Diagnostics, OOM Detection & Harness Calibration
+
+#### `REL-031` — Soak manifests omitted `${secret:API_KEY}` after declarative secret-ref migration
+- **Status:** `verifying` (fixed in `d56dd35`; awaiting fleet roll) · **Subsystem:** `test/soak`
+- **Observed Symptoms:** `deploy_body_settle`, `redeploy_body_settle`, `rollback_body_settle`, `http_body_mismatch`, `availability_window_violation`, `hegel_deploy_body`, `hegel_redeploy_body`, `hegel_rollback_body`, `build_variant_body`, `fault_*`, `nemesis_drift_body`, `maint_200_err`, `start_body_settle` — 397/397 failures across 4/4 `chaos` and `hegel` runs on `fb75d38` (`sublet-soak-2`: 138, `sublet-soak-3`: 68, `sublet-soak-5`: 122, `sublet-soak-6`: 69). Zero Sublet product bugs: both `scale` runs (`sublet-soak-1`, `sublet-soak-4`) passed with 0 failures, and both `chaos` runs recorded `0` HTTP 5xx and `0` WS drops across 319,233 live HTTP probes.
+  - `deploy soak-a-v2 immediate Traefik check failed: GET https://soak-a-v2.sublet.test/ returned status=200 body="v5:e3b0c44298fc1c14", want status=200 body="v5:8295098e46343364"`
+  - `post-deploy immediate Traefik check for soak-h failed: GET https://soak-h.sublet.test/ returned status=200 body="h5:e3b0c44298fc1c14", want status=200 body="h5:de8039156e15b187"`
+- **Representative Evidence:**
+  - `20261209-091539-sublet-soak-2-chaos` (`sublet-soak-2`, `debian-13`, `fb75d38`, seed `1796807735264082212`) — 138/138 failures with `e3b0c44298fc1c14` (SHA-256 of `""`); `http_req=150877`, `http_5xx=0`, `ws_drops=0`.
+  - `20261209-091647-sublet-soak-3-hegel` (`sublet-soak-3`, `ubuntu-26.04`, `fb75d38`, seed `1796807803689469001`, `bundle-01-hegel_deploy_body`) — `meta.toml` (`active_secrets.API_KEY = "soak-h_API_KEY_f9518934d88d7a84"`) and `podman secret ls` confirmed the secret was staged, but the rendered web Quadlet omitted `Secret=...,target=API_KEY`.
+  - `20261209-091940-sublet-soak-5-chaos` (`sublet-soak-5`, `ubuntu-26.04`, `fb75d38`, seed `1796807974944212615`) — 122/122 failures with `e3b0c44298fc1c14`; `http_req=168356`, `http_5xx=0`, `ws_drops=0`.
+  - `20261209-092040-sublet-soak-6-hegel` (`sublet-soak-6`, `debian-13`, `fb75d38`, seed `1796808037147102115`) — 69/69 failures with `e3b0c44298fc1c14`.
+- **Root Cause:** Commit `171089a` switched Sublet secret injection from implicit (all `meta.ActiveSecrets` injected into `web`/`worker`/`cron`) to explicit declarative `${secret:KEY}` references in `[env]` / per-role `env`, failing closed when a referenced secret is unset. Commit `171089a` updated `test/podman/podman_test.go` and `writeAddonManifestSection` (`test/soak/manifest_probe.go`), but missed `renderManifest` (`[env]` never declared `API_KEY = "${secret:API_KEY}"`), the soak `appTracker` / `releaseExpectation` model, and three stale missing-secret error assertions (`strings.Contains(stderr, "sublet secret set --stdin API_KEY")`, replaced by `references unset secret(s): ... (set them with \`sublet secret set\` first)`).
+- **Fix (`d56dd35`):**
+  - Added `WithAPIKeySecret` to `manifestOpts` (`test/soak/manifest_probe.go`) to emit `API_KEY = "${secret:API_KEY}"` in `[env]` when `st.pendingHasAPIKey` is set across `soak_test.go`, `hegel_test.go`, `phase4.go`, and `phase5b_test.go`.
+  - Tracked `withAPIKeySecret` per `releaseExpectation` in `test/soak/tracker.go` (including `requiresAPIKey()`, `expectedSecretHash`, `expectedBodyFor`, `recordDeployOK`/`recordRedeployOK`/`recordRollbackOK`, and `reconcileAppTracker` via `m.SecretRefs`), and fixed `nemesisKillSecret` in `test/soak/host_nemesis.go` to call `st.setSecret(val)`.
+  - Updated `redeploy`/`rollback` fail-closed checks in `test/soak/soak_test.go` and `test/soak/hegel_test.go` to trigger on `requiresAPIKey() && !pendingHasAPIKey` and match `isMissingAPIKeyErr(stderr)`.
 
 #### `REL-029` — Soak `/addon` recovery probes expected exact `ADDON_OK` after fixture format change
 - **Status:** `verifying` (fixed in `f813eef`; awaiting fleet roll) · **Subsystem:** `test/soak`
