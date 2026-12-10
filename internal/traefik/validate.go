@@ -86,8 +86,12 @@ func ValidateRenderedYAML(cfg RouteConfig, raw []byte) error {
 	if doc.HTTP == nil {
 		return fmt.Errorf("traefik validate (%s): missing http section", cfg.App)
 	}
-	if len(doc.HTTP.Routers) != len(cfg.Routes) {
-		return fmt.Errorf("traefik validate (%s): expected %d router(s), got %d", cfg.App, len(cfg.Routes), len(doc.HTTP.Routers))
+	expectedRouters := make([]ExpectedRouter, 0, len(cfg.Routes))
+	for i, r := range cfg.Routes {
+		expectedRouters = append(expectedRouters, expectedRoutersForRoute(cfg, i, r, normEPs[i])...)
+	}
+	if len(doc.HTTP.Routers) != len(expectedRouters) {
+		return fmt.Errorf("traefik validate (%s): expected %d router(s), got %d", cfg.App, len(expectedRouters), len(doc.HTTP.Routers))
 	}
 	if len(doc.HTTP.Services) != len(cfg.Routes) {
 		return fmt.Errorf("traefik validate (%s): expected %d service(s), got %d", cfg.App, len(cfg.Routes), len(doc.HTTP.Services))
@@ -95,11 +99,20 @@ func ValidateRenderedYAML(cfg RouteConfig, raw []byte) error {
 
 	anyInternal := false
 	for i, r := range cfg.Routes {
-		eps := normEPs[i]
-		if slices.Contains(eps, InternalEntryPoint) {
+		svcName := ServiceName(cfg.App, i, cfg.Slot, cfg.Maintenance)
+		svc, ok := doc.HTTP.Services[svcName]
+		if !ok {
+			return fmt.Errorf("traefik validate (%s): missing expected service %s", cfg.App, svcName)
+		}
+		if err := validateServiceLoadBalancer(cfg, svcName, r.UpstreamPort, svc); err != nil {
+			return err
+		}
+	}
+	for _, er := range expectedRouters {
+		if er.InternalTLS {
 			anyInternal = true
 		}
-		if err := validateOneRouteEntry(cfg, i, r, eps, doc.HTTP); err != nil {
+		if err := validateOneExpectedRouter(cfg, er, cfg.Routes[er.RouteIndex], doc.HTTP); err != nil {
 			return err
 		}
 	}
@@ -183,31 +196,21 @@ func sanitizeYAMLDecodeError(err error) error {
 	return fmt.Errorf("traefik validate: malformed YAML syntax")
 }
 
-func validateOneRouteEntry(cfg RouteConfig, idx int, r Route, eps []string, httpSec *strictHTTPConfig) error {
-	routerName := RouterName(cfg.App, idx)
-	svcName := ServiceName(cfg.App, idx, cfg.Slot, cfg.Maintenance)
-
-	router, ok := httpSec.Routers[routerName]
+func validateOneExpectedRouter(cfg RouteConfig, er ExpectedRouter, r Route, httpSec *strictHTTPConfig) error {
+	router, ok := httpSec.Routers[er.Name]
 	if !ok {
-		return fmt.Errorf("traefik validate (%s): missing expected router %s", cfg.App, routerName)
+		return fmt.Errorf("traefik validate (%s): missing expected router %s", cfg.App, er.Name)
 	}
-	svc, ok := httpSec.Services[svcName]
-	if !ok {
-		return fmt.Errorf("traefik validate (%s): missing expected service %s", cfg.App, svcName)
+	if router.Service != er.Service {
+		return fmt.Errorf("traefik validate (%s): router %s service reference mismatch", cfg.App, er.Name)
 	}
-	if router.Service != svcName {
-		return fmt.Errorf("traefik validate (%s): router %s service reference mismatch", cfg.App, routerName)
-	}
-	if err := validateRouterRuleAndPriority(cfg.App, routerName, r.Domains, router); err != nil {
+	if err := validateRouterRuleAndPriority(cfg.App, er.Name, er.Domains, router); err != nil {
 		return err
 	}
-	if err := validateRouterEntryPointsAndTLS(cfg, routerName, eps, router); err != nil {
+	if err := validateRouterEntryPointsAndTLS(cfg, er, router); err != nil {
 		return err
 	}
-	if err := validateServiceLoadBalancer(cfg, svcName, r.UpstreamPort, svc); err != nil {
-		return err
-	}
-	return validateRouterMiddlewareRefs(cfg, idx, r, routerName, router)
+	return validateRouterMiddlewareRefs(cfg, er.RouteIndex, r, er.Name, router)
 }
 
 func validateRouterRuleAndPriority(app, routerName string, wantDomains []string, router strictRouterConfig) error {
@@ -244,28 +247,22 @@ func parseStrictHostRule(rule string) ([]string, error) {
 	return domains, nil
 }
 
-func validateRouterEntryPointsAndTLS(cfg RouteConfig, routerName string, eps []string, router strictRouterConfig) error {
-	if !slices.Equal(router.EntryPoints, eps) {
-		return fmt.Errorf("traefik validate (%s): router %s entryPoints mismatch", cfg.App, routerName)
+func validateRouterEntryPointsAndTLS(cfg RouteConfig, er ExpectedRouter, router strictRouterConfig) error {
+	if !slices.Equal(router.EntryPoints, er.EntryPoints) {
+		return fmt.Errorf("traefik validate (%s): router %s entryPoints mismatch", cfg.App, er.Name)
 	}
-	if !cfg.TLS {
+	if !cfg.TLS || !er.InternalTLS {
 		if router.TLS != nil {
-			return fmt.Errorf("traefik validate (%s): router %s unexpected TLS config when TLS=false", cfg.App, routerName)
+			return fmt.Errorf("traefik validate (%s): router %s must omit tls section (public routes inherit websecure.http.tls)", cfg.App, er.Name)
 		}
 		return nil
 	}
 	if router.TLS == nil {
-		return fmt.Errorf("traefik validate (%s): router %s missing tls section", cfg.App, routerName)
-	}
-	if !slices.Contains(eps, InternalEntryPoint) {
-		if router.TLS.Options != "" {
-			return fmt.Errorf("traefik validate (%s): router %s unexpected tls.options on public route", cfg.App, routerName)
-		}
-		return nil
+		return fmt.Errorf("traefik validate (%s): router %s missing tls section", cfg.App, er.Name)
 	}
 	optName := "app-" + cfg.App
 	if router.TLS.Options != optName {
-		return fmt.Errorf("traefik validate (%s): router %s tls.options must be %s", cfg.App, routerName, optName)
+		return fmt.Errorf("traefik validate (%s): router %s tls.options must be %s", cfg.App, er.Name, optName)
 	}
 	return nil
 }

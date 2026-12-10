@@ -234,25 +234,27 @@ func TestValidateRenderedYAMLRejectsInvalidOutputs(t *testing.T) {
 			},
 		},
 		{
-			name: "wrong_entrypoint_order",
+			name: "wrong_entrypoint_on_internal_router",
 			cfg:  internalCfg,
 			raw:  internalRaw,
 			mutate: func(s string) string {
-				return strings.Replace(s, "- websecure\n                - sublet-internal", "- sublet-internal\n                - websecure", 1)
+				return strings.Replace(s, "- sublet-internal", "- websecure", 1)
 			},
 		},
 		{
-			name:   "missing_tls_block_on_public_tls_route",
-			cfg:    baseCfg,
-			raw:    baseRaw,
-			mutate: func(s string) string { return strings.Replace(s, "tls: {}\n", "", 1) },
+			name: "unexpected_empty_tls_block_on_public_route",
+			cfg:  baseCfg,
+			raw:  baseRaw,
+			mutate: func(s string) string {
+				return strings.Replace(s, "service: app-demo_0-blue\n", "service: app-demo_0-blue\n            tls: {}\n", 1)
+			},
 		},
 		{
 			name: "unexpected_tls_options_on_public_route",
 			cfg:  baseCfg,
 			raw:  baseRaw,
 			mutate: func(s string) string {
-				return strings.Replace(s, "tls: {}", "tls:\n                options: app-demo", 1)
+				return strings.Replace(s, "service: app-demo_0-blue\n", "service: app-demo_0-blue\n            tls:\n                options: app-demo\n", 1)
 			},
 		},
 		{
@@ -306,9 +308,9 @@ func TestValidateRenderedYAMLRejectsInvalidOutputs(t *testing.T) {
 	}
 
 	t.Run("tls_false_rejects_tls_section", func(t *testing.T) {
-		noTLS := baseCfg
+		noTLS := internalCfg
 		noTLS.TLS = false
-		if err := ValidateRenderedYAML(noTLS, baseRaw); err == nil {
+		if err := ValidateRenderedYAML(noTLS, internalRaw); err == nil {
 			t.Fatal("expected error when TLS=false but YAML contains tls section")
 		}
 	})

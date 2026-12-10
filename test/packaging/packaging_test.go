@@ -556,6 +556,12 @@ func TestTraefikConfigKeepsAnalyticsHeaders(t *testing.T) {
 		t.Fatalf("read traefik.yml: %v", err)
 	}
 	var cfg struct {
+		EntryPoints map[string]struct {
+			Address string `yaml:"address"`
+			HTTP    *struct {
+				TLS *struct{} `yaml:"tls"`
+			} `yaml:"http"`
+		} `yaml:"entryPoints"`
 		AccessLog struct {
 			Format string `yaml:"format"`
 			Fields struct {
@@ -569,6 +575,10 @@ func TestTraefikConfigKeepsAnalyticsHeaders(t *testing.T) {
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		t.Fatalf("unmarshal traefik.yml: %v", err)
 	}
+	ws, ok := cfg.EntryPoints["websecure"]
+	if !ok || ws.HTTP == nil || ws.HTTP.TLS == nil {
+		t.Fatalf("packaging/traefik/traefik.yml entryPoints.websecure must declare http.tls so public routers inherit TLS/ACME")
+	}
 	if cfg.AccessLog.Format != "json" {
 		t.Fatalf("accessLog.format = %q, want json", cfg.AccessLog.Format)
 	}
@@ -579,6 +589,22 @@ func TestTraefikConfigKeepsAnalyticsHeaders(t *testing.T) {
 		if got := cfg.AccessLog.Fields.Headers.Names[hdr]; got != "keep" {
 			t.Errorf("accessLog.fields.headers.names[%q] = %q, want keep", hdr, got)
 		}
+	}
+
+	tmpRaw, err := os.ReadFile(filepath.Join(repoRoot(t), "packaging", "tmpfiles.d", "sublet-traefik.conf"))
+	if err != nil {
+		t.Fatalf("read tmpfiles.d/sublet-traefik.conf: %v", err)
+	}
+	if !strings.Contains(string(tmpRaw), "f /var/lib/sublet/traefik/certs/acme.json 0600 sublet-ingress sublet-ingress -") {
+		t.Errorf("tmpfiles.d/sublet-traefik.conf missing 0600 acme.json entry")
+	}
+
+	unitRaw, err := os.ReadFile(filepath.Join(repoRoot(t), "packaging", "systemd", "sublet-traefik.service"))
+	if err != nil {
+		t.Fatalf("read sublet-traefik.service: %v", err)
+	}
+	if !strings.Contains(string(unitRaw), "EnvironmentFile=-/etc/sublet/traefik.env") {
+		t.Errorf("sublet-traefik.service missing optional EnvironmentFile=-/etc/sublet/traefik.env")
 	}
 }
 

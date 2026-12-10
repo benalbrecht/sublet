@@ -80,7 +80,7 @@ func healthyDoctor() *Doctor {
 		"/proc/sys/user/max_user_namespaces": "63149\n",
 		"/etc/subuid":                        "debian:100000:65536\nsublet-builder:200000:65536\nsublet-runtime:1000000:65536000\n",
 		"/etc/subgid":                        "debian:100000:65536\nsublet-builder:200000:65536\nsublet-runtime:1000000:65536000\n",
-		"/etc/sublet/traefik.yml":            "entryPoints:\n  web:\n    address: \":80\"\n  websecure:\n    address: \":443\"\n  sublet-internal:\n    address: \"127.0.0.1:17443\"\n  sublet-api:\n    address: \"127.0.0.1:18000\"\n",
+		"/etc/sublet/traefik.yml":            "entryPoints:\n  web:\n    address: \":80\"\n  websecure:\n    address: \":443\"\n    http:\n      tls: {}\n  sublet-internal:\n    address: \"127.0.0.1:17443\"\n  sublet-api:\n    address: \"127.0.0.1:18000\"\n",
 		"/etc/systemd/system/user@1001.service.d/zz-sublet-delegate.conf":                "[Service]\nDelegate=cpu cpuset io memory pids\n",
 		"/etc/systemd/system/user@1002.service.d/zz-sublet-delegate.conf":                "[Service]\nDelegate=cpu cpuset io memory pids\n",
 		"/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/cgroup.controllers": "cpuset cpu io memory pids\n",
@@ -789,6 +789,124 @@ func TestDoctorCgroupDelegationPerUIDAndProbeAndFix(t *testing.T) {
 			if written[wantPath] != perUIDDelegationDropIn {
 				t.Errorf("written[%q] = %q, want %q", wantPath, written[wantPath], perUIDDelegationDropIn)
 			}
+		}
+	})
+}
+
+func TestDoctorTraefikWebsecureTLSAndACME(t *testing.T) {
+	t.Run("missing websecure http.tls fails upgrade-drift", func(t *testing.T) {
+		d := healthyDoctor()
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			if p == "/etc/sublet/traefik.yml" {
+				return []byte("entryPoints:\n  websecure:\n    address: \":443\"\n  sublet-internal:\n    address: \"127.0.0.1:17443\"\n  sublet-api:\n    address: \"127.0.0.1:18000\"\n"), nil
+			}
+			return origRead(p)
+		}
+		d.initDefaults()
+		res := d.checkUpgradeDrift()
+		if res.Status != StatusFail || !strings.Contains(res.Message, "entryPoints.websecure missing http.tls") {
+			t.Fatalf("expected fail for missing websecure.http.tls, got %+v", res)
+		}
+	})
+
+	acmeTraefik := `entryPoints:
+  websecure:
+    address: ":443"
+    http:
+      tls:
+        certResolver: letsencrypt
+  sublet-internal:
+    address: "127.0.0.1:17443"
+  sublet-api:
+    address: "127.0.0.1:18000"
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      storage: /var/lib/sublet/traefik/certs/acme.json
+      dnsChallenge:
+        provider: cloudflare
+`
+
+	t.Run("acme storage mode and traefik.env checked as root", func(t *testing.T) {
+		d := healthyDoctor()
+		d.CurrentUID = func() int { return 0 }
+		d.LookupUID = func(u string) (uint32, error) {
+			if u == "sublet-ingress" {
+				return 995, nil
+			}
+			return 1001, nil
+		}
+		d.FileOwner = func(fi fs.FileInfo) (uint32, uint32, bool) {
+			if fi.Name() == "acme.json" {
+				return 995, 995, true
+			}
+			return 0, 0, true
+		}
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			switch p {
+			case "/etc/sublet/traefik.yml":
+				return []byte(acmeTraefik), nil
+			case "/var/lib/sublet/traefik/certs/acme.json":
+				return []byte("{}"), nil
+			default:
+				return origRead(p)
+			}
+		}
+		origStat := d.Stat
+		d.Stat = func(p string) (fs.FileInfo, error) {
+			switch p {
+			case "/var/lib/sublet/traefik/certs/acme.json":
+				return fakeFileInfo{name: "acme.json", mode: 0o600}, nil
+			case "/etc/sublet/traefik.env":
+				return fakeFileInfo{name: "traefik.env", mode: 0o600}, nil
+			default:
+				return origStat(p)
+			}
+		}
+		d.initDefaults()
+		if res := d.checkUpgradeDrift(); res.Status != StatusOK {
+			t.Fatalf("expected OK for valid 0600 acme.json + 0600 traefik.env, got %+v", res)
+		}
+
+		// Bad permissions on acme.json and traefik.env fail closed as root.
+		d.Stat = func(p string) (fs.FileInfo, error) {
+			switch p {
+			case "/var/lib/sublet/traefik/certs/acme.json":
+				return fakeFileInfo{name: "acme.json", mode: 0o644}, nil
+			case "/etc/sublet/traefik.env":
+				return fakeFileInfo{name: "traefik.env", mode: 0o644}, nil
+			default:
+				return origStat(p)
+			}
+		}
+		res := d.checkUpgradeDrift()
+		if res.Status != StatusFail || !strings.Contains(res.Message, "0644") || !strings.Contains(res.Message, "traefik.env") {
+			t.Fatalf("expected fail for bad acme.json/traefik.env modes, got %+v", res)
+		}
+	})
+
+	t.Run("unprivileged doctor degrades gracefully on EACCES for 0600 acme.json and traefik.env", func(t *testing.T) {
+		d := healthyDoctor()
+		d.CurrentUID = func() int { return 1001 }
+		origRead := d.ReadFile
+		d.ReadFile = func(p string) ([]byte, error) {
+			if p == "/etc/sublet/traefik.yml" {
+				return []byte(acmeTraefik), nil
+			}
+			return origRead(p)
+		}
+		origStat := d.Stat
+		d.Stat = func(p string) (fs.FileInfo, error) {
+			if p == "/var/lib/sublet/traefik/certs/acme.json" || p == "/etc/sublet/traefik.env" {
+				return nil, os.ErrPermission
+			}
+			return origStat(p)
+		}
+		d.initDefaults()
+		if res := d.checkUpgradeDrift(); res.Status != StatusOK {
+			t.Fatalf("expected OK when unprivileged doctor hits EACCES on 0600 files, got %+v", res)
 		}
 	})
 }

@@ -577,7 +577,9 @@ func TestParseTraefikAppAndSlotMultiRoute(t *testing.T) {
 		wantSlot string
 	}{
 		{"app-minio_0-blue@file", "app-minio_0@file", "minio", "blue"},
+		{"app-minio_0-blue@file", "app-minio_0-internal@file", "minio", "blue"},
 		{"app-minio_1-green@file", "app-minio_1@file", "minio", "green"},
+		{"app-minio_1-green@file", "app-minio_1-internal@file", "minio", "green"},
 		{"app-my-blue_0-green@file", "app-my-blue_0@file", "my-blue", "green"},
 		{"app-minio_1-maint@file", "app-minio_1@file", "minio", ""},
 		{"app-minio_0-blue@file", "", "minio", "blue"},

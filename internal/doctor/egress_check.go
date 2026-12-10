@@ -85,11 +85,30 @@ func (a *traefikAccessLogConfig) keepsHeader(name string) bool {
 	return strings.EqualFold(strings.TrimSpace(a.Fields.Headers.DefaultMode), "keep")
 }
 
+type traefikEntryPointConfig struct {
+	Address string `yaml:"address"`
+	HTTP    *struct {
+		TLS *struct {
+			CertResolver string `yaml:"certResolver"`
+		} `yaml:"tls"`
+	} `yaml:"http"`
+}
+
+type traefikACMEConfig struct {
+	Storage      string `yaml:"storage"`
+	DNSChallenge *struct {
+		Provider string `yaml:"provider"`
+	} `yaml:"dnsChallenge"`
+}
+
+type traefikCertResolverConfig struct {
+	ACME *traefikACMEConfig `yaml:"acme"`
+}
+
 type traefikStaticConfig struct {
-	EntryPoints map[string]struct {
-		Address string `yaml:"address"`
-	} `yaml:"entryPoints"`
-	AccessLog *traefikAccessLogConfig `yaml:"accessLog"`
+	EntryPoints           map[string]traefikEntryPointConfig   `yaml:"entryPoints"`
+	CertificatesResolvers map[string]traefikCertResolverConfig `yaml:"certificatesResolvers"`
+	AccessLog             *traefikAccessLogConfig              `yaml:"accessLog"`
 }
 
 type traefikEntryPointSummary struct {

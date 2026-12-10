@@ -8,6 +8,8 @@ entryPoints:
     address: ":80"
   websecure:
     address: ":443"
+    http:
+      tls: {}
   sublet-internal:
     address: "127.0.0.1:17443"
   sublet-api:
@@ -28,3 +30,29 @@ accessLog:
       names:
         User-Agent: keep
         Referer: keep
+
+# Optional Let's Encrypt ACME example (start with staging to avoid rate limits,
+# then remove caServer and switch storage to acme.json for production):
+#
+# entryPoints:
+#   web:
+#     address: ":80"
+#     http:
+#       redirections:
+#         entryPoint:
+#           to: websecure
+#           scheme: https
+#   websecure:
+#     address: ":443"
+#     http:
+#       tls:
+#         certResolver: letsencrypt
+#
+# certificatesResolvers:
+#   letsencrypt:
+#     acme:
+#       email: ops@example.com
+#       caServer: https://acme-staging-v02.api.letsencrypt.org/directory
+#       storage: /var/lib/sublet/traefik/certs/acme-staging.json
+#       httpChallenge:
+#         entryPoint: web

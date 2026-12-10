@@ -4,9 +4,12 @@ import (
 	"cmp"
 	"context"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -319,6 +322,11 @@ func (d *Doctor) checkTraefikDrift(fails, warns *[]string) {
 		*fails = append(*fails, fmt.Sprintf("invalid %s: %v", traefikPath, err))
 		return
 	}
+	if ep, ok := cfg.EntryPoints["websecure"]; ok {
+		if ep.HTTP == nil || ep.HTTP.TLS == nil {
+			*fails = append(*fails, traefikPath+" entryPoints.websecure missing http.tls (public routers inherit entrypoint TLS; add `http: { tls: {} }` under entryPoints.websecure)")
+		}
+	}
 	if _, ok := cfg.EntryPoints["sublet-api"]; !ok {
 		*warns = append(*warns, traefikPath+" missing entryPoints.sublet-api (127.0.0.1:18000)")
 	}
@@ -347,6 +355,119 @@ func (d *Doctor) checkTraefikDrift(fails, warns *[]string) {
 	}
 
 	d.checkTLSCertExpiry(fails, warns)
+	d.checkTraefikACME(&cfg, fails, warns)
+}
+
+func (d *Doctor) checkTraefikACME(cfg *traefikStaticConfig, fails, warns *[]string) {
+	if len(cfg.CertificatesResolvers) == 0 {
+		return
+	}
+	certsDir := filepath.Clean(filepath.Join(d.BaseDir, "traefik", "certs"))
+	certsPrefix := certsDir + string(filepath.Separator)
+	checkedEnv := false
+
+	for _, name := range slices.Sorted(maps.Keys(cfg.CertificatesResolvers)) {
+		acme := cfg.CertificatesResolvers[name].ACME
+		if acme == nil {
+			continue
+		}
+		storage := filepath.Clean(strings.TrimSpace(acme.Storage))
+		if acme.Storage == "" || !strings.HasPrefix(storage, certsPrefix) {
+			*fails = append(*fails, fmt.Sprintf("ACME resolver %q storage %q must be inside %s (ReadWritePaths of sublet-traefik.service)", name, acme.Storage, certsDir))
+		} else {
+			d.checkACMEStorageFile(name, storage, fails, warns)
+		}
+		if acme.DNSChallenge != nil && !checkedEnv {
+			checkedEnv = true
+			d.checkTraefikEnvFile(fails)
+		}
+	}
+}
+
+func (d *Doctor) checkACMEStorageFile(resolverName, storagePath string, fails, warns *[]string) {
+	fi, err := d.Stat(storagePath)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) && d.CurrentUID() != 0 {
+			return
+		}
+		*fails = append(*fails, fmt.Sprintf("ACME resolver %q storage %s unavailable: %v", resolverName, storagePath, err))
+		return
+	}
+	if fi.Mode().Perm() != 0o600 {
+		*fails = append(*fails, fmt.Sprintf("ACME storage %s has mode %04o (Traefik requires 0600)", storagePath, fi.Mode().Perm()))
+	}
+	if wantUID, err := d.LookupUID("sublet-ingress"); err == nil {
+		if uid, _, ok := d.FileOwner(fi); ok && uid != wantUID {
+			*fails = append(*fails, fmt.Sprintf("ACME storage %s is owned by UID %d (must be owned by sublet-ingress UID %d)", storagePath, uid, wantUID))
+		}
+	}
+	raw, err := d.ReadFile(storagePath)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) && d.CurrentUID() != 0 {
+			return
+		}
+		*warns = append(*warns, fmt.Sprintf("cannot read ACME storage %s: %v", storagePath, err))
+		return
+	}
+	d.checkACMECertExpiry(storagePath, raw, fails, warns)
+}
+
+func (d *Doctor) checkACMECertExpiry(storagePath string, raw []byte, fails, warns *[]string) {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return
+	}
+	var store map[string]struct {
+		Certificates []struct {
+			Domain struct {
+				Main string `json:"main"`
+			} `json:"domain"`
+			Certificate string `json:"certificate"`
+		} `json:"Certificates"`
+	}
+	if err := json.Unmarshal(raw, &store); err != nil {
+		*warns = append(*warns, fmt.Sprintf("cannot parse ACME storage %s: %v", storagePath, err))
+		return
+	}
+	now := d.Now()
+	for _, resolver := range slices.Sorted(maps.Keys(store)) {
+		for _, entry := range store[resolver].Certificates {
+			if entry.Certificate == "" {
+				continue
+			}
+			pemBytes, err := base64.StdEncoding.DecodeString(entry.Certificate)
+			if err != nil {
+				continue
+			}
+			cert := parseFirstPEMCert(pemBytes)
+			if cert == nil {
+				continue
+			}
+			label := cmp.Or(entry.Domain.Main, storagePath)
+			if now.After(cert.NotAfter) {
+				*fails = append(*fails, fmt.Sprintf("ACME certificate %s (%s) expired on %s", label, storagePath, cert.NotAfter.UTC().Format(time.RFC3339)))
+			} else if cert.NotAfter.Sub(now) < certWarnWindow {
+				*warns = append(*warns, fmt.Sprintf("ACME certificate %s (%s) expires within 14d (%s)", label, storagePath, cert.NotAfter.UTC().Format(time.RFC3339)))
+			}
+		}
+	}
+}
+
+func (d *Doctor) checkTraefikEnvFile(fails *[]string) {
+	const envPath = "/etc/sublet/traefik.env"
+	fi, err := d.Stat(envPath)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) && d.CurrentUID() != 0 {
+			return
+		}
+		*fails = append(*fails, fmt.Sprintf("DNS-01 challenge configured but %s is missing or unreadable: %v", envPath, err))
+		return
+	}
+	if fi.Mode().Perm() != 0o600 {
+		*fails = append(*fails, fmt.Sprintf("%s has mode %04o (must be 0600 root:root)", envPath, fi.Mode().Perm()))
+	}
+	if uid, gid, ok := d.FileOwner(fi); ok && (uid != 0 || gid != 0) {
+		*fails = append(*fails, fmt.Sprintf("%s is owned by %d:%d (must be 0:0 root:root)", envPath, uid, gid))
+	}
 }
 
 func (d *Doctor) checkTLSCertExpiry(fails, warns *[]string) {

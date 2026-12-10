@@ -155,6 +155,104 @@ func RouterName(app string, idx int) string {
 	return fmt.Sprintf("app-%s_%d", app, idx)
 }
 
+// InternalRouterName returns the canonical Traefik HTTP router name for the
+// sublet-internal half of a visibility="both" route.
+func InternalRouterName(app string, idx int) string {
+	return RouterName(app, idx) + "-internal"
+}
+
+// ExpectedRouter describes one canonical Traefik HTTP router emitted for an app route.
+type ExpectedRouter struct {
+	Name        string
+	RouteIndex  int
+	Service     string
+	Rule        string
+	Domains     []string
+	EntryPoints []string
+	InternalTLS bool
+}
+
+// ExpectedRouters returns the canonical list of Traefik HTTP routers for cfg.
+// Public routes emit one router on websecure (no router-level tls block so they
+// inherit entryPoints.websecure.http.tls). Internal routes emit one router on
+// sublet-internal with per-app tls.options. Routes binding both split into two
+// routers sharing the same service so public traffic inherits websecure TLS/ACME
+// while sublet-internal retains per-app snicheck (HTTP 421) without triggering ACME.
+func ExpectedRouters(cfg RouteConfig) []ExpectedRouter {
+	out := make([]ExpectedRouter, 0, len(cfg.Routes))
+	for i, r := range cfg.Routes {
+		eps := r.EntryPoints
+		if len(eps) == 0 {
+			eps = []string{"websecure"}
+		}
+		out = append(out, expectedRoutersForRoute(cfg, i, r, eps)...)
+	}
+	return out
+}
+
+func expectedRoutersForRoute(cfg RouteConfig, idx int, r Route, eps []string) []ExpectedRouter {
+	baseName := RouterName(cfg.App, idx)
+	svcName := ServiceName(cfg.App, idx, cfg.Slot, cfg.Maintenance)
+	rule := HostRule(r.Domains)
+
+	var pubEPs, intEPs []string
+	for _, ep := range eps {
+		if ep == InternalEntryPoint {
+			intEPs = append(intEPs, ep)
+		} else {
+			pubEPs = append(pubEPs, ep)
+		}
+	}
+
+	switch {
+	case len(pubEPs) > 0 && len(intEPs) > 0:
+		return []ExpectedRouter{
+			{
+				Name:        baseName,
+				RouteIndex:  idx,
+				Service:     svcName,
+				Rule:        rule,
+				Domains:     r.Domains,
+				EntryPoints: pubEPs,
+				InternalTLS: false,
+			},
+			{
+				Name:        InternalRouterName(cfg.App, idx),
+				RouteIndex:  idx,
+				Service:     svcName,
+				Rule:        rule,
+				Domains:     r.Domains,
+				EntryPoints: intEPs,
+				InternalTLS: true,
+			},
+		}
+	case len(intEPs) > 0:
+		return []ExpectedRouter{
+			{
+				Name:        baseName,
+				RouteIndex:  idx,
+				Service:     svcName,
+				Rule:        rule,
+				Domains:     r.Domains,
+				EntryPoints: intEPs,
+				InternalTLS: true,
+			},
+		}
+	default:
+		return []ExpectedRouter{
+			{
+				Name:        baseName,
+				RouteIndex:  idx,
+				Service:     svcName,
+				Rule:        rule,
+				Domains:     r.Domains,
+				EntryPoints: pubEPs,
+				InternalTLS: false,
+			},
+		}
+	}
+}
+
 // ServiceName returns the canonical Traefik HTTP service name for app, route index idx, slot, and maintenance mode.
 func ServiceName(app string, idx int, slot state.Slot, maintenance bool) string {
 	base := RouterName(app, idx)
@@ -206,7 +304,6 @@ func RenderYAML(cfg RouteConfig) ([]byte, error) {
 
 	var tlsSec *tlsSection
 	for i, r := range cfg.Routes {
-		rName := RouterName(cfg.App, i)
 		sName := ServiceName(cfg.App, i, cfg.Slot, cfg.Maintenance)
 		eps := normEPs[i]
 
@@ -231,17 +328,19 @@ func RenderYAML(cfg RouteConfig) ([]byte, error) {
 			})
 		}
 
-		rc := routerConfig{
-			Rule:        HostRule(r.Domains),
-			Priority:    DefaultRouterPriority,
-			EntryPoints: eps,
-			Service:     sName,
-			Middlewares: attached,
-		}
-		if cfg.TLS {
-			if slices.Contains(eps, InternalEntryPoint) {
+		for _, er := range expectedRoutersForRoute(cfg, i, r, eps) {
+			rc := routerConfig{
+				Rule:        er.Rule,
+				Priority:    DefaultRouterPriority,
+				EntryPoints: er.EntryPoints,
+				Service:     er.Service,
+				Middlewares: attached,
+			}
+			if cfg.TLS && er.InternalTLS {
 				// Assign a dedicated per-app tls.options name so Traefik v3's built-in snicheck
 				// enforces SNI/Host parity across sublet-internal apps with HTTP 421 Misdirected Request.
+				// Public websecure routers omit tls so they inherit entryPoints.websecure.http.tls
+				// (including certResolver when ACME is enabled).
 				optName := "app-" + cfg.App
 				rc.TLS = &tlsConfig{Options: optName}
 				if tlsSec == nil {
@@ -251,12 +350,9 @@ func RenderYAML(cfg RouteConfig) ([]byte, error) {
 						},
 					}
 				}
-			} else {
-				rc.TLS = &tlsConfig{}
 			}
+			routers[er.Name] = rc
 		}
-
-		routers[rName] = rc
 		services[sName] = serviceConfig{LoadBalancer: loadBalancerConfig{Servers: servers}}
 	}
 

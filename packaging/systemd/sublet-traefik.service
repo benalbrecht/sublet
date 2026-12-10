@@ -8,6 +8,7 @@ Type=simple
 User=sublet-ingress
 Group=sublet-ingress
 UMask=0027
+EnvironmentFile=-/etc/sublet/traefik.env
 ExecStart=/usr/bin/sublet-traefik --configFile=/etc/sublet/traefik.yml
 Restart=always
 RestartSec=2

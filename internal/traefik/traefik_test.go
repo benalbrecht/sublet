@@ -52,7 +52,6 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 		"priority: 1",
 		"service: app-myapp_0-green",
 		"app-myapp_0-green:",
-		"tls: {}",
 		"http://127.0.0.1:18005",
 		"initialInterval: 200ms",
 		"maxRequestBodyBytes: 104857600",
@@ -60,6 +59,9 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 		if !strings.Contains(s, needle) {
 			t.Errorf("traefik yaml missing %q:\n%s", needle, s)
 		}
+	}
+	if strings.Contains(s, "tls:") {
+		t.Errorf("public route must omit router-level tls block so it inherits websecure.http.tls:\n%s", s)
 	}
 
 	// Flip to maintenance mode: upstream list becomes empty (Traefik 503).
@@ -123,7 +125,8 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 		}
 	}
 
-	// Verify visibility="both" attaches sublet-internal alongside websecure and emits per-app tls.options.
+	// Verify visibility="both" splits into two routers: public app-keycloak_0 (websecure, no tls)
+	// and internal app-keycloak_0-internal (sublet-internal, per-app tls.options), sharing one service.
 	bothYAML, err := RenderYAML(RouteConfig{
 		App:  "keycloak",
 		Slot: state.SlotBlue,
@@ -138,6 +141,8 @@ func TestWriteAppAndMaintenance(t *testing.T) {
 		t.Fatalf("RenderYAML visibility=both failed: %v", err)
 	}
 	for _, want := range []string{
+		"app-keycloak_0:",
+		"app-keycloak_0-internal:",
 		"priority: 1",
 		"- websecure",
 		"- sublet-internal",

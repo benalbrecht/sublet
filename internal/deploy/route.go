@@ -109,21 +109,17 @@ func (e *Engine) pollTraefikRouter(ctx context.Context, apiURL string, cfg traef
 	// Only the configured loopback API endpoint can confirm these routers, never a redirect target.
 	client := probe.NewLoopbackClient(port, e.HTTPClient, pinIPv4)
 	wantRetryMW := cfg.Retry && !cfg.Maintenance
-	targets := make([]expectedTraefikRouter, len(cfg.Routes))
-	for i, r := range cfg.Routes {
-		rName := traefik.RouterName(cfg.App, i)
+	expected := traefik.ExpectedRouters(cfg)
+	targets := make([]expectedTraefikRouter, len(expected))
+	for i, er := range expected {
 		epURL := baseURL.Clone()
-		epURL.Path = baseURL.Path + "/api/http/routers/" + url.PathEscape(rName) + "@file"
-		eps := r.EntryPoints
-		if len(eps) == 0 {
-			eps = []string{"websecure"}
-		}
+		epURL.Path = baseURL.Path + "/api/http/routers/" + url.PathEscape(er.Name) + "@file"
 		targets[i] = expectedTraefikRouter{
-			routerName:      rName,
+			routerName:      er.Name,
 			endpoint:        epURL.String(),
-			wantService:     traefik.ServiceName(cfg.App, i, cfg.Slot, cfg.Maintenance),
-			wantRule:        traefik.HostRule(r.Domains),
-			wantEntryPoints: eps,
+			wantService:     er.Service,
+			wantRule:        er.Rule,
+			wantEntryPoints: er.EntryPoints,
 		}
 	}
 

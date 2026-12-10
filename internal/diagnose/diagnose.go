@@ -857,15 +857,16 @@ func (d *Diagnoser) queryTraefikRouters(ctx context.Context, apiURL string, meta
 	if client == nil {
 		client = &http.Client{Timeout: 2 * time.Second}
 	}
-	th.Routers = make([]TraefikRouterHop, 0, routeCount)
+	expected := expectedDiagnoseRouters(meta, m, routeCount)
+	th.Routers = make([]TraefikRouterHop, 0, len(expected))
 	allOK := true
 	var summary []string
-	for i := range routeCount {
-		var route *manifest.RouteConfig
-		if m != nil && i < len(m.Routes) {
-			route = &m.Routes[i]
+	for _, er := range expected {
+		var containerPort int
+		if m != nil && er.RouteIndex < len(m.Routes) {
+			containerPort = m.Routes[er.RouteIndex].Port
 		}
-		rh := d.queryOneTraefikRouter(ctx, client, apiURL, meta, i, route)
+		rh := d.queryOneTraefikRouter(ctx, client, apiURL, meta, er, containerPort)
 		th.Routers = append(th.Routers, rh)
 		if !rh.OK {
 			allOK = false
@@ -875,6 +876,33 @@ func (d *Diagnoser) queryTraefikRouters(ctx context.Context, apiURL string, meta
 	th.OK = allOK
 	th.Message = strings.Join(summary, "; ")
 	return th
+}
+
+func expectedDiagnoseRouters(meta *state.Meta, m *manifest.Manifest, routeCount int) []traefik.ExpectedRouter {
+	if m != nil && len(m.Routes) > 0 {
+		routes := make([]traefik.Route, len(m.Routes))
+		for i, r := range m.Routes {
+			routes[i] = traefik.Route{
+				Domains:     r.Domains,
+				EntryPoints: traefik.EntryPointsForVisibility(string(r.Visibility)),
+			}
+		}
+		return traefik.ExpectedRouters(traefik.RouteConfig{
+			App:         meta.App,
+			Slot:        meta.ActiveSlot,
+			Maintenance: meta.Maintenance,
+			Routes:      routes,
+		})
+	}
+	out := make([]traefik.ExpectedRouter, routeCount)
+	for i := range routeCount {
+		out[i] = traefik.ExpectedRouter{
+			Name:       traefik.RouterName(meta.App, i),
+			RouteIndex: i,
+			Service:    traefik.ServiceName(meta.App, i, meta.ActiveSlot, meta.Maintenance),
+		}
+	}
+	return out
 }
 
 func formatRouterSummaryLabel(rh TraefikRouterHop) string {
@@ -910,13 +938,13 @@ func visibilityFromEntryPoints(eps []string) string {
 	}
 }
 
-func (d *Diagnoser) queryOneTraefikRouter(ctx context.Context, client *http.Client, apiURL string, meta *state.Meta, idx int, route *manifest.RouteConfig) TraefikRouterHop {
-	rName := traefik.RouterName(meta.App, idx)
-	rh := TraefikRouterHop{Router: rName + "@file"}
-	if route != nil {
-		rh.Domains = slices.Clone(route.Domains)
-		rh.ContainerPort = route.Port
-		rh.EntryPoints = traefik.EntryPointsForVisibility(string(route.Visibility))
+func (d *Diagnoser) queryOneTraefikRouter(ctx context.Context, client *http.Client, apiURL string, meta *state.Meta, er traefik.ExpectedRouter, containerPort int) TraefikRouterHop {
+	rName := er.Name
+	rh := TraefikRouterHop{
+		Router:        rName + "@file",
+		Domains:       slices.Clone(er.Domains),
+		ContainerPort: containerPort,
+		EntryPoints:   slices.Clone(er.EntryPoints),
 	}
 	endpoint := fmt.Sprintf("%s/api/http/routers/%s@file", strings.TrimRight(apiURL, "/"), rName)
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -955,7 +983,7 @@ func (d *Diagnoser) queryOneTraefikRouter(ctx context.Context, client *http.Clie
 		rh.EntryPoints = rr.EntryPoints
 	}
 
-	wantService := traefik.ServiceName(meta.App, idx, meta.ActiveSlot, meta.Maintenance)
+	wantService := er.Service
 	if rr.Status != "enabled" || len(rr.Error) > 0 || rr.Service != wantService {
 		rh.Message = fmt.Sprintf("router mismatch: status=%s service=%s (want %s) errors=%v", rr.Status, rr.Service, wantService, rr.Error)
 		return rh

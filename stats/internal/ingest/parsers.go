@@ -173,10 +173,11 @@ func parseTraefikAppAndSlot(serviceName, routerName string) (app, slot string) {
 
 	if rtrBase, ok := strings.CutPrefix(rtr, "app-"); ok && rtrBase != "" {
 		appName, _, _ := strings.Cut(rtrBase, "_")
+		svcBase := strings.TrimSuffix(rtrBase, "-internal")
 		switch svc {
-		case "app-" + rtrBase + "-blue":
+		case "app-" + svcBase + "-blue":
 			return appName, "blue"
-		case "app-" + rtrBase + "-green":
+		case "app-" + svcBase + "-green":
 			return appName, "green"
 		default:
 			return appName, ""
