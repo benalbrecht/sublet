@@ -107,23 +107,6 @@ func TestInternalBuildPruneServerDoctorAndMCP(t *testing.T) {
 	}
 }
 
-func TestInternalRejoinNetNoOpCompatStub(t *testing.T) {
-	t.Parallel()
-	c, _, runner, _, _ := newTestCLI(t)
-	for _, args := range [][]string{
-		{"_rejoin-net", "--phase", "pre", "--app", "demo", "--exclude", "app_demo_web-blue.service"},
-		{"_rejoin-net", "--phase", "post", "--app", "demo", "--exclude", "app_demo_web-blue.service"},
-		{"_rejoin-net"},
-	} {
-		if err := c.run(t.Context(), args); err != nil {
-			t.Fatalf("_rejoin-net %v failed: %v", args, err)
-		}
-	}
-	if cmds := runner.SnapshotCmds(); len(cmds) != 0 {
-		t.Fatalf("expected 0 subprocess calls from no-op _rejoin-net stub, got %+v", cmds)
-	}
-}
-
 func TestPhase4BuilderScopingStdinBoundsAndBuildFlags(t *testing.T) {
 	manifestDir := t.TempDir()
 	manifestFile := filepath.Join(manifestDir, "sublet.toml")

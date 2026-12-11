@@ -122,20 +122,6 @@ func (cmd *internalHealDNSCmd) Execute(ctx context.Context, c *cli) error {
 	return b.HealNetworkDNS(ctx)
 }
 
-// internalRejoinNetCmd is a deprecated no-op compatibility stub retained so
-// pre-existing on-disk Quadlets upgraded from older releases do not emit hook
-// exit errors before their next deploy/reconcile rewrites them. Rootless netns
-// stability is now provided by sublet-netns-anchor.service.
-type internalRejoinNetCmd struct {
-	App     string `name:"app" help:"Deprecated no-op flag."`
-	Exclude string `name:"exclude" help:"Deprecated no-op flag."`
-	Phase   string `name:"phase" default:"post" enum:"pre,post" help:"Deprecated no-op flag."`
-}
-
-func (cmd *internalRejoinNetCmd) Execute(_ context.Context, _ *cli) error {
-	return nil
-}
-
 type internalO11ySidecarCmd struct {
 	Listen         string `name:"listen" default:":4318" help:"OTLP/HTTP listen address."`
 	UDS            string `name:"uds" default:"/run/sublet-o11y/otlp.sock" help:"Host collector UDS path."`
