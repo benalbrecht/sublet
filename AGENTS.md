@@ -33,3 +33,13 @@ make soak-stats             # summarize local .soak/history.jsonl soak runs
 - **Build & privilege boundaries:** `sublet-builder` builds on native kernel `overlayfs` (never `fuse-overlayfs`, no registry daemon) and hands off via ephemeral `/var/lib/sublet/oci-stage/<app>-<sha>` cleaned up immediately after pull. Keep rootless/rootful details behind `internal/backend.Backend` — never leak `XDG_RUNTIME_DIR`, `podman unshare`, or `pasta` into `internal/deploy` or `internal/quadlet`. See `docs/ARCHITECTURE.md` for full user/permission boundaries (`sublet-builder`, `sublet-runtime`, `sublet-ingress`, `sublet-egress`, `sublet-stats`).
 - **Verification:** Run `make test-unit`, `make vet`, and `make lint` after Go changes (0 lint issues across root and `stats`). `make lint` enforces a hard cognitive-complexity cap of `35` (`cccc.toml`); `30..35` prints a non-failing heads-up only (no need to extract helpers for small edits unless you are already refactoring or crossing `35`). Keep Tier 1 tests pure-Go and runnable on macOS without Podman or root.
 - **Linux verification:** Before reporting completion on runtime/Quadlet/network changes, run `make vm-test` on the Debian 13 VM. If the VM is unreachable or a tier fails, report that clearly.
+
+## Go 1.27 Conventions
+
+Target Go 1.27 idioms and standard library APIs over legacy patterns or third-party helpers:
+
+- **Error handling:** Use `errors.AsType[T](err)` instead of declaring a target variable for `errors.As`.
+- **Concurrency:** Use `wg.Go(func() { ... })` instead of manual `wg.Add(1)` / `defer wg.Done()`, and `t.Context()` in tests instead of `context.Background()`.
+- **Generics & Types:** Use `any` instead of `interface{}`, `new(expr)` to create pointers from expressions directly, and generic methods on types where appropriate.
+- **Standard Library:** Prefer `slices` / `maps` / `cmp` helpers, `strings.SplitSeq` / `FieldsSeq` for iterator-based splitting, `encoding/json/v2` for JSON, and the standard library `uuid` package instead of `github.com/google/uuid`.
+- **Loops & Built-ins:** Use `for i := range n` for integer loops, `min`/`max` built-ins, and `b.Loop()` in benchmarks.
