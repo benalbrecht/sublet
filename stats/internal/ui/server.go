@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	_ "embed"
+	"embed"
 	"encoding/hex"
 	"encoding/json/v2"
 	"fmt"
@@ -24,6 +24,12 @@ import (
 
 //go:embed assets/datastar.js
 var datastarJS []byte
+
+// fontAssets holds the self-hosted IBM Plex latin subsets (SIL OFL 1.1, see assets/fonts/OFL.txt)
+// so the loopback-only dashboard never fetches third-party font CDNs.
+//
+//go:embed assets/fonts/*.woff2
+var fontAssets embed.FS
 
 const (
 	sessionCookieName = "sublet_stats_sid"
@@ -61,9 +67,9 @@ func navLinkClass(target, active string) string {
 
 func boolBtnClass(active bool) string {
 	if active {
-		return "win-btn active"
+		return "win-btn toggle active"
 	}
-	return "win-btn"
+	return "win-btn toggle"
 }
 
 func feedInitAction(feedURL string) string {
@@ -279,6 +285,7 @@ func NewServer(s *store.Store) *Server {
 	srv.mux.HandleFunc("POST /o11y/_feed", srv.handleFeed(pageO11y))
 	srv.mux.HandleFunc("POST /filter", srv.handleFilterCommand)
 	srv.mux.HandleFunc("GET /assets/datastar.js", srv.handleDatastarJS)
+	srv.mux.HandleFunc("GET /assets/fonts/{name}", srv.handleFont)
 	srv.mux.HandleFunc("GET /api/stats", srv.handleAPIStats)
 	srv.mux.HandleFunc("GET /healthz", srv.handleHealthz)
 	return srv
@@ -556,6 +563,29 @@ func (s *Server) handleDatastarJS(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	_, _ = w.Write(datastarJS)
+}
+
+func (s *Server) handleFont(w http.ResponseWriter, r *http.Request) {
+	var assetPath string
+	switch r.PathValue("name") {
+	case "plex-sans-var.woff2":
+		assetPath = "assets/fonts/plex-sans-var.woff2"
+	case "plex-mono-400.woff2":
+		assetPath = "assets/fonts/plex-mono-400.woff2"
+	case "plex-mono-500.woff2":
+		assetPath = "assets/fonts/plex-mono-500.woff2"
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	data, err := fontAssets.ReadFile(assetPath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "font/woff2")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {

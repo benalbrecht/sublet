@@ -317,12 +317,12 @@ func markerOutcomeCounts(m store.DeployMarker) (cnt, failed, warn int64) {
 }
 
 func formatMarkerLine(c markerCluster) MarkerLine {
-	color := "#10b981" // emerald for ok
+	color := "var(--ink-soft)" // successful deploys stay neutral; only failures/warnings get signal colour
 	switch {
 	case c.failedCount > 0:
-		color = "#ef4444"
+		color = "var(--deny)"
 	case c.warnCount > 0:
-		color = "#f59e0b"
+		color = "var(--warn)"
 	}
 	m := c.latest
 	short := m.App

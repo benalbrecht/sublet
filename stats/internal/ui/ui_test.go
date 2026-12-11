@@ -445,7 +445,7 @@ func TestHealthzSessionPoolCapAndChartHelpers(t *testing.T) {
 		{Timestamp: now.Add(-10 * time.Minute), App: "api", GitSHA: "123456789", SlotFrom: "blue", SlotTo: "green", Result: "error"},
 		{Timestamp: now.Add(-5 * time.Minute), App: "api", Result: "warn"},
 	}, now.Add(-time.Hour), now)
-	if len(markers) != 2 || markers[0].Color != "#ef4444" || markers[1].Color != "#f59e0b" {
+	if len(markers) != 2 || markers[0].Color != "var(--deny)" || markers[1].Color != "var(--warn)" {
 		t.Fatalf("unexpected deploy marker colors: %+v", markers)
 	}
 	labels := buildXLabels([]store.TimeBucket{
@@ -564,3 +564,21 @@ func (p *pipeResponseWriter) Header() http.Header         { return p.h }
 func (p *pipeResponseWriter) WriteHeader(statusCode int)  { p.code = statusCode }
 func (p *pipeResponseWriter) Write(b []byte) (int, error) { return p.pw.Write(b) }
 func (p *pipeResponseWriter) Flush()                      {}
+
+func TestFontAssetsServedLocally(t *testing.T) {
+	srv := NewServer(nil)
+	for _, name := range []string{"plex-sans-var.woff2", "plex-mono-400.woff2", "plex-mono-500.woff2"} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/assets/fonts/"+name, nil))
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "font/woff2" || !bytes.HasPrefix(rec.Body.Bytes(), []byte("wOF2")) {
+			t.Fatalf("GET %s: code=%d type=%q", name, rec.Code, rec.Header().Get("Content-Type"))
+		}
+	}
+	for _, path := range []string{"/assets/fonts/OFL.txt", "/assets/fonts/missing.woff2", "/assets/fonts/..%2Fdatastar.js"} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: code=%d, want 404", path, rec.Code)
+		}
+	}
+}
