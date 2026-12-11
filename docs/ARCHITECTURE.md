@@ -2,7 +2,7 @@
 
 ## 1. Product Thesis
 
-**Sublet** is a **zero-daemon, SSH-first, rootless Podman PaaS engine** written in **Go (`1.27`)** for both custom (`Dockerfile`) and off-the-shelf (`[build].image`) multi-container apps — delivering **~3–8s cached server-side builds**, **hitless zero-downtime blue/green or SQLite-safe recreate cutovers**, and **strict isolation between apps, builds, ingress, and your LAN** without Kubernetes or Docker's shared-root daemon.
+**Sublet** is a **zero-daemon, SSH-first, rootless Podman PaaS engine** written in **Go (`1.27`)** for both custom (`Dockerfile`) and off-the-shelf (`[build].image`) multi-container apps — delivering **cached server-side builds**, **zero-downtime blue/green or SQLite-safe recreate deployments**, and **strict isolation between apps, builds, ingress, and your LAN** without Kubernetes or Docker's shared-root daemon.
 
 ### Why it exists
 - **Docker-based PaaS tools** (Dokku, Coolify, Dokploy, Kamal, Uncloud) run containers under a shared root Docker daemon without per-app UID namespaces or loopback/LAN SSRF isolation.

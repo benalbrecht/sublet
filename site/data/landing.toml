@@ -1,7 +1,7 @@
 [hero]
   headline_lead = "Run apps on one server."
   headline_soft = "Keep every app isolated."
-  description = "Deploy containerized apps to a Linux host over SSH with hitless blue/green or SQLite-safe cutovers. Every app runs in its own UID slice, walled off from your LAN and each other — no root Docker daemon, registry, or web UI."
+  description = "Deploy containerized apps to a Linux host over SSH with zero-downtime blue/green or SQLite-safe deploys. Every app runs in its own UID slice, walled off from your LAN and each other — no root Docker daemon, registry, or web UI."
   primary_label = "Install on Linux"
   primary_href = "#install"
   secondary_label = "How isolation works"
@@ -73,19 +73,19 @@
 
 [why]
   title = "Why Sublet"
-  intro = "Dokku's SSH workflow and Kamal's zero-downtime deploys, without a shared root Docker daemon or a web dashboard."
+  intro = "Dokku's SSH workflow and Kamal's zero-downtime deploys, without a shared root Docker daemon or a web UI."
 
   [[why.items]]
     title = "Build on your server or run prebuilt OCI images"
     body = "Sync changed files over SSH and build from a standard `Dockerfile` right on the host in 3–8 seconds (no container registry or CI needed) — or deploy off-the-shelf OCI images via `[build].image` with digest-pinned rollbacks and read-only config `files`."
 
   [[why.items]]
-    title = "Zero-downtime deploys and SQLite-safe cutovers"
+    title = "Zero-downtime blue/green and SQLite-safe deploys"
     body = "Stateless web apps default to `blue-green` — new releases pass a healthcheck and take traffic without dropping WebSockets. Mount a `[web]` volume (SQLite, lockfiles) and Sublet defaults to `recreate`, stopping old web, workers, and cron before running `deploy.release` — and auto-chowning host bind mounts to match your container's non-root user."
 
   [[why.items]]
     title = "Declarative config, no control plane to maintain"
-    body = "Every app lives in a git-tracked `sublet.toml` and runs as native systemd Quadlets — no web UI daemon, ClickOps metadata database, or passwordless `sudo` to keep alive. Upgrading `sublet` never restarts running apps, and a dropped SSH session or reboot recovers on its own."
+    body = "Every app lives in a git-tracked `sublet.toml` and runs as native systemd Quadlets — no web UI daemon, web-panel database, or passwordless `sudo` to keep alive. Upgrading `sublet` never restarts running apps, and a dropped SSH session or reboot recovers on its own."
 
   [[why.items]]
     title = "Built for automation and coding agents"
@@ -170,9 +170,9 @@ LEGACY_TOKEN       <span class="tok-c">staged (removed)</span>   <span class="to
     id = "history"
     title = "Read structured deploy history as JSON"
     commands = ["sublet history -a billing --json | jq '.[0]'"]
-    note = "Every deploy, rollback, and removal writes a wide JSON event with per-phase timings and slot changes."
+    note = "Every deploy, rollback, and removal writes a structured JSON deploy log with per-phase timings and slot changes."
     artifact_file = "sublet history -a billing --json"
-    artifact_meta = "wide event"
+    artifact_meta = "structured JSON"
     artifact_html = '''{
   <span class="tok-k">"op"</span>: <span class="tok-s">"deploy"</span>,
   <span class="tok-k">"app"</span>: <span class="tok-s">"billing"</span>,
@@ -423,7 +423,7 @@ LEGACY_TOKEN       <span class="tok-c">staged (removed)</span>   <span class="to
 
   [[compare.items]]
     name = "Coolify"
-    body = "A full web dashboard and one-click app templates, if you prefer click-ops over SSH and don't mind running a control-plane UI and database."
+    body = "A full web dashboard and one-click app templates, if you prefer a browser UI over SSH and don't mind running a control-plane UI and database."
 
 [install]
   title = "Install on a fresh server"
