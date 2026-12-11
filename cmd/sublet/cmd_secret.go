@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/benalbrecht/sublet/internal/atomicfile"
 	"github.com/benalbrecht/sublet/internal/backend"
@@ -296,6 +297,9 @@ func parseSecretSetEntries(args []string, fromStdin bool, stdin io.Reader) ([]se
 		if len(raw) > maxStdinSecretBytes {
 			return nil, fmt.Errorf("secret input exceeds %d byte limit", maxStdinSecretBytes)
 		}
+		if !utf8.Valid(raw) {
+			return nil, fmt.Errorf("invalid secret value for %s: input must be valid UTF-8 (details redacted to protect secrets)", key)
+		}
 		val := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
 		return []secrets.Entry{{Key: key, Value: secrets.NewSecretValue(val)}}, nil
 	}
@@ -310,6 +314,9 @@ func parseSecretSetEntries(args []string, fromStdin bool, stdin io.Reader) ([]se
 		}
 		if err := validate.EnvKey(k); err != nil {
 			return nil, err
+		}
+		if !utf8.ValidString(v) {
+			return nil, fmt.Errorf("invalid secret value for %s: input must be valid UTF-8 (details redacted to protect secrets)", k)
 		}
 		entries = append(entries, secrets.Entry{Key: k, Value: secrets.NewSecretValue(v)})
 	}

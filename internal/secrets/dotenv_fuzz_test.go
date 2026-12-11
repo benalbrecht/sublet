@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/benalbrecht/sublet/internal/validate"
 )
@@ -90,7 +91,7 @@ func assertDotEnvValue(t *testing.T, input, key, want string) {
 // literalDotEnvValue reports whether s survives unquoted .env parsing unchanged.
 // Spaces are trimmed, '#' starts a comment, and '$' expands.
 func literalDotEnvValue(s string) bool {
-	if s == "" || validate.NoControlChars(s) != nil {
+	if s == "" || !utf8.ValidString(s) || validate.NoControlChars(s) != nil {
 		return false
 	}
 	return !strings.ContainsAny(s, " \t#$\"'\\")

@@ -251,7 +251,12 @@ jobs:
       - name: Install Hugo, apt-utils, and sequoia-sq
         run: |
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends hugo apt-utils sq sqv xz-utils
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends apt-utils sq sqv xz-utils
+          ver="$(awk '$1 == "github.com/gohugoio/hugo" { gsub(/^v/, "", $2); print $2; exit }' site/go.mod)"
+          test -n "$ver"
+          curl -fsSL -o /tmp/hugo.deb "https://github.com/gohugoio/hugo/releases/download/v${ver}/hugo_extended_${ver}_linux-amd64.deb"
+          sudo dpkg -i /tmp/hugo.deb
+          rm -f /tmp/hugo.deb
 
       - name: Build website
         run: make site-build

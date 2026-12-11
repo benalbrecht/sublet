@@ -618,6 +618,15 @@ func (s *Store) ensureApp(app string, uidOffsetFn func(id int) int, containerPor
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
+	// Acquire the per-app lock (preserving .alloc.lock -> app.lock order) before
+	// publishing meta.toml so concurrent WithExistingApp/WithAppForPurge callers
+	// cannot race their SaveMeta temp files against saveMetaUnlocked's temp sweep.
+	appLock, err := s.acquireLock(appLockRelPath(app))
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = appLock.unlock() }()
+
 	if err := s.root.MkdirAll(filepath.Join("apps", app, "volumes"), 0o750); err != nil {
 		return nil, false, fmt.Errorf("create app dirs: %w", err)
 	}

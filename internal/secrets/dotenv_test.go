@@ -59,4 +59,20 @@ API_KEY=override-value
 	if strings.Contains(err.Error(), "super-secret-syntax-leak") {
 		t.Fatalf("syntax error leaked secret value: %v", err)
 	}
+
+	// Reject invalid UTF-8 (e.g. lone Latin-1 0xB8) without echoing bytes, while allowing valid UTF-8 cedilla.
+	_, err = ParseDotEnv(strings.NewReader("A=super-secret-utf8-canary\xb8value\n"))
+	if err == nil {
+		t.Fatal("expected error for invalid UTF-8 in .env")
+	}
+	if strings.Contains(err.Error(), "super-secret-utf8-canary") || strings.Contains(err.Error(), "\xb8") {
+		t.Fatalf("utf-8 error leaked secret value: %v", err)
+	}
+	cedillaEntries, err := ParseDotEnv(strings.NewReader("CEDILLA=¸\n"))
+	if err != nil {
+		t.Fatalf("ParseDotEnv valid UTF-8 cedilla failed: %v", err)
+	}
+	if len(cedillaEntries) != 1 || cedillaEntries[0].Value.Reveal() != "¸" {
+		t.Fatalf("unexpected cedilla entries: %+v", cedillaEntries)
+	}
 }

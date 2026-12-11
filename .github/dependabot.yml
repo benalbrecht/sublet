@@ -26,3 +26,12 @@ updates:
       go-modules:
         patterns:
           - "*"
+
+  - package-ecosystem: gomod
+    directory: /site
+    schedule:
+      interval: weekly
+    groups:
+      hugo:
+        patterns:
+          - "github.com/gohugoio/hugo"

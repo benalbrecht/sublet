@@ -348,3 +348,25 @@ healthcheck = "/healthz"
 		t.Fatalf("expected SECRETS=unknown in status when active release is unreadable:\n%s", stdout.String())
 	}
 }
+
+func TestParseSecretSetEntriesRejectsInvalidUTF8(t *testing.T) {
+	if _, err := parseSecretSetEntries([]string{"API_KEY=super-secret-utf8-canary\xb8val"}, false, nil); err == nil {
+		t.Fatal("expected error for invalid UTF-8 in KEY=VALUE")
+	} else if strings.Contains(err.Error(), "super-secret-utf8-canary") || strings.Contains(err.Error(), "\xb8") {
+		t.Fatalf("KEY=VALUE utf-8 error leaked secret bytes: %v", err)
+	}
+
+	if _, err := parseSecretSetEntries([]string{"API_KEY"}, true, strings.NewReader("super-secret-utf8-canary\xb8val\n")); err == nil {
+		t.Fatal("expected error for invalid UTF-8 in --stdin")
+	} else if strings.Contains(err.Error(), "super-secret-utf8-canary") || strings.Contains(err.Error(), "\xb8") {
+		t.Fatalf("--stdin utf-8 error leaked secret bytes: %v", err)
+	}
+
+	entries, err := parseSecretSetEntries([]string{"CEDILLA=¸"}, false, nil)
+	if err != nil {
+		t.Fatalf("valid UTF-8 KEY=VALUE failed: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Value.Reveal() != "¸" {
+		t.Fatalf("unexpected entries: %+v", entries)
+	}
+}

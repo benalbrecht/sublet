@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"unicode/utf8"
 
 	"github.com/joho/godotenv"
 
@@ -33,6 +34,9 @@ func ParseDotEnv(r io.Reader) ([]Entry, error) {
 	}
 	if len(raw) > maxDotEnvBytes {
 		return nil, fmt.Errorf(".env input exceeds %d byte limit", maxDotEnvBytes)
+	}
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("invalid .env encoding: input must be valid UTF-8 (details redacted to protect secrets)")
 	}
 
 	parsed, err := godotenv.Parse(bytes.NewReader(raw))
