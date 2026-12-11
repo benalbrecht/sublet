@@ -402,6 +402,7 @@ h1, h2, h3 { margin: 0; font-weight: 400; }
 .slot-row.is-green { color: var(--slot-green-dark); }
 .slot-row.is-staging { color: var(--warn-dark); }
 .slot-row .slot-ver { color: inherit; opacity: 0.85; font-size: 11px; }
+.slot-row .slot-sha { color: var(--dark-ink-faint); }
 
 .route-line {
   font: 500 12px/18px var(--mono);
@@ -1024,6 +1025,17 @@ footer {
   gap: 16px;
   font: 300 13px/20px var(--mono);
   color: var(--ink-soft);
+}
+
+.footer-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.footer-tagline {
+  padding-left: 12px;
+  border-left: 1px solid var(--line-strong);
 }
 
 .footer-links { display: flex; flex-wrap: wrap; gap: 22px; }

@@ -6,7 +6,7 @@
   primary_href = "#install"
   secondary_label = "How isolation works"
   secondary_href = "#isolation"
-  target = "Debian 13 · Ubuntu 26.04 · Podman Quadlets & Traefik"
+  target = "Debian 13, Ubuntu 26.04, Podman Quadlets & Traefik"
 
 [hero.stage]
   shas = ["d4e902", "3c7b51", "9f10a8", "61e2bc", "a7c409", "8a3f1c", "e2b940"]
@@ -19,21 +19,21 @@
   builder_idle = "staging: empty"
   builder_building = "building v{version}"
   builder_cleaned = "staging: cleaned"
-  builder_skipped = "skipped · saved build"
+  builder_skipped = "skipped (saved build)"
   standby_label = "standby"
-  recreate_unused_label = "unused · recreate"
+  recreate_unused_label = "unused (recreate)"
   draining_label = "draining…"
   drained_label = "drained"
-  bg_note = "default · stateless web · zero downtime"
-  recreate_note = "default with web volumes · SQLite-safe"
-  runtime_bg_state = "isolated UID slice · private net"
-  runtime_recreate_state = "exclusive volume · SQLite-safe"
+  bg_note = "default; stateless web; zero downtime"
+  recreate_note = "default with web volumes; SQLite-safe"
+  runtime_bg_state = "isolated UID slice; private net"
+  runtime_recreate_state = "exclusive volume; SQLite-safe"
   recreate_initial_lines = [
     '<span class="t-dim">01</span> <span class="t-hi">sync</span>    uploaded 1 changed file over SSH (65ms)',
     '<span class="t-dim">02</span> <span class="t-hi">build</span>   rebuilt image on host with cached layers (590ms)',
     '<span class="t-dim">03</span> <span class="t-hi">drain</span>   stopped old :18002 cleanly, released volume lock (140ms)',
     '<span class="t-dim">04</span> <span class="t-hi">health</span>  GET :18002/healthz → 200 OK (230ms)',
-    '<span class="t-ok">✓</span>  <span class="t-hi">Deployed billing</span> (<span class="t-blue">recreate · slot=blue port=18002</span>, total=1.24s)'
+    '<span class="t-ok">✓</span>  <span class="t-hi">Deployed billing</span> (<span class="t-blue">recreate -&gt; slot=blue ports=3000-&gt;18002</span>, total=1240ms)'
   ]
   recreate_deploy_lines = [
     '<span class="t-dim">01</span> <span class="t-hi">sync</span>    uploaded 2 changed files over SSH (65ms)',
@@ -41,20 +41,20 @@
     '<span class="t-dim">03</span> <span class="t-hi">drain</span>   stopped old :{port} cleanly, released volume lock (140ms)',
     '<span class="t-dim">04</span> <span class="t-hi">load</span>    imported new layer, started v{version} on :{port} (171ms)',
     '<span class="t-dim">05</span> <span class="t-hi">health</span>  GET :{port}/healthz → 200 OK, restored HTTPS route (230ms)',
-    '<span class="t-ok">✓</span>  <span class="t-hi">Deployed billing</span> (<span class="{slotClass}">recreate · slot={slot} port={port}</span>, total=1.24s)'
+    '<span class="t-ok">✓</span>  <span class="t-hi">Deployed billing</span> (<span class="{slotClass}">recreate -&gt; slot={slot} ports=3000-&gt;{port}</span>, total=1240ms)'
   ]
   recreate_rollback_lines = [
     '<span class="t-dim">01</span> <span class="t-hi">restore</span> loaded saved release v{version} (sha {sha}, current secrets)',
     '<span class="t-dim">02</span> <span class="t-hi">drain</span>   stopped active :{port} cleanly before restoring volume (120ms)',
     '<span class="t-dim">03</span> <span class="t-hi">health</span>  GET :{port}/healthz → 200 OK (188ms)',
-    '<span class="t-ok">✓</span>  <span class="t-hi">Rolled back billing</span> (<span class="{slotClass}">recreate · slot={slot} port={port}</span>, 0.49s)'
+    '<span class="t-ok">✓</span>  <span class="t-hi">Rolled back billing</span> (<span class="{slotClass}">recreate -&gt; slot={slot} ports=3000-&gt;{port}</span>, 490ms)'
   ]
   initial_lines = [
     '<span class="t-dim">01</span> <span class="t-hi">sync</span>    uploaded 1 changed file over SSH (65ms)',
     '<span class="t-dim">02</span> <span class="t-hi">build</span>   rebuilt image on host with cached layers (590ms)',
     '<span class="t-dim">03</span> <span class="t-hi">load</span>    imported new layer into app runtime, cleaned stage (171ms)',
     '<span class="t-dim">04</span> <span class="t-hi">health</span>  GET :18002/healthz → 200 OK (254ms)',
-    '<span class="t-ok">✓</span>  <span class="t-hi">Deployed billing</span> (<span class="t-blue">slot=blue port=18002</span>, total=1.36s)'
+    '<span class="t-ok">✓</span>  <span class="t-hi">Deployed billing</span> (<span class="t-blue">blue-green -&gt; slot=blue ports=3000-&gt;18002</span>, total=1360ms)'
   ]
   deploy_lines = [
     '<span class="t-dim">01</span> <span class="t-hi">sync</span>    uploaded 2 changed files over SSH (65ms)',
@@ -62,13 +62,13 @@
     '<span class="t-dim">03</span> <span class="t-hi">load</span>    imported new layer into app runtime, cleaned stage (171ms)',
     '<span class="t-dim">04</span> <span class="t-hi">health</span>  GET :{port}/healthz → 200 OK (254ms)',
     '<span class="t-dim">05</span> <span class="t-hi">cutover</span> switched HTTPS route to :{port}, stopped old :{prevPort} (282ms)',
-    '<span class="t-ok">✓</span>  <span class="t-hi">Deployed billing</span> (<span class="{slotClass}">slot={slot} port={port}</span>, total=1.36s)'
+    '<span class="t-ok">✓</span>  <span class="t-hi">Deployed billing</span> (<span class="{slotClass}">blue-green -&gt; slot={slot} ports=3000-&gt;{port}</span>, total=1360ms)'
   ]
   rollback_lines = [
     '<span class="t-dim">01</span> <span class="t-hi">restore</span> loaded saved release v{version} (sha {sha}, current secrets)',
     '<span class="t-dim">02</span> <span class="t-hi">start</span>   started {slot} slot on :{port}',
     '<span class="t-dim">03</span> <span class="t-hi">health</span>  GET :{port}/healthz → 200 OK (188ms)',
-    '<span class="t-ok">✓</span>  <span class="t-hi">Rolled back billing</span> (<span class="{slotClass}">slot={slot} port={port}</span>, old :{prevPort} stopped, 0.51s)'
+    '<span class="t-ok">✓</span>  <span class="t-hi">Rolled back billing</span> (<span class="{slotClass}">blue-green -&gt; slot={slot} ports=3000-&gt;{port}</span>, 510ms)'
   ]
 
 [why]
@@ -136,7 +136,7 @@ image = <span class="tok-s">"docker.io/library/redis:7-alpine"</span>'''
     ]
     note = "New secrets wait safely until your next deploy so running apps are never surprised mid-request. Secret values are never echoed in terminal or MCP output."
     artifact_file = "sublet secret ls -a billing"
-    artifact_meta = "versioned · non-echoing"
+    artifact_meta = "versioned, non-echoing"
     artifact_html = '''<span class="tok-c">KEY                STATE              PODMAN SECRET</span>
 DATABASE_URL       <span class="tok-s">deployed</span>           billing_DATABASE_URL_9a4c1e0b
 STRIPE_SECRET_KEY  <span class="tok-w">staged (updated)</span>   billing_STRIPE_SECRET_KEY_2f81d0a3
@@ -197,8 +197,8 @@ LEGACY_TOKEN       <span class="tok-c">staged (removed)</span>   <span class="to
     title = "Connect a coding agent over MCP"
     commands = ["sublet mcp --host paas.example.com"]
     note = "Exposes secret-free inspection and recovery tools (`sublet_status`, `sublet_logs`, `sublet_diagnose`, `sublet_rollback`) over stdio without ever returning secret values."
-    artifact_file = "sublet mcp · tool call: sublet_status"
-    artifact_meta = "stdio JSON-RPC · secret-free"
+    artifact_file = "sublet mcp: sublet_status"
+    artifact_meta = "stdio JSON-RPC, secret-free"
     artifact_html = '''<span class="tok-c">// Agent calls read-only MCP tool: sublet_status({})</span>
 {
   <span class="tok-k">"apps"</span>: [
@@ -226,16 +226,14 @@ LEGACY_TOKEN       <span class="tok-c">staged (removed)</span>   <span class="to
     note = "Runs active checks on your server to verify app isolation, firewall egress rules, Traefik routing, and permissions."
     artifact_file = "sudo sublet doctor --probe"
     artifact_meta = "live host probes"
-    artifact_html = '''<span class="tok-s">PASS</span>  users        5 accounts present; linger enabled for builder &amp; runtime
-<span class="tok-s">PASS</span>  subuid       sublet-runtime pool 65,536,000 IDs (1,000 slices)
-<span class="tok-s">PASS</span>  cgroup-v2    Delegate=cpu cpuset io memory pids active
-<span class="tok-s">PASS</span>  overlayfs    sublet-builder native kernel overlayfs verified
-<span class="tok-s">PASS</span>  nftables     table inet sublet_egress blocks RFC1918, CGNAT, 169.254.1.2
-<span class="tok-s">PASS</span>  apparmor     userns active + sublet-podman-signal drop-in loaded
-<span class="tok-s">PASS</span>  traefik      sublet-api :18000 healthy · sublet-internal :17443 active
-<span class="tok-s">PASS</span>  egress       sublet-egress.service active · uidmap.json inode valid
-
-<span class="tok-c">8 passed, 0 warnings, 0 failures</span>'''
+    artifact_html = '''<span class="tok-s">[OK]</span>   linger                 linger enabled for sublet-runtime and sublet-builder
+<span class="tok-s">[OK]</span>   subuid                 sublet-runtime=1000000:65536000 (1000 apps), sublet-builder=200000:65536 (disjoint)
+<span class="tok-s">[OK]</span>   storage-builder        sublet-builder configured for native kernel overlayfs (zero FUSE)
+<span class="tok-s">[OK]</span>   nftables-egress        live inet sublet_egress table active (UIDs and RFC1918/169.254 blocks verified)
+<span class="tok-s">[OK]</span>   traefik                sublet-traefik.service is active
+<span class="tok-s">[OK]</span>   egress-allowlist       sublet-egress.service active (2 service(s) configured)
+<span class="tok-s">[OK]</span>   probe-traefik-api      Traefik loopback API at http://127.0.0.1:18000 responsive (HTTP 404)
+<span class="tok-s">[OK]</span>   probe-egress-block     live egress probe from sublet-runtime to 169.254.1.2 rejected by nftables'''
 
 [isolation]
   title = "Isolation by default"
@@ -261,12 +259,12 @@ LEGACY_TOKEN       <span class="tok-c">staged (removed)</span>   <span class="to
   [[isolation.accounts]]
     name = "sublet-egress"
     role = "Optional bridge letting approved apps call specific internal services."
-    boundary = "unapproved hosts · never decrypts TLS"
+    boundary = "unapproved hosts; never decrypts TLS"
 
   [[isolation.accounts]]
     name = "sublet-stats"
     role = "Optional local metrics and log viewer backed by DuckDB."
-    boundary = "public network (localhost only) · read-only"
+    boundary = "public network (localhost only); read-only"
 
   [[isolation.threats]]
     title = "App bug scans your LAN or Tailscale"

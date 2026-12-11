@@ -56,7 +56,15 @@ if (cfgEl) {
     const glyph = mode === 'live' ? '●' : mode === 'staging' ? '◐' : '○';
     row.className = 'slot-row' + (mode === 'live' ? ` is-${name}` : mode === 'staging' ? ' is-staging' : '');
     row.firstElementChild.textContent = `${glyph} ${name} :${port}`;
-    ver.textContent = label;
+    if (label && typeof label === 'object') {
+      ver.textContent = `v${label.version} `;
+      const shaEl = document.createElement('span');
+      shaEl.className = 'slot-sha';
+      shaEl.textContent = label.sha;
+      ver.appendChild(shaEl);
+    } else {
+      ver.textContent = label;
+    }
   };
 
   const setRoute = (name, draining = false) => {
@@ -122,7 +130,7 @@ if (cfgEl) {
     const otherSlot = nextSlot === 'blue' ? 'green' : 'blue';
     const nextVersion = kind === 'rollback' ? Math.max(1, state.version - 1) : state.version + 1;
     const nextSha = cfg.shas[nextVersion % cfg.shas.length];
-    const nextLabel = `v${nextVersion} · ${nextSha}`;
+    const nextLabel = { version: nextVersion, sha: nextSha };
     const vars = {
       version: nextVersion,
       sha: nextSha,
