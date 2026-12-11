@@ -31,12 +31,24 @@ ignoreLogs = ["warning-goldmark-raw-html"]
     target = "content"
 
   [[module.mounts]]
+    source = "../docs/GETTING_STARTED.md"
+    target = "content/docs/getting-started.md"
+
+  [[module.mounts]]
+    source = "../docs/MANIFEST.md"
+    target = "content/docs/manifest.md"
+
+  [[module.mounts]]
     source = "../docs/HOST_SETUP.md"
     target = "content/docs/host-setup.md"
 
   [[module.mounts]]
     source = "../docs/ARCHITECTURE.md"
     target = "content/docs/architecture.md"
+
+  [[module.mounts]]
+    source = "../docs/THREAT_MODEL.md"
+    target = "content/docs/threat-model.md"
 
   [[module.mounts]]
     source = "../docs/COMPARISON.md"

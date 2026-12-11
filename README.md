@@ -4,11 +4,11 @@ A single-host Linux PaaS engine written in Go — built for fast server-side dep
 
 ## Why Sublet
 
-- **Fast server-side builds (~3–8s cached):** Syncs source over SSH (`rsync`) and builds directly on the host with native kernel `overlayfs` — no external registry daemon or remote CI required.
-- **Safe cutovers and instant rollbacks:** Volume-aware defaults — hitless blue/green switching by default for stateless web apps (`sublet deploy`, Traefik v3 per-app file watch, zero global reloads, WebSocket-safe) and exclusive `recreate` by default when `[web].volumes` or `deploy.release_volumes` are mounted (stops old web, workers, and cron before running `deploy.release` for SQLite/exclusive-lock migrations, with `auto_rollback` recovery), both explicitly overridable via `[deploy].strategy` — plus immutable release snapshots (`sublet rollback`, which skips `deploy.release` by default unless `--run-release-hook` is passed).
-- **Low-control-plane operation:** One static Go binary (`CGO_ENABLED=0`), SSH, and native `systemd` Quadlets — no web UI daemon, metadata database, or cluster orchestrator to maintain.
-- **Agent-native ergonomics:** Declarative `sublet.toml` manifests (`sublet init`), immutable domain-separated `podman secret`s (`sublet secret set --stdin -a <app> <KEY>` / `sublet secret import -a <app> < .env`, never printing values; note container stdout/stderr logs are not scrubbed if an app prints its own secrets), structured `--json` across commands (including `sublet status --json`, `sublet logs --json` JSONL, and `sublet history --json` wide events), and a built-in stdio MCP server (`sublet mcp`, forwardable over SSH with `-H <host>`). Optional `sublet-stats` binds strictly to `127.0.0.1:9090` with no built-in auth (front with SSH tunneling or an authenticating proxy).
-- **Strict isolation between apps, host, and LAN:** Separate unprivileged users for builds (`sublet-builder`), runtime (`sublet-runtime`), ingress (`sublet-ingress`), optional per-app egress bridging (`sublet-egress`), and optional telemetry (`sublet-stats`), deterministic 65k `--uidmap` slices per app, isolated per-app networks (`isolate=strict`), loopback blocking (`pasta:--no-map-gw`), and host `nftables` egress filtering.
+- **Fast server-side builds (~3–8s cached) or prebuilt OCI images:** Syncs source over SSH (`rsync`) and builds directly on the host with native kernel `overlayfs` — zero container registry (external or local) and no remote CI required — or deploy off-the-shelf OCI images directly via `[build].image` with immutable digest pinning on rollback and declarative read-only config `files`.
+- **Volume-safe cutovers & instant rollbacks:** Hitless `blue-green` switching by default for stateless web apps (`sublet deploy`, Traefik v3 per-app file watch, zero global reloads, WebSocket-safe) and exclusive `recreate` by default when `[web].volumes` or `deploy.release_volumes` are mounted (stops old web, workers, and cron before running `deploy.release` for SQLite/exclusive-lock migrations, with `auto_rollback` recovery), both overridable via `[deploy].strategy`. Host bind mounts automatically inspect image `Config.User` and chown to `<uid_offset + app_uid>` (no `chmod 777` or `SQLite3::ReadOnlyException`), and immutable release snapshots enable instant `sublet rollback` (skipping `deploy.release` by default unless `--run-release-hook` is passed).
+- **Declarative, zero-control-plane operation:** One static Go binary (`CGO_ENABLED=0`), git-tracked `sublet.toml`, SSH, and native `systemd` Quadlets — no web UI daemon, ClickOps metadata database, passwordless `sudo`, or cluster orchestrator to maintain.
+- **Agent-native deploy & ops:** Declarative `sublet.toml` manifests (`sublet init`), immutable domain-separated `podman secret`s (`sublet secret set --stdin -a <app> <KEY>` / `sublet secret import -a <app> < .env`, never printing values; note container stdout/stderr logs are not scrubbed if an app prints its own secrets), structured `--json` across CLI commands (`deploy`, `status`, `logs` JSONL, `history` wide events, `diagnose`, `doctor`, `secret`), and a built-in stdio MCP server (`sublet mcp`, forwardable over SSH with `-H <host>`) exposing 12 read-only inspection and bounded lifecycle tools (never exposing secret values). Optional `sublet-stats` binds strictly to `127.0.0.1:9090` with no built-in auth (front with SSH tunneling or an authenticating proxy).
+- **Strict rootless isolation between apps, host, and LAN:** Separate unprivileged users for builds (`sublet-builder`), runtime (`sublet-runtime`), ingress (`sublet-ingress` — read-only route YAML, no `/var/run/docker.sock`), optional per-app egress bridging (`sublet-egress`), and optional telemetry (`sublet-stats`); deterministic 65k `--uidmap` slices per app, isolated per-app networks (`isolate=strict`), loopback blocking (`pasta:--no-map-gw`), and host `nftables` egress filtering (no Docker UFW/iptables bypass).
 - **Zero-hole internal egress allowlisting (`sublet-egress`):** Grant specific apps access to internal services (such as a Sublet-hosted Keycloak or a LAN/Tailscale Postgres) without punching `nftables` holes — using a host-managed `/etc/sublet/egress.toml` (`0640 root:sublet-egress`), kernel `SO_PEERCRED` UID-slice verification, TLS `ClientHello` SNI inspection (no TLS MITM), and Traefik `sublet-internal` anti-domain-fronting (`421 Misdirected Request`).
 
 ## What Failure Classes Sublet Contains
@@ -28,9 +28,56 @@ A single-host Linux PaaS engine written in Go — built for fast server-side dep
 - **Target OS:** Debian 13 (Trixie), Debian Sid, and Ubuntu 26.04+ (`podman >= 5.4`, `passt`, `fuse-overlayfs`, `nftables`, cgroup v2).
 - **Security boundary:** Containers share the Linux host kernel (recommended host hardening: `io_uring_disabled=2`, `unprivileged_bpf_disabled=1`; `nftables` blocks RFC1918/link-local/CGNAT/ULA while leaving UDP/TCP port 53 open for DNS). For actively hostile untrusted multi-tenant workloads, use KVM microVMs or gVisor (see [`docs/COMPARISON.md`](./docs/COMPARISON.md)).
 
+## Install
+
+### Workstation CLI (macOS & Linux)
+
+```sh
+# macOS / Linux (Homebrew)
+brew install benalbrecht/tap/sublet
+
+# Debian / Ubuntu workstation (CLI only, zero server units/users)
+curl -fsSL https://sublet.dev/install.sh | sudo sh -s -- --client
+```
+
+### Linux Host (Debian 13 / Ubuntu 26.04)
+
+```sh
+curl -fsSL https://sublet.dev/install.sh | sudo sh
+sudo sublet doctor --probe
+```
+
+Prebuilt static tarballs for `darwin/{arm64,amd64}` and `linux/{arm64,amd64}` — plus standalone `sublet_*_{amd64,arm64}.deb` CLI packages — are also attached to every GitHub Release. Point the CLI at your host via `-H <host>`, `SUBLET_HOST=<host>`, or `~/.config/sublet/config.toml`:
+
+```toml
+default_host = "prod"
+
+[hosts.prod]
+address = "paas.example.com"
+```
+
+Then run `sublet init`, `sublet deploy`, `sublet logs -f`, `sublet secret set --stdin`, `sublet rollback`, or `sublet diagnose` directly from your workstation. See [`docs/GETTING_STARTED.md`](./docs/GETTING_STARTED.md) for the full app workflow and [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md) for manual `apt` repository setup, SSH bootstrap, and TLS configuration.
+
+## Docs
+
+- [`docs/GETTING_STARTED.md`](./docs/GETTING_STARTED.md) — 5-minute app developer quickstart (workstation config, `sublet init`, deploy, secrets, day-2 CLI, Docker Compose mapping, MCP & CI/CD)
+- [`docs/MANIFEST.md`](./docs/MANIFEST.md) — Complete `sublet.toml` reference (`[web]`, `[deploy]`, `[workers]`, `[cron]`, `[addons]`, `[telemetry]`, volumes, `files`)
+- [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md) — Day-0 host setup, dual-account SSH bootstrap, Traefik TLS (ACME & Internal CA), `sublet-stats`, backups, and day-2 recovery
+- [`docs/COMPARISON.md`](./docs/COMPARISON.md) — Candid comparison against Dokku, Kamal, Coolify, Incus, and Nomad
+- [`docs/THREAT_MODEL.md`](./docs/THREAT_MODEL.md) — Security principals, trust boundaries, compromised-principal blast radius, and explicit non-goals
+- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — Architecture, threat model, manifest spec, and shipped-phase history
+- [`docs/SPEC.md`](./docs/SPEC.md) — Normative behavioral contract (lifecycle, state/secrets, manifest/Quadlet semantics, security & CLI diagnostics)
+- [`docs/ROADMAP.md`](./docs/ROADMAP.md) — Open work
+- [`docs/RELEASING.md`](./docs/RELEASING.md) — Release workflow, Homebrew tap setup, and manual recovery
+- [`TESTING.md`](./TESTING.md) — Three-tier + packaging + overnight soak test strategy
+- [`docs/README.md`](./docs/README.md) — Index of all documentation
+
 ## Per-App Internal Egress (`sublet-egress`)
 
-Apps remain 100% blocked from RFC1918 LAN, CGNAT/Tailscale, link-local, and host loopback via `nftables`. When an app needs to call a specific internal service (e.g., OIDC discovery against Keycloak or a shared LAN Postgres), the host operator declares it in `/etc/sublet/egress.toml` (`0640 root:sublet-egress` — untrusted `sublet.toml` manifests cannot self-authorize LAN egress):
+Public internet outbound (Stripe, GitHub, OpenAI, etc.) works as normal; only private networks (RFC1918 LAN, CGNAT/Tailscale, link-local, and host loopback) are blocked by `nftables`. Connecting an app to an internal service is a two-sided rule:
+
+1. **Target exposure (for Sublet-hosted apps):** set `[[routes]] visibility = "internal"` (loopback `127.0.0.1:17443` only) or `"both"` in the target app's `sublet.toml`.
+2. **Caller allowlist (on the host):** authorize which calling apps may dial that target — or any external LAN/Tailscale service — in root-owned `/etc/sublet/egress.toml` (`0640 root:sublet-egress`, so per-app `sublet.toml` manifests cannot self-authorize private network access):
 
 ```toml
 # /etc/sublet/egress.toml (0640 root:sublet-egress)
@@ -63,49 +110,6 @@ sudo sublet doctor                        # Validate permissions, active daemon,
 - **Defense-in-depth identity:** Only authorized apps get the preserved socket directory (`/run/sublet-egress/sni/` or `/run/sublet-egress/tcp-<svc>/`) bind-mounted into their sidecar, and `sublet-egress` verifies every connection's kernel `SO_PEERCRED` host UID against `state.Store`'s transactional `/var/lib/sublet/egress/uidmap.json` (checked by inode on every lookup).
 - **No TLS MITM & anti-domain-fronting:** TLS services peek only the wire-level `ClientHello` SNI (`16 KiB` cap, `5s` deadline, strict trailing-dot rejection) and splice raw bytes. Local Sublet targets opting into `[[routes]] visibility = "internal"` (internal-only) or `"both"` attach to Traefik's loopback `sublet-internal` entrypoint (`127.0.0.1:17443`) with per-app `tls.options`, so Traefik enforces SNI/Host parity with `421 Misdirected Request`.
 - **Restart-safe & zero-drop:** Preserved per-socket directory mounts (`RuntimeDirectoryPreserve=yes`) survive `sublet-egress` restarts/upgrades without restarting running app sidecars, and blue/green deploys leave unchanged egress sidecars running across cutovers.
-
-## Docs
-
-- [`docs/GETTING_STARTED.md`](./docs/GETTING_STARTED.md) — 5-minute app developer quickstart (workstation config, `sublet init`, deploy, secrets, day-2 CLI)
-- [`docs/MANIFEST.md`](./docs/MANIFEST.md) — Complete `sublet.toml` reference (`[web]`, `[deploy]`, `[workers]`, `[cron]`, `[addons]`, `[telemetry]`, volumes)
-- [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md) — Day-0 host setup, dual-account SSH bootstrap, Traefik TLS (ACME & Internal CA), and day-2 recovery cheat sheet
-- [`docs/SPEC.md`](./docs/SPEC.md) — Normative behavioral contract (lifecycle, state/secrets, manifest/Quadlet semantics, security & CLI diagnostics)
-- [`docs/README.md`](./docs/README.md) — Index of all documentation
-- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — Architecture, threat model, manifest spec, and shipped-phase history
-- [`docs/ROADMAP.md`](./docs/ROADMAP.md) — Open work
-- [`docs/RELEASING.md`](./docs/RELEASING.md) — Release workflow, Homebrew tap setup, and manual recovery
-- [`TESTING.md`](./TESTING.md) — Three-tier + packaging + overnight soak test strategy
-- [`docs/COMPARISON.md`](./docs/COMPARISON.md) — Candid comparison against Dokku, Kamal, Coolify, Incus, and Nomad
-
-## Install
-
-### Workstation CLI (macOS & Linux)
-
-```sh
-# macOS / Linux (Homebrew)
-brew install benalbrecht/tap/sublet
-
-# Debian / Ubuntu workstation (CLI only, zero server units/users)
-curl -fsSL https://sublet.dev/install.sh | sudo sh -s -- --client
-```
-
-### Linux Host (Debian 13 / Ubuntu 26.04)
-
-```sh
-curl -fsSL https://sublet.dev/install.sh | sudo sh
-sudo sublet doctor --probe
-```
-
-Prebuilt static tarballs for `darwin/{arm64,amd64}` and `linux/{arm64,amd64}` — plus standalone `sublet_*_{amd64,arm64}.deb` CLI packages — are also attached to every GitHub Release. Point the CLI at your host via `-H <host>`, `SUBLET_HOST=<host>`, or `~/.config/sublet/config.toml`:
-
-```toml
-default_host = "prod"
-
-[hosts.prod]
-address = "paas.example.com"
-```
-
-Then run `sublet init`, `sublet deploy`, `sublet logs -f`, `sublet secret set --stdin`, `sublet rollback`, or `sublet diagnose` directly from your workstation. See [`docs/GETTING_STARTED.md`](./docs/GETTING_STARTED.md) for the full app workflow and [`docs/HOST_SETUP.md`](./docs/HOST_SETUP.md) for manual `apt` repository setup, SSH bootstrap, and TLS configuration.
 
 ## Quick Commands
 

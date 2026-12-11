@@ -76,20 +76,20 @@
   intro = "Dokku's SSH workflow and Kamal's zero-downtime deploys, without a shared root Docker daemon or a web dashboard."
 
   [[why.items]]
-    title = "Builds directly on your server in seconds"
-    body = "Sublet syncs changed files over SSH and builds from a standard `Dockerfile` right on the host with cached layers — typically 3–8 seconds for a code change, with no container registry or CI pipeline in the loop."
+    title = "Build on your server or run prebuilt OCI images"
+    body = "Sync changed files over SSH and build from a standard `Dockerfile` right on the host in 3–8 seconds (no container registry or CI needed) — or deploy off-the-shelf OCI images via `[build].image` with digest-pinned rollbacks and read-only config `files`."
 
   [[why.items]]
-    title = "Zero-downtime deploys and instant rollbacks"
-    body = "Stateless web apps default to `blue-green` — new releases boot beside the live container, pass a healthcheck, and take traffic without dropping WebSockets. Mount a `[web]` volume (SQLite, lockfiles) and Sublet automatically defaults to `recreate`, draining the old slot cleanly before starting the new release."
+    title = "Zero-downtime deploys and SQLite-safe cutovers"
+    body = "Stateless web apps default to `blue-green` — new releases pass a healthcheck and take traffic without dropping WebSockets. Mount a `[web]` volume (SQLite, lockfiles) and Sublet defaults to `recreate`, stopping old web, workers, and cron before running `deploy.release` — and auto-chowning host bind mounts to match your container's non-root user."
 
   [[why.items]]
-    title = "No control plane to maintain"
-    body = "There is no background server or metadata database to keep alive. Apps run as independent systemd units, so upgrading the `sublet` package never restarts running apps or drops routes — and a dropped SSH connection or sudden reboot recovers on its own."
+    title = "Declarative config, no control plane to maintain"
+    body = "Every app lives in a git-tracked `sublet.toml` and runs as native systemd Quadlets — no web UI daemon, ClickOps metadata database, or passwordless `sudo` to keep alive. Upgrading `sublet` never restarts running apps, and a dropped SSH session or reboot recovers on its own."
 
   [[why.items]]
     title = "Built for automation and coding agents"
-    body = "Each app is configured by one `sublet.toml` in its repo. Secrets never print back to the terminal, deploys emit structured JSON history, and `sublet mcp` lets agents inspect logs, diagnose failures, or roll back without seeing a secret value."
+    body = "Structured `--json` across CLI commands (`deploy`, `logs`, `history`, `diagnose`), non-echoing versioned secrets, and a built-in stdio MCP server (`sublet mcp`) with 12 read-only and bounded recovery tools so agents can inspect logs, diagnose failures, or roll back without ever seeing a secret value."
 
 [cli]
   title = "Run everything from your terminal"
@@ -237,7 +237,7 @@ LEGACY_TOKEN       <span class="tok-c">staged (removed)</span>   <span class="to
 [isolation]
   title = "Isolation by default"
   lead = "One compromised app shouldn't own your server."
-  soft = "Sublet splits building, running, and routing across separate unprivileged Linux accounts — and gives every app its own private user ID range so a breakout gets permission denied on other apps' files, secrets, and host root."
+  soft = "Sublet splits building, running, and routing across separate unprivileged Linux accounts — with no `/var/run/docker.sock`, no passwordless `sudo`, and no Docker firewall bypasses — and gives every app its own 65k user ID slice so a breakout gets permission denied on other apps' files, secrets, and host root."
   table_title = "What happens when things go wrong"
 
   [[isolation.accounts]]
@@ -345,8 +345,8 @@ LEGACY_TOKEN       <span class="tok-c">staged (removed)</span>   <span class="to
 
 [egress]
   title = "Controlled access to internal services"
-  lead = "Apps stay blocked from your private network by default."
-  soft = "When a specific app needs to reach Keycloak, an internal API, or a Postgres database on your LAN or Tailscale, allowlist just that connection in `/etc/sublet/egress.toml` on the host — without opening firewall holes for anything else."
+  lead = "Public internet works; your private network stays blocked."
+  soft = "Apps can call the public internet as normal, while RFC1918 LAN, Tailscale, and host loopback stay blocked by default. To reach an internal Sublet app (`visibility = \"internal\"` or `\"both\"`) or a LAN/Tailscale database, allowlist that caller in root-owned `/etc/sublet/egress.toml` — without opening firewall holes for anything else."
 
   [[egress.tabs]]
     id = "tls"
@@ -416,7 +416,7 @@ LEGACY_TOKEN       <span class="tok-c">staged (removed)</span>   <span class="to
 
   [[compare.items]]
     name = "Kamal 2"
-    body = "Multi-server SSH fan-out and native 1Password adapters, if you already push images to a container registry in CI."
+    body = "Multi-server SSH fan-out and native 1Password adapters, if you want to deploy across multiple hosts on Docker."
 
   [[compare.items]]
     name = "Coolify"

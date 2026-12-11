@@ -7,14 +7,13 @@ Open work only. Shipped phases are recorded in [`ARCHITECTURE.md`](./ARCHITECTUR
 - **Offline linearizability checker (`LINEARIZABILITY_PLAN.md` Slices 1–4 + Post-Slice 4):** shipped (`c623522`, `d27bce9`); remaining write-op expansion (`secret unset`, `rollback`, `redeploy`, plain `rm`) is folded into [`SOAK_COVERAGE_PLAN.md`](./SOAK_COVERAGE_PLAN.md) Slice 4.
 - **Soak coverage gaps (O11y, `redeploy`, `egress apply`, `lincheck` write ops, `stats` UI/feeds, `logs -f`/`releases`/per-role drift):** planned, see [`SOAK_COVERAGE_PLAN.md`](./SOAK_COVERAGE_PLAN.md).
 
-## v0.3: Performance, Dual-Mode and Ops
+## v0.3: Storage, Backups and Ops
 
-- Opt-in `RootfulBackend` (`--mode=rootful`) for a zero-FUSE *runtime* container rootfs: system systemd, native `os.Chown(host_offset)`, kernel `overlay` idmapped mounts with deterministic `UIDMap=0:<host_offset>:65536` (not `--userns=auto`), rootful `netavark` `isolate=strict`, and a restricted `ForceCommand`/`sudo` SSH entrypoint.
 - Per-app disk quotas (XFS project quotas or ZFS datasets) and backup sidecars/hooks (Litestream, PBS, restic).
+- *(Non-goal)* Opt-in rootful mode (`--mode=rootful`) is intentionally out of scope: builds already use native kernel `overlayfs` and persistent volumes use direct `ext4`/`xfs` bind mounts, so keeping Sublet rootless-only avoids reintroducing `sudo` and a parallel firewall/test matrix unless real workloads hit `fuse-overlayfs` rootfs-read bottlenecks.
 
 ## Operator and packaging backlog
 
-- **`arm64` packages and an `apt` repository:** publish `arm64` `.deb` artifacts alongside `amd64` and host a signed `apt` repository so upgrades don't need manual `.deb` downloads.
 - **Root-owned host-mount allowlist (optional, if media/homelab workloads come into scope):** keep arbitrary host paths forbidden in `sublet.toml`. If shared host directories are ever supported, declare them in a root-owned host config (analogous to `egress.toml`) with explicit UID-slice and ACL boundaries.
 
 ## Features under consideration

@@ -1,12 +1,27 @@
 [[pages]]
+  slug = "getting-started"
+  title = "Getting Started"
+  summary = "5-minute quickstart: workstation CLI, sublet init, deploy, secrets, SQLite and Compose patterns, MCP, and CI/CD."
+
+[[pages]]
+  slug = "manifest"
+  title = "Manifest Reference"
+  summary = "Complete sublet.toml reference for routes, web, build, env, deploy, workers, cron, addons, volumes, files, and telemetry."
+
+[[pages]]
   slug = "host-setup"
   title = "Host Setup"
-  summary = "Day-0 Debian 13 and Ubuntu 26.04 bootstrap, dual-account SSH setup, Traefik TLS, and recovery commands."
+  summary = "Day-0 Debian 13 and Ubuntu 26.04 bootstrap, dual-account SSH setup, Traefik TLS, telemetry, backups, and recovery."
 
 [[pages]]
   slug = "architecture"
   title = "Architecture"
   summary = "Privilege separation across five Linux accounts, 65k UID-slice isolation, manifest format, and package layout."
+
+[[pages]]
+  slug = "threat-model"
+  title = "Threat Model"
+  summary = "Security principals, trust boundaries, compromised-component blast radius, and explicit non-goals."
 
 [[pages]]
   slug = "comparison"

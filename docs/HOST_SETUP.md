@@ -270,3 +270,42 @@ For hosts behind an external reverse proxy (Caddy/Cloudflare/Tailscale/etc.) or 
 | **Update egress routes/aliases without rebuilding** | `sudo systemctl reload sublet-egress`, then `sublet egress apply --all --dry-run` and `sublet egress apply --all` | Reloads `sublet-egress` (`policy.sha256`) and restarts only affected egress proxies with zero app-container restarts. For enabling/disabling egress on an app (network topology change), run `sublet redeploy -a <app>`. |
 | **Volume `EACCES` after changing `Dockerfile` `USER`** | `sublet diagnose -a <app>` | Reports exact actual vs expected host UID/GID (`subuidStart + (uidOffset - 1) + containerUID`) and the `:uid=U,gid=G` spec to add in `sublet.toml`. |
 | **Firewall reload wiped custom rules** | `sudo systemctl restart sublet-nftables.service` | Re-renders live numeric UIDs for `sublet-runtime`/`sublet-builder` and reloads `inet sublet_egress`. Also triggered automatically on `systemctl restart/reload nftables`. |
+
+---
+
+## 6. Optional Telemetry Dashboard (`sublet-stats`)
+
+`sublet-stats` is an optional companion service that ingests Traefik JSON access logs, app logs, `deploys.jsonl`, cgroup v2 memory/CPU stats, and opt-in OTLP/Prometheus telemetry into DuckDB + Parquet. Stopping or removing it never affects running apps, deploys, or routing.
+
+```sh
+sudo apt-get install -y sublet-stats
+sudo systemctl status sublet-stats.service
+```
+
+Because `sublet-stats` binds strictly to `127.0.0.1:9090` with no built-in authentication, open it over an SSH tunnel (or front it with an authenticating reverse proxy):
+
+```sh
+ssh -N -L 9090:127.0.0.1:9090 your-operator@paas.example.com
+# Open http://127.0.0.1:9090 in your browser (JSON API at /api/stats)
+```
+
+To enable per-app OTLP traces/metrics (`http://otel:4318`) or Prometheus scraping over `/run/sublet-o11y/otlp.sock` (zero `nftables` holes), add `[telemetry]` to the app's `sublet.toml` — see [`MANIFEST.md`](./MANIFEST.md#telemetry).
+
+---
+
+## 7. Backup & Restore
+
+### What to Back Up
+
+| Path / Store | What Lives There | Backup Strategy |
+| :--- | :--- | :--- |
+| `/var/lib/sublet/apps/` | Host-local runtime state (`meta.toml`, `.alloc.state` UID offsets, `releases/`, `configs/`, and persistent `volumes/`) | **Critical.** Use a filesystem snapshot (ZFS, Btrfs, or LVM) or pause deploys while running `restic`/`borg`/`tar` so `meta.toml` and `.alloc.state` stay consistent. |
+| `/etc/sublet/` | `traefik.yml`, `egress.toml`, `hooks/`, and TLS certs (if using internal CA) | Include in host config backups (or manage via Ansible/`cloud-init`). |
+| `podman secret` values | Stored in `sublet-runtime`'s Podman secret store (only key → version refs live in `meta.toml` / `release.json`) | Keep authoritative secret values in your password manager (1Password, SOPS, etc.) and re-import via `sublet secret import < .env` on a fresh host. |
+| `~/.config/containers/systemd/` | Rendered Quadlet units for `sublet-runtime` | **Not required for backup** — regenerated from `/var/lib/sublet/apps/` by boot reconciliation or `sublet redeploy`. |
+
+### Restoring onto a Fresh Host
+
+1. Provision the new host (`sublet-host`, SSH keys, `/etc/sublet/` config, and TLS) and verify with `sudo sublet doctor --probe`.
+2. Restore `/var/lib/sublet/apps/` (preserving numeric ownership on `volumes/`, or re-chowning via `sublet deploy` / `sublet redeploy` if `/etc/subuid` start differs).
+3. Re-import app secrets with `sublet secret import -a <app> < .env` (or `sublet secret set --stdin`), then run `sublet deploy` (or `sublet redeploy -a <app>`) to rebuild/restore Quadlets and Traefik routes.

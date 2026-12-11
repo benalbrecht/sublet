@@ -348,6 +348,50 @@ Sublet builds one app image per `sublet.toml` (`[workers.*]` are background job 
 
 ---
 
+## AI Agents (MCP) & CI/CD
+
+### Connecting a Coding Agent via `sublet mcp`
+
+`sublet mcp` runs a byte-clean stdio JSON-RPC 2.0 MCP server (forwarded over SSH as `sublet-runtime` when `-H <host>` is passed). Add it to your MCP client (Claude Code, Cursor, etc.):
+
+```json
+{
+  "mcpServers": {
+    "sublet": {
+      "command": "sublet",
+      "args": ["mcp", "-H", "prod"]
+    }
+  }
+}
+```
+
+- **Available tools (12):** read-only inspection (`sublet_status`, `sublet_history`, `sublet_logs`, `sublet_releases`, `sublet_secret_ls`, `sublet_diagnose`, `sublet_doctor`) plus bounded lifecycle ops (`sublet_rollback`, `sublet_redeploy`, `sublet_start`, `sublet_stop`, `sublet_maintenance`). All tools emit typed `outputSchema` / `structuredContent` and never return secret values.
+- **Deployments & secret writes stay on the CLI:** `sublet mcp` intentionally omits `deploy` and `secret set`. Let agents run `sublet deploy --json` (or `sublet manifest --json`) via the CLI while humans stage secrets via `sublet secret set --stdin` / `sublet secret import < .env`.
+
+### Deploying from GitHub Actions (CI/CD)
+
+Install the static `sublet` CLI, load an SSH deploy key authorized on both `sublet-builder` and `sublet-runtime` (see [`HOST_SETUP.md`](./HOST_SETUP.md#3-dual-account-ssh-bootstrap)), and deploy with `--json`:
+
+```yaml
+- name: Install sublet CLI
+  run: curl -fsSL https://sublet.dev/install.sh | sudo sh -s -- --client
+
+- name: Configure SSH deploy key
+  env:
+    SSH_KEY: ${{ secrets.SUBLET_DEPLOY_KEY }}
+    HOST_KEY: ${{ secrets.SUBLET_HOST_KNOWN_HOSTS }}
+  run: |
+    install -d -m 0700 ~/.ssh
+    printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
+    chmod 0600 ~/.ssh/id_ed25519
+    printf '%s\n' "$HOST_KEY" > ~/.ssh/known_hosts
+
+- name: Deploy
+  run: sublet deploy -H paas.example.com --json
+```
+
+---
+
 ## Next Steps
 
 - [`MANIFEST.md`](./MANIFEST.md) — Complete `sublet.toml` reference (volumes, UIDs, timeouts, telemetry, egress)
