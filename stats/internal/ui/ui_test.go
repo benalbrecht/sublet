@@ -491,6 +491,69 @@ func TestHealthzSessionPoolCapAndChartHelpers(t *testing.T) {
 	}
 }
 
+func TestFeedDisconnectReleasesSessionSlot(t *testing.T) {
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	st := seedTestStore(t, now)
+
+	srv := NewServer(st)
+	srv.now = func() time.Time { return now }
+	srv.sessions = newSessionPool(2, 10*time.Minute)
+
+	recHome := httptest.NewRecorder()
+	srv.ServeHTTP(recHome, httptest.NewRequest(http.MethodGet, "/", nil))
+	cookie := extractSessionCookie(t, recHome)
+
+	// Fill both session slots with real POST /_feed streams, then disconnect via client context cancel.
+	for _, tabID := range []string{"tab-disc-0", "tab-disc-1"} {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		reader, pr, done := openPostFeed(ctx, srv, "/_feed", cookie, clientSignals{
+			TabID: tabID,
+			View:  viewSignals{Page: pageOverview, Window: "24h"},
+		})
+		_ = readSSEFrame(t, reader)
+		cancel()
+		_ = pr.Close()
+		<-done
+	}
+
+	// A 3rd distinct tab must be admitted (idle disconnected sessions are evictable, never stuck at 503).
+	ctx3, cancel3 := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel3()
+	reader3, pr3, done3 := openPostFeed(ctx3, srv, "/_feed", cookie, clientSignals{
+		TabID: "tab-disc-2",
+		View:  viewSignals{Page: pageOverview, Window: "24h"},
+	})
+	_ = readSSEFrame(t, reader3)
+
+	// Re-attaching on the same tab must cancel the old stream without clearing the new stream's activeCancel.
+	ctx3b, cancel3b := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel3b()
+	reader3b, pr3b, done3b := openPostFeed(ctx3b, srv, "/_feed", cookie, clientSignals{
+		TabID: "tab-disc-2",
+		View:  viewSignals{Page: pageOverview, Window: "24h"},
+	})
+	_ = readSSEFrame(t, reader3b)
+	_ = pr3.Close()
+	<-done3
+
+	srv.sessions.mu.Lock()
+	sess := srv.sessions.tabs[cookie.Value+":tab-disc-2"]
+	srv.sessions.mu.Unlock()
+	if sess == nil {
+		t.Fatal("expected tab-disc-2 session to remain present")
+	}
+	sess.mu.Lock()
+	hasActive := sess.activeCancel != nil
+	sess.mu.Unlock()
+	if !hasActive {
+		t.Fatal("older replaced stream cleared activeCancel of replacement stream")
+	}
+
+	cancel3b()
+	_ = pr3b.Close()
+	<-done3b
+}
+
 type pipeResponseWriter struct {
 	h    http.Header
 	pw   *io.PipeWriter

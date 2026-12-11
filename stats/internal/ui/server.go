@@ -92,14 +92,15 @@ func fmtFooterWindow(start, end any) string {
 
 // tabSession holds all view state for one browser tab keyed by (cookieSID, tabID).
 type tabSession struct {
-	mu           sync.Mutex
-	state        viewSignals
-	ssrHash      [sha256.Size]byte
-	hasSSR       bool
-	lastURL      string
-	notify       chan struct{}
-	activeCancel context.CancelFunc
-	lastSeen     time.Time
+	mu             sync.Mutex
+	state          viewSignals
+	ssrHash        [sha256.Size]byte
+	hasSSR         bool
+	lastURL        string
+	notify         chan struct{}
+	activeCancel   context.CancelFunc
+	activeStreamID uint64
+	lastSeen       time.Time
 }
 
 func (s *tabSession) getState() viewSignals {
@@ -121,15 +122,27 @@ func (s *tabSession) wake() {
 	}
 }
 
-func (s *tabSession) attachStream(cancel context.CancelFunc, now time.Time) {
+func (s *tabSession) attachStream(cancel context.CancelFunc, now time.Time) uint64 {
 	s.mu.Lock()
 	prev := s.activeCancel
+	s.activeStreamID++
+	streamID := s.activeStreamID
 	s.activeCancel = cancel
 	s.lastSeen = now
 	s.mu.Unlock()
 	if prev != nil {
 		prev()
 	}
+	return streamID
+}
+
+func (s *tabSession) detachStream(streamID uint64, now time.Time) {
+	s.mu.Lock()
+	if s.activeStreamID == streamID {
+		s.activeCancel = nil
+	}
+	s.lastSeen = now
+	s.mu.Unlock()
 }
 
 // sessionPool enforces a single bounded-capacity admission choke point across all tabs.
@@ -379,14 +392,9 @@ func (s *Server) handleFeed(page string) http.HandlerFunc {
 		streamCtx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 
-		sess.attachStream(cancel, s.now())
+		streamID := sess.attachStream(cancel, s.now())
 		defer func() {
-			sess.mu.Lock()
-			if streamCtx.Err() == nil {
-				sess.activeCancel = nil
-			}
-			sess.lastSeen = s.now()
-			sess.mu.Unlock()
+			sess.detachStream(streamID, s.now())
 		}()
 
 		sse := datastar.NewSSE(w, r.WithContext(streamCtx))
