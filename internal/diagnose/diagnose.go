@@ -3,6 +3,7 @@ package diagnose
 import (
 	"cmp"
 	"context"
+	"crypto/x509"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -46,6 +47,9 @@ type Diagnoser struct {
 	EgressConfigPath string
 	HealthURLFunc    func(port int, healthPath string) string
 	TCPProbeFunc     func(ctx context.Context, port int) (int64, error)
+	TLSProbeFunc     func(ctx context.Context, domain string) (*x509.Certificate, error)
+	TLSAddr          string
+	Now              func() time.Time
 	StatOwner        func(path string) (uid, gid uint32, ok bool)
 	StatMode         func(path string) (fs.FileMode, error)
 	ReadUIDMap       func() ([]byte, error)
@@ -63,6 +67,7 @@ type Report struct {
 	Volumes       []VolumeHop             `json:"volumes,omitempty"`
 	Loopback      []LoopbackHop           `json:"loopback"`
 	Traefik       TraefikHop              `json:"traefik"`
+	TLS           []TLSHop                `json:"tls,omitempty"`
 	Egress        *EgressHop              `json:"egress,omitempty"`
 	RecentLogs    []string                `json:"recent_logs,omitempty"`
 	RecentDeploys []telemetry.DeployEvent `json:"recent_deploys,omitempty"`
@@ -213,6 +218,7 @@ func (d *Diagnoser) Run(ctx context.Context, app string) (*Report, error) {
 	rep.Volumes = d.checkVolumes(ctx, meta, m)
 	rep.Loopback = d.checkLoopback(ctx, meta, m)
 	rep.Traefik = d.checkTraefik(ctx, meta, m)
+	rep.TLS = d.checkTLS(ctx, meta, m)
 	rep.Egress = d.checkEgress(ctx, sd, meta)
 
 	if d.Telemetry != nil {

@@ -35,6 +35,7 @@ import (
 	"github.com/benalbrecht/sublet/internal/sshclient"
 	"github.com/benalbrecht/sublet/internal/state"
 	"github.com/benalbrecht/sublet/internal/telemetry"
+	"github.com/benalbrecht/sublet/internal/tlsconfig"
 	"github.com/benalbrecht/sublet/internal/traefik"
 )
 
@@ -83,6 +84,7 @@ type rootCLI struct {
 	Secret   secretCmd   `cmd:"" group:"Config" help:"Manage versioned app secrets."`
 	Registry registryCmd `cmd:"" group:"Config" help:"Authenticate against private OCI registries."`
 	Egress   egressCmd   `cmd:"" group:"Config" help:"List and apply host-configured internal egress routes."`
+	TLS      tlsCmd      `cmd:"" group:"Config" help:"Configure Traefik ACME or wildcard TLS and inspect certificate status."`
 
 	Doctor  doctorCmd  `cmd:"" group:"System" help:"Verify host setup, isolation, and prerequisites."`
 	MCP     mcpCmd     `cmd:"" group:"System" help:"Start the stdio MCP server for AI agents."`
@@ -127,6 +129,8 @@ type cli struct {
 	egressConfigPath string
 	egressSocketDir  string
 	o11ySocketDir    string
+	geteuid          func() int
+	tlsManager       func() *tlsconfig.Manager
 }
 
 func defaultIsTTY(r io.Reader) bool {
@@ -172,6 +176,7 @@ func defaultCLI() *cli {
 		homeDir:        os.UserHomeDir,
 		getwd:          os.Getwd,
 		statPath:       os.Stat,
+		geteuid:        os.Geteuid,
 		goos:           runtime.GOOS,
 	}
 	c.egressConfigPath = cmp.Or(c.getenv("SUBLET_EGRESS_CONFIG"), egress.DefaultConfigPath)
@@ -318,6 +323,13 @@ func (c *cli) run(ctx context.Context, args []string) (retErr error) {
 		return err
 	}
 	if target.Remote {
+		if localOnlyHostCommands[cmdPath] {
+			err := fmt.Errorf("`sublet %s` cannot be forwarded over --host (requires root; run locally on the host with sudo)", cmdPath)
+			if kongJSONFlagTrue(kctx) {
+				return writeJSONError(c, err)
+			}
+			return err
+		}
 		if specializedRemoteCommands[cmdPath] {
 			c.remoteTarget = target
 			return cmd.Execute(ctx, c)

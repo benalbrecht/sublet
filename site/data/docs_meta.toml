@@ -11,7 +11,7 @@
 [[pages]]
   slug = "host-setup"
   title = "Host Setup"
-  summary = "Day-0 Debian 13 and Ubuntu 26.04 bootstrap, dual-account SSH setup, Traefik TLS, telemetry, backups, and recovery."
+  summary = "Day-0 Debian 13 and Ubuntu 26.04 bootstrap, dual-account SSH setup, Traefik ACME/wildcard TLS (`sublet tls`), telemetry, backups, and recovery."
 
 [[pages]]
   slug = "architecture"

@@ -115,6 +115,13 @@ func (c *cli) printDiagnoseReport(rep *diagnose.Report) {
 		fmt.Fprintf(c.stdout, "%s %-14s %s (%s)\n", tag(lb.OK), formatDiagnoseLoopbackLabel(lb), lb.Message, lb.URL)
 	}
 	c.printDiagnoseTraefik(tag, rep.Traefik)
+	for _, t := range rep.TLS {
+		tTag := "[WARN]"
+		if t.OK {
+			tTag = "[OK]  "
+		}
+		fmt.Fprintf(c.stdout, "%s %-14s %s: %s\n", tTag, "tls", t.Domain, t.Message)
+	}
 	if rep.Egress != nil {
 		fmt.Fprintf(c.stdout, "%s %-14s %s (nft: %s)\n", tag(rep.Egress.OK), "egress", rep.Egress.Message, rep.Egress.NFTRejectStatus)
 		for _, drop := range rep.Egress.KernelDrops {

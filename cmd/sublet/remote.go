@@ -63,6 +63,12 @@ var specializedRemoteCommands = map[string]bool{
 	"doctor":          true,
 }
 
+var localOnlyHostCommands = map[string]bool{
+	"tls acme":     true,
+	"tls wildcard": true,
+	"tls disable":  true,
+}
+
 func kongCommandPath(kctx *kong.Context) string {
 	var parts []string
 	for _, p := range kctx.Path {
@@ -258,6 +264,9 @@ func (c *cli) applyCommandForwardDetails(cmd command, spec *remoteForwardSpec) e
 		}
 		return appendOptionalAppFlag(app, spec, true)
 	case *egressLsCmd:
+		spec.exitOnStdinEOF = true
+		return nil
+	case *tlsStatusCmd:
 		spec.exitOnStdinEOF = true
 		return nil
 	case *mcpCmd:

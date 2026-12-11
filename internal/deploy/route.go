@@ -135,7 +135,7 @@ func (e *Engine) pollTraefikRouter(ctx context.Context, apiURL string, cfg traef
 	for {
 		allConfirmed := true
 		for _, target := range targets {
-			st, probeErr := probeTraefikRouterOnce(ctx, client, target.endpoint, cfg.App, target.routerName, target.wantService, target.wantRule, target.wantEntryPoints, wantRetryMW)
+			st, probeErr := probeTraefikRouterOnce(ctx, client, target.endpoint, cfg.App, target.routerName, target.wantService, target.wantRule, target.wantEntryPoints, wantRetryMW, cfg.TLS)
 			if probeErr != nil {
 				return false, false, probeErr
 			}
@@ -161,14 +161,15 @@ func (e *Engine) pollTraefikRouter(ctx context.Context, apiURL string, cfg traef
 	}
 }
 
-func probeTraefikRouterOnce(ctx context.Context, client *http.Client, endpoint, app, routerName, wantService, wantRule string, wantEntryPoints []string, wantRetryMW bool) (routerProbeState, error) {
+func probeTraefikRouterOnce(ctx context.Context, client *http.Client, endpoint, app, routerName, wantService, wantRule string, wantEntryPoints []string, wantRetryMW, wantTLS bool) (routerProbeState, error) {
 	type routerResp struct {
-		Service     string   `json:"service"`
-		Rule        string   `json:"rule"`
-		EntryPoints []string `json:"entryPoints"`
-		Middlewares []string `json:"middlewares"`
-		Status      string   `json:"status"`
-		Error       []string `json:"error"`
+		Service     string          `json:"service"`
+		Rule        string          `json:"rule"`
+		EntryPoints []string        `json:"entryPoints"`
+		Middlewares []string        `json:"middlewares"`
+		TLS         *map[string]any `json:"tls"`
+		Status      string          `json:"status"`
+		Error       []string        `json:"error"`
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
@@ -217,6 +218,9 @@ func probeTraefikRouterOnce(ctx context.Context, client *http.Client, endpoint, 
 	}
 	if len(rr.EntryPoints) > 0 && len(wantEntryPoints) > 0 && !equalStringSet(rr.EntryPoints, wantEntryPoints) {
 		return routerPending, nil
+	}
+	if wantTLS && len(rr.EntryPoints) > 0 && slices.Contains(wantEntryPoints, "websecure") && rr.TLS == nil {
+		return routerPending, fmt.Errorf("traefik router %s@file on websecure has no active TLS (add `http: { tls: {} }` under entryPoints.websecure in /etc/sublet/traefik.yml)", routerName)
 	}
 	retryName := traefik.RetryMiddlewareName(app)
 	hasRetryMW := slices.ContainsFunc(rr.Middlewares, func(mw string) bool {

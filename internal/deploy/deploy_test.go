@@ -1016,7 +1016,7 @@ func TestTraefikAPICutoverConfirmationAndFallback(t *testing.T) {
 	eng.HTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if strings.Contains(req.URL.Path, "/api/http/routers/app-demo_0@file") {
 			n := epPolls.Add(1)
-			body := `{"service":"app-demo_0-blue","status":"enabled","entryPoints":["websecure"],"middlewares":["app-demo-retry@file"]}`
+			body := `{"service":"app-demo_0-blue","status":"enabled","entryPoints":["websecure"],"tls":{"options":"default"},"middlewares":["app-demo-retry@file"]}`
 			if n >= 3 {
 				body = `{"service":"app-demo_0-blue","status":"enabled","entryPoints":["sublet-internal"],"middlewares":["app-demo-retry@file"]}`
 			}

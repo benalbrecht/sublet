@@ -282,9 +282,9 @@ func (d *Doctor) checkDiskSpace() CheckResult {
 }
 
 func (d *Doctor) checkUpgradeDrift() CheckResult {
-	var fails, warns []string
+	var fails, warns, notes []string
 
-	d.checkTraefikDrift(&fails, &warns)
+	d.checkTraefikDrift(&fails, &warns, &notes)
 	d.checkEgressGroupDrift(&warns)
 	d.checkAllocSubIDDrift(&fails)
 
@@ -304,14 +304,18 @@ func (d *Doctor) checkUpgradeDrift() CheckResult {
 			Hint:    "update config|noreplace files to match current Sublet defaults or run `sudo sublet doctor --fix`",
 		}
 	}
+	msg := "no upgrade conffile, group, TLS cert, or subuid drift detected"
+	if len(notes) > 0 {
+		msg += " (" + strings.Join(notes, "; ") + ")"
+	}
 	return CheckResult{
 		Name:    "upgrade-drift",
 		Status:  StatusOK,
-		Message: "no upgrade conffile, group, TLS cert, or subuid drift detected",
+		Message: msg,
 	}
 }
 
-func (d *Doctor) checkTraefikDrift(fails, warns *[]string) {
+func (d *Doctor) checkTraefikDrift(fails, warns, notes *[]string) {
 	traefikPath := cmp.Or(d.TraefikConfigPath, "/etc/sublet/traefik.yml")
 	raw, err := d.ReadFile(traefikPath)
 	if err != nil {
@@ -355,10 +359,10 @@ func (d *Doctor) checkTraefikDrift(fails, warns *[]string) {
 	}
 
 	d.checkTLSCertExpiry(fails, warns)
-	d.checkTraefikACME(&cfg, fails, warns)
+	d.checkTraefikACME(&cfg, fails, warns, notes)
 }
 
-func (d *Doctor) checkTraefikACME(cfg *traefikStaticConfig, fails, warns *[]string) {
+func (d *Doctor) checkTraefikACME(cfg *traefikStaticConfig, fails, warns, notes *[]string) {
 	if len(cfg.CertificatesResolvers) == 0 {
 		return
 	}
@@ -375,19 +379,20 @@ func (d *Doctor) checkTraefikACME(cfg *traefikStaticConfig, fails, warns *[]stri
 		if acme.Storage == "" || !strings.HasPrefix(storage, certsPrefix) {
 			*fails = append(*fails, fmt.Sprintf("ACME resolver %q storage %q must be inside %s (ReadWritePaths of sublet-traefik.service)", name, acme.Storage, certsDir))
 		} else {
-			d.checkACMEStorageFile(name, storage, fails, warns)
+			d.checkACMEStorageFile(name, storage, fails, warns, notes)
 		}
 		if acme.DNSChallenge != nil && !checkedEnv {
 			checkedEnv = true
-			d.checkTraefikEnvFile(fails)
+			d.checkTraefikEnvFile(fails, notes)
 		}
 	}
 }
 
-func (d *Doctor) checkACMEStorageFile(resolverName, storagePath string, fails, warns *[]string) {
+func (d *Doctor) checkACMEStorageFile(resolverName, storagePath string, fails, warns, notes *[]string) {
 	fi, err := d.Stat(storagePath)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) && d.CurrentUID() != 0 {
+			*notes = append(*notes, fmt.Sprintf("%s unavailable (requires root)", storagePath))
 			return
 		}
 		*fails = append(*fails, fmt.Sprintf("ACME resolver %q storage %s unavailable: %v", resolverName, storagePath, err))
@@ -404,6 +409,7 @@ func (d *Doctor) checkACMEStorageFile(resolverName, storagePath string, fails, w
 	raw, err := d.ReadFile(storagePath)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) && d.CurrentUID() != 0 {
+			*notes = append(*notes, fmt.Sprintf("%s contents unavailable (requires root)", storagePath))
 			return
 		}
 		*warns = append(*warns, fmt.Sprintf("cannot read ACME storage %s: %v", storagePath, err))
@@ -452,11 +458,12 @@ func (d *Doctor) checkACMECertExpiry(storagePath string, raw []byte, fails, warn
 	}
 }
 
-func (d *Doctor) checkTraefikEnvFile(fails *[]string) {
+func (d *Doctor) checkTraefikEnvFile(fails, notes *[]string) {
 	const envPath = "/etc/sublet/traefik.env"
 	fi, err := d.Stat(envPath)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) && d.CurrentUID() != 0 {
+			*notes = append(*notes, fmt.Sprintf("%s unavailable (requires root)", envPath))
 			return
 		}
 		*fails = append(*fails, fmt.Sprintf("DNS-01 challenge configured but %s is missing or unreadable: %v", envPath, err))

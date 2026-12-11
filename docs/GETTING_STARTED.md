@@ -169,7 +169,8 @@ All operational commands support `--json` for scripts and AI agents (emitting a 
 | :--- | :--- |
 | `sublet status --json` | `[]AppStatus` (or single `AppStatus` with `-a`/`-C`), including `routes: [{port, domains, visibility, max_body_size?}]`, `active_ports`, `active_slot`, `live_state`, `secret_keys`, conditional `pending_secrets`, and `last_deploy`. |
 | `sublet deploy --json` | `Result` (`app`, `release_id`, `active_slot`, `active_ports`, `strategy`, `warnings`, `event: {image, duration_ms, lock_wait_ms, build_ms, ...}`); on healthcheck failure, also includes `error`, `hint`, and `recent_logs: []string`. |
-| `sublet diagnose --json` | `Report` with hop-by-hop `state`, `manifest_check`, `quadlet_check`, `units`, `volumes`, `loopback` (with `roles`), `traefik`, `egress`, and `recent_logs`. |
+| `sublet diagnose --json` | `Report` with hop-by-hop `state`, `manifest_check`, `quadlet_check`, `units`, `volumes`, `loopback` (with `roles`), `traefik`, `tls` (live leaf cert classification, SAN match, and expiry), `egress`, and `recent_logs`. |
+| `sublet tls status --json` | Active Traefik TLS mode (`acme` / `wildcard` / `self-signed`), challenge type, HTTP redirect state, and readable certificate domains/expiries. |
 | `sublet logs --json` | One JSON object per line (`ts`, `stream`, `service`, `line`). |
 | `sublet manifest --json` | Resolved local manifest with implicit defaults and `"${secret:KEY}"` references (never secret values). |
 | Other errors (`--json`) | `{"error": "..."}` on stdout (nothing duplicated on `stderr`). |

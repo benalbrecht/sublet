@@ -57,7 +57,7 @@ flowchart LR
 | **Networking & SSRF** | Single-container: `pasta:--no-map-gw`. Multi-container: `app_<app>_net.network` (`NetworkName=app_<app>_net`, `Options=isolate=strict`). Web published on `127.0.0.1:<port>:<web_port>`. | Verified `127.0.0.1:<other_port>` and cross-bridge IPs are blocked; same-app DNS works. |
 | **LAN egress firewall** | Host `nftables` `output` hook matching `meta skuid { sublet-runtime, sublet-builder }`: allow `ip daddr 127.0.0.0/8` + `ip6 daddr ::1` (**NOT** `oifname "lo"`), allow UDP/TCP `:53` for DNS, reject RFC1918 + `169.254.0.0/16` + `100.64.0.0/10` + IPv6 ULA/link-local | **Verified critical detail:** Podman's `rootless-netns` passes `--map-guest-addr 169.254.1.2`, which routes to the host's LAN IP over `oifname "lo"`. Allowing only `127.0.0.0/8` blocks both `169.254.1.2:22` (host SSH / `0.0.0.0` services) and all LAN hosts for both live apps and builds, while keeping `sublet-runtime` healthchecks to `127.0.0.1:<port>` and DHCP/VPC DNS working. |
 | **Per-app internal egress (`sublet-egress`)** | Dedicated unprivileged `sublet-egress` user (`Type=notify-reload`, `RuntimeDirectoryPreserve=yes`) reading root-owned `/etc/sublet/egress.toml` (`0640 root:sublet-egress`) + Store-owned `/var/lib/sublet/egress/uidmap.json`, bridged via preserved per-socket UDS dirs (`/run/sublet-egress/sni/`, `/run/sublet-egress/tcp-<svc>/`) into a read-only scratch sidecar `app_<app>_egress.container` | Allows explicitly authorized apps to reach local Sublet apps (via Traefik `sublet-internal` on `127.0.0.1:17443` with per-app `tls.options` `421` `snicheck`) or LAN/Tailscale targets **with zero `nftables` holes** and **no TLS MITM**. Enforces kernel `SO_PEERCRED` (inode-verified fresh `uidmap.json`), wire-level `ClientHello` SNI allowlisting, connect-time dialer SSRF blocklist (`169.254.169.254`, `:18000`), per-app connection budgets, and active-session revocation on `systemctl reload`. |
-| **Ingress TLS (wildcard / ACME)** | Single internal CA wildcard cert (`*.paas.example.com`, `certificatesDuration: 72`) + `on_domains_changed` hook for external reverse proxy & DNS | Instant first-deploy TLS with zero HTTP-01 race against external DNS/Caddy sync. |
+| **Ingress TLS (ACME / wildcard)** | Entrypoint-owned `entryPoints.websecure.http.tls` inheritance managed via root-only `sudo sublet tls acme|wildcard|disable` (`internal/tlsconfig`: `yaml.Node` patcher, anchored `*os.Root`, automatic rollback on health failure) + optional `on_domains_changed` hook | Switch between self-signed, Let's Encrypt ACME (`http`/`tls`/`dns` + staging or custom CA), and operator wildcard certs across all deployed apps on Traefik restart without redeploying any app. |
 | **Path sandboxing** | Go `1.27` `*os.Root` (`os.OpenRoot`) + strict regex identifier validation | Eliminates path traversal and Quadlet/Traefik YAML injection from per-app `sublet.toml` manifests. |
 | **Non-login SSH env** | Export both `XDG_RUNTIME_DIR=/run/user/<uid>` and `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus` | Verified required for reliable `systemctl --user daemon-reload` (`~116ms`) and Quadlet start (`~518ms` to first HTTP `200`). |
 
@@ -116,6 +116,8 @@ volumes = ["redis-data:/data"]
 ```text
 /etc/sublet/
   egress.toml                       # host-managed egress allowlist (0640 root:sublet-egress, config|noreplace)
+  traefik.yml                       # Traefik static config (0644 root:root, patched by `sudo sublet tls`)
+  traefik.env                       # optional DNS-01 / custom CA env (0600 root:root, loaded by systemd EnvironmentFile=)
 /run/sublet-egress/                 # 0711 sublet-egress:sublet-egress (RuntimeDirectoryPreserve=yes)
   sni/sni.sock                      # multiplexed TLS SNI UDS (0666 inside preserved 0711 dir, SO_PEERCRED gated)
   tcp-<svc>/tcp.sock                # dedicated raw-TCP UDS per non-TLS service
@@ -123,8 +125,9 @@ volumes = ["redis-data:/data"]
   egress/
     uidmap.json                     # 0640 (sublet-runtime:sublet-egress), atomic app -> uid_offset (fixed 65536 stride) + generation written under .alloc.lock
   traefik/
-    traefik.yml                     # static config (internal CA wildcard / Let's Encrypt ACME, file provider, sublet-internal 127.0.0.1:17443)
+    certs/                          # 0750 (sublet-ingress:sublet-ingress), ReadWritePaths for ACME acme*.json (0600) and wildcard.crt/key
     apps.d/<app>.yml                # atomic 0640 (sublet-runtime:sublet-ingress) route config
+    apps.d/_internal/               # sublet-api.yml (127.0.0.1:18000) and optional managed tls.yml (0640 root:sublet-ingress)
   telemetry/                        # bounded append-only handoff buffers (read-only to sublet-stats)
     traefik/                        # dir 2750 (sublet-ingress:sublet-stats)
       access.log                    # 0640, JSON access log (logrotate + USR1)
@@ -225,7 +228,8 @@ internal/
   probe/                # Hardened synthetic egress/DNS/isolation probe (`_egress-probe`, doctor --probe, Tier 3)
   secrets/              # Redact-by-construction SecretValue + 16-hex domain-separated versioned podman secret manager with sublet.digest verification
   quadlet/              # Injective app_<app>_* renderer (web/egress/addon/worker/cron), sink-typed systemdWriter & os.Root unit sync/snapshot
-  traefik/              # os.Root atomic apps.d/<app>.yml writer (live, sublet-internal + per-app tls.options, retry, buffering, maintenance)
+  traefik/              # os.Root atomic apps.d/<app>.yml writer (entrypoint TLS inheritance, sublet-internal + per-app tls.options, retry, buffering, maintenance)
+  tlsconfig/            # yaml.Node traefik.yml patcher, anchored *os.Root atomic apply/rollback, PEM/env validation, and read-only TLS status inspector
   deploy/               # Atomic blue/green & exclusive recreate orchestrator, converge helpers, healthcheck poller, rollback, remove
   build/                # sublet-builder native-overlayfs build + uncompressed oci-stage handoff + Config.User inspect
   telemetry/            # Canonical deploy wide-event writer (deploys.jsonl via os.Root) + ring-buffered log reader
@@ -291,6 +295,7 @@ test/
 - [x] `stats/cmd/sublet-stats`: Dedicated companion Go module & `sublet-stats.deb` platform service (`User=sublet-stats`, fail-closed whitelist systemd mount namespace + `CAP_DAC_READ_SEARCH`, per-UID cgroup drop-in) with uniform `(path, inode, offset)` file tailer (`access.log`, `0600` `k8s-file` app logs, `deploys.jsonl`), rootless cgroup v2 poller (`memory.current`, `memory.events`, `cpu.stat`), micro-batched DuckDB `Appender` (`memory_limit=256MB`, `threads=2`), atomic ZSTD Parquet rollover + `UNION ALL read_parquet(..., union_by_name = true)`, `templ` + Datastar Fat Morph SSE dashboard with inline SVG charts & deploy markers, and `/api/stats` JSON endpoint (optional OTLP mirroring to VictoriaMetrics deferred to v0.2+)
 - [x] Per-app SNI-allowlisted UDS egress bridge (`sublet-egress.service`, `Type=notify-reload`, `RuntimeDirectoryPreserve=yes`): host-managed `/etc/sublet/egress.toml` (`0640 root:sublet-egress`), Store-owned `/var/lib/sublet/egress/uidmap.json` with monotonic IDs & bind-probed loopback ports, read-only scratch sidecar (`app_<app>_egress.container`) over preserved per-socket directory mounts, kernel `SO_PEERCRED` + wire-level SNI verification, connect-time dialer SSRF blocklist, per-app connection limits & reload session revocation, Traefik `sublet-internal` (`127.0.0.1:17443`) with per-app `tls.options` (`421` `snicheck`), `sublet egress ls` / `sublet status` integration, and `sublet doctor` egress checks
 - [x] Managed sidecar/plugin primitive in `internal/quadlet`: opt-in UDS-bridged OTLP (`http://otel:4318`) + private `/metrics` sidecar on `app_<app>_net` with kernel-verified app identity
+- [x] First-class ACME & wildcard TLS (`sublet tls acme|wildcard|disable|status`, `internal/tlsconfig`): entrypoint-owned `entryPoints.websecure.http.tls` inheritance (splitting `visibility = "both"` into `websecure` + `sublet-internal` routers), `yaml.Node` subtree patching with transactional rollback, `/etc/sublet/traefik.env` (`0600 root:root`), `sublet doctor` ACME checks, `sublet diagnose` live loopback TLS probe, and Tier 2 Pebble ACME E2E verification
 - [x] Overnight Tier 2/3 Hegel + chaos soak suite (`test/soak`, `-tags=podman,soak`, `make vm-soak` with `12h` timeout): Go + Hegel stateful lifecycle (`TestSoakHegelLifecycle`) + duration chaos driver (`TestSoakChaosDuration`) against live Podman/Quadlets/Traefik/nftables with pre-baked fixture images, background HTTP+WS probers, concurrent contention bursts, interrupted `_prune` + `daemon-reload` churn, live secret-leak sweeps, periodic Tier 3 isolation checks, `sublet-stats` stability checks, zero-leak sweeps, failure snapshot bundles, and local `.soak/history.jsonl` run tracking (`make soak-stats`)
 
 ### v0.3 — Storage, Backups & Ops

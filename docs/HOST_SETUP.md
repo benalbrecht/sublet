@@ -144,9 +144,28 @@ sublet doctor --host prod --probe
 > [!IMPORTANT]
 > When editing `/etc/sublet/traefik.yml`, **always preserve** the `sublet-api` (`127.0.0.1:18000`), `sublet-internal` (`127.0.0.1:17443`), `providers.file` (`/var/lib/sublet/traefik/apps.d`), and JSON `accessLog` sections. Never place dynamic TLS files at `/var/lib/sublet/traefik/apps.d/<name>.yml` where they could collide with app routes — put internal Traefik dynamic configs under `/var/lib/sublet/traefik/apps.d/_internal/`.
 
-Choose one of the two TLS setups below.
+Choose one of the two TLS setups below (recommended: use `sudo sublet tls`, which safely patches `/etc/sublet/traefik.yml`, preserves custom settings/comments, restarts `sublet-traefik.service`, and rolls back automatically if Traefik fails health checks).
 
 ### Option A: Let's Encrypt ACME (Direct Public Host)
+
+Enable Let's Encrypt HTTP-01 (default, with automatic `:80 → :443` redirect) in one command on the host:
+
+```sh
+# Test with Let's Encrypt staging first (uses separate acme-staging.json):
+sudo sublet tls acme --email ops@example.com --staging
+
+# Switch to Let's Encrypt production once verified:
+sudo sublet tls acme --email ops@example.com
+
+# Or DNS-01 (e.g. Cloudflare; writes 0600 root:root /etc/sublet/traefik.env):
+sudo sublet tls acme --email ops@example.com --challenge dns --dns-provider cloudflare --env-file ./cloudflare.env
+
+# Inspect active mode and certificates (also works over `-H <host>`):
+sublet tls status
+sudo sublet doctor --probe
+```
+
+*(Manual equivalent: ensure `/var/lib/sublet/traefik/certs/acme.json` is `0600 sublet-ingress:sublet-ingress` and configure `entryPoints.websecure.http.tls.certResolver: letsencrypt` + `certificatesResolvers.letsencrypt` in `/etc/sublet/traefik.yml`.)*
 
 Store `acme.json` strictly inside `/var/lib/sublet/traefik/certs/` (the writable sandbox path):
 
@@ -214,7 +233,16 @@ sudo sublet doctor --probe
 
 ### Option B: Internal CA Wildcard Cert + External Reverse Proxy
 
-For hosts behind an external reverse proxy (Caddy/Cloudflare/Tailscale/etc.) or using an internal CA wildcard certificate (`*.paas.example.com`):
+For hosts behind an external reverse proxy (Caddy/Cloudflare/Tailscale/etc.) or using an internal CA wildcard certificate (`*.paas.example.com`), install and activate it with:
+
+```sh
+sudo sublet tls wildcard --cert wildcard.crt --key wildcard.key
+# Add --redirect for automatic :80 -> :443 redirection.
+# To revert to Traefik's self-signed default later (leaving acme*.json and traefik.env intact):
+# sudo sublet tls disable
+```
+
+*(Manual equivalent below:)*
 
 1. Install the wildcard certificate and private key under `/var/lib/sublet/traefik/certs/`:
    ```sh

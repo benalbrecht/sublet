@@ -14,6 +14,7 @@ Open work only. Shipped phases are recorded in [`ARCHITECTURE.md`](./ARCHITECTUR
 
 ## Operator and packaging backlog
 
+- **Day-0 host bootstrap (`sublet host init` / `sublet host setup` + `install.sh` flags):** Phase 2 of [`ACME_AND_HOST_BOOTSTRAP_PLAN.md`](./ACME_AND_HOST_BOOTSTRAP_PLAN.md) (postponed; Phase 1 `sublet tls` and ACME TLS inheritance shipped).
 - **Root-owned host-mount allowlist (optional, if media/homelab workloads come into scope):** keep arbitrary host paths forbidden in `sublet.toml`. If shared host directories are ever supported, declare them in a root-owned host config (analogous to `egress.toml`) with explicit UID-slice and ACL boundaries.
 
 ## Features under consideration
