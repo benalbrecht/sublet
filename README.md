@@ -1,16 +1,31 @@
 # Sublet
 
-Deploy containerized apps to a Linux host over SSH with zero-downtime blue/green or SQLite-safe deploys. Every app runs in its own UID slice on rootless Podman Quadlets, walled off from your LAN and each other — no root Docker daemon, container registry, or web UI.
+> **sub·let** /ˌsəb-ˈlet/ *verb*  
+> to lease or rent all or part of a leased or rented property.
+>
+> **Sub·let** /ˈsəb-ˌlet/ *noun*  
+> a PaaS powered by subuids and Quadlets.
+
+Deploy containerized apps to a Linux host over SSH with zero-downtime blue/green or SQLite-safe deploys — no root Docker daemon, container registry, or web UI.
 
 **Website & docs:** https://sublet.dev
 
-## Why Sublet
+## Rationale
+
+Most self-hosted PaaS tools ship a long-running privileged daemon, a custom supervisor, or an orchestration layer that duplicates work Linux already knows how to do.
+
+Sublet composes existing OS primitives instead of replacing them:
+
+- **Isolation via subuids** — Building, running, and routing are split across separate unprivileged Linux accounts, and each app gets its own non-overlapping 65k subordinate UID/GID slice — kernel-enforced separation without a root daemon.
+- **Lifecycle via Quadlets** — Sublet renders `sublet.toml` into plain `.container` Quadlets (plus networks and timers when needed), leaving restarts, dependencies, and cgroup v2 resource limits to `systemd`.
+- **No control-plane daemon** — Once an app is deployed and its units are generated, `sublet` exits. Only Traefik (and optional sidecars) stay running, and upgrading `sublet` never restarts apps.
+
+## Capabilities
 
 - **Server-side builds or prebuilt OCI images:** Sync changed files over SSH (`rsync`) and build natively on the host with kernel `overlayfs` (zero registry or remote CI), or deploy off-the-shelf OCI images via `[build].image` with digest-pinned rollbacks and declarative read-only config `files`.
 - **Volume-safe deploys & instant rollbacks:** Stateless web apps default to zero-downtime `blue-green` (Traefik v3 per-app file watch, WebSocket-safe); apps mounting `[web].volumes` or `deploy.release_volumes` default to exclusive `recreate`, stopping old web, workers, and cron before `deploy.release` (SQLite-safe) and auto-chowning bind mounts to match image `Config.User`. Immutable release snapshots enable instant `sublet rollback`.
-- **Declarative, zero-control-plane operation:** One static Go binary (`CGO_ENABLED=0`), git-tracked `sublet.toml`, SSH, and native `systemd` Quadlets — no web UI daemon, web-panel database, or passwordless `sudo`.
 - **Agent-native deploy & ops:** Structured `--json` across CLI commands (`deploy`, `status`, `logs` JSONL, `history` deploy logs, `diagnose`, `doctor`, `secret`), non-echoing versioned `podman secret`s (`secret set --stdin`, `secret import < .env`), and a built-in stdio MCP server (`sublet mcp`) exposing 12 read-only inspection and bounded recovery tools.
-- **Rootless isolation between apps, host, and LAN:** Five separate unprivileged users (`sublet-builder`, `sublet-runtime`, `sublet-ingress` with read-only route YAML and no `/var/run/docker.sock`, optional `sublet-egress`, and optional `sublet-stats`), deterministic 65k `--uidmap` slices, `isolate=strict` per-app networks, `pasta:--no-map-gw`, and host `nftables` blocking RFC1918/Tailscale/loopback (no Docker UFW bypass).
+- **Rootless isolation between apps, host, and LAN:** Five unprivileged role accounts (`sublet-builder`, `sublet-runtime`, `sublet-ingress` with read-only route YAML and no `/var/run/docker.sock`, optional `sublet-egress`, and optional `sublet-stats`), `isolate=strict` per-app networks, `pasta:--no-map-gw`, and host `nftables` blocking RFC1918/Tailscale/loopback (no Docker UFW bypass).
 - **Controlled internal egress (`sublet-egress`):** Public internet outbound works as normal; grant specific apps access to internal Sublet apps (`visibility = "internal" | "both"`) or LAN/Tailscale services via root-owned `/etc/sublet/egress.toml`, kernel `SO_PEERCRED`, and wire-level TLS SNI inspection (no TLS MITM, zero `nftables` holes).
 
 ## What Failure Classes Sublet Contains

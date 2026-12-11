@@ -75,6 +75,18 @@
   title = "Why Sublet"
   intro = "Dokku's SSH workflow and Kamal's zero-downtime deploys, without a shared root Docker daemon or a web UI."
 
+  [[why.definitions]]
+    word = "sub·let"
+    ipa = "/ˌsəb-ˈlet/"
+    pos = "verb"
+    gloss = "to lease or rent all or part of a leased or rented property."
+
+  [[why.definitions]]
+    word = "Sub·let"
+    ipa = "/ˈsəb-ˌlet/"
+    pos = "noun"
+    gloss = "a PaaS powered by subuids and Quadlets."
+
   [[why.items]]
     title = "Build on your server or run prebuilt OCI images"
     body = "Sync changed files over SSH and build from a standard `Dockerfile` right on the host in 3–8 seconds (no container registry or CI needed) — or deploy off-the-shelf OCI images via `[build].image` with digest-pinned rollbacks and read-only config `files`."
@@ -85,7 +97,7 @@
 
   [[why.items]]
     title = "Declarative config, no control plane to maintain"
-    body = "Every app lives in a git-tracked `sublet.toml` and runs as native systemd Quadlets — no web UI daemon, web-panel database, or passwordless `sudo` to keep alive. Upgrading `sublet` never restarts running apps, and a dropped SSH session or reboot recovers on its own."
+    body = "Every app lives in a git-tracked `sublet.toml` and renders to plain `.container` Quadlets (plus networks and timers when needed) — no web UI daemon, web-panel database, or passwordless `sudo`. Once deployed, `sublet` exits; upgrading it never restarts running apps, and a dropped SSH session or reboot recovers on its own."
 
   [[why.items]]
     title = "Built for automation and coding agents"
@@ -382,7 +394,7 @@ LEGACY_TOKEN       <span class="tok-c">staged (removed)</span>   <span class="to
       detail = "No socket mounted and not in allow_apps. Direct LAN packets stay blocked."
 
 [limits]
-  title = "Honest limits"
+  title = "Limitations"
   lead = "Designed for one Linux server, not a cluster."
   soft = "Best for VPSs, homelabs, and dedicated boxes where you want predictable tools instead of cluster machinery."
 

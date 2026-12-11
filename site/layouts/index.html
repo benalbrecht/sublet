@@ -88,6 +88,16 @@
         <div class="editorial-aside">
           <h2 class="h2">{{ $d.why.title }}</h2>
           <p>{{ $d.why.intro }}</p>
+          {{- with $d.why.definitions }}
+          <dl class="word-def">
+            {{- range . }}
+            <div class="word-def-entry">
+              <dt><strong>{{ .word }}</strong> <span class="word-def-ipa">{{ .ipa }}</span> <em>{{ .pos }}</em></dt>
+              <dd>{{ .gloss }}</dd>
+            </div>
+            {{- end }}
+          </dl>
+          {{- end }}
         </div>
 
         <div class="editorial-list">
