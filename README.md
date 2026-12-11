@@ -1,3 +1,9 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/static/logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="site/static/logo-light.svg">
+  <img alt="Sublet" src="site/static/logo-light.svg" width="220">
+</picture>
+
 # Sublet
 
 > **sub·let** /ˌsəb-ˈlet/ *verb*  
