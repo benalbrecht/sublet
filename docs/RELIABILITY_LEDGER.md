@@ -2,7 +2,7 @@
 
 A human-readable reference of bugs, failure modes, and regressions uncovered by the multi-VM soak fleet (`chaos`, `hegel`, `scale`, `jepsen-smoke`), mapped to their root causes, fix commits, and regression guards.
 
-> **Scope & hygiene:** `.soak/` is gitignored, so every entry here records durable identifiers (`run_id`, `host`/`os`, `sha`, `seed`, and a verbatim error snippet) inline. Intentional negative-control harness self-tests (`soak-neg`, `soak-neg3`) are excluded. Entries with subsystem `test/soak` are soak-harness calibration/fixture bugs (`7` of `32`); the remaining `25` are product or upstream Linux/Podman/systemd incidents. IDs (`REL-NNN`) are assigned strictly in chronological discovery order (`First Seen`) and never renumbered once published; the index table below displays newest-first so active items stay at the top.
+> **Scope & hygiene:** `.soak/` is gitignored, so every entry here records durable identifiers (`run_id`, `host`/`os`, `sha`, `seed`, and a verbatim error snippet) inline. Intentional negative-control harness self-tests (`soak-neg`, `soak-neg3`) are excluded. Entries with subsystem `test/soak` are soak-harness calibration/fixture bugs (`7` of `33`); the remaining `26` are product or upstream Linux/Podman/systemd incidents. IDs (`REL-NNN`) are assigned strictly in chronological discovery order (`First Seen`) and never renumbered once published; the index table below displays newest-first so active items stay at the top.
 >
 > **Status lifecycle:**
 > - `open` — observed in soak; not yet fixed.
@@ -16,11 +16,12 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| [`REL-032`](#rel-032--sigstop_domain_claim-froze-target-deploy-while-holding-alloclock-during-port-backfill) | `verifying` | `test/soak` | `sigstop_domain_claim` froze target deploy while holding `.alloc.lock` during pre-deploy port backfill, timing out sibling `ClaimDomains` | `aef3101` | `3982919` |
-| [`REL-031`](#rel-031--soak-manifests-omitted-secretapi_key-after-declarative-secret-ref-migration) | `verifying` | `test/soak` | Soak manifests omitted `${secret:API_KEY}` after declarative secret-ref migration, causing empty `API_KEY` (`e3b0c44298fc1c14`) body mismatches | `fb75d38` | `d56dd35` |
-| [`REL-030`](#rel-030--daily-sublet-prune-runtime-timer-deletes-in-flight-cached-deploy-image-image-not-known) | `verifying` | `prune/deploy/build` | Daily `sublet-prune-runtime` timer deletes in-flight cached deploy image (`image not known`) due to OCI `Created` grace-window flaw & missing store lock | `9148210` | `8e2c5ad` |
-| [`REL-029`](#rel-029--soak-addon-recovery-probes-expected-exact-addon_ok-after-fixture-format-change) | `verifying` | `test/soak` | Soak `/addon` recovery probes expected exact `ADDON_OK` after fixture switched to `ADDON_OK:<secHex>:<cfgHex>` | `f010df9` | `f813eef` |
-| [`REL-028`](#rel-028--systemd---user-daemon-reexec-drops-systemctl-d-bus-wait-during-deployredeploy) | `verifying` | `deploy/soak` | `systemd --user` `daemon-reexec` drops `systemctl` D-Bus wait during deploy/redeploy, unit stops & `user@` restarts | `dcfaeab` (recurred `d888653`) | `4180d79`, `f0b0fd7` |
+| [`REL-033`](#rel-033--sublet-stats-handlefeed-leaks-activecancel-on-client-disconnect-exhausting-maxtabsessions-with-http-503) | `verifying` | `stats/ui` | `sublet-stats` `handleFeed` leaks `activeCancel` on client disconnect, exhausting `maxTabSessions` (1024) with HTTP `503` | `ba1782c` | `8438ba4` |
+| [`REL-032`](#rel-032--sigstop_domain_claim-froze-target-deploy-while-holding-alloclock-during-port-backfill) | `verified` | `test/soak` | `sigstop_domain_claim` froze target deploy while holding `.alloc.lock` during pre-deploy port backfill, timing out sibling `ClaimDomains` | `aef3101` | `3982919` (verified on `ba1782c`) |
+| [`REL-031`](#rel-031--soak-manifests-omitted-secretapi_key-after-declarative-secret-ref-migration) | `verified` | `test/soak` | Soak manifests omitted `${secret:API_KEY}` after declarative secret-ref migration, causing empty `API_KEY` (`e3b0c44298fc1c14`) body mismatches | `fb75d38` | `d56dd35` (verified on `aef3101`–`ba1782c`) |
+| [`REL-030`](#rel-030--daily-sublet-prune-runtime-timer-deletes-in-flight-cached-deploy-image-image-not-known) | `verified` | `prune/deploy/build` | Daily `sublet-prune-runtime` timer deletes in-flight cached deploy image (`image not known`) due to OCI `Created` grace-window flaw & missing store lock | `9148210` | `8e2c5ad` (verified on `d888653`–`ba1782c`) |
+| [`REL-029`](#rel-029--soak-addon-recovery-probes-expected-exact-addon_ok-after-fixture-format-change) | `verified` | `test/soak` | Soak `/addon` recovery probes expected exact `ADDON_OK` after fixture switched to `ADDON_OK:<secHex>:<cfgHex>` | `f010df9` | `f813eef` (verified on `9148210`–`ba1782c`) |
+| [`REL-028`](#rel-028--systemd---user-daemon-reexec-drops-systemctl-d-bus-wait-during-deployredeploy) | `verified` | `deploy/soak` | `systemd --user` `daemon-reexec` drops `systemctl` D-Bus wait during deploy/redeploy, unit stops & `user@` restarts | `dcfaeab` (recurred `d888653`) | `4180d79`, `f0b0fd7` (verified on `0a56747`–`ba1782c`) |
 | [`REL-027`](#rel-027--upstream-pasta-netlink-sequence-mismatch-exit126-under-concurrent-scale-deploys) | `verified` | `deploy` | Upstream `pasta` netlink sequence mismatch (`exit=126`) under concurrent scale deploys | `dcfaeab` | `4180d79` (verified on `3bd19d1`–`f010df9`) |
 | [`REL-026`](#rel-026--soak-nemesis-pkill--f-patterns-missed--a-flag-migration-leaving-in-flight-redeployrollbacksecret-running-concurrently) | `verified` | `test/soak` | Soak nemesis `pkill -f` patterns missed `-a` flag migration, leaving in-flight `redeploy`/`rollback`/`secret` running concurrently | `baa7f09` | `9dd00ec` (verified on `3bd19d1`–`f010df9`) |
 | [`REL-025`](#rel-025--podman-54-rootless-netns-creator-crash-teardown-triggers-_rejoin-net-evacuation-and-http-502s-on-o11y-sidecar-kill) | `verified` | `packaging/quadlet` | Podman 5.4 `rootless-netns` creator-crash teardown (`UIDMap=`) triggers `_rejoin-net` evacuation and HTTP 502s on `o11y` sidecar kill | `ac2107f` | `568c6b5`, `baa7f09` (verified on `baa7f09`–`f010df9`) |
@@ -86,7 +87,8 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 | `fault_oom_diag` | `REL-003` | OOM-killed candidate not reporting `Result=oom-kill` (Ubuntu journal wording / cgroup v2 `memory.events`). |
 | `leak_oci_stage`, `leak_container` | `REL-004` | Uncleaned `/var/lib/sublet/oci-stage/*` or `systemd-app_*` container after `SIGKILL`. |
 | `nemesis_build_prune_recover` | `REL-016` | `_prune --role builder` failing `podman image prune -f` (`image is in use by a container: consider listing external containers`) after `SIGKILL _build`. |
-| `status_live_drift` | `REL-002`, `REL-007`, `REL-009` | `sublet status` reporting `!` live drift (`addon=active` on stopped app, or `failed`/`deactivating` after crash). |
+| `stats_sse` (`POST /_feed returned HTTP 503`) | `REL-033` | `handleFeed` only cleared `sess.activeCancel` when `streamCtx.Err() == nil`, pinning all 1,024 `sessionPool` slots after client disconnects until `sublet-stats.service` restarted. |
+| `status_live_drift` | `REL-002`, `REL-007`, `REL-009` | `sublet status` reporting `!` live drift (`addon=active` on stopped app, or `failed`/`deactivating` after crash). *(Investigating 1× `ba1782c` `scale` occurrence: `20261210-141913-sublet-soak-4-scale`, `ubuntu-26.04`, seed `1796912352198511490`, batch 3 — `soak-sc-20` `o11y` hit `deactivating (stop-post)` ~24s after Wave 1 deploy and auto-restarted to `active running` within <1s via `Restart=always`; `journalctl` for that window rotated out before inspection.)* |
 | `maint_err`, `volume_durability_state` | `REL-002` | App left in `failed` state with no active web unit after recreate rollback gap. |
 | `isolation_egress_missing_sock` | `REL-006` | `sublet-egress.service` active while `/run/sublet-egress/sni/sni.sock` is missing. |
 | `deploy_err` | `REL-009` | Release hook or addon unit start failure during concurrent/post-crash recovery. |
@@ -219,6 +221,18 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ### Egress Firewall, Isolation & O11y Sidecar
 
+#### `REL-033` — `sublet-stats` `handleFeed` leaks `activeCancel` on client disconnect, exhausting `maxTabSessions` with HTTP `503`
+- **Status:** `verifying` (fixed in `8438ba4`; awaiting fleet roll) · **Subsystem:** `stats/ui`
+- **Observed Symptoms:** `stats_sse` (535× across 6/6 subsequent `scale` runs on `ba1782c` after ~10–11 runs without restarting `sublet-stats.service`: 259× across 3 runs on `sublet-soak-1` `debian-13`, 276× across 3 runs on `sublet-soak-4` `ubuntu-26.04`).
+  - `sublet-stats SSE/filter roundtrip failed: POST /_feed returned HTTP 503, want 200`
+- **Representative Evidence:**
+  - `20261210-202140-sublet-soak-1-scale` (`sublet-soak-1`, `debian-13`, `ba1782c`, seed `1796934099043619011`, batch `36`, `bundle-01-stats_sse`) — first failed at round 36 (`63` failures), then failed from batch `1` in `20261210-222246-sublet-soak-1-scale` (`98`) and `20261211-002352-sublet-soak-1-scale` (`98`).
+  - `20261210-202248-sublet-soak-4-scale` (`sublet-soak-4`, `ubuntu-26.04`, `ba1782c`, seed `1796934166942872169`, batch `23`, `bundle-01-stats_sse`) — first failed at round 23 (`78` failures), then failed from batch `1` in `20261210-222425-sublet-soak-4-scale` (`99`) and `20261211-002530-sublet-soak-4-scale` (`99`).
+- **Root Cause:** In `handleFeed` (`stats/internal/ui/server.go`), `streamCtx` is derived from `r.Context()` (`context.WithCancel(r.Context())`), and the cleanup `defer` gated `sess.activeCancel = nil` on `if streamCtx.Err() == nil` (intended to avoid clobbering a replacement stream's `activeCancel` on the same tab). Whenever a client disconnects or cancels its request—including `verifyStatsSSERoundtrip` (`test/soak/stats_probe.go`) canceling `sseCtx` after reading the post-filter frame—`r.Context()` is canceled, so `streamCtx.Err()` is non-nil and `sess.activeCancel` is never cleared. Because `sessionPool.admitLocked` and `pruneIdleLocked` treat `activeCancel != nil` as an active stream, disconnected `tabSession` entries could never expire or be evicted. Once `sublet-stats.service` accumulated `maxTabSessions = 1024` leaked entries (~98 unique `soak-tab-<unixnano>` IDs per 2h `scale` run, with no `sublet-stats` restart unlike `chaos`), every `POST /_feed` and `POST /filter` returned HTTP `503` (`"too many active dashboard sessions"`).
+- **Fix (`8438ba4`):** Added a monotonic `activeStreamID uint64` on `tabSession` (`attachStream` returns the assigned ID; `detachStream` clears `activeCancel = nil` whenever `s.activeStreamID == streamID`) and called `sess.detachStream(streamID, s.now())` unconditionally in `handleFeed`'s `defer`.
+- **Regression Guard:** `TestFeedDisconnectReleasesSessionSlot` (`stats/internal/ui/ui_test.go`).
+- **Invariant:** Disconnected SSE feeds must always release `activeCancel` on exit without clobbering a newer replacement stream on the same `(cookieSID, tabID)`.
+
 #### `REL-018` — `sublet-stats` `/api/stats` 24h query exceeds 2s and 244 MB RSS at ~3M rows
 - **Status:** `verified` (fixed in `a438084` + `dafe39a`; 24.20h / 12 runs 100% green across all 6 hosts on `dafe39a` with `35/35` `stats_restart` nemeses passing across 4 `chaos` slices on accumulated DBs — vs `0/84` on `c141474` — and peak `sublet-stats` RSS down from `244,480–250,996 KB` → `153,752–167,352 KB` on Debian 13 `sublet-soak-2` and `209,940 KB` → `112,448–114,356 KB` on Ubuntu 26.04 `sublet-soak-5`) · **Subsystem:** `stats`
 - **Symptoms:** `nemesis_stats_recover` (84x / 12 `chaos` runs on `c141474` across Debian 13 and Ubuntu 26.04; 100% failure rate once ~20h of chaos traffic accumulated).
@@ -271,7 +285,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ### Deploy Lifecycle, Purge, State Locking & Reconciliation
 
 #### `REL-030` — Daily `sublet-prune-runtime` timer deletes in-flight cached deploy image (`image not known`)
-- **Status:** `verifying` (fixed in `8e2c5ad`; passed Tier 1 `-race` + Debian 13 `make vm-test`, awaiting multi-hour fleet soak verification) · **Subsystem:** `prune/deploy/build`
+- **Status:** `verified` (fixed in `8e2c5ad`; 311.20h across `d888653`, `fb75d38`, `0a56747`, `aef3101`, and `ba1782c` with 0 recurrences) · **Subsystem:** `prune/deploy/build`
 - **Observed Symptoms:** `deploy_err` (`image pull-error ... image not known`) right after midnight UTC when `sublet-prune-runtime.timer` fired during an in-flight cached build+deploy.
   - `Error: localhost/sublet-soak-a:p4b703: image not known`
   - `image pull-error localhost/sublet-soak-a:p4b703 localhost/sublet-soak-a:p4b703: image not known`
@@ -288,7 +302,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
   - Regression tests: `internal/flock/flock_test.go`, `internal/prune/images_test.go`, `internal/prune/storelock_remote_test.go` (`TestPruneRuntimeWaitsForSharedDeployLockWithEpochZeroImage`, `TestPruneBuilderWaitsForSharedBuildLock`, `TestPruneRuntimeRemoteAddonDigestAndLocalhostPolicy`, `TestPruneRuntimeFailsClosedOnCorruptReleaseManifest`), and `internal/archtest/arch_test.go`.
 
 #### `REL-028` — `systemd --user` `daemon-reexec` drops `systemctl` D-Bus wait during deploy/redeploy
-- **Status:** `verifying` (initially fixed in `4180d79` for `resetAndStart`/`daemonReload`; recurred on `d888653` in `stopUnitFilesOrdered` and `checkScaleUserManagerRestart`, expanded fix in `f0b0fd7` awaiting soak verification) · **Subsystem:** `deploy/soak`
+- **Status:** `verified` (initially fixed in `4180d79`; recurred on `d888653` in `stopUnitFilesOrdered` and `checkScaleUserManagerRestart`, expanded fix in `f0b0fd7`; 262.36h across `0a56747`, `aef3101`, and `ba1782c` with 0 recurrences) · **Subsystem:** `deploy/soak`
 - **Observed Symptoms:** `hegel_redeploy` (1x / 1 `hegel` run on Ubuntu 26.04; 0/10 Hegel replays); recurred on `d888653` in 2 scale runs (`stop` returning `Transport endpoint is not connected` / `ENOTCONN`, and `systemctl restart user@<uid>.service` dropping D-Bus mid-restart).
   - `redeploy soak-h (recreate) failed: exit status 1 (sublet: start app_soak-h_web-blue.service: systemctl [--user restart app_soak-h_web-blue.service] failed: exit status 1 (stderr: D-Bus connection terminated while waiting for jobs. Failed to wait for response: Connection reset by peer) [unit=activating/start result=success exit=0 restarts=0]`
 - **Representative Evidence:**
@@ -450,7 +464,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ### Diagnostics, OOM Detection & Harness Calibration
 
 #### `REL-032` — `sigstop_domain_claim` froze target deploy while holding `.alloc.lock` during port backfill
-- **Status:** `verifying` (fixed in `3982919`; awaiting fleet roll) · **Subsystem:** `test/soak`
+- **Status:** `verified` (fixed in `3982919`; 182.06h / 90 runs on `ba1782c` across all 6 hosts with 0 `nemesis_pause_claim_wrong_err` recurrences) · **Subsystem:** `test/soak`
 - **Observed Symptoms:** `nemesis_pause_claim_wrong_err` (1× on `aef3101` in `sublet-soak-2` `chaos` batch 3; 267,955 live HTTP probes, `0` HTTP 5xx, `0` body errors, `0` WS drops).
   - `sibling soak-a rejected on claim-31.sublet.test with unexpected error (want pending-claim error): signal: killed ()`
 - **Representative Evidence:**
@@ -460,7 +474,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 - **Regression Guards:** `TestSelectSafeAppLockHolder` (`test/soak/events_test.go`).
 
 #### `REL-031` — Soak manifests omitted `${secret:API_KEY}` after declarative secret-ref migration
-- **Status:** `verifying` (fixed in `d56dd35`; awaiting fleet roll) · **Subsystem:** `test/soak`
+- **Status:** `verified` (fixed in `d56dd35`; 255.66h / 130 runs across `aef3101` and `ba1782c` with 0 missing-`API_KEY` body mismatches) · **Subsystem:** `test/soak`
 - **Observed Symptoms:** `deploy_body_settle`, `redeploy_body_settle`, `rollback_body_settle`, `http_body_mismatch`, `availability_window_violation`, `hegel_deploy_body`, `hegel_redeploy_body`, `hegel_rollback_body`, `build_variant_body`, `fault_*`, `nemesis_drift_body`, `maint_200_err`, `start_body_settle` — 397/397 failures across 4/4 `chaos` and `hegel` runs on `fb75d38` (`sublet-soak-2`: 138, `sublet-soak-3`: 68, `sublet-soak-5`: 122, `sublet-soak-6`: 69). Zero Sublet product bugs: both `scale` runs (`sublet-soak-1`, `sublet-soak-4`) passed with 0 failures, and both `chaos` runs recorded `0` HTTP 5xx and `0` WS drops across 319,233 live HTTP probes.
   - `deploy soak-a-v2 immediate Traefik check failed: GET https://soak-a-v2.sublet.test/ returned status=200 body="v5:e3b0c44298fc1c14", want status=200 body="v5:8295098e46343364"`
   - `post-deploy immediate Traefik check for soak-h failed: GET https://soak-h.sublet.test/ returned status=200 body="h5:e3b0c44298fc1c14", want status=200 body="h5:de8039156e15b187"`
@@ -476,7 +490,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
   - Updated `redeploy`/`rollback` fail-closed checks in `test/soak/soak_test.go` and `test/soak/hegel_test.go` to trigger on `requiresAPIKey() && !pendingHasAPIKey` and match `isMissingAPIKeyErr(stderr)`.
 
 #### `REL-029` — Soak `/addon` recovery probes expected exact `ADDON_OK` after fixture format change
-- **Status:** `verifying` (fixed in `f813eef`; awaiting fleet roll) · **Subsystem:** `test/soak`
+- **Status:** `verified` (fixed in `f813eef`; 368.89h across `9148210`, `d888653`, `fb75d38`, `0a56747`, `aef3101`, and `ba1782c` with 0 recurrences) · **Subsystem:** `test/soak`
 - **Observed Symptoms:** `scale_addon_dns` (670× across 2/2 `scale` runs on `f010df9`), `hegel_nemesis_ext_stop` (43× across 2/2 `hegel` runs), `nemesis_usermgr_addon` (4× on `sublet-soak-5` `chaos`), `nemesis_addon_drift_recover` (1× on `sublet-soak-2` `chaos`) — 718/718 failures across 6/6 fleet runs on `f010df9` (plus 325+ in-flight wave-2 failures). Zero Sublet product bugs; every probe received HTTP `200` with a valid `ADDON_OK:<secHex>:<cfgHex>` body.
   - `GET http://127.0.0.1:18638/addon: context deadline exceeded; last probe: status=200 body="ADDON_OK:e3b0c44298fc1c14:none" (read error: <nil>); want 200 ADDON_OK`
 - **Representative Evidence:**
@@ -548,7 +562,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ## 4. Fleet Verification Milestones
 
-Summary of cumulative soak history from `.soak/history.jsonl` (**536 runs · 730.87 h · 1,000,304 ops · 38,093,007 live HTTP probes · 8 body errors · 154 WS drops** — 5 body errors were `REL-026` harness tracker drift on `baa7f09` — as of `2026-12-08`):
+Summary of cumulative soak history from `.soak/history.jsonl` (**739 runs · 1,105.74 h · 1,391,296 ops · 59,589,973 live HTTP probes · 154 WS drops** as of `2026-12-11`):
 
 | SHA | Window (UTC) | Hours | Runs (P/F) | Key Reliability Changes / Findings |
 | :--- | :--- | ---: | :--- | :--- |
@@ -581,13 +595,21 @@ Summary of cumulative soak history from `.soak/history.jsonl` (**536 runs · 730
 | `3bd19d1` | `2026-12-08 08:20–12:16` | 22.85 h | 12 (12p / 0f) | Fleet-wide 100% green across all 6 hosts (`chaos`, `hegel`, `scale`) with `4180d79` + `9dd00ec` rolled, verifying `REL-025`–`REL-028`. |
 | `48507f7` | `2026-12-08 12:15–12:42` | 2.71 h | 10 (9p / 1f) | All 6/6 fleet hosts drained green validating files, addon `secret_env`, addon readiness healthchecks, and `run --service` (the 1 fail was a pre-roll `sublet-dev` run). |
 | `f010df9` | `2026-12-08 12:38–14:51` | 12.30 h | 6 (0p / 6f) | First 2h fleet soak with extended soak generators/checkers for files, addon secrets, healthchecks, and `run --service`. Zero Sublet runtime/feature failures across 12.30h; all 718/718 failures across 6/6 hosts were harness-only `REL-029` (4 unupdated `/addon` probes expecting exact `ADDON_OK`, fixed in `f813eef`). |
+| `9148210` | `2026-12-08 18:46–2026-12-09 02:31` | 57.69 h | 30 (29p / 1f) | Rolled `f813eef` (`REL-029` clean across all 6 hosts); 1× `sublet-soak-2` `chaos` exposed `REL-030` (daily `sublet-prune-runtime` deleting in-flight cached deploy image, fixed in `8e2c5ad`). |
+| `d888653` | `2026-12-09 04:23–09:19` | 40.65 h | 25 (23p / 2f) | Rolled `8e2c5ad` (`REL-030` clean); `hegel` and `chaos` 100% green; both `scale` hosts hit `REL-028` recurrence (`daemon-reexec` D-Bus drop during `stopUnitFilesOrdered` / `user@` restart, fixed in `f0b0fd7`). |
+| `fb75d38` | `2026-12-09 10:36–10:42` | 8.19 h | 6 (2p / 4f) | Rolled `171089a` declarative `${secret:KEY}` refs; `scale` 2/2 green, all 4 `chaos`/`hegel` runs hit harness-only `REL-031` (omitted `${secret:API_KEY}`, fixed in `d56dd35`). |
+| `0a56747` | `2026-12-09 11:43–11:52` | 6.70 h | 6 (2p / 4f) | Rolled `f0b0fd7` (`REL-028` clean); `scale` 2/2 green, `chaos`/`hegel` 0/4 on pre-`d56dd35` `REL-031`. |
+| `aef3101` | `2026-12-09 13:44–2026-12-10 00:11` | 73.60 h | 40 (39p / 1f) | Rolled `d56dd35` (`REL-031` clean across `scale` 14/14, `hegel` 12/12, `chaos` 13/14); 1× `sublet-soak-2` `chaos` exposed harness-only `REL-032` (`sigstop_domain_claim` pausing while `.alloc.lock` held, fixed in `3982919`). |
+| `ba1782c` | `2026-12-10 02:07–2026-12-11 09:14` | 182.06 h | 90 (83p / 7f) | Rolled `3982919`: `chaos` **32/32** and `hegel` **32/32** 100% green (verifying `REL-028`–`REL-032`); `scale` 19/26 (6× `REL-033` `stats_sse` HTTP `503` after exhausting `maxTabSessions=1024`, fixed in `8438ba4`; 1× `status_live_drift` on `soak-sc-20` `o11y`). |
 
 ---
 
 ## 5. Maintenance Workflow
 
-1. **On every soak-found fix:** Append a new chronological `REL-NNN` entry (or update an existing one) with status `verifying`, commit SHA, regression test name, and `Soak-Found:` / `Soak-Repro:` trailers in the commit message.
+1. **On every soak-found fix:**
+   - Append a new chronological `REL-NNN` entry (or update an existing one) in **Section 1** and **Section 3** with status `verifying`, commit SHA, regression test name, and `Soak-Found:` / `Soak-Repro:` trailers in the commit message.
+   - Update the **Scope & hygiene** `test/soak` vs. product counts (`X of Y`) in the header and add the bundle category to **Section 2 (Triage Index)**.
 2. **After `make fleet-collect` / `make fleet-roll`:**
-   - Promote `verifying` → `verified` once the fix SHA logs clean multi-hour runs across affected profiles with zero recurrences.
+   - Promote `verifying` → `verified` in both **Section 1** and **Section 3** once the fix SHA logs clean multi-hour runs across affected profiles with zero recurrences.
    - If a `verified` or `verifying` bug reappears, set status to `regressed`, append the new `(run_id, host/os, sha, seed)` under **Evidence**, and extend **Evolution & Fixes** when patched.
-   - Append a row to **Section 4 (Fleet Verification Milestones)** for major SHA checkpoints.
+   - Refresh the **Section 4** cumulative summary line from `make soak-stats` and append a row for each rolled SHA checkpoint.
