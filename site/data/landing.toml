@@ -1,12 +1,12 @@
 [hero]
   headline_lead = "Run apps on one server."
   headline_soft = "Keep every app isolated."
-  description = "Sublet is a single Linux binary you drive over SSH. Build directly on the server in seconds, switch traffic with zero downtime, and keep each app walled off from your network and from every other app — with no root Docker daemon or web dashboard to maintain."
+  description = "Deploy containerized apps to a Linux host over SSH with hitless blue/green or SQLite-safe cutovers. Every app runs in its own UID slice, walled off from your LAN and each other — no root Docker daemon, registry, or web UI."
   primary_label = "Install on Linux"
   primary_href = "#install"
   secondary_label = "How isolation works"
   secondary_href = "#isolation"
-  target = "Debian 13 · Ubuntu 26.04 · Podman, systemd & Traefik"
+  target = "Debian 13 · Ubuntu 26.04 · Podman Quadlets & Traefik"
 
 [hero.stage]
   shas = ["d4e902", "3c7b51", "9f10a8", "61e2bc", "a7c409", "8a3f1c", "e2b940"]
