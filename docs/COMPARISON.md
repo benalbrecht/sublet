@@ -41,7 +41,7 @@ flowchart LR
 ```
 
 - **Sublet** eliminates Docker's shared-root daemon, cross-app file/signal access, cross-app loopback SSRF, Traefik-to-secrets compromise, and lateral LAN pivoting — while keeping container-native speed (`~250ms` container boot, `~518ms` Quadlet HTTP ready, zero-copy `fuse-overlayfs` shifting).
-- **Important honesty check:** All containers in Sublet still share the **Linux host kernel** (hardened via `io_uring_disabled=2`, `unprivileged_bpf_disabled=1`, `NoNewPrivileges=true`). If you are running *actively hostile, adversarial multi-tenant code from strangers*, you want **gVisor (`runsc`)** or **KVM microVMs (Incus `--vm` / Firecracker)**, not shared-kernel user namespaces.
+- **Important honesty check:** All containers in Sublet still share the **Linux host kernel** (Sublet enforces `NoNewPrivileges=true` on every unit; recommended host sysctls: `kernel.io_uring_disabled=2`, `kernel.unprivileged_bpf_disabled=1`). If you are running *actively hostile, adversarial multi-tenant code from strangers*, you want **gVisor (`runsc`)** or **KVM microVMs (Incus `--vm` / Firecracker)**, not shared-kernel user namespaces.
 
 ---
 
@@ -91,7 +91,7 @@ flowchart LR
 
 ### Sublet vs. Kubernetes (`k3s` / Talos)
 - **Where Kubernetes wins:** Industry-standard API, massive ecosystem (operators, autoscaling, multi-AZ HA, network policies, multi-node scheduling).
-- **Where Sublet wins:** ~100× less operational surface area on a single VM/VPS — zero etcd/apiserver/kubelet RAM tax, no Helm/YAML sprawl, no registry required, and a single ~6.7 MB static Go binary you can understand end-to-end in an afternoon.
+- **Where Sublet wins:** ~100× less operational surface area on a single VM/VPS — zero etcd/apiserver/kubelet RAM tax, no Helm/YAML sprawl, no registry required, and a single static Go binary you can understand end-to-end in an afternoon.
 
 ---
 

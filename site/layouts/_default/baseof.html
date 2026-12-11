@@ -26,12 +26,13 @@
   <div class="container topbar-inner">
     <a class="wordmark" href="{{ "/" | relURL }}">sublet</a>
     <nav class="nav" aria-label="Primary">
-      <a href="{{ cond .IsHome "#architecture" ("/#architecture" | relURL) }}">Architecture</a>
-      <a href="{{ cond .IsHome "#cli" ("/#cli" | relURL) }}">CLI</a>
-      <a href="{{ cond .IsHome "#isolation" ("/#isolation" | relURL) }}">Isolation</a>
-      <a href="{{ cond .IsHome "#egress" ("/#egress" | relURL) }}">Egress</a>
+      <a class="nav-section" href="{{ cond .IsHome "#architecture" ("/#architecture" | relURL) }}">Architecture</a>
+      <a class="nav-section" href="{{ cond .IsHome "#cli" ("/#cli" | relURL) }}">CLI</a>
+      <a class="nav-section" href="{{ cond .IsHome "#isolation" ("/#isolation" | relURL) }}">Isolation</a>
+      <a class="nav-section" href="{{ cond .IsHome "#egress" ("/#egress" | relURL) }}">Egress</a>
       <a href="{{ cond .IsHome "#install" ("/#install" | relURL) }}">Install</a>
       <a href="{{ "/docs/" | relURL }}"{{ if eq .Section "docs" }} class="is-active"{{ end }}>Docs</a>
+      <a href="{{ site.Params.repoURL }}" target="_blank" rel="noopener">GitHub</a>
     </nav>
   </div>
 </header>
@@ -49,6 +50,7 @@
       <a href="{{ "/docs/host-setup/" | relURL }}">HOST_SETUP.md</a>
       <a href="{{ "/docs/comparison/" | relURL }}">COMPARISON.md</a>
       <a href="{{ "/docs/testing/" | relURL }}">TESTING.md</a>
+      <a href="{{ site.Params.repoURL }}" target="_blank" rel="noopener">GitHub</a>
     </div>
   </div>
 </footer>

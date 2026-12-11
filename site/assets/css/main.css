@@ -1044,7 +1044,7 @@ footer {
   .egress-layout,
   .compare-row,
   .install-row,
-  .docs-shell { grid-template-columns: 1fr; gap: 32px; }
+  .docs-shell { grid-template-columns: minmax(0, 1fr); gap: 32px; }
   .editorial-aside,
   .artifact,
   .docs-nav { position: static; }
@@ -1056,7 +1056,8 @@ footer {
   .pad { padding: 56px 0; }
   .hero { padding: 36px 0 48px; }
   .h1 { font-size: 30px; line-height: 36px; }
-  .nav { gap: 14px; font-size: 13px; }
+  .nav { gap: 16px; font-size: 13px; }
+  .nav-section { display: none; }
   .host-columns { grid-template-columns: 1fr; }
   .host-col { border-right: 0; border-bottom: 1px solid var(--dark-line); }
   .host-col:last-child { border-bottom: 0; }

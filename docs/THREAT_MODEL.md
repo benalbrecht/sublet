@@ -45,7 +45,7 @@ Sublet is designed for running **your own apps, off-the-shelf self-hosted servic
 
 Do **not** rely on Sublet for the following — use the right layer instead:
 
-1. **Linux kernel 0-days / actively hostile multi-tenant code:** All containers share the host Linux kernel (hardened with `io_uring_disabled=2`, `unprivileged_bpf_disabled=1`, `NoNewPrivileges=true`). For untrusted third-party code execution, use KVM microVMs (`Incus --vm`, Firecracker) or gVisor (`runsc`).
+1. **Linux kernel 0-days / actively hostile multi-tenant code:** All containers share the host Linux kernel (Sublet enforces `NoNewPrivileges=true` on every unit; recommended host sysctls: `kernel.io_uring_disabled=2`, `kernel.unprivileged_bpf_disabled=1`). For untrusted third-party code execution, use KVM microVMs (`Incus --vm`, Firecracker) or gVisor (`runsc`).
 2. **Host `root` compromise:** If an attacker already has `root`, all user-space boundaries on the host are defeated.
 3. **Public-internet outbound filtering:** Sublet allows outbound connections to the public internet by default; `nftables` + `sublet-egress` specifically govern private networks (RFC1918, CGNAT/Tailscale, link-local, host loopback).
 4. **Scrubbing plaintext container stdout/stderr:** Sublet never echoes secrets in CLI, JSON, telemetry wide events, or MCP output, and `sublet-stats` recursively redacts secret-shaped keys in structured JSON app logs — but if an app prints raw secrets to unstructured stdout/stderr, they will appear in container logs.

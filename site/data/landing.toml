@@ -200,21 +200,24 @@ LEGACY_TOKEN       <span class="tok-c">staged (removed)</span>   <span class="to
     artifact_file = "sublet mcp · tool call: sublet_status"
     artifact_meta = "stdio JSON-RPC · secret-free"
     artifact_html = '''<span class="tok-c">// Agent calls read-only MCP tool: sublet_status({})</span>
-[
-  {
-    <span class="tok-k">"app"</span>: <span class="tok-s">"billing"</span>,
-    <span class="tok-k">"status"</span>: <span class="tok-s">"running"</span>,
-    <span class="tok-k">"live_state"</span>: <span class="tok-s">"active"</span>,
-    <span class="tok-k">"active_slot"</span>: <span class="tok-s">"blue"</span>,
-    <span class="tok-k">"active_ports"</span>: { <span class="tok-k">"3000"</span>: 18002 },
-    <span class="tok-k">"maintenance"</span>: false,
-    <span class="tok-k">"secret_keys"</span>: [<span class="tok-s">"DATABASE_URL"</span>, <span class="tok-s">"STRIPE_SECRET_KEY"</span>],
-    <span class="tok-k">"pending_secrets"</span>: 1
-  }
-]
+{
+  <span class="tok-k">"apps"</span>: [
+    {
+      <span class="tok-k">"app"</span>: <span class="tok-s">"billing"</span>,
+      <span class="tok-k">"status"</span>: <span class="tok-s">"running"</span>,
+      <span class="tok-k">"live_state"</span>: <span class="tok-s">"active"</span>,
+      <span class="tok-k">"active_slot"</span>: <span class="tok-s">"blue"</span>,
+      <span class="tok-k">"active_ports"</span>: { <span class="tok-k">"3000"</span>: 18002 },
+      <span class="tok-k">"maintenance"</span>: false,
+      <span class="tok-k">"secret_keys"</span>: [<span class="tok-s">"DATABASE_URL"</span>, <span class="tok-s">"STRIPE_SECRET_KEY"</span>],
+      <span class="tok-k">"pending_secrets"</span>: 1
+    }
+  ]
+}
 
 <span class="tok-c">// Other MCP tools: sublet_diagnose, sublet_logs, sublet_history,</span>
-<span class="tok-c">// sublet_secret_ls, sublet_rollback, sublet_maintenance, sublet_doctor</span>'''
+<span class="tok-c">// sublet_releases, sublet_secret_ls, sublet_rollback, sublet_redeploy,</span>
+<span class="tok-c">// sublet_start, sublet_stop, sublet_maintenance, sublet_doctor</span>'''
 
   [[cli.steps]]
     id = "doctor"

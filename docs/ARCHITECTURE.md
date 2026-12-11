@@ -5,7 +5,7 @@
 **Sublet** is a **zero-daemon, SSH-first, rootless Podman PaaS engine** written in **Go (`1.27`)** for both custom (`Dockerfile`) and off-the-shelf (`[build].image`) multi-container apps — delivering **~3–8s cached server-side builds**, **hitless zero-downtime blue/green or SQLite-safe recreate cutovers**, and **strict isolation between apps, builds, ingress, and your LAN** without Kubernetes or Docker's shared-root daemon.
 
 ### Why it exists
-- **Docker-based PaaS tools** (Dokku, Coolify, Dokploy, Kamal, Uncloud) run containers under a shared root Docker daemon without per-app UID namespaces or loopback/LAN SSRF isolation — and Dokku's shell-plugin architecture has a ~14s deploy floor.
+- **Docker-based PaaS tools** (Dokku, Coolify, Dokploy, Kamal, Uncloud) run containers under a shared root Docker daemon without per-app UID namespaces or loopback/LAN SSRF isolation.
 - **Per-app Linux user Quadlets** give strong isolation, but create `/etc/passwd` churn, `sudo`/Polkit complexity, and per-user `systemd` RAM overhead.
 - **Sublet** ships **rootless-only** with a **5-user privilege-separated model** — `sublet-builder` (native kernel `overlayfs` builds, zero FUSE), `sublet-runtime` (per-app 65k `--uidmap` slices + `fuse-overlayfs` + versioned `podman secret`s), `sublet-ingress` (Traefik v3 with read-only route access), `sublet-egress` (opt-in `SO_PEERCRED` + SNI UDS egress bridge), and `sublet-stats` (optional DuckDB + Parquet telemetry in a fail-closed mount namespace) — plus loopback + LAN egress isolation and zero control-plane daemon/registry overhead.
 - **Clean backend boundary**: All runtime-specific behavior (`Systemd`, `Preflight`, `ValidateQuadlets`, `UIDOffsetForApp`, `ChownVolume`, `PurgeVolumeDir`, `NetworkExists`, `RemoveNetwork`, `NetworkDirectives`, `ValidateNetworkDirectives`, `OneOffRunCmd`, `ExecContainerCmd`, `ForceRemoveContainerCmd`, `BuildScopeArgs`) lives behind `internal/backend.Backend` so orchestration (`internal/deploy`, `internal/quadlet`) stays cleanly decoupled and Tier 1 unit-testable without Podman. Rootful mode is intentionally out of scope so Sublet stays rootless-only with zero `sudo` at runtime.
@@ -82,7 +82,7 @@ NODE_ENV = "production"
 REDIS_URL = "redis://redis:6379"
 
 [deploy]
-release = "npm run db:migrate"   # string = shell form (sh -c), array (["/app", "migrate"]) = exec form (no /bin/sh needed)
+release = "npm run db:migrate"   # POSIX word-split (no implicit sh -c); or array (["/app", "migrate"])
 strategy = "blue-green"          # default without web volumes; "recreate" when web/release volumes are mounted (SQLite-safe)
 auto_rollback = true             # recreate only (default true; set false for destructive migrations)
 deploy_timeout = "30s"
