@@ -24,6 +24,9 @@ depends:
   - rsync
   - systemd
 
+recommends:
+  - logrotate
+
 suggests:
   - sublet-stats
 

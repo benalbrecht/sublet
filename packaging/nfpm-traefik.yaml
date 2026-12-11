@@ -13,6 +13,9 @@ license: "MIT"
 depends:
   - systemd
 
+recommends:
+  - logrotate
+
 contents:
   - src: ./bin/traefik-linux-${ARCH}
     dst: /usr/bin/sublet-traefik
