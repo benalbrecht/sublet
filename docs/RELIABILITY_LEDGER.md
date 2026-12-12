@@ -2,7 +2,7 @@
 
 A human-readable reference of bugs, failure modes, and regressions uncovered by the multi-VM soak fleet (`chaos`, `hegel`, `scale`, `jepsen-smoke`), mapped to their root causes, fix commits, and regression guards.
 
-> **Scope & hygiene:** `.soak/` is gitignored, so every entry here records durable identifiers (`run_id`, `host`/`os`, `sha`, `seed`, and a verbatim error snippet) inline. Intentional negative-control harness self-tests (`soak-neg`, `soak-neg3`) are excluded. Entries with subsystem `test/soak` are soak-harness calibration/fixture bugs (`7` of `33`); the remaining `26` are product or upstream Linux/Podman/systemd incidents. IDs (`REL-NNN`) are assigned strictly in chronological discovery order (`First Seen`) and never renumbered once published; the index table below displays newest-first so active items stay at the top.
+> **Scope & hygiene:** `.soak/` is gitignored, so every entry here records durable identifiers (`run_id`, `host`/`os`, `sha`, `seed`, and a verbatim error snippet) inline. Intentional negative-control harness self-tests (`soak-neg`, `soak-neg3`) are excluded. Entries with subsystem `test/soak` are soak-harness calibration/fixture bugs (`7` of `34`); the remaining `27` are product or upstream Linux/Podman/systemd incidents. IDs (`REL-NNN`) are assigned strictly in chronological discovery order (`First Seen`) and never renumbered once published; the index table below displays newest-first so active items stay at the top.
 >
 > **Status lifecycle:**
 > - `open` — observed in soak; not yet fixed.
@@ -16,6 +16,7 @@ A human-readable reference of bugs, failure modes, and regressions uncovered by 
 
 | ID | Status | Subsystem | Title | First Seen | Fix Commit(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| [`REL-034`](#rel-034--sigkill-orphaned-libpod-posix-shm-semaphore-blocks-sublet-dns-healservice-and-useruidservice-startup) | `verifying` | `backend/packaging` | `SIGKILL`-orphaned libpod POSIX SHM semaphore blocks `sublet-dns-heal.service` and `user@<uid>.service` startup indefinitely | `2bd18c9` | `419bc29` |
 | [`REL-033`](#rel-033--sublet-stats-handlefeed-leaks-activecancel-on-client-disconnect-exhausting-maxtabsessions-with-http-503) | `verifying` | `stats/ui` | `sublet-stats` `handleFeed` leaks `activeCancel` on client disconnect, exhausting `maxTabSessions` (1024) with HTTP `503` | `ba1782c` | `8438ba4` |
 | [`REL-032`](#rel-032--sigstop_domain_claim-froze-target-deploy-while-holding-alloclock-during-port-backfill) | `verified` | `test/soak` | `sigstop_domain_claim` froze target deploy while holding `.alloc.lock` during pre-deploy port backfill, timing out sibling `ClaimDomains` | `aef3101` | `3982919` (verified on `ba1782c`) |
 | [`REL-031`](#rel-031--soak-manifests-omitted-secretapi_key-after-declarative-secret-ref-migration) | `verified` | `test/soak` | Soak manifests omitted `${secret:API_KEY}` after declarative secret-ref migration, causing empty `API_KEY` (`e3b0c44298fc1c14`) body mismatches | `fb75d38` | `d56dd35` (verified on `aef3101`–`ba1782c`) |
@@ -75,7 +76,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 | `worker_unit_inactive` | `REL-007`, `REL-009` | Worker caught in `deactivating` / `activating (start-pre)` after `_rejoin-net` cascade or stale reconcile. |
 | `fault_crash_diagnose_err` | `REL-007` | Post-`GET /crash` `sublet diagnose` failing because web/addon entered `failed` during `_rejoin-net`. |
 | `http_5xx`, `http_slow_status`, `http_probe_err` | `REL-001`, `REL-007`, `REL-013`, `REL-022`, `REL-025`, `REL-026` | Early runs: unconfirmed Traefik swaps (`REL-001`). `0c98219`: `REL-007` cascade. `8106bae`: `_rejoin-net` restarting live sibling web slot during blue-green deploy (`REL-013`). `dafe39a`: idempotent `sublet start` restarting a displaced live web-only app (`REL-022`). `ac2107f`: Podman 5.4 creator-crash teardown of `rootless-netns` on `o11y` kill (`REL-025`). `baa7f09`: harness tracker drift after `REL-026` caused a recreate rollback to be probed as blue-green. |
-| `fault_exit_boot_slow` | *(investigating)* | `20261205-231655-sublet-soak-2-chaos` (`debian-13`, `dafe39a`, seed `1796512614524673202`, batch 82): `EXIT_ON_BOOT=1` deploy took `22.895s` (`healthcheck_ms=14798`) vs `5.641s` median / `6.583s` 2nd slowest across 27 probes; `13.32s` gap between crash #1 and crash #2 preceded `async_daemon_reload` (`340ms`). Threshold kept at `18s`; bundle now captures `candidate-unit-journal.txt` for the attempted slot. |
+| `fault_exit_boot_slow` | *(investigating)* | `20261205-231655-sublet-soak-2-chaos` (`debian-13`, `dafe39a`, seed `1796512614524673202`, batch 82): `EXIT_ON_BOOT=1` deploy took `22.895s` (`healthcheck_ms=14798`) vs `5.641s` median / `6.583s` 2nd slowest across 27 probes; `13.32s` gap between crash #1 and crash #2 preceded `async_daemon_reload` (`340ms`). Threshold kept at `18s`; bundle now captures `candidate-unit-journal.txt` for the attempted slot. Also seen in `20261211-123206-sublet-soak-5-chaos` (`ubuntu-26.04`, `ba1782c`, seed `1796992325716076866`, batch 1): `29.246s` (fail-fast still caught crash loop with `2 restarts`). |
 | `availability_window_violation` | `REL-001`, `REL-007`, `REL-013` | Offline wide-event prober check flagging unexcused `502` or timeout outside disruptive nemesis windows. |
 | `scale_route_body`, `deploy_body_settle`, `missing_route`, `http_status_mismatch` | `REL-001` | Route propagation / stale backend / `purging` status race before `publishRoute` confirmation & fencing. |
 | `scale_o11y_emit`, `isolation_o11y_sopeercred` | `REL-012` | OTLP UDS `503` or unauthorized UID slice not denied due to subuid base mismatch. |
@@ -88,7 +89,8 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 | `leak_oci_stage`, `leak_container` | `REL-004` | Uncleaned `/var/lib/sublet/oci-stage/*` or `systemd-app_*` container after `SIGKILL`. |
 | `nemesis_build_prune_recover` | `REL-016` | `_prune --role builder` failing `podman image prune -f` (`image is in use by a container: consider listing external containers`) after `SIGKILL _build`. |
 | `stats_sse` (`POST /_feed returned HTTP 503`) | `REL-033` | `handleFeed` only cleared `sess.activeCancel` when `streamCtx.Err() == nil`, pinning all 1,024 `sessionPool` slots after client disconnects until `sublet-stats.service` restarted. |
-| `status_live_drift` | `REL-002`, `REL-007`, `REL-009` | `sublet status` reporting `!` live drift (`addon=active` on stopped app, or `failed`/`deactivating` after crash). *(Investigating 1× `ba1782c` `scale` occurrence: `20261210-141913-sublet-soak-4-scale`, `ubuntu-26.04`, seed `1796912352198511490`, batch 3 — `soak-sc-20` `o11y` hit `deactivating (stop-post)` ~24s after Wave 1 deploy and auto-restarted to `active running` within <1s via `Restart=always`; `journalctl` for that window rotated out before inspection.)* |
+| `status_live_drift` | `REL-002`, `REL-007`, `REL-009` | `sublet status` reporting `!` live drift (`addon=active` on stopped app, or `failed`/`deactivating` after crash). *(Investigating 2× `sublet-soak-4` `ubuntu-26.04` `scale` occurrences: `20261210-141913-sublet-soak-4-scale`, `ba1782c`, seed `1796912352198511490`, batch 3, `soak-sc-20`; and `20261212-052528-sublet-soak-4-scale`, `2bd18c9`, seed `1797053127022077407`, batch 1, `soak-sc-25` — both hit `o11y` `deactivating (stop-post)` ~21–22s after Wave 1 deploy and auto-restarted immediately; `user-1002` journal had rotated out (~3.5h retention). `abb8885` adds `drifted-roles.txt` + `o11y.log.tail` capture on `status_live_drift`.)* |
+| `deploy_err` / `build fixtures` (`signal: killed ()`) after host I/O stall | `REL-034` | `SIGKILL`-orphaned libpod POSIX SHM semaphore in `/dev/shm/libpod_rootless_lock_<UID>` deadlocks `podman unshare true` (`LockSemaphore`) inside `sublet-dns-heal.service` with no timeout, blocking the entire `user@<uid>.service` boot graph and wedging all `sublet-runtime` `podman` calls. |
 | `maint_err`, `volume_durability_state` | `REL-002` | App left in `failed` state with no active web unit after recreate rollback gap. |
 | `isolation_egress_missing_sock` | `REL-006` | `sublet-egress.service` active while `/run/sublet-egress/sni/sni.sock` is missing. |
 | `deploy_err` | `REL-009` | Release hook or addon unit start failure during concurrent/post-crash recovery. |
@@ -283,6 +285,19 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 ---
 
 ### Deploy Lifecycle, Purge, State Locking & Reconciliation
+
+#### `REL-034` — `SIGKILL`-orphaned libpod POSIX SHM semaphore blocks `sublet-dns-heal.service` and `user@<uid>.service` startup
+- **Status:** `verifying` (fixed in `419bc29`; `sublet-soak-5` recovered manually) · **Subsystem:** `backend/packaging`
+- **Observed Symptoms:** After the `2026-12-11` hypervisor I/O-wait storm (`~21:44–22:01Z`, host I/O wait peaked at `4882%` / `avg1=29.50`), `sublet-soak-5` (`ubuntu-26.04`, `chaos`, `2bd18c9`) stopped with `STOP_REASON=consecutive_failures`:
+  - `20261211-212141-sublet-soak-5-chaos` (`sublet-soak-5`, `ubuntu-26.04`, `2bd18c9`, seed `1797024100409686180`, `299` failures starting at `21:44:42Z` with `async_nftables_restart: signal: killed ()`).
+  - Slices #5 and #6 aborted during fixture build: `build fixtures: bake fixture v1: pull staged soak-base_v1_* into runtime: signal: killed ()` (`20261211T233641Z-sublet-soak-5-2bd18c9.log`, `20261211T234033Z-sublet-soak-5-2bd18c9.log`).
+  - `sublet-soak-2` (`debian-13`, `chaos`, `2bd18c9`, `20261211-211559-sublet-soak-2-chaos`, seed `1797023758092108739`, `7` failures) hit the same `21:45–21:49Z` hypervisor I/O stall but recovered cleanly once the storm finished.
+- **Root Cause:** A `sublet-runtime` `podman` process holding libpod's POSIX shared-memory semaphore `#6` (`/dev/shm/libpod_rootless_lock_1002`, `sem_wait` with no `SEM_UNDO`) was `SIGKILL`'d during the timeout storm, leaving the semaphore permanently locked. When `user@1002.service` restarted at `2026-12-11T22:46:03Z`, `sublet-dns-heal.service` ran `sublet _heal-dns` → `podman unshare true` → `SetupRootless` → `GetRunningContainers` → `Container.State` → `SHMLocks.LockSemaphore(6)` and hung for **12 h 4 m 43 s** (`724 minutes`, confirmed via `SIGQUIT` stack trace on PID `1978656`). Because `sublet-dns-heal.service` had no `TimeoutStartSec=` and `healPodmanPause` (`internal/backend/dns_heal.go`) passed an uncanceled context to `podman unshare true`, it held `.sublet-pause-heal.lock` and blocked the entire `user@1002.service` startup graph (`sublet-netns-anchor`, `sublet-boot-converge`, `app_soak-ws_web-blue`, `default.target`).
+- **Fix (`419bc29`):**
+  - Added per-user `containers.conf` (`[engine]\nlock_type = "file"`) for `sublet-builder` and `sublet-runtime` in `packaging/scripts/postinstall.sh` (with safe migration guard for existing Podman DBs) so kernel-tracked `flock`/`fcntl` locks auto-release on `SIGKILL`.
+  - Added `TimeoutStartSec=30s` to `packaging/systemd/sublet-dns-heal.service`.
+  - Wrapped `podman unshare true` / `podman system migrate` in `healPodmanPause` (`internal/backend/dns_heal.go`) with `pauseProbeTimeout = 15 * time.Second`.
+- **Invariant:** A `SIGKILL`'d Podman process must never leave a permanent cross-process runtime lock, and `sublet-dns-heal.service` / `healPodmanPause` must always be bounded so they cannot block `user@<uid>.service` startup indefinitely.
 
 #### `REL-030` — Daily `sublet-prune-runtime` timer deletes in-flight cached deploy image (`image not known`)
 - **Status:** `verified` (fixed in `8e2c5ad`; 311.20h across `d888653`, `fb75d38`, `0a56747`, `aef3101`, and `ba1782c` with 0 recurrences) · **Subsystem:** `prune/deploy/build`
@@ -562,7 +577,7 @@ Use this reverse index when a new soak failure bundle arrives to check whether t
 
 ## 4. Fleet Verification Milestones
 
-Summary of cumulative soak history from `.soak/history.jsonl` (**739 runs · 1,105.74 h · 1,391,296 ops · 59,589,973 live HTTP probes · 154 WS drops** as of `2026-12-11`):
+Summary of cumulative soak history from `.soak/history.jsonl` (**803 runs · 1,229.60 h · 1,515,871 ops · 66,243,275 live HTTP probes · 11,153 WS drops** as of `2026-12-12`):
 
 | SHA | Window (UTC) | Hours | Runs (P/F) | Key Reliability Changes / Findings |
 | :--- | :--- | ---: | :--- | :--- |
@@ -600,7 +615,8 @@ Summary of cumulative soak history from `.soak/history.jsonl` (**739 runs · 1,1
 | `fb75d38` | `2026-12-09 10:36–10:42` | 8.19 h | 6 (2p / 4f) | Rolled `171089a` declarative `${secret:KEY}` refs; `scale` 2/2 green, all 4 `chaos`/`hegel` runs hit harness-only `REL-031` (omitted `${secret:API_KEY}`, fixed in `d56dd35`). |
 | `0a56747` | `2026-12-09 11:43–11:52` | 6.70 h | 6 (2p / 4f) | Rolled `f0b0fd7` (`REL-028` clean); `scale` 2/2 green, `chaos`/`hegel` 0/4 on pre-`d56dd35` `REL-031`. |
 | `aef3101` | `2026-12-09 13:44–2026-12-10 00:11` | 73.60 h | 40 (39p / 1f) | Rolled `d56dd35` (`REL-031` clean across `scale` 14/14, `hegel` 12/12, `chaos` 13/14); 1× `sublet-soak-2` `chaos` exposed harness-only `REL-032` (`sigstop_domain_claim` pausing while `.alloc.lock` held, fixed in `3982919`). |
-| `ba1782c` | `2026-12-10 02:07–2026-12-11 09:14` | 182.06 h | 90 (83p / 7f) | Rolled `3982919`: `chaos` **32/32** and `hegel` **32/32** 100% green (verifying `REL-028`–`REL-032`); `scale` 19/26 (6× `REL-033` `stats_sse` HTTP `503` after exhausting `maxTabSessions=1024`, fixed in `8438ba4`; 1× `status_live_drift` on `soak-sc-20` `o11y`). |
+| `ba1782c` | `2026-12-10 02:07–2026-12-11 15:18` | 207.74 h | 105 (97p / 8f) | Rolled `3982919`: `hegel` **39/39** 100% green, `chaos` 39/40 (1× `fault_exit_boot_slow` on `sublet-soak-5` `20261211-123206` at `29.246s`); `scale` 19/26 (6× `REL-033` `stats_sse` HTTP `503` after exhausting `maxTabSessions=1024`, fixed in `8438ba4`; 1× `status_live_drift` on `soak-sc-20` `o11y`). |
+| `2bd18c9` | `2026-12-11 17:09–2026-12-12 09:53` | 98.19 h | 49 (46p / 3f) | `hegel` **18/18** green; `sublet-soak-1` `scale` 9/9 green; `sublet-soak-4` `scale` 8/9 (1× recurring `status_live_drift` on `soak-sc-25` `o11y`; diagnostics added in `abb8885`); both `chaos` hosts hit `2026-12-11 21:44–22:01Z` hypervisor I/O stall (`sublet-soak-2` 8/9 recovered cleanly; `sublet-soak-5` 3/4 wedged in `REL-034` SHM semaphore deadlock, stopped on `consecutive_failures`, fixed in `419bc29` and recovered manually). |
 
 ---
 
