@@ -2,6 +2,11 @@ GO ?= go
 BIN_DIR ?= bin
 DIST_DIR ?= dist
 VERSION ?= 0.1.0
+# Debian uses '~' for prereleases so 0.1.0~rc.1 sorts before 0.1.0.
+# nfpm normalizes Version: automatically, but does not rewrite Depends: (${VERSION}).
+# Keep .deb target filenames on $(VERSION) (no '~') because GitHub Releases rewrites '~' to '.'
+# and packaging/apt/merge_packages.py rejects '~' in asset filenames.
+DEB_VERSION ?= $(shell printf '%s' '$(VERSION)' | sed 's/-/~/' )
 ARCH ?= amd64
 CLI_OS ?= $(shell $(GO) env GOOS)
 CLI_ARCH ?= $(shell $(GO) env GOARCH)
@@ -111,14 +116,14 @@ $(BIN_DIR)/traefik-linux-$(ARCH) $(BIN_DIR)/traefik-LICENSE.md:
 ## Build the sublet CLI Debian package for $(ARCH) (requires nfpm).
 $(DIST_DIR)/sublet_$(VERSION)_$(ARCH).deb: $(BIN_DIR)/sublet-linux-$(ARCH) $(SUBLET_CLI_PKG_SRCS)
 	mkdir -p $(DIST_DIR)
-	ARCH=$(ARCH) VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm-cli.yaml --packager deb --target $@
+	ARCH=$(ARCH) VERSION=$(DEB_VERSION) $(NFPM) package --config packaging/nfpm-cli.yaml --packager deb --target $@
 
 deb: $(DIST_DIR)/sublet_$(VERSION)_$(ARCH).deb
 
 ## Build the sublet-host Debian package (arch: all, requires nfpm).
 $(DIST_DIR)/sublet-host_$(VERSION)_all.deb: $(SUBLET_HOST_PKG_SRCS)
 	mkdir -p $(DIST_DIR)
-	VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm-host.yaml --packager deb --target $@
+	VERSION=$(DEB_VERSION) $(NFPM) package --config packaging/nfpm-host.yaml --packager deb --target $@
 
 deb-host: $(DIST_DIR)/sublet-host_$(VERSION)_all.deb
 
@@ -132,7 +137,7 @@ deb-traefik: $(DIST_DIR)/sublet-traefik_$(TRAEFIK_VERSION)-$(TRAEFIK_PKG_REV)_$(
 ## Build the sublet-stats companion Debian package for $(ARCH) (requires linux/$(ARCH) binary + nfpm).
 $(DIST_DIR)/sublet-stats_$(VERSION)_$(ARCH).deb: $(BIN_DIR)/sublet-stats-linux-$(ARCH) $(STATS_PKG_SRCS)
 	mkdir -p $(DIST_DIR)
-	ARCH=$(ARCH) VERSION=$(VERSION) $(NFPM) package --config packaging/nfpm-stats.yaml --packager deb --target $@
+	ARCH=$(ARCH) VERSION=$(DEB_VERSION) $(NFPM) package --config packaging/nfpm-stats.yaml --packager deb --target $@
 
 deb-stats: $(DIST_DIR)/sublet-stats_$(VERSION)_$(ARCH).deb
 
