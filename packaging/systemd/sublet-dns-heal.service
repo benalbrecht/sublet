@@ -7,4 +7,5 @@ After=dbus.socket
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+TimeoutStartSec=30s
 ExecStart=/usr/bin/sublet _heal-dns

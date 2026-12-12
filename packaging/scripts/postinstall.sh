@@ -47,9 +47,44 @@ if [ -f /etc/sublet/egress.toml ]; then
   chmod 0640 /etc/sublet/egress.toml
 fi
 
-# 3. Configure Podman storage drivers:
+# 3. Configure Podman storage drivers and file-based locks:
 #    - sublet-builder: native kernel overlayfs (zero FUSE, no custom uidmap)
 #    - sublet-runtime: fuse-overlayfs (zero-copy UID shifting across 65k slices)
+#    - both: lock_type = "file" so SIGKILLed podman cannot leave a wedged POSIX SHM semaphore.
+configure_file_locks() {
+  _user="$1"
+  _home="$2"
+  _cfg="${_home}/.config/containers"
+  _db="${_home}/.local/share/containers/storage/db.sql"
+  if [ -f "${_cfg}/containers.conf" ]; then
+    return 0
+  fi
+  if [ ! -f "$_db" ]; then
+    cat >"${_cfg}/containers.conf" <<'EOF'
+# Use kernel-released flock/fcntl locks so a SIGKILLed podman cannot leave a
+# wedged POSIX SHM semaphore in /dev/shm.
+[engine]
+lock_type = "file"
+EOF
+    return 0
+  fi
+  _uid="$(id -u "$_user" 2>/dev/null || true)"
+  if [ -n "$_uid" ] && [ -d "/run/user/${_uid}" ] && command -v podman >/dev/null 2>&1; then
+    if _ctrs="$(runuser -u "$_user" -- env HOME="$_home" XDG_CONFIG_HOME="${_home}/.config" XDG_DATA_HOME="${_home}/.local/share" XDG_RUNTIME_DIR="/run/user/${_uid}" podman ps -a -q 2>/dev/null)" && [ -z "$_ctrs" ]; then
+      cat >"${_cfg}/containers.conf" <<'EOF'
+# Use kernel-released flock/fcntl locks so a SIGKILLed podman cannot leave a
+# wedged POSIX SHM semaphore in /dev/shm.
+[engine]
+lock_type = "file"
+EOF
+      chown "${_user}:${_user}" "${_cfg}/containers.conf"
+      runuser -u "$_user" -- env HOME="$_home" XDG_CONFIG_HOME="${_home}/.config" XDG_DATA_HOME="${_home}/.local/share" XDG_RUNTIME_DIR="/run/user/${_uid}" podman system renumber >/dev/null 2>&1 || true
+      return 0
+    fi
+  fi
+  printf 'sublet-host: %s has an existing Podman DB; to migrate from shm to file locks, stop its containers, add [engine] lock_type = "file" to %s/containers.conf, and run podman system renumber as %s.\n' "$_user" "$_cfg" "$_user" >&2
+}
+
 builder_cfg="/var/lib/sublet/builder/.config/containers"
 install -d -o sublet-builder -g sublet-builder -m 0755 /var/lib/sublet/builder/.config "$builder_cfg"
 if [ ! -f "${builder_cfg}/storage.conf" ]; then
@@ -61,6 +96,7 @@ driver = "overlay"
 mountopt = "nodev,metacopy=on"
 EOF
 fi
+configure_file_locks sublet-builder /var/lib/sublet/builder
 chown -R sublet-builder:sublet-builder /var/lib/sublet/builder/.config
 
 runtime_cfg="/var/lib/sublet/runtime/.config/containers"
@@ -77,6 +113,7 @@ driver = "overlay"
 mount_program = "/usr/bin/fuse-overlayfs"
 EOF
 fi
+configure_file_locks sublet-runtime /var/lib/sublet/runtime
 chown -R sublet-runtime:sublet-runtime /var/lib/sublet/runtime/.config
 
 # 4. Install per-UID restart, stop-timeout, and cgroup v2 delegation drop-ins strictly for

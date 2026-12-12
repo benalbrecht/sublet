@@ -415,6 +415,8 @@ func (r *Rootless) DisplacedAppUnits(ctx context.Context, app string) ([]string,
 	return slices.Compact(units), nil
 }
 
+const pauseProbeTimeout = 15 * time.Second
+
 func (r *Rootless) healPodmanPause(ctx context.Context, ops dnsHealOps) error {
 	if !pauseNeedsCheck(ops) {
 		return nil
@@ -436,7 +438,12 @@ func (r *Rootless) healPodmanPause(ctx context.Context, ops dnsHealOps) error {
 		Env:  env,
 		Dir:  "/",
 	}
-	res, err := r.runner.Run(ctx, probeCmd)
+	runWithTimeout := func(cmd Cmd) (Result, error) {
+		tCtx, cancel := context.WithTimeout(ctx, pauseProbeTimeout)
+		defer cancel()
+		return r.runner.Run(tCtx, cmd)
+	}
+	res, err := runWithTimeout(probeCmd)
 	if err == nil {
 		return nil
 	}
@@ -451,14 +458,14 @@ func (r *Rootless) healPodmanPause(ctx context.Context, ops dnsHealOps) error {
 	if cErr := clearStalePauseFiles(ops.runtimeDir); cErr != nil {
 		return fmt.Errorf("clear stale rootless podman pause files: %w", cErr)
 	}
-	res, err = r.runner.Run(ctx, probeCmd)
+	res, err = runWithTimeout(probeCmd)
 	if err == nil {
 		return nil
 	}
 	if !isPodmanPauseStaleError(err, res.Stderr) {
 		return fmt.Errorf("re-probe rootless podman pause process: %w", err)
 	}
-	if _, mErr := r.runner.Run(ctx, Cmd{
+	if _, mErr := runWithTimeout(Cmd{
 		Name: "podman",
 		Args: []string{"system", "migrate"},
 		Env:  env,
