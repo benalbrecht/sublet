@@ -112,9 +112,69 @@ func (e *soakEnv) checkStatusNoDrift(ctx context.Context, batch int, apps []stri
 			e.recordFailure(batch, "status_desired_mismatch", "sublet status for %s: status=%q want desired=%q", app, st.Status, meta.Status)
 		}
 		if st.Drifted || strings.Contains(st.LiveState, "unknown") || strings.Contains(st.LiveDisplay, "unknown") {
-			e.recordFailure(batch, "status_live_drift", "sublet status reported live drift/unknown for %s: live=%q display=%q drifted=%v roles=%+v", app, st.LiveState, st.LiveDisplay, st.Drifted, st.Roles)
+			artifacts := captureDriftedRoleDiagnostics(ctx, e, st)
+			e.recordFailureWithArtifacts(batch, "status_live_drift", artifacts, "sublet status reported live drift/unknown for %s: live=%q display=%q drifted=%v roles=%+v", app, st.LiveState, st.LiveDisplay, st.Drifted, st.Roles)
 		}
 	}
+}
+
+func captureDriftedRoleDiagnostics(ctx context.Context, e *soakEnv, st deploy.AppStatus) map[string][]byte {
+	dCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
+	var units []string
+	var hasO11y bool
+	for _, r := range st.Roles {
+		if r.Unit == "" {
+			continue
+		}
+		if r.Drifted || strings.Contains(r.Active, "unknown") || len(st.Roles) == 1 {
+			units = append(units, r.Unit)
+			if r.Role == "o11y" {
+				hasO11y = true
+			}
+		}
+	}
+	if len(units) == 0 && st.ActiveSlot != "" {
+		units = append(units, fmt.Sprintf("app_%s_web-%s.service", st.App, st.ActiveSlot))
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "app=%s live=%q display=%q drifted=%v\n", st.App, st.LiveState, st.LiveDisplay, st.Drifted)
+	for _, unit := range units {
+		fmt.Fprintf(&b, "\n=== systemctl --user show %s ===\n", unit)
+		showOut, showErrOut, showErr := e.runAs(dCtx, "sublet-runtime", "",
+			"systemctl", "--user", "show", unit,
+			"-p", "Id,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,NRestarts,MemoryCurrent,MemoryPeak,MemoryMax,ActiveEnterTimestamp,ActiveExitTimestamp,InactiveEnterTimestamp",
+		)
+		if showErr != nil {
+			fmt.Fprintf(&b, "err=%v stderr=%s\n", showErr, strings.TrimSpace(showErrOut))
+		}
+		b.WriteString(showOut)
+
+		fmt.Fprintf(&b, "\n=== journalctl --user -u %s -n 60 ===\n", unit)
+		jOut, jErrOut, jErr := e.runAs(dCtx, "sublet-runtime", "",
+			"journalctl", "--user", "-u", unit,
+			"-n", "60", "--no-pager", "-o", "short-iso-precise",
+		)
+		if jErr != nil {
+			fmt.Fprintf(&b, "err=%v stderr=%s\n", jErr, strings.TrimSpace(jErrOut))
+		}
+		b.WriteString(jOut)
+	}
+
+	artifacts := map[string][]byte{
+		"drifted-roles.txt": []byte(b.String()),
+	}
+	if hasO11y {
+		logPath := "/var/lib/sublet/telemetry/apps/" + st.App + "/o11y.log"
+		lOut, lErrOut, lErr := e.runAs(dCtx, "sublet-runtime", "", "tail", "-n", "40", logPath)
+		if lErr != nil {
+			lOut = fmt.Sprintf("path=%s\nerr=%v stderr=%s\n%s", logPath, lErr, strings.TrimSpace(lErrOut), lOut)
+		}
+		artifacts["o11y.log.tail"] = []byte(lOut)
+	}
+	return artifacts
 }
 
 // checkVolumeDurability asserts that appA's /data/marker.txt still contains the original
